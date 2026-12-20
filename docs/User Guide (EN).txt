@@ -1,215 +1,64 @@
 Cache Video Capture v3.7.6 — Portable Edition User Guide (English)
 ==================================================================
 
-[Author watermark] Author: Glum Ghost (666906)  ·  GitHub: https://github.com/666906 (welcome to follow)  ·  Email: 1909572420@qq.com
+[Author Watermark] Author: Glum Ghost (666906) · GitHub: https://github.com/666906 (welcome to follow) · Email: 1909572420@qq.com
 
 [Portable: copy the whole folder]
-Copy the entire "缓存视频抓取软件_便携版" folder (do not copy the exe alone) to another
-Windows 10/11 PC and double-click "缓存视频抓取软件.exe".
-No Python, mitmproxy, yt-dlp or ffmpeg installation is required. The app never adds a
-startup entry or a Windows service, and it never changes the Windows system proxy.
-Douyin, the Bilibili desktop app and Edge / Chrome are detected automatically.
-Keep the folder somewhere writable (Desktop, D:, Documents); avoid C:\Program Files.
+Copy the entire portable folder (do not copy the exe alone) to a writable folder such as Desktop, D: or Documents, then double-click "缓存视频抓取软件.exe". No Python, mitmproxy, yt-dlp or ffmpeg installation is required. The app never adds a startup entry or Windows service and never edits the Windows system proxy. Douyin, the Bilibili desktop app and Edge / Chrome are detected automatically. Avoid C:\Program Files.
 
-[Interface language]
-Settings -> Language lets you choose "简体中文" or "English". Click "Save settings" and
-the whole UI, diagnostics, event log and messages switch immediately — no restart is
-needed. The choice is saved in config.json and restored at the next launch; older
-configs without a language field default to Simplified Chinese.
-Switching language never changes the save folder, port, capture mode, replacement
-switch or any video that is being saved. If a link download is running, finish or
-cancel it before switching languages. Real file paths (for example a Bilibili program
-named "哔哩哔哩.exe") are shown as-is because they are actual paths on this PC.
+[Quick Start]
+1. Open Settings, confirm the video/link save folders and interface language (简体中文 / English), and click "Save settings".
+2. Go to Auto-save and click "Start auto-save".
+3. Play videos normally in Douyin, the Bilibili desktop app, or Edge / Chrome. Completed videos appear in the list below; double-click a row to play it.
+4. You can also paste a video link in Link download.
 
-[Five tabs]
-- Auto-save: start/stop with one button, see saved videos, open the save folder, open Checks & Log.
-- Web video: choose Edge / Chrome and the Bilibili desktop app; see live status and browser save records.
-  Grey text means off/not connected; green means on/capturing.
-- Link download: paste a video link (Douyin links save the watermark-free original; other sites are parsed).
-- Features: a plain-language description of every feature.
-- Settings: interface language, video save folder, link download folder, Douyin/Bilibili app paths,
-  service port, video quality, live recording duration, capture mode, replace-on-upgrade switch and runtime options.
+[Interface]
+- Auto-save: start/stop, saved videos, open save folder, Checks & Log.
+- Web video: choose Edge / Chrome / Bilibili desktop app and view status and save records. Grey = off/not connected; green = on/capturing.
+- Link download: paste a link; Douyin clipboard links are detected automatically by default.
+- Features: built-in plain-language feature descriptions.
+- Settings: interface language, save folders, app paths, service port, video quality, live recording, capture mode and replacement options.
 
-[Quick start]
-1. Open Settings -> Save locations and confirm the video save folder; click "Save settings".
-2. Go back to Auto-save and click "Start auto-save".
-3. Play videos normally in Douyin, the Bilibili desktop app, or Edge / Chrome. Completed videos
-   appear in the list below; double-click a row to play it.
+[Supported Sources]
+- Douyin desktop app: saves the original watermark-free video during playback; no screen recording and no watermarked download copy.
+- Bilibili desktop app: saves original-quality MP4 (usually 1080p H.264 + AAC) without a proxy or restarting the client. Start the app first, then open and play the video; collections, parts and episodes are recognized automatically.
+- Edge / Chrome: detects web videos, cookies, player APIs and media streams; supports Bilibili multi-part pages and DASH (.mpd).
+- Quality switching: a higher-quality version replaces the old lower-quality file by default. Turn off "Replace old video automatically when quality is upgraded" in Settings to keep the old copy renamed with "_旧版" and save the HD copy separately. Switching back to low quality never overwrites HD.
+- Switching videos: jumps, recommendations, collections, parts and episodes are saved separately; in-flight segments stay with the old video and never mix into the new one. Duplicate videos are not saved twice.
+- Live streams: supports browser-sniffed HLS / DASH / FLV and supported live pages (YouTube, Twitch, Kick, Douyu, Huya, etc.). Default records until the live ends; options: Timed recording (1–180 minutes) or Do not record. Recording stops on stream end, disconnect, or about 2 minutes without new data. Output is MP4, falling back to playable .ts if remuxing fails. Paid DRM, encrypted live streams, and captcha/login walls are unsupported.
+- Link download: Douyin share links save the watermark-free original without login or cookies; other sites use built-in yt-dlp + ffmpeg to merge H.264 video + AAC audio. The Video quality setting applies to both auto-save and link downloads.
+- 109 sites are categorized and adapted (full list below); unlisted ordinary sites playing standard media streams are also captured by generic sniffing. Some sites require signing in to Edge/Chrome first; YouTube/X and other overseas sites require a working external network connection on this PC. DRM, paid content, logins and captchas are never bypassed.
 
-[Supported sources]
-- Douyin desktop app: saves the original watermark-free video during playback (no screen recording,
-  no watermarked download copy).
-- Bilibili desktop app ("哔哩哔哩.exe"): watching videos, switching collections, parts or episodes saves
-  original-quality video. The app keeps normal networking, needs no proxy and is not restarted or closed.
-  The app uses the Bilibili client log plus page parsing/download; without login it takes the best
-  available quality (typically 1080p H.264 + AAC merged into MP4). Bilibili downloads connect directly,
-  bypassing the overseas proxy to avoid region limits.
-- Edge / Chrome web video: detects pages, player APIs, cookies and media streams, including Bilibili
-  multi-part pages (?p=2) and DASH (.mpd) streams. Supported sites include Bilibili, Douyin web,
-  Baidu Haokan, Weibo, Xiaohongshu, Kuaishou, Tencent Video, iQIYI, Youku, Mango TV, AcFun, YouTube, X
-  and more. Paid DRM content cannot be saved.
-- Overseas sites: YouTube, X and others require an upstream local proxy (for example a local proxy on
-  127.0.0.1:12334) to be running. The app detects it automatically and forwards:
-  browser -> local capture service -> external proxy -> internet. It never changes the system proxy.
-- Turning the proxy on or off while auto-save is running switches the capture service's network path
-  automatically without restarting the app. If the current proxy node is unreachable, it falls back to
-  direct saving so domestic sites keep working; reconnect the proxy or restart auto-save to retry it.
-- Quality switches while playing: a higher quality replaces the old lower-quality copy by default;
-  after upgrading to the highest seen quality, switching back to a lower one does not overwrite it.
-  Turn off "Replace old video automatically when quality is upgraded" in Settings to keep the old copy
-  (renamed as a backup) and save the HD copy separately.
-- Sudden video switches: new pages/videos are recognized and saved separately; in-flight segments from
-  the old video stay bound to it, so streams are not mixed into the new video.
-
-[Supported sites by category (109 sites, each listed separately)]
+[Supported Sites by Category (109 total)]
 - China video platforms (22): Bilibili, Xigua Video, Tencent Video, iQIYI, Youku, Mango TV, AcFun, Huya Video, Douyu Video, CCTV, Yangshipin, Sohu Video, LeTV, PPTV, Migu Video, Phoenix Video, Sina Video, NetEase Video, 1905 Movie Network, Baidu Haokan, Baidu Video, Baidu Baike Video
 - China short video & social (12): Douyin, Kuaishou, Weibo, Xiaohongshu, Zhihu Video, Toutiao Video, Pear Video, Meipai, Weishi, Pipixia, Douban Videos, The Paper Video
 - Global video platforms (26): YouTube, X, Vimeo, Dailymotion, Twitch, Rumble, Odysee, BitChute, Newgrounds, Archive.org, Coub, Vevo, Niconico, ABEMA, TVer, Naver TV, Kick, iQIYI International, WeTV, Tubi, Pluto TV, Streamable, Imgur, 9GAG, Vidyard, Patreon
 - Global short video & social (12): TikTok, Instagram, Facebook, Reddit, VK, OK.ru, Pinterest, Tumblr, Snapchat, Likee, Triller, Kwai
 - News & media video (26): BBC, CNN, NBC News, ABC News, CBS News, Fox News, Sky News, Reuters, The Guardian, The New York Times, The Washington Post, DW, Al Jazeera, France 24, Bloomberg, ESPN, TED, IMDb, NBA, CGTN, Tencent News Video, Huanqiu Video, Qilu Video, China Daily, People's Video, Xinhua Video
 - TV, courses & more (11): Arte, ARD Mediathek, ZDF, France.tv, RTVE, SVT Play, NRK TV, DR TV, Udemy, CBS, MTV
-Notes: blue/dedicated-adapter and page-parser sites are detected by page/API and downloaded with yt-dlp; grey/sniffing sites are captured by generic media sniffing for MP4/WebM/FLV/HLS/DASH. Unlisted ordinary sites are also captured when they play standard media streams. Some sites require signing in to Edge/Chrome first; YouTube/X and other overseas sites require a working external proxy on this PC; paid DRM (Netflix/Disney+/HBO etc.) and captcha are not supported. Live streams (HLS/DASH/FLV and supported live pages) are recorded until the stream ends by default — see [Live stream recording] below.
 
-[Live stream recording]
-- Why not a normal download: a live stream has no fixed end, so a plain download never finishes. By default the
-  app records it with the built-in ffmpeg for as long as the live stream runs, and saves a playable video when
-  the stream ends, drops, or stops sending new data. You can also choose "Timed recording" in Settings and
-  enter any exact minutes limit from 1 to 180, or choose "Do not record live streams".
-- Detection:
-  - browser-sniffed live HLS (.m3u8, master or media playlist), live DASH (.mpd), and FLV streams with no
-    Content-Length or with a live hint;
-  - live pages (YouTube /live/, paths containing /live or /broadcasts/, live.* subdomains, and channel pages on
-    Twitch, Kick, Douyu, Huya, AfreecaTV, Showroom and OPENREC): yt-dlp reads live metadata in the background,
-    and when it confirms the stream is live, its video/audio stream URLs are recorded.
-- Setting: Settings -> Runtime options -> Live recording, choices "Unlimited (record until live ends) /
-  Timed recording (custom 1–180 minutes) / Do not record live streams", default Unlimited (record until live
-  ends). Choosing "Timed recording" shows a "Duration (1–180 min)" box where you can enter any whole number of
-  minutes (for example 15, 45 or 90). Save settings to apply; changing it while auto-save runs reloads the save worker.
-- Recording: a background thread writes ffmpeg output to a temporary TS and flushes it to disk continuously
-  (so content recorded so far is still playable on a stream drop or exit). By default no duration limit is
-  added: recording stops automatically when the live stream ends normally (for example HLS ENDLIST or a closed
-  connection/EOF). If the live source freezes without updating or closing the connection, about 2 minutes
-  without new output also stops the recording and saves the recorded part. If a fixed limit is chosen, recording
-  stops at the limit. Then it is remuxed without re-encoding into MP4 (faststart); if remuxing fails the playable
-  .ts is kept. Output files are named like "title_直播_<short-hash>.mp4" (or .ts) in the video save folder.
-- Non-blocking: live probing and recording run in background threads/queues; normal web videos keep saving
-  immediately while a live stream is recording.
-- Fallbacks: VOD m3u8/mpd (ENDLIST or type="static") is treated as an ordinary video download, not live. If a
-  stream uses Opus/VP9 or another codec that does not fit MPEG-TS, the app retries with AAC audio and then
-  H.264 video transcoding.
-- Limits: when live recording is set to "Do not record live streams", live streams are skipped with the message
-  "Live recording is disabled in settings". Paid DRM live streams, captcha/login walls and special encrypted
-  protocols cannot be recorded; overseas sites need a working external proxy; page live streams depend on
-  yt-dlp extractor support for that site (otherwise the normal download path or a failure message is used).
-  "Unlimited" means no fixed cut-off, not permanent background recording: it still ends when the stream ends,
-  drops, sends no new data for about 2 minutes, or the app stops/exits. Stopping auto-save or exiting while
-  recording terminates the recording; no partial output appears in the save folder, and leftover temporary TS
-  files are cleaned on the next worker start.
+[First Start & Network]
+- The first start briefly restarts the selected browsers once (profiles, sign-ins and tabs are preserved). Save unsaved web pages first. The Bilibili desktop app is never closed or proxied.
+- On first start a local HTTPS certificate is installed into the current user's trusted root store (the app accepts the Windows prompt automatically). This certificate is required for local HTTPS capture; cleanup removes only this app's mitmproxy certificate.
+- The app never edits the Windows system proxy and never adds startup entries or Windows services. Existing external proxy settings are preserved.
+- Unticked browsers are not touched. Toggle Edge, Chrome and the Bilibili desktop app on the Web video tab. "Reopen selected browsers" applies capture settings immediately while running.
 
-[First start]
-1. The first "Start auto-save" briefly restarts the selected browsers once (keeping profiles, sign-ins
-   and tabs) and restarts Douyin in capture mode. Save any unsaved web pages first.
-2. On first start a local security certificate is installed into the current user's trusted root store
-   (Windows may show a security warning; the app clicks Yes automatically). This certificate is required
-   to read local HTTPS video streams and is the only certificate removed during cleanup.
-3. Unticked browsers are not touched. Toggle Edge, Chrome and the Bilibili desktop app under Web video.
-4. While running, "Reopen selected browsers" makes the selected browsers apply capture settings immediately.
-
-[Auto-save details]
-- The app never modifies the Windows system proxy. Browsers use --proxy-server pointing to the local
-  capture service; Douyin uses a process launch argument. An existing system proxy (for example set by a
-  proxy client) is preserved and treated as the external proxy.
-- Duplicate protection: the same video (Bilibili BV/av/part, YouTube ID, X post, Douyin aweme_id, etc.)
-  is saved once. A failed task is retried when you play it again; deleting a saved file lets the same
-  video be saved again on rewatch.
-- Capture modes (Settings -> Runtime options):
-  Normal mode (default, convenient): shorter waits, more retries, larger low-size sniffer threshold,
-  and upstream-proxy fallback for Bilibili parsing failures if available.
-  Safe mode (conservative, fewer requests): longer waits to collect quality streams, fewer retries,
-  slower backoff, Bilibili always direct, 0.5 s spacing between yt-dlp requests.
-  Both modes reuse the browser's real UA / Cookie / Referer, resume interrupted direct downloads, back
-  off on 429/5xx and do not retry clear 401/403/404/410 refusals. Neither bypasses captchas, logins or DRM.
-- Replace old video automatically when quality is upgraded (Settings -> Runtime options):
-  On by default: a higher-quality version replaces the old file after a safe backup/download, leaving one copy.
-  Off: the old video is kept under a backup filename and the HD copy is saved separately; switching back
-  to low quality never overwrites HD. This affects later upgrades only and never deletes older saved files.
-- Stable downloads: stalled direct downloads resume with HTTP Range; 429/5xx back off; yt-dlp / ffmpeg
-  timeouts terminate child processes cleanly. Progress, successes and failure reasons appear in the log.
-- Stopping: click "Stop auto-save" again or close the app. Douyin and the selected browsers return to
-  normal networking (browser tabs are restored); the external proxy and the Bilibili app are untouched.
-- Auto-recover: if the capture service dies unexpectedly, the recovery component stops processes still
-  pointing at the dead service and restores normal networking. You can also use Checks & Log -> "Recover network".
-
-[Web video & Bilibili desktop app]
-- Switches: enable web video capture, Edge, Chrome and the Bilibili desktop app. Saved option changes restart
-  the save worker while running on the new options. Bilibili capture is on by default.
-- Start the app first, then open/play a video in the Bilibili app; the app does not import old watch history.
-- Collections, auto-play next, part changes and episode switches are recognized and saved automatically.
-- If the Bilibili player was already open before starting, the app adopts the most recent video context;
-  if a video is missed, reopen it once in the Bilibili app.
-- Web save records show detected web/Bilibili videos, progress, success and failure reasons.
-
-[Link download]
-- Douyin share links / short links / www.douyin.com/video/...: parses the share page and saves the
-  watermark-free original without login or cookies. Watermarked URLs are never used.
-- Other sites: built-in yt-dlp downloads MP4, merging H.264 video + AAC audio with ffmpeg when needed.
-  Browser UA/Cookie/Referer, timeouts and retries are applied. The Video quality setting applies to both
-  auto-save and link downloads.
-- "Detect Douyin links in clipboard and download automatically" is on by default; it can be disabled in
-  Settings. After a failure, copying the same link again retries the download.
-
-[Settings]
-- Interface language: 简体中文 / English; click Save settings to apply immediately and remember the choice.
-- Save locations: video save folder (Douyin + Bilibili app + web video) and link download folder.
-  Click "Change..." to pick a folder or "Open" to view it. Save settings to apply; only later videos are affected.
-- Douyin app / Bilibili desktop app: shows current program paths; use "Auto-detect" or "Change app...".
-- Runtime options: service port (local only; a free port is chosen automatically if occupied), video quality
-  (H.264+AAC compatible first / best quality), capture mode (Normal / Safe), live recording (default
-  Unlimited, record until live ends; or Timed recording with a custom 1–180 minute limit, or Do not record),
-  replace old video on quality upgrade, auto-recover, clipboard detection, stop and restore networking when exiting.
-- Changing quality, live recording or the replace switch while running reloads the save worker without closing
-  browsers. Changing save folder, port, app paths or capture mode restarts auto-save with the new settings.
-- "Reset to defaults" only fills the fields (including live recording back to Unlimited); nothing is saved until
-  you click "Save settings".
-
-[Checks & Log]
-Open from the Auto-save page:
-- Run checks: portable runtime, capture components, web video components, ffmpeg, network recovery component,
-  link downloader, Douyin app, Bilibili desktop app, save folders, service port, browsers, system proxy,
-  external proxy, external connectivity and security certificate.
-- Recover network: stops capture processes, cleans abnormal system proxy entries and returns Douyin/browsers
-  to normal networking (never changes the external proxy configuration).
-- Copy results, open data folder, refresh log, and view the live log.
-
-[Data and configuration]
-Config, logs, certificate, browser cookies and task state live in:
-  %LOCALAPPDATA%\DouyinVideoHelper
-Default save folders:
-  Desktop\缓存视频导出\自动保存 and Desktop\缓存视频导出\链接下载
-Existing save locations from earlier versions are kept; old videos are never moved or deleted by upgrades.
-Browser cookies used for web capture are stored locally in capture\browser_cookies.json.
-The program folder itself stores no user config and can be copied to another PC; browser cookies/config
-are not copied with the portable folder.
+[Settings, Logs & Data]
+- Options: interface language; video save folder (Douyin + Bilibili app + web video); link download folder; Douyin/Bilibili app paths; service port (local only, automatically picks a free port if occupied); video quality (H.264+AAC compatible first / Best quality); capture mode (Normal / Safe); live recording (Unlimited / Timed 1–180 minutes / Disabled); replace old video on quality upgrade; auto-recover; clipboard detection; stop auto-save and restore normal networking on exit.
+- Changes restart the save worker as needed and take effect after clicking "Save settings".
+- Checks & Log: run checks (portable runtime, components, ffmpeg, apps, folders, port, browsers, proxy status, connectivity and certificate), recover network, copy results, open data folder, refresh and view the live log.
+- Data folder: %LOCALAPPDATA%\DouyinVideoHelper (config, logs, certificate, browser cookies, task state).
+- Default save folders: Desktop\缓存视频导出\自动保存 and Desktop\缓存视频导出\链接下载. Existing save locations from earlier versions are kept; old videos are never moved or deleted.
+- The program folder stores no user config and can be copied to another Windows 10/11 PC; browser cookies/config are not copied with the portable folder.
 
 [Troubleshooting]
-- Bilibili app not saved: make sure "Bilibili desktop app" is ticked on Web video and auto-save is started;
-  confirm its path in Settings; start the app first, then open the video.
-- Web video not saved: make sure Edge/Chrome is ticked and auto-save is on; check the save record for
-  detection/failure details. Large videos can take tens of seconds to minutes; keep the app running.
-- YouTube asks for login/captcha: the current proxy exit IP is rate-limited; switch to another working proxy
-  profile/node or sign in to YouTube in the browser and play again.
-- X not saved: the post must be public and contain a video; some posts require login; keep the external proxy connected.
-- Baidu Haokan / Baidu sites not saved: these rely on media sniffing; actually start playback in the browser.
-- Paid/DRM videos and live streams: DRM-protected video and encrypted live streams cannot be saved. Ordinary
-  HLS/DASH/FLV streams and supported live pages are recorded until the live stream ends by default (choose
-  Timed recording with a custom 1–180 minute limit, or Do not record, in Settings if you prefer); a live replay still requires waiting
-  for the replay to be generated. If a live stream is not recorded, check that Live recording is not set to
-  "Do not record live streams" and that ffmpeg is present (included in the portable package).
-- Douyin won't open / black screen / browser offline: open Checks & Log -> "Recover network", or stop and
-  restart auto-save; if only the external proxy node is unhealthy, check the proxy client (this app never edits it).
-- Port in use: a free port is chosen automatically at start.
-- Certificate: installed only in the current user's trusted root store. To remove it, delete only the
-  mitmproxy certificate issued for this app in certmgr.msc (its certificate file is in the data folder).
+- Web video or Bilibili not saved: confirm the browser/client is ticked on Web video and auto-save is running; start the app first, open the video and actually play it. Check the save record for detection/failure details. Large videos may take tens of seconds to minutes; keep the app running.
+- Login/captcha or "cannot download captcha content": the site returned a verification/risk-control page instead of video. Complete verification or sign in in the browser first, reduce concurrency, or switch to a working external network exit (the app never edits proxy settings).
+- YouTube/X not saved: check external connectivity; YouTube may require sign-in or another working node; X posts must be public and contain a video (some require sign-in).
+- Baidu Haokan / Baidu sites: actually start playback in the browser so generic media sniffing can capture the stream.
+- Douyin/browser fails to open, black screen or offline: open Checks & Log -> "Recover network", or stop and restart auto-save. If only the external proxy node is unhealthy, check the proxy client (the app never edits it).
+- Paid/DRM/encrypted live streams are unsupported.
+- Certificate cleanup: in certmgr.msc -> Trusted Root Certification Authorities, delete only this app's mitmproxy certificate.
 
 ============================================================
 [Author Watermark]
@@ -220,7 +69,6 @@ are not copied with the portable folder.
   Please keep this attribution and GitHub follow link when sharing, copying or modifying.
   For feedback or updates, visit GitHub and follow / star: https://github.com/666906
 ============================================================
-
 
 ============================================================
 [License]

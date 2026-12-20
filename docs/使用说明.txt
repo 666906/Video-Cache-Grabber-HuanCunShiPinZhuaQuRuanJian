@@ -1,238 +1,141 @@
-缓存视频抓取软件 v3.7.6（便携精简版）使用说明
-==============================================
+缓存视频抓取软件 v3.7.6（便携版）使用说明
+Cache Video Capture v3.7.6 (Portable) — Bilingual User Guide
+============================================================
 
-【作者水印】作者：Glum Ghost (666906)  ·  GitHub：https://github.com/666906（欢迎关注）  ·  邮箱：1909572420@qq.com
+【作者水印 / Author Watermark】作者：Glum Ghost (666906) · GitHub：https://github.com/666906（欢迎关注 / Follow） · 邮箱：1909572420@qq.com
 
-【界面语言 / Language】
-· 设置页顶部「界面语言」可选「简体中文」或「English」；点击「保存设置」后立即切换整个界面、诊断结果、日志事件与提示文字，无需重启软件。
-· 语言选择会写入配置，下次打开保持所选语言；旧版本配置没有该字段时默认简体中文，完全兼容。
-· 切换只影响之后的显示，不会改动保存目录、端口、抓取模式、清晰度替换开关或正在保存的视频。
-· 如果「链接下载」正在进行，请先等下载完成或取消，再切换语言（避免下载日志与提示混用两种语言）。
-· 英文界面下列表仍显示真实文件路径/程序路径（可能包含中文文件夹或程序名），这是本机实际路径，不会改动它们。
-· 英文完整说明见同目录 `User Guide (EN).txt`。
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+一、中文说明
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-【免安装 · 换电脑即用】
-把整个「缓存视频抓取软件_便携版」文件夹（不要只拖走 exe！）复制到另一台 Windows 10/11 电脑，
-双击「缓存视频抓取软件.exe」即可使用。
-无需安装 Python、mitmproxy、yt-dlp、ffmpeg，也不会写开机自启、不写系统服务。
-程序会自动识别本机的抖音、哔哩哔哩电脑客户端，以及 Edge / Chrome 浏览器。
-建议放桌面 / D 盘 / 文档；不要放进 C:\Program Files（普通权限不便保存配置）。
+【快速开始】
+1. 将整个便携文件夹（不要只复制 exe）放到桌面、D 盘或文档等可写目录，双击「缓存视频抓取软件.exe」。
+2. 在「设置」确认保存位置和界面语言（简体中文 / English），点击「保存设置」。
+3. 回到「自动保存」页，点击「开启自动保存」。
+4. 在抖音客户端、哔哩哔哩客户端或 Edge / Chrome 中正常播放视频；完成后列表会出现文件，双击即可播放。
+5. 也可在「链接下载」粘贴视频链接直接下载。
 
-【界面一览】
-顶部五个页签：
-  · 自动保存：一键开启 / 停止，查看已保存视频、打开保存文件夹、检查与日志。
-  · 网页视频：选择 Edge / Chrome 与哔哩哔哩电脑客户端，查看客户端/浏览器状态和保存记录。
-    状态文字：灰色表示未开启/未接入，绿色表示已开启/正在自动保存。
-  · 链接下载：粘贴视频链接下载（抖音无水印原片、其他网站自动解析）。
-  · 功能介绍：用日常说法说明每个功能做什么、怎么用。
-  · 设置：修改界面语言（简体中文 / English）、视频保存位置、链接下载位置、抖音和哔哩哔哩客户端程序位置、服务端口、下载画质、直播流录制时长和运行选项。
-界面名称参考常见软件叫法：自动保存（AutoSave）、下载内容、设置、自动恢复（AutoRecover）。
+【界面】
+- 自动保存：开启/停止、已保存视频、打开文件夹、检查与日志。
+- 网页视频：选择 Edge / Chrome / 哔哩哔哩客户端，查看状态和保存记录（灰色未开启，绿色运行中）。
+- 链接下载：粘贴链接下载；默认自动识别剪贴板中的抖音链接。
+- 功能介绍：软件内功能说明。
+- 设置：界面语言、保存位置、程序路径、服务端口、画质、直播录制、抓取模式、清晰度替换等。
 
-【快速使用】
-1. 打开软件，到「设置」→「保存位置」确认或修改「视频保存位置」，点击「保存设置」。
-2. 回「自动保存」页，点击「开启自动保存」。
-3. 在抖音、哔哩哔哩电脑客户端，或 Edge / Chrome 里正常播放视频，保存好的完整视频会出现在下方列表；
-   双击列表中的视频可直接播放。
+【支持来源与行为】
+- 抖音客户端：播放时自动保存无水印原片，不录屏、不保存带水印下载版。
+- 哔哩哔哩客户端：自动保存原画 MP4（通常 1080P H.264 + AAC），无需代理、不用重启客户端；建议先开启软件再打开视频。
+- Edge / Chrome：识别网页视频、Cookie、播放器接口与媒体流；支持 B站分 P、DASH（.mpd）。
+- 清晰度切换：默认用高清新版替换旧低清；设置关闭「清晰度升级时自动替换旧视频」后，旧文件改名为「原名_旧版」保留。
+- 切换视频：站内跳转、推荐流、合集/分 P/剧集切换分别保存，旧分片不会混入新视频，同一视频不重复保存。
+- 直播：支持 HLS / DASH / FLV 直播流及 YouTube、Twitch、Kick、斗鱼、虎牙等直播页。默认不限时录到直播结束；可设限时 1–180 分钟或不录制。断流或约 2 分钟无新数据自动保存；输出 MP4，失败则保留可播放的 .ts。付费 DRM、加密直播、验证码/登录限制不支持。
+- 链接下载：抖音分享链接保存无水印原片；其他站点用内置 yt-dlp + ffmpeg 合并 H.264/AAC。
+- 共 109 个网站分类适配（完整名单见下）；未列出的普通网站只要播放标准媒体流也会自动嗅探。部分站点需先在浏览器登录；海外站点需先连接电脑上的外部网络（软件不修改系统代理）。不绕过 DRM、付费内容、登录或验证码。
 
-【支持哪些视频来源】
-· 抖音电脑客户端：播放期自动保存无水印原片，不录屏、不保存带水印的下载版。
-· 哔哩哔哩电脑客户端（桌面版 哔哩哔哩.exe）：在客户端里打开/播放视频、合集切换、分 P 切换、
-  番剧/影视剧集时自动保存原画视频；客户端保持普通联网，不加代理、不需要重启或关闭客户端。
-  软件通过监听 B站客户端自身日志 + 页面解析下载实现；未登录时自动选择可获取的最高画质
-  （通常 1080P H.264 视频 + AAC 音频合并为 MP4），下载直连不绕外网代理，避免地区限制。
-· Edge / Chrome 网页视频：自动识别页面、播放器接口、Cookie 与媒体流并保存；
-  支持 B站在浏览器里切换分 P（?p=2 等）以及 DASH（.mpd）流媒体页面。
-· 播放中切换清晰度 / 突然切换视频（Edge、Chrome 与 B站客户端均适用）：
-  - 切换清晰度：YouTube 先抓到的 360P 等低清会被更高清版本自动升级，切回低清不会覆盖高清；
-    默认用高清新版替换旧低清文件（只留一份）；在「设置」关闭「清晰度升级时自动替换旧视频」后，
-    旧视频改名为「原名_旧版」保留，高清新版另存一份，不会删除旧视频；
-    B站同一分 P 切清晰度不会重复下载，始终取可用最高画质；抖音网页版走最高画质解析；
-    百度好看等通用直链与 HLS/DASH 页面按同一观看页分组，只保留体积更大（更清晰）的一份；
-    关闭替换时，直链/HLS 页面同样保留旧文件并把记录指向高清版本，切回低清仍不会覆盖高清。
-  - 突然切换视频：YouTube、B站、抖音、X 的站内跳转/推荐流切换会立即识别新页面并分别保存；
-    切视频瞬间旧视频还在传输的媒体分片仍记在旧视频名下，不会串进新视频造成混流；
-    B站切分 P/番剧切集按 cid/ep_id 精确识别；同一视频只留一份、切换不产生重复文件。
-· 链接下载：粘贴链接保存。
-
-【支持网站分类（共 109 个，每个网站单独列出）】
+【支持网站分类（共 109 个）】
 · 国内视频平台（22）：哔哩哔哩、西瓜视频、腾讯视频、爱奇艺、优酷、芒果TV、AcFun、虎牙视频、斗鱼视频、央视网、央视频、搜狐视频、乐视视频、PPTV聚力、咪咕视频、凤凰视频、新浪视频、网易视频、1905电影网、百度好看视频、百度视频、百度百科视频
 · 国内短视频与社区（12）：抖音、快手、微博、小红书、知乎视频、今日头条视频、梨视频、美拍、微视、皮皮虾、豆瓣电影视频、澎湃新闻视频
 · 国外综合视频（26）：YouTube、X、Vimeo、Dailymotion、Twitch、Rumble、Odysee、BitChute、Newgrounds、Archive.org、Coub、Vevo、Niconico、ABEMA、TVer、Naver TV、Kick、iQIYI International、WeTV、Tubi、Pluto TV、Streamable、Imgur、9GAG、Vidyard、Patreon
 · 国外短视频与社交（12）：TikTok、Instagram、Facebook、Reddit、VK、OK.ru、Pinterest、Tumblr、Snapchat、Likee、Triller、Kwai
 · 新闻与媒体视频（26）：BBC、CNN、NBC News、ABC News、CBS News、Fox News、Sky News、Reuters、The Guardian、The New York Times、The Washington Post、德国之声 DW、半岛电视台、France 24、Bloomberg、ESPN、TED、IMDb、NBA、CGTN、腾讯新闻视频、环球网视频、齐鲁网视频、中国日报 China Daily、人民视频、新华网视频
 · 电视、课程与更多（11）：Arte、ARD Mediathek、ZDF、France.tv、RTVE、SVT Play、NRK TV、DR TV、Udemy、CBS、MTV
-说明：以上为已列名的网站：蓝色/专用适配与页面解析型由页面/API 识别 + yt-dlp 下载，灰色/嗅探型由通用媒体嗅探抓取 MP4/WebM/FLV/HLS/DASH；未列出的普通网站只要播放标准媒体流也会自动嗅探。部分网站需要先在 Edge/Chrome 登录；YouTube/X 等国外网站需要电脑上的外部代理可用；付费 DRM、Netflix/Disney+/HBO 等加密流和验证码不支持。直播流（HLS/DASH/FLV 及支持解析的直播页）默认不限时录制到直播结束，见下方【直播流录制】。
 
-【直播流录制】
-· 为什么不是普通下载：直播没有固定结尾，直接下载不会自然结束；软件默认采用“不限时录播”方式，
-  用内置 ffmpeg 从检测到直播开始一直录制，直播结束、断流或长时间没有新数据时自动保存为可播放视频。
-  也可以在设置里选择“限时录制”，自行填写 1–180 分钟的具体录制上限；或者设为“不录制直播”。
-· 识别范围：
-  - 浏览器嗅探到的直播 HLS（.m3u8，含主清单/媒体清单）、直播 DASH（.mpd）、
-    没有 Content-Length 或带直播提示的 FLV 流；
-  - 直播页面（YouTube /live/、路径含 /live 或 /broadcasts/、live.* 直播子域名，以及
-    Twitch、Kick、斗鱼、虎牙、AfreecaTV、Showroom、OPENREC 等频道页）：后台用 yt-dlp
-    读取直播元数据，确认正在直播后取出视频/音频流地址再录制。
-· 设置：设置 → 运行选项 → 直播流录制，可选「不限时（录到直播结束）/ 限时录制（自定义 1–180 分钟）/ 不录制直播」。
-  选择「限时录制」后，下方会出现“录制时长（1–180 分钟）”输入框，可精确填写任意整分钟数（例如 15、45、90）。
-  默认「不限时（录到直播结束）」；保存设置后生效，自动保存运行中修改会重启保存任务。
-· 录制方式：后台线程调用内置 ffmpeg 实时写入临时 TS（每写完就刷新到磁盘，断流或退出时已录内容仍可播放）。
-  默认不加时长上限，直播自然结束（如 HLS 的 ENDLIST、连接关闭/EOF）就自动停止；如果直播端卡住、
-  既不更新也不关闭连接，约 2 分钟没有新数据时也会自动停止并保存已录部分。
-  若设置了录制上限，则到上限自动停止。停止后无转码封装成 MP4（faststart）；封装失败则保留可直接播放的 .ts。
-  成品文件名带「_直播_<短哈希>.mp4」（或 .ts），存放在「视频保存位置」。
-· 不阻塞普通保存：直播探测和录制都在后台线程/队列进行，录制直播时普通网页视频仍会立即保存。
-· 回退兼容：点播 m3u8/mpd（有 ENDLIST 或 type="static"）不会被当成直播，仍按普通视频下载；
-  需要 Opus/VP9 等不适合 MPEG-TS 的流时，会自动回退为音频 AAC / 视频 H.264 转码录制。
-· 边界：设为「不录制直播」时跳过直播并提示“直播录制已在设置中关闭”；付费 DRM 加密直播、
-  验证码/登录限制、需要特殊加密协议的流无法录制；境外站点需要外部网络代理可用；
-  页面直播依赖 yt-dlp 对对应站点的直播提取支持，不支持时会回退普通下载或记录失败原因。
-  「不限时」只表示不按固定时长截断，仍受直播本身结束、断流、约 2 分钟无新数据或软件退出影响；
-  录制中停止自动保存/退出软件会终止录制，保存目录不会出现半截成品；遗留的临时 TS 会在下次
-  启动保存服务时自动清理。
+【首次开启与网络】
+- 首次开启会短暂重启所选浏览器（保留配置、登录和标签页），提前保存未提交的网页。哔哩哔哩客户端不会被关闭或加代理。
+- 首次会为当前用户安装本地 HTTPS 安全证书（Windows 弹窗时程序自动点“是”）；清理时只删除本软件的 mitmproxy 证书。
+- 不修改 Windows 系统代理，不写开机自启或系统服务；外部代理软件的配置会原样保留。自动保存运行中可自动适配外部网络变化。
+- 不勾选的浏览器不会被操作；可在「网页视频」页勾选或取消 Edge、Chrome、哔哩哔哩客户端。
 
-【首次开启会发生什么】
-1. 第一次点「开启自动保存」会短暂关闭并重新打开所选浏览器（保留原配置、登录状态和标签页），
-   同时以自动保存模式重启抖音。若浏览器里有未提交的网页内容，请先保存。
-   哔哩哔哩电脑客户端不需要关闭，也不会被加上代理。
-2. 首次开启会在当前用户受信任根自动安装安全证书（Windows 可能弹一次“安全警告”，程序会自动点“是”，
-   没来得及点就手动点一下“是”）。这是本地保存 HTTPS 视频流所必需的证书；
-   清理时只删除本软件安装的那张 mitmproxy 证书即可。
-3. 不勾选某个浏览器就不会动它；可在「网页视频」页取消勾选 Edge、Chrome 或哔哩哔哩电脑客户端。
-4. 开启中可在「网页视频」页点「重新打开所选浏览器」，立即让所选浏览器重新打开并生效。
-
-【自动保存（首页）】
-· 首次打开会自动识别抖音与哔哩哔哩客户端；找不到就到「设置」点「自动识别」或「更改程序…」手动选择。
-· 抖音只通过进程启动参数 --proxy-server=http://127.0.0.1:<端口> 走保存服务，绝不修改 Windows 系统代理；
-  系统代理若由你电脑上的代理软件设置，会原样保留。
-· 在抖音里正常刷视频、在哔哩哔哩客户端里看视频，或在 Edge/Chrome 里打开并播放网页视频：
-  - 抖音：保存播放期无水印原片到「视频保存位置」。
-  - 哔哩哔哩客户端：打开视频或切换合集/分 P/剧集后，自动用内置 yt-dlp + ffmpeg 保存原画 MP4。
-  - 网页视频：自动识别页面、播放器接口、Cookie 与媒体流，交给内置 yt-dlp + ffmpeg
-    或直链分段下载保存为 MP4，默认同样存到「视频保存位置」。
-  - 不需要视频先被抖音缓存；不录屏、不抓带水印的下载版。
-· 重复保护：同一视频（B站 BV/av/分P、YouTube ID、X 推文、抖音 aweme_id 等）只保存一次；
-  抖音网页版与抖音桌面端同时看同一个视频时会自动跳过重复任务；
-  YouTube 页面任务和直链兜底任务只保存一份，直链兜底抓到更高清时默认替换旧低清（关闭替换则保留旧版另存高清）；
-  X 的分片直链、B站 CDN 媒体流不会重复入队。
-  失败任务不会无限重试，重新播放会重新尝试；队列去重 10 分钟后也会自动解除，
-  用户删掉已保存文件后重新观看同一视频会重新保存。
-· 抓取模式（设置 → 运行选项 → 抓取模式）：
-  - 普通模式（默认，方便抓取）：YouTube 直链约 1.5 秒即触发下载、抖音桌面端去重只等约 6 秒、
-    队列去重约 20 秒（失败/删文件后重播很快重试）、直链下载最多重试 8 次退避更快、
-    通用媒体嗅探最低 64KB（短小视频也能抓）、B站解析失败时允许用电脑上的上游代理兜底。
-  - 安全模式（保守少请求）：YouTube 等约 4 秒收齐清晰度只发一次请求、抖音去重等约 30 秒、
-    队列去重 15 分钟、直链下载最多重试 4 次退避更慢、通用媒体嗅探最低 150KB、
-    B站始终直连不走外网代理、yt-dlp 请求之间加 0.5 秒间隔、重试次数更少。
-  - 两种模式都保留：复用真实浏览器 UA / Cookie / Referer、同一视频只保存一份、断流续传、
-    429/5xx 退避、403/401/404/410 不空重试；都不会绕过验证码、登录或 DRM。
-  - 切换模式会保存设置并按新模式重启保存服务，立即生效。
-· 清晰度升级时自动替换旧视频（设置 → 运行选项）：
-  - 默认开启：同一网页视频切换到更高清晰度后，高清新版替换旧文件，目录只留一份；
-    升级前会先保护旧文件，下载失败会自动恢复旧视频，不会损坏已有文件。
-  - 关闭：升级时旧视频改名保留（YouTube 文件名带「_旧版」），高清新版另存一份；
-    之后继续切到更高清晰度也会继续保留旧版；切回低清仍然不会覆盖高清。
-  - 保存设置时如自动保存正在运行，会自动重启保存任务让开关立即生效（不会关闭浏览器）；只影响之后的升级，
-    不会追溯删除/恢复以前保存的文件。
-· 稳定与省流：直链下载首包按普通浏览器方式请求，断流后自动断点续传，遇到 429/5xx 会退避限速重试，
-  401/403/404 等明确拒绝不会瞎重试；超限大文件等不可恢复错误不会白白重复下载；
-  yt-dlp / ffmpeg 卡死超时会连同子进程一起结束，不留后台进程占管道。
-· 再点一次「停止自动保存」，或直接关闭软件：自动停止保存服务，把抖音和所选浏览器
-  恢复为普通联网（浏览器保留标签页恢复），外部网络代理与系统代理不受影响；哔哩哔哩客户端全程不受改动。
-· 保存服务万一异常退出：「自动恢复」会结束仍指向失效服务的抖音、Edge、Chrome 和保存任务，
-  把抖音/浏览器恢复为普通模式（浏览器尝试恢复标签页）；也可在「检查与日志」点「恢复正常网络」。
-
-【网页视频与哔哩哔哩客户端页】
-· 开关：启用网页视频自动保存、Edge、Chrome、哔哩哔哩电脑客户端；选项保存后若自动保存正在运行，
-  会按新选项自动重启保存任务。哔哩哔哩开关默认开启。
-· 哔哩哔哩客户端使用提示：
-  - 先开启软件，再在客户端里打开视频（或切到播放器窗口）；软件从开启时刻开始监听，不会把历史记录刷下来。
-  - 合集自动连播、播放器内切集/换分 P 时自动识别并保存。
-  - 如果开启软件前播放器窗口就已经打开，软件会接管最近一次打开的视频上下文：
-    接着播放或切集时能继续识别；若遇到未识别的情况，重新在客户端打开一次该视频即可。
-  - 客户端无需代理、无需关闭；保持普通联网即可。
-· 支持国内网页站点：B站、抖音网页版、百度好看/百度系（媒体嗅探）、西瓜、快手、微博、小红书、
-  腾讯视频、爱奇艺、优酷、芒果TV、AcFun 等（付费 DRM 内容无法保存）。
-· 支持海外站点：YouTube、X 等。需要先打开电脑上的外部网络代理软件并连接；程序会自动检测它的本地代理
-  （通常是 127.0.0.1:12334）作为外部网络代理，外网流量按：
-  浏览器 → 本软件保存服务 → 外部网络代理 → 外网
-  转发。部分视频需要在浏览器里登录对应账号；若当前外部网络代理出口被站点要求登录/人机验证，
-  记录会给出提示，请在代理软件里切换其他可用节点/配置，
-  或登录对应账号后再播放一次。
-· 不修改系统代理：浏览器只通过启动参数 --proxy-server 指向本软件保存服务；
-  如果代理软件自己开着系统代理，本软件会保留它并当作外部网络代理，不会误关。
-· 自动保存运行中打开/关闭代理时，本软件会自动切换保存服务的网络路径，无需重启软件；
-  若当前代理节点不可用，会先切回直连保证国内站点可用，重新连接代理或重新开启自动保存即可再尝试代理。
-· 下方「保存记录」显示识别到的网页视频/哔哩哔哩客户端视频、保存进度和成功/失败原因。
-
-【链接下载】
-· 抖音分享链接 / 短链接 / www.douyin.com/video/…：解析抖音分享页，直接保存无水印原片，
-  免登录、免 cookies；不保存带水印版本。
-· 其他网站：用内置 yt-dlp 保存 MP4；有 ffmpeg 时自动合并高清 H.264 视频 + AAC 音频（不再局限于 360P 单文件），
-  带浏览器真实请求头（UA/Cookie/Referer）和超时、重试保护；「视频画质」设置同时作用于自动保存和链接下载。
-· 默认开启「识别剪贴板中的抖音链接并自动下载」：复制抖音分享链接后自动切到「链接下载」开始下载
-  （可在「设置」关闭）；失败后重新复制同一链接可以再次重试。
-
-【设置】
-· 界面语言：可选简体中文 / English，点「保存设置」立即切换并记住选择，无需重启；下载进行中需先完成或取消。
-· 保存位置：视频保存位置（抖音 + 哔哩哔哩客户端 + 网页视频）、链接下载位置，可点「更改位置…」选择文件夹，
-  或点「打开」直接查看。更改后点击下方「保存设置」生效，只影响之后保存的视频。
-· 抖音程序 / 哔哩哔哩客户端：显示当前程序位置；可点「自动识别」或「更改程序…」。
-· 运行选项：服务端口（仅本机使用，被占用时自动换空闲端口）、视频画质（H.264+AAC 兼容优先 / 最佳画质）、
-  抓取模式（普通模式 / 安全模式）、直播流录制（默认不限时，录到直播结束；可选限时录制并自定义 1–180 分钟 / 不录制直播）、
-  清晰度升级时自动替换旧视频（默认开启；关闭则保留旧视频另存高清）、
-  自动恢复（保存服务异常退出时自动恢复普通联网）、剪贴板识别、退出软件时停止自动保存并恢复普通联网。
-  自动保存运行中修改视频画质、直播流录制或清晰度升级替换开关，会立即重启保存任务生效，不会关闭浏览器；修改保存位置、端口、程序路径、抓取模式等会按新设置重启。
-· 「恢复默认设置」会填入默认值（包括保存位置、端口、直播流录制（恢复为不限时）、清晰度升级替换开关和网页视频/哔哩哔哩默认开关），需点「保存设置」才会生效。
-
-【检查与日志】
-自动保存页 →「检查与日志」：
-· 开始检查：检查便携运行环境、视频保存组件、网页视频组件、ffmpeg、自动恢复组件、链接下载组件、
-  抖音程序、哔哩哔哩客户端、保存位置、服务端口、浏览器、系统代理、海外网络代理、外网连通性和安全证书。
-· 恢复正常网络：停止保存服务、清理异常系统代理，把抖音和浏览器恢复普通联网（不会改代理软件配置）。
-· 复制检查结果、打开数据目录、刷新日志、查看实时运行日志。
-
-【数据与配置保存在哪】
-配置、日志、证书、浏览器 Cookie、任务状态：%LOCALAPPDATA%\DouyinVideoHelper
-默认保存位置：桌面\缓存视频导出\自动保存、桌面\缓存视频导出\链接下载
-（如果之前版本已经设置过保存位置，会继续沿用原来的位置，不会移动旧视频。）
-程序目录本身不写配置，整个文件夹可以只读或放 U 盘。
-提示：保存网页视频时浏览器里的 Cookie 会保存在本机数据目录 capture\browser_cookies.json（仅本机使用），
-换电脑复制「便携文件夹」不会带走浏览器 Cookie/配置。
+【设置、日志与数据】
+- 设置项：界面语言、视频/链接保存位置、抖音/B站程序路径、服务端口（占用时自动换空闲端口）、视频画质（H.264+AAC 优先 / 最佳）、抓取模式（普通 / 安全）、直播流录制（不限时 / 限时 1–180 分钟 / 不录制）、清晰度升级自动替换、自动恢复、剪贴板识别、退出时停止并恢复普通联网。
+- 运行中修改设置会按需自动重启保存任务；点击「保存设置」后生效。
+- 「检查与日志」：开始检查、恢复正常网络、复制结果、打开数据目录、刷新和查看实时日志。
+- 数据目录：%LOCALAPPDATA%\DouyinVideoHelper（配置、日志、证书、Cookie、任务状态）。
+- 默认保存位置：桌面\缓存视频导出\自动保存、桌面\缓存视频导出\链接下载；旧版本已设置的位置会继续沿用。
+- 便携文件夹本身不写配置，可整体复制到另一台 Windows 10/11 电脑；浏览器 Cookie/配置不会随文件夹带走。
 
 【常见问题】
-· 哔哩哔哩客户端没保存：确认「网页视频」页已勾选「哔哩哔哩电脑客户端」且首页已开启自动保存；
-  确认「设置」里的客户端路径已识别；先在软件开启后再在客户端打开视频。
-· 网页视频没保存：确认「网页视频」页已勾选 Edge/Chrome 且已开启自动保存；查看「保存记录」里的
-  识别与失败原因；B站等较大视频保存需要几十秒到几分钟，保存期间请不要关闭软件。
-· YouTube 提示要求登录/人机验证：当前外部网络代理出口 IP 被 YouTube 风控；
-  在代理软件里切换到其它可用节点/配置，
-  或在浏览器登录 YouTube 后重新播放，再不行就更换节点重试。
-· X 没保存：确认推文是公开且含视频的；部分推文需要登录；保持外部网络代理已连接。
-· 百度好看/百度系没保存：这类站点不走 yt-dlp 页面解析，需要在浏览器里实际开始播放，由媒体嗅探抓直链；
-  只打开页面没点播放可能抓不到。
-· 付费/DRM 视频、直播流：DRM 加密视频和加密直播无法保存。普通 HLS/DASH/FLV 与支持解析的直播页默认不限时录制到直播结束，也可在设置里改为限时录制（自定义 1–180 分钟）或不录制；直播回放仍需等回放生成后再播放。若直播没开始录制，先确认设置里「直播流录制」不是「不录制直播」，并且 ffmpeg 组件完整（便携包自带）。
-· 抖音打不开 / 黑屏 / 浏览器断网：打开「检查与日志」点「恢复正常网络」，或停止后重新开启自动保存；
-  若只是外部网络代理节点异常，请在代理软件里检查连接（本软件不会改代理配置）。
-· 端口被占用：开启时自动换空闲端口，无需手动改。
-· 第一次开启要装证书：只装到“当前用户受信任根”；如要清理，可在 certmgr.msc 的
-  “受信任的根证书颁发机构”中只删除本软件使用的那张 mitmproxy 证书（位于数据目录）。
-· 保存记录：开启后在抖音、哔哩哔哩客户端或浏览器播放视频，稍等几秒到几分钟列表里就会出现保存好的 MP4；
-  双击可播放。
+- 网页视频或 B站客户端没保存：确认「网页视频」页已勾选对应浏览器/客户端并已开启自动保存；先开启软件，再打开视频并实际播放；查看保存记录里的失败原因。
+- 提示登录/人机验证或「无法下载验证码内容」：站点返回的是验证码/风控页，不是视频文件；先在浏览器完成验证或登录，降低并发，或切换可用的外部网络出口（软件不改代理配置）。
+- YouTube/X 没保存：确认外部网络可用；YouTube 可能要求登录或更换节点；X 推文需公开且包含视频，部分推文需登录。
+- 百度好看/百度系没保存：需要在浏览器中实际点击播放，由通用媒体嗅探抓取。
+- 抖音/浏览器打不开、黑屏或断网：打开「检查与日志」点「恢复正常网络」，或停止后重新开启自动保存。
+- 付费/DRM/加密直播：不支持保存。
+- 证书清理：在 certmgr.msc →「受信任的根证书颁发机构」中只删除本软件的 mitmproxy 证书。
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+English Guide
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+[Quick Start]
+1. Copy the whole portable folder (not just the exe) to a writable folder such as Desktop, D: or Documents, then double-click "缓存视频抓取软件.exe".
+2. Open Settings, confirm the save folders and interface language (简体中文 / English), and click "Save settings".
+3. Go to Auto-save and click "Start auto-save".
+4. Play videos normally in Douyin, the Bilibili desktop app, or Edge / Chrome. Completed files appear in the list; double-click a row to play it.
+5. You can also paste a video link in Link download.
+
+[Interface]
+- Auto-save: start/stop, saved videos, open save folder, Checks & Log.
+- Web video: choose Edge / Chrome / Bilibili desktop app, see status and save records (grey = off, green = running).
+- Link download: paste a link; Douyin clipboard links are detected automatically by default.
+- Features: built-in feature explanations.
+- Settings: language, save folders, app paths, service port, video quality, live recording, capture mode and replacement options.
+
+[Supported Sources]
+- Douyin desktop app: saves the original watermark-free video during playback; no screen recording or watermarked copy.
+- Bilibili desktop app: saves original-quality MP4 (usually 1080p H.264 + AAC) without a proxy or restarting the client; start the app first, then play the video.
+- Edge / Chrome: detects web videos, cookies, player APIs and media streams; supports Bilibili parts and DASH (.mpd).
+- Quality switching: a higher-quality copy replaces the old lower-quality file by default. Turn off "Replace old video automatically when quality is upgraded" to keep the old copy renamed with "_旧版".
+- Switching videos: jumps, recommendations, collections, parts and episodes are saved separately; in-flight segments never mix into the new video and duplicates are avoided.
+- Live streams: HLS / DASH / FLV streams and supported live pages (YouTube, Twitch, Kick, Douyu, Huya, etc.). Default records until the live ends; or set a 1–180 minute limit / disable live recording. Stops on stream end, disconnect, or about 2 minutes without new data; saves MP4, falling back to playable .ts if remuxing fails. Paid DRM, encrypted live streams, captcha/login walls are unsupported.
+- Link download: Douyin share links save the watermark-free original; other sites use built-in yt-dlp + ffmpeg to merge H.264/AAC.
+- 109 sites are categorized and adapted (full list below); unlisted sites playing standard media streams are also captured by generic sniffing. Some sites require signing in to the browser; overseas sites need an available external network connection on this PC (the app never edits system proxy settings). DRM, paid content, logins and captchas are never bypassed.
+
+[Supported Sites by Category (109 total)]
+- China video platforms (22): Bilibili, Xigua Video, Tencent Video, iQIYI, Youku, Mango TV, AcFun, Huya Video, Douyu Video, CCTV, Yangshipin, Sohu Video, LeTV, PPTV, Migu Video, Phoenix Video, Sina Video, NetEase Video, 1905 Movie Network, Baidu Haokan, Baidu Video, Baidu Baike Video
+- China short video & social (12): Douyin, Kuaishou, Weibo, Xiaohongshu, Zhihu Video, Toutiao Video, Pear Video, Meipai, Weishi, Pipixia, Douban Videos, The Paper Video
+- Global video platforms (26): YouTube, X, Vimeo, Dailymotion, Twitch, Rumble, Odysee, BitChute, Newgrounds, Archive.org, Coub, Vevo, Niconico, ABEMA, TVer, Naver TV, Kick, iQIYI International, WeTV, Tubi, Pluto TV, Streamable, Imgur, 9GAG, Vidyard, Patreon
+- Global short video & social (12): TikTok, Instagram, Facebook, Reddit, VK, OK.ru, Pinterest, Tumblr, Snapchat, Likee, Triller, Kwai
+- News & media video (26): BBC, CNN, NBC News, ABC News, CBS News, Fox News, Sky News, Reuters, The Guardian, The New York Times, The Washington Post, DW, Al Jazeera, France 24, Bloomberg, ESPN, TED, IMDb, NBA, CGTN, Tencent News Video, Huanqiu Video, Qilu Video, China Daily, People's Video, Xinhua Video
+- TV, courses & more (11): Arte, ARD Mediathek, ZDF, France.tv, RTVE, SVT Play, NRK TV, DR TV, Udemy, CBS, MTV
+
+[First Start & Network]
+- The first start briefly restarts the selected browsers (profiles, sign-ins and tabs are preserved). Save unsaved web pages first. The Bilibili desktop app is never closed or proxied.
+- A local HTTPS certificate is installed into the current user's trusted root store on first start (the app accepts the Windows prompt automatically). Cleanup removes only this app's mitmproxy certificate.
+- The app never edits the Windows system proxy and never adds startup entries or Windows services; existing external proxy settings are preserved. It adapts automatically to network changes while running.
+- Unticked browsers are not touched; toggle Edge, Chrome and the Bilibili desktop app on the Web video tab.
+
+[Settings, Logs & Data]
+- Options: interface language, video/link save folders, Douyin/Bilibili app paths, service port (a free port is chosen automatically if occupied), video quality (H.264+AAC first / best), capture mode (Normal / Safe), live recording (Unlimited / Timed 1–180 minutes / Disabled), replace on quality upgrade, auto-recover, clipboard detection, stop and restore normal networking on exit.
+- Changes restart the save worker as needed and apply after clicking "Save settings".
+- Checks & Log: run checks, recover network, copy results, open data folder, refresh and view the live log.
+- Data folder: %LOCALAPPDATA%\DouyinVideoHelper (config, logs, certificate, cookies, task state).
+- Default save folders: Desktop\缓存视频导出\自动保存 and Desktop\缓存视频导出\链接下载; previously configured locations are kept.
+- The portable folder stores no config and can be moved to another Windows 10/11 PC; browser cookies/config are not copied with it.
+
+[Troubleshooting]
+- Web video or Bilibili not saved: confirm the browser/client is ticked on Web video and auto-save is running; start the app first, open the video and actually play it; check the save record for the failure reason.
+- Login/captcha or "cannot download captcha content": the site returned a verification challenge page instead of video; complete verification/sign in in the browser first, reduce concurrency, or switch to a working external network exit (the app never edits proxy settings).
+- YouTube/X not saved: check external connectivity; YouTube may require sign-in or another node; X posts must be public with a video (some require sign-in).
+- Baidu Haokan / Baidu sites: start actual playback in the browser so generic media sniffing can capture the stream.
+- Douyin/browser fails to open, black screen or offline: open Checks & Log -> "Recover network", or stop and restart auto-save.
+- Paid/DRM/encrypted live streams are unsupported.
+- Certificate cleanup: in certmgr.msc -> Trusted Root Certification Authorities, delete only this app's mitmproxy certificate.
 
 ============================================================
 【作者水印 / Author Watermark】
-  作者：Glum Ghost (666906)
+  作者 / Author：Glum Ghost (666906)
   GitHub：https://github.com/666906  （欢迎关注 / Follow for updates）
-  邮箱：1909572420@qq.com
+  邮箱 / Email：1909572420@qq.com
   本软件与说明书由 Glum Ghost (666906) 制作并维护；转发、复制或修改时请保留本署名与 GitHub 关注信息。
-  如需反馈问题或获取更新，请访问 GitHub 主页并点 Star / Follow：https://github.com/666906
+  Created and maintained by Glum Ghost (666906). Please keep this attribution and GitHub follow link when sharing, copying or modifying.
+  如需反馈问题或获取更新，请访问 / For feedback or updates, visit：https://github.com/666906
 ============================================================
 
-
 ============================================================
-【使用许可】
+【使用许可 / License】
   本项目仅限个人学习、研究与非商业用途；严禁任何形式的商业化。
   未经书面许可，不得出售、付费分发、商业部署或以任何方式商业变现。
-  详细条款见仓库根目录 LICENSE 文件。
+  This project is for personal, educational and non-commercial use only. Any commercial use is strictly prohibited without prior written permission.
+  详细条款见仓库根目录 LICENSE 文件 / See the LICENSE file in the repository root for full terms.
 ============================================================
