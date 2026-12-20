@@ -1,0 +1,575 @@
+# -*- coding: utf-8 -*-
+# ============================================================
+#  视频缓存抓取 / Video Cache Grabber
+#  License: Non-Commercial License (see LICENSE)
+# ============================================================
+"""抖音电脑版 · 网络层抓流插件（mitmproxy addon，便携精简版）
+
+原理：
+  1. 抖音播放视频时会加载推荐流 / 详情 JSON，其中带有无水印 H.264 原片地址（play_addr_h264）。
+  2. 播放器随后拉取视频流（bvc2 私有编码或 H.264 直连）。
+  3. 本插件记录 JSON 里的 H.264 地址；看到播放器拉流后，按「对象 token」或「时长」匹配，
+     直接把无水印 H.264 MP4 原片下载到保存目录。
+
+与旧版相比：
+  - 不再依赖 ffmpeg：用纯 Python 解析 MP4 盒（ftyp / moov / mvhd / avc1）校验；
+  - 流式下载到 .part 临时文件，避免整段视频读进内存；
+  - 只读取 JSON 响应体，视频流不碰 response.content，避免 mitmproxy 缓冲大视频；
+  - 所有路径均来自环境变量，不写死用户名或目录。
+"""
+import json
+import mmap
+import os
+import re
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+from mitmproxy import http
+
+
+def _desktop_dir():
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 0x0010, None, 0, buf) == 0 and buf.value:
+            return buf.value
+    except Exception:
+        pass
+    return os.path.join(os.path.expanduser("~"), "Desktop")
+
+
+TOOL = os.environ.get("DY_TOOL_DIR") or os.path.dirname(os.path.abspath(__file__))
+ROOT = os.environ.get("DY_CAPTURE_ROOT") or os.path.join(
+    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "DouyinVideoHelper", "capture")
+OUT = os.environ.get("DY_OUT_DIR") or os.path.join(_desktop_dir(), "缓存视频导出", "自动保存")
+CATALOG = os.path.join(ROOT, "catalog.json")
+SAVED = os.path.join(ROOT, "saved_aweme.json")
+AUTOLOG = os.path.join(ROOT, "auto_log.jsonl")
+for _d in (ROOT, OUT):
+    try:
+        os.makedirs(_d, exist_ok=True)
+    except Exception:
+        pass
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+BASE_HDR = {"User-Agent": UA, "Referer": "https://www.douyin.com/", "Accept": "*/*",
+            "Accept-Language": "zh-CN,zh;q=0.9"}
+
+_lock = threading.RLock()
+_catalog = {}       # aweme_id -> info
+_seen_fid = set()   # 已触发过的视频流 fid
+_seen_aid = {}      # fid -> aweme_id（已保存文件被删时可重新抓取）
+_vpath_seen = set() # 调试：见过的视频流路径
+_saved = {}         # 已保存的 aweme_id -> filename
+_workers = {}       # 正在下载的 aweme_id
+_h264_tokens = {}   # h264 URL 路径里的长对象 id(小写) -> aweme_id
+
+
+def _log(obj):
+    try:
+        with _lock:
+            with open(AUTOLOG, "a", encoding="utf-8") as f:
+                f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+# ---------- 持久化 ----------
+def _saved_file_ok(fname):
+    try:
+        if not fname:
+            return False
+        fp = os.path.join(OUT, str(fname))
+        return os.path.isfile(fp) and os.path.getsize(fp) > 50 * 1024
+    except Exception:
+        return False
+
+
+def _claim_seen(key, aid=None):
+    """同一视频流只触发一次下载；但若上次下载失败或成品已被删除，则允许重新触发。"""
+    with _lock:
+        if key in _seen_fid:
+            prev_aid = _seen_aid.get(key) or aid or ""
+            if prev_aid and _saved_file_ok(_saved.get(prev_aid) or ""):
+                return False
+            _seen_fid.discard(key)
+            _seen_aid.pop(key, None)
+        _seen_fid.add(key)
+        if aid:
+            _seen_aid[key] = aid
+        return True
+
+
+try:
+    with open(SAVED, encoding="utf-8") as _sf:
+        _saved = json.load(_sf)
+    if not isinstance(_saved, dict):
+        _saved = {}
+except Exception:
+    _saved = {}
+# 用户手工删除/被清理工具删掉的成品：不能继续当作“已保存”而永久跳过，自动剔除记录允许重下
+_saved = {k: v for k, v in _saved.items() if isinstance(k, str) and isinstance(v, str) and _saved_file_ok(v)}
+try:
+    with open(CATALOG, encoding="utf-8") as _cf:
+        _cat = json.load(_cf)
+    if isinstance(_cat, dict):
+        _catalog = _cat
+except Exception:
+    _catalog = {}
+
+
+def _register_tokens(urls, aid):
+    with _lock:
+        for u in (urls or []):
+            try:
+                p = urllib.parse.urlparse(u).path
+                for seg in p.split("/"):
+                    if len(seg) >= 24:
+                        _h264_tokens[seg.lower()] = aid
+            except Exception:
+                pass
+
+
+for _aid0, _it0 in list(_catalog.items()):
+    try:
+        _register_tokens(_it0.get("h264") or [], _aid0)
+    except Exception:
+        pass
+
+
+def _persist_catalog():
+    try:
+        with _lock:
+            items = sorted(_catalog.items(), key=lambda kv: kv[1].get("ts", 0), reverse=True)[:400]
+            tmp = CATALOG + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(dict(items), f, ensure_ascii=False)
+            os.replace(tmp, CATALOG)
+    except Exception:
+        pass
+
+
+def _persist_saved():
+    try:
+        with _lock:
+            tmp = SAVED + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(_saved, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, SAVED)
+    except Exception:
+        pass
+
+
+def _sanitize(s, n=26):
+    s = re.sub(r"#\S+", "", s or "")
+    s = re.sub(r"@\S+", "", s)
+    s = re.sub(r"[\r\n\t]", " ", s)
+    s = re.sub(r'[\\/:*?"<>|]', "", s)
+    s = re.sub(r"\s+", " ", s).strip(" ._-#")
+    return s[:n].strip() or "抖音视频"
+
+
+# ---------- 目录：从 feed / 详情 JSON 收录视频 ----------
+def _ingest_aweme(a):
+    if not isinstance(a, dict):
+        return
+    v = a.get("video") or {}
+    if not isinstance(v, dict):
+        return
+    aweme_id = str(a.get("aweme_id") or a.get("group_id") or "")
+    if not aweme_id:
+        return
+    h264 = v.get("play_addr_h264") or {}
+    urls = [u for u in (h264.get("url_list") or []) if isinstance(u, str) and u.startswith("http")]
+    if not urls:
+        return
+    a2 = a.get("author") or {}
+    info = {
+        "aweme_id": aweme_id,
+        "desc": (a.get("desc") or "").strip(),
+        "author": (a2.get("nickname") or "") if isinstance(a2, dict) else "",
+        "duration": v.get("duration") or 0,
+        "w": v.get("width") or 0,
+        "h": v.get("height") or 0,
+        "h264": urls,
+        "size": h264.get("data_size") or 0,
+        "ts": time.time(),
+    }
+    with _lock:
+        _catalog[aweme_id] = info
+        _register_tokens(urls, aweme_id)
+
+
+def _ingest_feed_body(body):
+    try:
+        j = json.loads(body.decode("utf-8", "replace"))
+    except Exception:
+        return 0
+    if not isinstance(j, dict):
+        return 0
+    n = 0
+    al = j.get("aweme_list")
+    if isinstance(al, list):
+        for a in al:
+            _ingest_aweme(a)
+            n += 1
+    ad = j.get("aweme_detail")
+    if isinstance(ad, dict):
+        _ingest_aweme(ad)
+        n += 1
+    ads = j.get("aweme_details")
+    if isinstance(ads, list):
+        for a in ads:
+            _ingest_aweme(a)
+            n += 1
+    if n:
+        _persist_catalog()
+    return n
+
+
+# ---------- HTTP 小工具 ----------
+# 抖音 CDN 为国内直连资源，显式禁用系统/环境代理，避免系统代理残留或外部代理拖慢/切断抓取。
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def _open(url, rng=None, timeout=30, headers=None):
+    h = dict(BASE_HDR)
+    if headers:
+        h.update(headers)
+    if rng:
+        h["Range"] = rng
+    req = urllib.request.Request(url, headers=h)
+    return _DIRECT_OPENER.open(req, timeout=timeout)
+
+
+def _probe_mp4_duration_ms(url, req_headers=None):
+    """只读少量字节，从 mp4 的 mvhd 盒子里取时长（毫秒）。"""
+    total = 0
+    try:
+        with _open(url, "bytes=0-1023", 20, req_headers) as r:
+            cr = r.headers.get("Content-Range") or ""
+            total = int(cr.split("/")[-1]) if "/" in cr else int(r.headers.get("Content-Length") or 0)
+            # 有的服务器忽略 Range 返回整片：必须限长，不能把整个视频读进内存
+            head = r.read(1024)
+    except Exception:
+        head = b""
+
+    def parse(buf):
+        i = buf.find(b"mvhd")
+        if i < 0 or i + 40 >= len(buf):
+            return None
+        p = i + 4
+        ver = buf[p]
+        p += 4
+        if ver == 1:
+            p += 16
+            ts = int.from_bytes(buf[p:p + 4], "big")
+            du = int.from_bytes(buf[p + 4:p + 12], "big")
+        else:
+            p += 8
+            ts = int.from_bytes(buf[p:p + 4], "big")
+            du = int.from_bytes(buf[p + 4:p + 8], "big")
+        return (du / ts * 1000.0) if ts else None
+
+    if head and len(head) >= 1024:
+        d = parse(head)
+        if d:
+            return d
+    try:
+        with _open(url, "bytes=0-524287", 30, req_headers) as r:
+            d = parse(r.read(524288))
+            if d:
+                return d
+    except Exception:
+        pass
+    if total > 0:
+        try:
+            with _open(url, f"bytes={max(0, total - 1048576)}-{total - 1}", 30, req_headers) as r:
+                d = parse(r.read(1048576))
+                if d:
+                    return d
+        except Exception:
+            pass
+    return None
+
+
+def _mp4_ok(path):
+    """纯 Python 校验：是 MP4、含 moov/avc1(或 avc3) 且 mvhd 时长 > 0，不用 ffmpeg。"""
+    try:
+        if os.path.getsize(path) < 50000:
+            return False
+        with open(path, "rb") as f:
+            mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            try:
+                if mm.find(b"ftyp", 0, 4096) < 0:
+                    return False
+                if mm.find(b"moov") < 0:
+                    return False
+                if mm.find(b"avc1") < 0 and mm.find(b"avc3") < 0:
+                    return False
+                i = mm.find(b"mvhd")
+                if i >= 0 and i + 40 < len(mm):
+                    ver = mm[i + 4]
+                    if ver == 1:
+                        ts = int.from_bytes(mm[i + 24:i + 28], "big")
+                        du = int.from_bytes(mm[i + 28:i + 36], "big")
+                    else:
+                        ts = int.from_bytes(mm[i + 16:i + 20], "big")
+                        du = int.from_bytes(mm[i + 20:i + 24], "big")
+                    if ts and du <= 0:
+                        return False
+                return True
+            finally:
+                mm.close()
+    except Exception:
+        return False
+
+
+# ---------- 匹配 + 下载 ----------
+def _match_catalog(dur_ms, w, h):
+    with _lock:
+        items = list(_catalog.values())
+    if not items:
+        return None, "catalog-empty"
+    if not dur_ms:
+        return None, "no-dur"
+    cands = []
+    for it in items:
+        d0 = it.get("duration") or 0
+        if not d0:
+            continue
+        diff = abs(d0 - dur_ms)
+        if diff <= 3000:
+            cands.append((diff, -it.get("ts", 0), it))
+    if not cands:
+        return None, "no-match dur=%.0f" % dur_ms
+    cands.sort(key=lambda x: (x[0], x[1]))
+    best = cands[0]
+    why = "exact" if best[0] <= 600 else ("near %dms" % best[0])
+    return best[2], why
+
+
+def _download_h264(aweme, dur_ms, fid, why, live_url=None):
+    aweme_id = aweme["aweme_id"]
+    skip_file = None
+    stale_cache = False
+    with _lock:
+        if aweme_id in _saved:
+            fn0 = _saved[aweme_id]
+            if _saved_file_ok(fn0):
+                skip_file = fn0
+            else:
+                _saved.pop(aweme_id, None)
+                stale_cache = True
+        if skip_file is None:
+            if aweme_id in _workers:
+                return
+            _workers[aweme_id] = True
+    if stale_cache:
+        _persist_saved()
+    if skip_file is not None:
+        _log({"t": time.strftime("%H:%M:%S"), "event": "skip-saved", "aweme_id": aweme_id, "file": skip_file})
+        return
+
+    desc = _sanitize(aweme.get("desc") or "")
+    fname = f"{desc}_{aweme_id[-8:]}.mp4"
+    dest = os.path.join(OUT, fname)
+    part = os.path.join(OUT, "." + aweme_id + ".part")
+    urls = []
+    if live_url:
+        urls.append(live_url)
+    for u in (aweme.get("h264") or []):
+        if u not in urls:
+            urls.append(u)
+    last_err = ""
+    ok = False
+    try:
+        for u in urls[:5]:
+            try:
+                t0 = time.time()
+                total = 0
+                cl = 0
+                with _open(u, None, 180) as r, open(part, "wb") as f:
+                    try:
+                        cl = int(r.headers.get("Content-Length") or 0)
+                    except Exception:
+                        cl = 0
+                    while True:
+                        chunk = r.read(262144)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        total += len(chunk)
+                        if total > 500 * 1024 * 1024:
+                            raise ValueError("file too large")
+                if total < 50000:
+                    last_err = "too-small %d" % total
+                    continue
+                if cl > 0 and total != cl:
+                    last_err = "incomplete %d/%d" % (total, cl)
+                    continue
+                if not _mp4_ok(part):
+                    last_err = "not-h264-mp4"
+                    continue
+                os.replace(part, dest)
+                secs = time.time() - t0
+                with _lock:
+                    _saved[aweme_id] = fname
+                _persist_saved()
+                _log({"t": time.strftime("%H:%M:%S"), "event": "saved", "aweme_id": aweme_id, "title": desc,
+                      "why": why, "dur_ms": dur_ms, "bytes": total, "secs": round(secs, 1),
+                      "file": dest, "fid": fid})
+                ok = True
+                return
+            except Exception as e:
+                last_err = repr(e)[:200]
+                continue
+    finally:
+        if not ok:
+            try:
+                if os.path.exists(part):
+                    os.remove(part)
+            except Exception:
+                pass
+        with _lock:
+            _workers.pop(aweme_id, None)
+            if not ok:
+                _seen_fid.discard(fid)
+                _seen_aid.pop(fid, None)
+        if not ok:
+            _log({"t": time.strftime("%H:%M:%S"), "event": "failed", "aweme_id": aweme_id,
+                  "err": last_err, "fid": fid})
+
+
+def _forget_seen(fid):
+    with _lock:
+        _seen_fid.discard(fid)
+        _seen_aid.pop(fid, None)
+
+
+def _handle_video(url, fid, req_headers):
+    try:
+        _log({"t": time.strftime("%H:%M:%S"), "event": "video-seen", "fid": fid, "url": url[:160]})
+        dur = None
+        for _ in range(3):
+            dur = _probe_mp4_duration_ms(url, req_headers)
+            if dur:
+                break
+            time.sleep(0.5)
+        _log({"t": time.strftime("%H:%M:%S"), "event": "probe", "fid": fid, "dur_ms": dur})
+        if not dur:
+            _forget_seen(fid)
+            return
+        aweme, why = _match_catalog(dur, 0, 0)
+        if aweme is None:
+            for _ in range(10):
+                time.sleep(1.0)
+                aweme, why = _match_catalog(dur, 0, 0)
+                if aweme:
+                    break
+        if aweme is None:
+            _forget_seen(fid)
+            _log({"t": time.strftime("%H:%M:%S"), "event": "unmatched", "fid": fid, "dur_ms": dur, "why": why})
+            return
+        with _lock:
+            _seen_aid[fid] = aweme["aweme_id"]
+        _log({"t": time.strftime("%H:%M:%S"), "event": "matched", "fid": fid, "aweme_id": aweme["aweme_id"],
+              "why": why, "title": (aweme.get("desc") or "")[:40]})
+        _download_h264(aweme, dur, fid, why)
+    except Exception as e:
+        _forget_seen(fid)
+        _log({"t": time.strftime("%H:%M:%S"), "event": "worker-error", "err": repr(e)[:300]})
+
+
+# ---------- mitmproxy 钩子 ----------
+class Capture:
+    def response(self, flow: http.HTTPFlow):
+        try:
+            req = flow.request
+            resp = flow.response
+            if resp is None:
+                return
+            url = req.pretty_url
+            host = (req.host or "").lower()
+            path = req.path.split("?")[0]
+            low_path = path.lower()
+            ct = (resp.headers.get("content-type") or "").lower()
+            is_video_host = ("douyinvod" in host or "/video/tos/" in low_path
+                             or "bytecdn" in host or "smtcdns" in host)
+            is_json = "json" in ct
+
+            # 1) 视频流：只在需要时读取 JSON；绝不访问视频响应的 content（避免缓冲大文件）
+            if is_json:
+                try:
+                    body = resp.content or b""
+                except Exception:
+                    body = b""
+                if len(body) > 2000 and (b"play_addr_h264" in body or b"aweme_list" in body
+                                         or b"aweme_detail" in body):
+                    n = _ingest_feed_body(body)
+                    if n:
+                        _log({"t": time.strftime("%H:%M:%S"), "event": "feed-ingested", "n": n,
+                              "len": len(body), "url": url[:120]})
+
+            if is_video_host:
+                # 0) 调试：每种视频流路径只记一次（用 Header 长度，不读取响应体）
+                key = low_path[:140]
+                with _lock:
+                    first_seen = key not in _vpath_seen
+                    if first_seen:
+                        _vpath_seen.add(key)
+                if first_seen:
+                    _log({"t": time.strftime("%H:%M:%S"), "event": "vreq", "host": host,
+                          "tail": low_path[-70:], "ct": ct[:30],
+                          "len": resp.headers.get("content-length", ""), "st": resp.status_code})
+
+                # 2a) 直接请求 H.264 原片地址 → 路径里的对象 id 直接对上目录
+                if "media-video" not in low_path and resp.status_code in (200, 206):
+                    aid = None
+                    aweme = None
+                    with _lock:
+                        for seg in low_path.split("/"):
+                            if len(seg) >= 24:
+                                hit = _h264_tokens.get(seg.lower())
+                                if hit:
+                                    aid = hit
+                                    break
+                        if aid:
+                            aweme = _catalog.get(aid)
+                    if aid and aweme:
+                        fkey = "h264:" + aid
+                        fresh = _claim_seen(fkey, aid)
+                        if fresh:
+                            _log({"t": time.strftime("%H:%M:%S"), "event": "fresh-h264",
+                                  "aweme_id": aid, "title": (aweme.get("desc") or "")[:30]})
+                            threading.Thread(target=_download_h264,
+                                             args=(aweme, 0, fkey, "direct", url), daemon=True).start()
+
+                # 2b) bvc2 等私有编码流 → 读 mvhd 时长，回目录里找同一视频的 H.264 地址再下
+                elif "media-video" in low_path:
+                    # 用完整路径做流去重键，避免长路径前 240 字符相同导致不同视频被误判为同一流
+                    vkey = "bvc2:" + low_path
+                    fresh = _claim_seen(vkey)
+                    if fresh:
+                        _log({"t": time.strftime("%H:%M:%S"), "event": "fresh-video", "key": vkey[-70:]})
+                        threading.Thread(target=_handle_video, args=(url, vkey, None), daemon=True).start()
+        except Exception as e:
+            _log({"t": time.strftime("%H:%M:%S"), "event": "addon-error", "err": repr(e)[:300]})
+
+
+_log({"t": time.strftime("%H:%M:%S"), "event": "addon-loaded", "pid": os.getpid(),
+      "catalog": len(_catalog), "saved": len(_saved)})
+addons = [Capture()]
+
+# 浏览器视频抓取插件（同目录 browser_addon.py）：只识别页面/媒体并入队，由 browser_worker.py 下载
+try:
+    import sys as _sys
+    _here = os.path.dirname(os.path.abspath(__file__))
+    if _here not in _sys.path:
+        _sys.path.insert(0, _here)
+    import browser_addon as _browser_addon
+    addons += list(getattr(_browser_addon, "addons", []) or [])
+except Exception as _be:
+    _log({"t": time.strftime("%H:%M:%S"), "event": "addon-error",
+          "err": "browser_addon 加载失败：" + repr(_be)[:250]})

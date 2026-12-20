@@ -1,0 +1,3171 @@
+# -*- coding: utf-8 -*-
+# ============================================================
+#  视频缓存抓取 / Video Cache Grabber
+#  License: Non-Commercial License (see LICENSE)
+# ============================================================
+"""视频保存 worker（由「缓存视频抓取软件」主程序启动）
+
+读取 capture/browser_jobs.jsonl：
+  · page      -> yt-dlp（+ ffmpeg 合并）或抖音原生无水印解析
+  · direct    -> 直链分块下载（mp4/webm/flv）或 yt-dlp（HLS m3u8）
+  · ytstreams -> YouTube googlevideo 视频/音频直链分别下载后 ffmpeg 合成
+全程走 DY_UPSTREAM_PROXY（Hiddify 等上游代理）或直连，不读写系统代理。
+"""
+import atexit
+import json
+import os
+import queue
+import random
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+try:
+    import douyin_share
+except Exception:
+    douyin_share = None
+
+ROOT = os.environ.get("DY_CAPTURE_ROOT") or os.path.join(
+    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "DouyinVideoHelper", "capture")
+OUT = os.environ.get("DY_OUT_DIR") or os.path.join(os.path.expanduser("~"), "Desktop", "缓存视频导出", "自动保存")
+JOBS = os.path.join(ROOT, "browser_jobs.jsonl")
+COOKIES = os.path.join(ROOT, "browser_cookies.json")
+COOKIE_JAR = os.path.join(ROOT, "browser_cookie_jar.txt")
+STATE = os.path.join(ROOT, "browser_worker_state.json")
+YT_META = os.path.join(ROOT, "yt_saved_quality.json")
+DIRECT_META = os.path.join(ROOT, "direct_saved.json")
+PIDFILE = os.path.join(ROOT, "browser_worker.pid")
+HB = os.path.join(ROOT, "browser_worker.hb")
+AUTOLOG = os.path.join(ROOT, "auto_log.jsonl")
+UPSTREAM = os.environ.get("DY_UPSTREAM_PROXY", "").strip()
+DOUYIN_CAPTURE = os.environ.get("DY_DOUYIN_CAPTURE", "1").strip() != "0"
+# 安全模式：保守少请求（等待更久、退避更慢、重试更少、B站始终直连）
+# 普通模式：方便抓取（等待更短、重试更多更积极、B站失败后允许走通用代理兜底）
+_CAPTURE_MODE = str(os.environ.get("DY_CAPTURE_MODE", "normal") or "normal").strip().lower()
+if _CAPTURE_MODE not in ("normal", "safe"):
+    _CAPTURE_MODE = "normal"
+_SAFE_MODE = _CAPTURE_MODE == "safe"
+_DOUYIN_WAIT_SEC = 30.0 if _SAFE_MODE else 6.0
+_BILI_OPEN_DEDUP_SEC = 20.0 if _SAFE_MODE else 6.0
+# 清晰度升级时是否自动替换旧视频（默认开启）；关闭时旧视频改名保留，高清新版另存一份
+REPLACE_OLD_ON_UPGRADE = str(os.environ.get("DY_REPLACE_OLD_ON_UPGRADE", "1") or "1").strip().lower() not in (
+    "0", "false", "no", "off")
+# 直播流录制秒数：-1=不限时（录到直播结束/断流/长时间无新数据）；0=不录制直播；>0=最长秒数（最大 10800）
+try:
+    _live_env = os.environ.get("DY_LIVE_MAX_SECONDS")
+    _live_val = int(_live_env) if (_live_env not in (None, "")) else -1
+    LIVE_MAX_SECONDS = -1 if _live_val < 0 else min(10800, _live_val)
+except Exception:
+    LIVE_MAX_SECONDS = -1
+# 不限时录制时，连续多少秒输出文件没有增长就视为直播结束/断流，停止并封装已录内容
+LIVE_IDLE_TIMEOUT = 120.0
+_LIVE_ACTIVE = set()
+_LIVE_CLASSIFY_PENDING = set()
+_LIVE_FP_KEYS = {}   # 直播流指纹（同一观看页+同域名+同路径的多码率清单）-> 正在探测/录制的任务 key 集合
+_LIVE_CLASSIFY_SEM = threading.BoundedSemaphore(4)
+_LIVE_NORMAL_QUEUE = queue.Queue()
+_LIVE_LOCK = threading.Lock()
+_LIVE_PROCS = set()
+_LIVE_PROCS_LOCK = threading.Lock()
+_STATE_LOCK = threading.RLock()
+
+_ILLEGAL = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _log(obj):
+    try:
+        with open(AUTOLOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _event(ev, **kw):
+    d = {"t": time.strftime("%H:%M:%S"), "event": ev}
+    d.update(kw)
+    _log(d)
+
+
+def _now_t():
+    return time.strftime("%H:%M:%S")
+
+
+def _safe_title(t, fallback="视频"):
+    t = re.sub(r"[\r\n\t]+", " ", str(t or ""))
+    t = _ILLEGAL.sub(" ", t)
+    t = re.sub(r"\s+", " ", t).strip(" .")
+    # 文件名别太长；中文按字符截断
+    if len(t) > 68:
+        t = t[:68].strip()
+    return t or fallback
+
+
+def _fmt_bytes(n):
+    try:
+        n = float(n)
+    except Exception:
+        return "?"
+    if n >= 1024 * 1024 * 1024:
+        return "%.2f GB" % (n / 1024 / 1024 / 1024)
+    return "%.2f MB" % (n / 1024 / 1024)
+
+
+def _ffmpeg_path():
+    p = os.environ.get("DY_FFMPEG", "").strip()
+    if p and os.path.isfile(p):
+        return p
+    cands = []
+    try:
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        cands += [os.path.join(exe_dir, "ffmpeg", "ffmpeg.exe"),
+                  os.path.join(os.path.dirname(HERE), "portable", "runtime", "ffmpeg", "ffmpeg.exe"),
+                  os.path.join(exe_dir, "ffmpeg.exe")]
+    except Exception:
+        pass
+    cands.append(shutil.which("ffmpeg") or "")
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    return ""
+
+
+def _ytdlp_path():
+    p = os.environ.get("DY_YTDLP", "").strip()
+    if p and os.path.isfile(p):
+        return p
+    cands = []
+    try:
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        cands += [os.path.join(exe_dir, "yt-dlp.exe"), os.path.join(exe_dir, "yt-dlp")]
+        cands.append(os.path.join(os.path.dirname(HERE), "portable", "runtime", "yt-dlp.exe"))
+    except Exception:
+        pass
+    # 优先使用本软件运行环境里的 yt_dlp 模块：不受系统 PATH 里旧版/其他 yt-dlp 影响
+    try:
+        __import__("yt_dlp")
+        return sys.executable
+    except Exception:
+        pass
+    cands.append(shutil.which("yt-dlp") or "")
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    return ""
+
+
+def _format_selector(mode, ffmpeg_available, hls=False):
+    """统一下载格式选择：
+    - 有 ffmpeg：H.264 模式也允许 1080P 级 H.264 视频 + AAC 音频合并进 MP4（比单文件 360P 清晰得多）
+    - 没有 ffmpeg：退化为单文件直出，避免下载出分离的音视频碎片
+    """
+    if hls:
+        if ffmpeg_available:
+            return "bv*[vcodec^=avc1]+ba/b[ext=mp4]/bv*+ba/b"
+        return "b[ext=mp4]/b"
+    if mode == "best":
+        if ffmpeg_available:
+            return "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b[ext=mp4]/b"
+        return ("b[ext=mp4][acodec!=none]/b[ext=mp4]/"
+                "b[acodec!=none][ext=mp4]/b[acodec!=none]/b")
+    if ffmpeg_available:
+        return ("bv*[vcodec^=avc1][ext=mp4]+ba[ext=m4a]/"
+                "b[ext=mp4][vcodec^=avc1]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b")
+    return ("b[vcodec^=avc1][ext=mp4][acodec!=none]/"
+            "b[ext=mp4][acodec!=none][vcodec^=avc1]/"
+            "b[ext=mp4][acodec!=none]/b[vcodec^=avc1][acodec!=none]/"
+            "b[ext=mp4][vcodec!=none]/b[ext=mp4]/b[acodec!=none]/b")
+
+
+def _base_domain(host):
+    host = (host or "").lower().strip(".")
+    if not host or re.fullmatch(r"[\d.]+", host) or ":" in host:
+        return host
+    parts = host.split(".")
+    if len(parts) <= 2:
+        return host
+    two = ".".join(parts[-2:])
+    if two in ("com.cn", "com.hk", "com.tw", "co.jp", "co.uk", "com.au", "co.kr", "com.sg"):
+        return ".".join(parts[-3:])
+    return two
+
+
+def _load_cookies_json():
+    try:
+        with open(COOKIES, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_cookie_jar():
+    """把 browser_cookies.json 合并写成 Netscape cookies.txt；返回路径或空串。"""
+    data = _load_cookies_json()
+    if not data:
+        return ""
+    merged = {}
+    for host, ent in data.items():
+        if not isinstance(ent, dict):
+            continue
+        m = ent.get("cookies") or {}
+        ts = float(ent.get("ts") or 0)
+        if not isinstance(m, dict):
+            continue
+        dom = "." + _base_domain(host)
+        for k, v in m.items():
+            if not k:
+                continue
+            old = merged.get((dom, k))
+            if old is None or ts >= old[1]:
+                merged[(dom, k)] = (str(v).replace("\t", " ").replace("\n", " "), ts)
+    if not merged:
+        return ""
+    try:
+        lines = ["# Netscape HTTP Cookie File", "# generated by DouyinVideoHelper"]
+        for (dom, k), (v, _ts) in merged.items():
+            lines.append("\t".join([dom, "TRUE", "/", "TRUE", "0", str(k), v]))
+        tmp = COOKIE_JAR + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines) + "\n")
+        os.replace(tmp, COOKIE_JAR)
+        return COOKIE_JAR
+    except Exception:
+        return ""
+
+
+def _cookie_header_for_url(url):
+    """给直链下载拼 Cookie 头：优先用任务里记录的浏览器 Cookie，其次按域从 cookie 库拼。"""
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        bd = _base_domain(host)
+        data = _load_cookies_json()
+        pairs = {}
+        for h, ent in data.items():
+            if _base_domain(h) != bd:
+                continue
+            m = ent.get("cookies") if isinstance(ent, dict) else None
+            if isinstance(m, dict):
+                pairs.update({str(k): str(v) for k, v in m.items()})
+        return "; ".join("%s=%s" % (k, v) for k, v in pairs.items())
+    except Exception:
+        return ""
+
+
+def _open_url(url, headers=None, timeout=45, use_range=True):
+    """构造带代理的 urllib opener 并返回 response。B站官方 CDN 直连，其余按上游代理策略。"""
+    handlers = []
+    _up = _proxy_for_media_url(url)
+    if _up:
+        handlers.append(urllib.request.ProxyHandler({"http": _up, "https": _up}))
+    else:
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
+    req = urllib.request.Request(url, headers=headers or {})
+    if use_range:
+        req.add_header("Range", "bytes=0-")
+    return opener.open(req, timeout=timeout)
+
+
+def _clean_media_url(url):
+    """googlevideo 直链如果带 range 参数，改成完整范围；其余 URL 原样返回。"""
+    try:
+        u = urllib.parse.urlparse(url)
+        if not u.hostname or "googlevideo.com" not in u.hostname.lower():
+            return url
+        q = urllib.parse.parse_qsl(u.query, keep_blank_values=True)
+        changed = False
+        out = []
+        for k, v in q:
+            if k == "range":
+                changed = True
+                continue
+            out.append((k, v))
+        if changed:
+            return urllib.parse.urlunparse(u._replace(query=urllib.parse.urlencode(out)))
+        return url
+    except Exception:
+        return url
+
+
+def _stream_response_to_file(resp, f, max_seconds=None):
+    total = 0
+    t0 = time.time()
+    while True:
+        chunk = resp.read(1024 * 256)
+        if not chunk:
+            break
+        f.write(chunk)
+        total += len(chunk)
+        if max_seconds and time.time() - t0 > max_seconds:
+            raise RuntimeError("下载超时")
+    return total
+
+
+def _retry_after_seconds(err):
+    try:
+        ra = (err.headers.get("Retry-After") if getattr(err, "headers", None) else "") or ""
+        ra = str(ra).strip()
+        if ra.isdigit():
+            return min(20.0, max(0.0, float(ra)))
+    except Exception:
+        pass
+    return 0.0
+
+
+class _DownloadFatal(RuntimeError):
+    """不可重试的下载错误（超过大小上限、续传位置不一致、返回数据超过声明长度等）。"""
+
+
+def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 3):
+    """直链下载：支持 206 Range 断点续传、连接中断自动重试、退避限速。
+    普通模式重试更积极（8 次、退避更快）；安全模式更保守（4 次、退避更慢）。
+    dest 为最终文件（先写 .part，成功后再原子改名）。"""
+    url = _clean_media_url(url)
+    headers = dict(headers or {})
+    base_h = {
+        "User-Agent": headers.get("user_agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                                  "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+        "Accept": "video/webm,video/ogg,video/*;q=0.9,*/*;q=0.5",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.6",
+    }
+    ref = headers.get("referer") or headers.get("origin") or ""
+    if ref:
+        base_h["Referer"] = ref
+        try:
+            u = urllib.parse.urlparse(ref)
+            if u.scheme and u.netloc:
+                base_h["Origin"] = headers.get("origin") or (u.scheme + "://" + u.netloc)
+        except Exception:
+            pass
+    ck = headers.get("cookie") or _cookie_header_for_url(url)
+    if ck:
+        base_h["Cookie"] = ck
+    tmp = dest + ".part"
+    try:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+        size = 0
+        total = None
+        max_conns = 45 if _SAFE_MODE else 90
+        max_fails = 4 if _SAFE_MODE else 8
+        backoff_base = 0.6 if _SAFE_MODE else 0.25
+        backoff_cap = 6.0 if _SAFE_MODE else 3.0
+        jitter_lo, jitter_hi = (0.05, 0.25) if _SAFE_MODE else (0.02, 0.12)
+        fails = 0
+        conns = 0
+        last_err = ""
+        finished = False
+        while conns < max_conns:
+            conns += 1
+            h = dict(base_h)
+            if size > 0:
+                # 首包按普通浏览器请求整文件（不带 Range，减少站点把异常请求当爬虫），
+                # 断流后才用 Range 从断点续传，避免反复整包重下。
+                h["Range"] = "bytes=%d-" % size
+            req = urllib.request.Request(url, headers=h)
+            media_proxy = _proxy_for_media_url(url)
+            handlers = [urllib.request.ProxyHandler({"http": media_proxy, "https": media_proxy} if media_proxy else {})]
+            progressed = False
+            try:
+                with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as r:
+                    status = getattr(r, "status", 200)
+                    if status == 206:
+                        cr = r.headers.get("Content-Range") or ""
+                        m = re.search(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", cr)
+                        if m:
+                            start = int(m.group(1))
+                            if m.group(3) == "*":
+                                # 206 响应没给出文件总长：无法确认当前读到的就是完整文件，宁可报错重试也不保存残片
+                                raise _DownloadFatal("服务端返回的 Content-Range 未提供文件总长度")
+                            total = int(m.group(3))
+                            if start == 0 and size > 0:
+                                # 服务端从 0 开始返回：放弃旧分段，整包重下
+                                size = 0
+                            elif start != size:
+                                raise _DownloadFatal("续传位置不一致（本地 %d，服务端 %d）" % (size, start))
+                        elif size > 0:
+                            raise _DownloadFatal("服务端续传响应缺少 Content-Range")
+                        else:
+                            raise _DownloadFatal("服务端首次响应 206 但缺少有效 Content-Range")
+                    elif status == 200:
+                        # 服务端忽略 Range：只能从头整包写入
+                        if size > 0:
+                            size = 0
+                        cl = _parse_total_from_headers(r.headers)
+                        total = cl if cl and cl > 0 else None
+                    else:
+                        raise RuntimeError("下载服务器返回异常状态 %s" % status)
+                    if total is not None and total > max_bytes:
+                        raise _DownloadFatal("文件超过 %s 上限" % _fmt_bytes(max_bytes))
+                    mode = "ab" if (status == 206 and size > 0) else "wb"
+                    if mode == "wb":
+                        size = 0
+                    with open(tmp, mode) as f:
+                        while True:
+                            chunk = r.read(1024 * 256)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            size += len(chunk)
+                            progressed = True
+                            if size > max_bytes:
+                                raise _DownloadFatal("文件超过 %s 上限" % _fmt_bytes(max_bytes))
+                            if total is not None and size > total:
+                                raise _DownloadFatal("服务器返回的数据超过声明长度")
+                if progressed:
+                    fails = 0
+                if total is None or size >= total:
+                    finished = True
+                    break
+                # 正常读完但仍未达到 Content-Length/Content-Range 声明长度：继续 Range 续传
+                if not progressed:
+                    fails += 1
+                    if fails > 3:
+                        raise RuntimeError("下载没有进展（%s / %s）" % (_fmt_bytes(size), _fmt_bytes(total)))
+                    time.sleep(0.4 * fails)
+            except urllib.error.HTTPError as e:
+                if e.code == 416 and size > 0:
+                    # 本地分段已到达/超过文件总长；未知总长时先用 416 响应的 Content-Range 再确认一次
+                    if total is None:
+                        try:
+                            m416 = re.search(r"bytes\s+\*/(\d+)", e.headers.get("Content-Range") or "")
+                            if m416:
+                                total = int(m416.group(1))
+                        except Exception:
+                            pass
+                    if total is None:
+                        raise RuntimeError("服务器拒绝续传（HTTP 416），且无法确认下载完整性")
+                    if size >= total:
+                        finished = True
+                    break
+                last_err = "HTTP %s" % e.code
+                if e.code in (400, 401, 403, 404, 410):
+                    raise
+                fails += 1
+                if fails > max_fails:
+                    raise RuntimeError("下载被拒绝或服务异常：%s" % last_err)
+                wait = _retry_after_seconds(e) or min(backoff_cap, backoff_base * (2 ** (fails - 1)))
+                time.sleep(wait + random.uniform(jitter_lo, jitter_hi))
+            except Exception as e:
+                if isinstance(e, _DownloadFatal):
+                    raise
+                last_err = "%s: %s" % (type(e).__name__, str(e)[:120])
+                if progressed:
+                    # 断流前已经写入新数据：保留 .part，不把这次中断计作“连续无进展失败”
+                    fails = 0
+                else:
+                    fails += 1
+                    if fails > max_fails:
+                        raise RuntimeError("连续下载失败：%s" % last_err)
+                # 网络抖动/断流：保留 .part，退避后从断点继续，避免反复整包请求
+                time.sleep(min(backoff_cap, backoff_base * (2 ** (max(0, fails - 1)))) + random.uniform(jitter_lo, jitter_hi))
+        final_size = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+        if total is not None and final_size != total:
+            raise RuntimeError("下载不完整（%s / %s）%s" % (
+                _fmt_bytes(final_size), _fmt_bytes(total), ("：" + last_err) if last_err else ""))
+        if total is None and not finished:
+            raise RuntimeError("下载未完成（连接中断且重试次数已用完）%s" % (
+                ("：" + last_err) if last_err else ""))
+        if final_size < 30 * 1024:
+            raise RuntimeError("下载文件过小（%d 字节），可能被站点拒绝" % final_size)
+        os.replace(tmp, dest)
+        return final_size
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        raise
+
+
+def _parse_total_from_headers(hdrs):
+    try:
+        cr = hdrs.get("Content-Range") or ""
+        m = re.search(r"bytes\s+\d+-\d+/(\d+)", cr)
+        if m:
+            return int(m.group(1))
+        cl = hdrs.get("Content-Length")
+        if cl and ("Content-Range" not in hdrs):
+            return int(cl)
+    except Exception:
+        pass
+    return None
+
+
+def _quick_file_ok(path, ext):
+    try:
+        sz = os.path.getsize(path)
+        if sz < 30 * 1024:
+            return False
+        with open(path, "rb") as f:
+            head = f.read(64)
+        ext = (ext or os.path.splitext(path)[1]).lower()
+        if ext in (".mp4", ".m4v", ".mov"):
+            return (b"ftyp" in head) or (b"moov" in head) or (b"mdat" in head) or (b"ftyp" in head[:32])
+        if ext == ".webm":
+            return head[:4] == b"\x1aE\xdf\xa3" or sz > 100 * 1024
+        if ext == ".flv":
+            return head[:3] == b"FLV"
+        return sz > 30 * 1024
+    except Exception:
+        return False
+
+
+def _variant_path(path, label):
+    """在 path 同目录生成带 _label 的不重名路径（例如「旧版」「未完成」），不覆盖已有文件。"""
+    base, ext = os.path.splitext(os.path.abspath(path))
+    cand = "%s_%s%s" % (base, label, ext)
+    i = 2
+    while os.path.exists(cand):
+        cand = "%s_%s%d%s" % (base, label, i, ext)
+        i += 1
+    return cand
+
+
+def _unique_path(path):
+    if not os.path.exists(path):
+        return path
+    base, ext = os.path.splitext(path)
+    for i in range(1, 1000):
+        p = "%s_%d%s" % (base, i, ext)
+        if not os.path.exists(p):
+            return p
+    return path
+
+
+def _strip_proxy_env(env):
+    e = dict(env)
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"):
+        e.pop(k, None)
+    e["PYTHONIOENCODING"] = "utf-8"
+    e["PYTHONUTF8"] = "1"
+    return e
+
+
+def _humanize_error(text):
+    t = str(text or "")
+    low = t.lower()
+    if ("sign in to confirm you" in low or "not a bot" in low
+            or "confirm you're not a bot" in low or "confirm you are not a bot" in low):
+        return "YouTube 临时人机验证未通过（已自动切换多种解析通道重试）：请先在本软件浏览器中打开该视频页停留几秒再重新播放，或更换电脑上游代理节点"
+    if "unsupported url" in low:
+        return "该页面暂不支持直接解析（等待媒体嗅探兜底或换用播放页）"
+    if "http error 403" in low or "403 forbidden" in low:
+        return "站点拒绝访问（403）：请确认浏览器已登录/有权限，并重新播放视频"
+    if "http error 401" in low:
+        return "需要登录（401）：请先在浏览器登录该站点"
+    if "geo" in low and "restrict" in low:
+        return "地区限制，当前代理出口不可播放该视频"
+    if "drm" in low:
+        return "受 DRM 版权保护，无法保存"
+    if "timed out" in low or "timeout" in low:
+        return "网络超时（检查电脑上游代理的节点或稍后重试）"
+    if "tunnel connection failed" in low or "proxy" in low and "error" in low:
+        return "外部网络代理连接失败（检查电脑上的上游代理是否已开启并连接）"
+    if "unable to download" in low or "failed to download" in low:
+        pass
+    # 取最后一条有意义的行
+    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if ln.startswith("ERROR:") or "error" in ln.lower() or "失败" in ln:
+            return ln[:180]
+    return (lines[-1] if lines else "未知错误")[:180]
+
+
+def _ytdlp_cmd(ytdlp, url, opts):
+    if ytdlp and os.path.basename(ytdlp).lower().startswith("python"):
+        return [ytdlp, "-m", "yt_dlp"]
+    return [ytdlp]
+
+
+def _is_bili_page_url(url):
+    try:
+        p = urllib.parse.urlparse(str(url or ""))
+        h = (p.hostname or "").lower().rstrip(".")
+        if not (h == "bilibili.com" or h.endswith(".bilibili.com") or h == "b23.tv"):
+            return False
+        if h == "b23.tv":
+            return True
+        path = p.path or ""
+        return ("/video/" in path) or ("/bangumi/play/" in path) or ("/list/" in path)
+    except Exception:
+        return False
+
+
+def _is_bili_host_url(url):
+    """B站页面及官方媒体 CDN（bilivideo / hdslb 等）：国内直连，不应绕外网代理。"""
+    try:
+        h = (urllib.parse.urlparse(str(url or "")).hostname or "").lower().rstrip(".")
+        if not h:
+            return False
+        if h in ("bilibili.com", "b23.tv", "bilivideo.com", "bilivideo.cn", "hdslb.com"):
+            return True
+        return any(h.endswith("." + d) for d in ("bilibili.com", "b23.tv", "bilivideo.com", "bilivideo.cn", "hdslb.com"))
+    except Exception:
+        return False
+
+
+def _install_bili_backup_patch():
+    """让 yt-dlp 的 B站提取器优先使用 playurl 返回的 backupUrl（官方高速 CDN 镜像）。
+    实测默认 baseUrl 常落到很慢的 PCDN(mcdn/mountaintoys) 节点，而 backupUrl 里的
+    upos / cn-*-bilivideo 节点快很多且带完整签名，可大幅缩短下载时间。只在本进程内生效。"""
+    try:
+        from yt_dlp.extractor.bilibili import BiliBiliIE
+    except Exception:
+        return False
+    if getattr(BiliBiliIE, "_dy_backup_patched", False):
+        return True
+    orig = BiliBiliIE._download_playinfo
+
+    def _patched(self, *args, **kwargs):
+        r = orig(self, *args, **kwargs)
+        try:
+            dash = (r or {}).get("dash") or {}
+            def _host_rank(u):
+                try:
+                    pr = urllib.parse.urlparse(u)
+                    host = (pr.hostname or "").lower()
+                    path = pr.path or ""
+                except Exception:
+                    return 999
+                if "/upgcxcode/" not in path or "mcdn" in host or host.startswith("xy"):
+                    return 999
+                if not (host.endswith(".bilivideo.com") or host.endswith(".bilivideo.cn") or ".bilivideo." in host):
+                    return 999
+                if host.startswith("upos-sz-mirrorcos"):
+                    return 0
+                if host.startswith("upos-sz-mirrorali"):
+                    return 1
+                if host.startswith("upos-sz-mirrorhwo"):
+                    return 2
+                if host.startswith("upos-sz-mirrorhw"):
+                    return 3
+                if host.startswith("upos-sz-estghw"):
+                    return 4
+                if host.startswith("cn-"):
+                    return 5
+                if host.startswith("upos-"):
+                    return 6
+                return 9
+
+            for kind in ("video", "audio"):
+                for item in dash.get(kind) or []:
+                    bu = item.get("backupUrl") or item.get("backup_url") or []
+                    ranked = sorted([u for u in bu if u], key=_host_rank)
+                    pick = ranked[0] if ranked and _host_rank(ranked[0]) < 999 else ""
+                    # 兼容按视频规格分别提供的 mirrorUrl 等备用地址
+                    if not pick:
+                        extra = []
+                        for k2 in ("backupUrl", "backup_url", "mirrorUrl", "mirror_url"):
+                            v2 = item.get(k2)
+                            if isinstance(v2, list):
+                                extra.extend([u for u in v2 if isinstance(u, str)])
+                        ranked2 = sorted(extra, key=_host_rank)
+                        if ranked2 and _host_rank(ranked2[0]) < 999:
+                            pick = ranked2[0]
+                    if pick:
+                        item["baseUrl"] = pick
+                        item["base_url"] = pick
+            # 旧式 durl / 番剧等也尝试换成 backup_url
+            for item in (r or {}).get("durl") or []:
+                if isinstance(item, dict):
+                    bu = item.get("backup_url") or item.get("backupUrl") or []
+                    for u in bu:
+                        try:
+                            host = (urllib.parse.urlparse(u).hostname or "").lower()
+                            path = urllib.parse.urlparse(u).path or ""
+                        except Exception:
+                            host, path = "", ""
+                        if host.endswith(".bilivideo.com") and "/upgcxcode/" in path:
+                            item["url"] = u
+                            break
+        except Exception:
+            pass
+        return r
+
+    BiliBiliIE._download_playinfo = _patched
+    BiliBiliIE._dy_backup_patched = True
+    return True
+
+
+def _run_bili_ytdlp(url, title_hint="", site="", referer="", user_agent="", ext_hint=".mp4", progress_key=""):
+    """B站页面专用下载：yt-dlp 提取元数据（换高速 backupUrl）→ --load-info-json 下载合并。"""
+    ytdlp = _ytdlp_path()
+    if not ytdlp:
+        return None, "便携运行环境缺少 yt-dlp"
+    if not _install_bili_backup_patch():
+        return None, "B站加速组件不可用"
+    try:
+        import yt_dlp
+    except Exception:
+        return None, "便携运行环境缺少 yt_dlp"
+    ffmpeg = _ffmpeg_path()
+    jar = _write_cookie_jar()
+    out_dir = OUT
+    os.makedirs(out_dir, exist_ok=True)
+    fmt = os.environ.get("DY_LINK_FORMAT", "h264") or "h264"
+    selector = _format_selector(fmt, bool(ffmpeg), hls=False)
+    opts = {
+        "quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
+        "format": selector, "outtmpl": {"default": "%(title).80B_%(id)s.%(ext)s"},
+        "paths": {"home": out_dir}, "socket_timeout": 30,
+        "retries": 2 if _SAFE_MODE else 4, "cachedir": False,
+    }
+    # B站客户端本来就是普通国内联网：下载也不走上游代理，避免外网节点触发地区/风控限制
+    if jar:
+        opts["cookiefile"] = jar
+    if referer:
+        opts["referer"] = referer
+    hdrs = {"User-Agent": user_agent or _BILI_UA, "Accept-Language": "zh-CN,zh;q=0.9"}
+    if referer:
+        hdrs["Referer"] = referer
+    opts["http_headers"] = hdrs
+    info_json = ""
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        if not isinstance(info, dict) or info.get("_type") == "playlist":
+            return None, "B站解析结果异常"
+        rf = info.get("requested_formats") or []
+        combo = "+".join(str(f.get("format_id")) for f in rf if f.get("format_id"))
+        if not combo:
+            combo = str(info.get("format_id") or "")
+        info_json = os.path.join(ROOT, "bili_info_%d_%d.json" % (os.getpid(), int(time.time() * 1000)))
+        with open(info_json, "w", encoding="utf-8") as fh:
+            json.dump(info, fh, ensure_ascii=False)
+    except Exception as e:
+        err = str(e)
+        if info_json and os.path.isfile(info_json):
+            try:
+                os.remove(info_json)
+            except Exception:
+                pass
+        low = err.lower()
+        if "login" in low or "premium" in low or "大会员" in err:
+            return None, err
+        # 提取失败：返回 None 让上层走通用 yt-dlp 再试一次
+        return None, "B站快速解析失败：" + err[:120]
+    args = _ytdlp_cmd(ytdlp, url, {}) + [
+        "--newline", "--no-colors", "--no-warnings", "--encoding", "utf-8",
+        "--windows-filenames", "--socket-timeout", "30",
+        "--retries", "2" if _SAFE_MODE else "4",
+        "--fragment-retries", "4" if _SAFE_MODE else "12",
+        "-P", out_dir, "-o", "%(title).80B_%(id)s.%(ext)s",
+        "--merge-output-format", "mp4", "--print", "after_move:FILE:%(filepath)s",
+    ]
+    if _SAFE_MODE:
+        args += ["--sleep-requests", "0.5"]
+    # 第二次调用 yt-dlp 走 --load-info-json，Cookie / UA / Referer 不会从 info 自动恢复；
+    # 不补这些参数会导致登录后的 1080P+/大会员流在真正下载时被 CDN 403。
+    if jar:
+        args += ["--cookies", jar]
+    args += ["--user-agent", user_agent or _BILI_UA]
+    if referer:
+        args += ["--referer", referer]
+    if combo:
+        args += ["-f", combo]
+    if ffmpeg:
+        args += ["--ffmpeg-location", ffmpeg]
+    args += ["--load-info-json", info_json]
+    before = set(os.listdir(out_dir))
+    try:
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, encoding="utf-8", errors="replace",
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                                env=_strip_proxy_env(os.environ))
+    except Exception as e:
+        try:
+            if info_json and os.path.isfile(info_json):
+                os.remove(info_json)
+        except Exception:
+            pass
+        _cleanup_partial_files(out_dir, before)
+        return None, _humanize_error("worker-error: " + repr(e)[:160])
+    lines = []
+    filepath = ""
+    last_progress_log = 0.0
+    timed_out = {"v": False}
+
+    def _kill_on_timeout():
+        timed_out["v"] = True
+        _kill_proc_tree(proc)
+
+    timer = threading.Timer(1200.0, _kill_on_timeout)
+    timer.daemon = True
+    timer.start()
+    rc = -1
+    try:
+        for line in proc.stdout:
+            line = line.rstrip("\r\n")
+            if not line:
+                continue
+            lines.append(line)
+            if len(lines) > 80:
+                lines = lines[-80:]
+            if line.startswith("FILE:"):
+                filepath = line[5:].strip()
+                if filepath and not os.path.isabs(filepath):
+                    filepath = os.path.join(out_dir, filepath)
+            elif progress_key and time.time() - last_progress_log > 15:
+                m = re.search(r"\[download\]\s+([\d.]+)%", line)
+                if m:
+                    last_progress_log = time.time()
+                    _event("browser-progress", key=progress_key, percent=float(m.group(1)),
+                           site=site, title=title_hint[:60])
+        rc = proc.wait()
+    except Exception as e:
+        lines.append("worker-error: " + repr(e)[:160])
+        _kill_proc_tree(proc)
+        rc = -1
+    finally:
+        timer.cancel()
+        try:
+            if info_json and os.path.isfile(info_json):
+                os.remove(info_json)
+        except Exception:
+            pass
+    if timed_out["v"]:
+        _cleanup_partial_files(out_dir, before)
+        return None, "下载超时（超过 20 分钟）"
+    if rc == 0 and filepath and os.path.isfile(filepath) and os.path.getsize(filepath) > 30 * 1024:
+        return filepath, ""
+    if rc == 0:
+        cands = []
+        for n in set(os.listdir(out_dir)) - before:
+            fp = os.path.join(out_dir, n)
+            if os.path.isfile(fp) and os.path.getsize(fp) > 30 * 1024 and os.path.splitext(n)[1].lower() in (".mp4", ".mkv", ".webm"):
+                cands.append(fp)
+        if cands:
+            return max(cands, key=lambda x: os.path.getmtime(x)), ""
+    err = _humanize_error("\n".join(lines[-20:]))
+    _cleanup_partial_files(out_dir, before)
+    return None, err
+
+
+def _proxy_for_request(url=""):
+    """普通模式：有上游代理就允许代理兜底（含 B站兜底）；安全模式：B站始终直连，其他站点才用上游。"""
+    if not UPSTREAM:
+        return ""
+    if _SAFE_MODE and (_is_bili_page_url(url) or _is_bili_host_url(url)):
+        return ""
+    return UPSTREAM
+
+
+def _proxy_for_media_url(url=""):
+    """直链/流媒体下载的代理策略：B站官方 CDN 一律直连；其余有上游代理就走上游。"""
+    if not UPSTREAM:
+        return ""
+    if _is_bili_host_url(url):
+        return ""
+    return UPSTREAM
+
+
+def _kill_proc_tree(proc):
+    """结束子进程及其子进程（yt-dlp 会再拉起 ffmpeg；只杀父进程可能留下 ffmpeg 卡住管道）。"""
+    if proc is None:
+        return
+    pid = getattr(proc, "pid", None)
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:
+        pass
+    try:
+        import psutil
+        p = psutil.Process(int(pid))
+        kids = p.children(recursive=True)
+        for c in kids:
+            try:
+                c.kill()
+            except Exception:
+                pass
+        try:
+            p.kill()
+        except Exception:
+            pass
+        try:
+            psutil.wait_procs(kids + [p], timeout=3)
+        except Exception:
+            pass
+        return
+    except Exception:
+        pass
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+_YTDLP_INTERMEDIATE_RE = re.compile(
+    r"(?:\.f[a-z0-9][a-z0-9-]*|-frag\d+)\.(?:mp4|m4a|webm|mkv|flv|ts|m4v|mov|aac|ogg|opus|mp3)$",
+    re.I)
+
+
+def _is_partial_download_name(low):
+    if low.endswith((".part", ".ytdl", ".tmp")):
+        return True
+    if ".temp." in low or ".part-frag" in low:
+        return True
+    return bool(_YTDLP_INTERMEDIATE_RE.search(low))
+
+
+def _cleanup_partial_files(out_dir, before):
+    """删除本次任务新产生的临时/分片文件（超时/失败时调用），保留已有文件与最终成品。"""
+    for attempt in range(3):
+        left = 0
+        try:
+            for name in os.listdir(out_dir):
+                if name in before or not _is_partial_download_name(name.lower()):
+                    continue
+                try:
+                    os.remove(os.path.join(out_dir, name))
+                except Exception:
+                    left += 1
+        except Exception:
+            return
+        if left == 0:
+            return
+        time.sleep(0.15)
+
+
+def _is_youtube_url(url):
+    try:
+        h = (urllib.parse.urlparse(str(url or "")).hostname or "").lower().rstrip(".")
+    except Exception:
+        return False
+    return (h == "youtu.be" or h == "youtube.com" or h.endswith(".youtube.com")
+            or h == "youtube-nocookie.com" or h.endswith(".youtube-nocookie.com"))
+
+
+def _is_youtube_bot_error(text):
+    low = str(text or "").lower()
+    return ("sign in to confirm" in low or "not a bot" in low
+            or "confirm you're not a bot" in low or "confirm you are not a bot" in low)
+
+
+def _youtube_fallback_arg_sets(url):
+    """YouTube 出现“Sign in to confirm you're not a bot”时的自动重试参数组：
+    依次切换 TV/网页/移动客户端，避免默认客户端被 YouTube 风控后直接失败。
+    只在首次调用报人机验证时触发，普通视频和 B 站路径完全不受影响。"""
+    if not _is_youtube_url(url):
+        return []
+    return [
+        ["--extractor-args", "youtube:player_client=tv,web_safari,android_vr,ios"],
+        ["--extractor-args", "youtube:player_client=web_embedded,mweb,ios;player_skip=webpage"],
+    ]
+
+
+def _run_ytdlp_once(args, out_dir, site="", title_hint="", progress_key=""):
+    """执行一次 yt-dlp 子进程并返回 (rc, filepath, timed_out, lines)。"""
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, encoding="utf-8", errors="replace",
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                            env=_strip_proxy_env(os.environ))
+    lines = []
+    filepath = ""
+    last_progress_log = 0.0
+    timed_out = {"v": False}
+    rc = -1
+
+    def _kill_on_timeout():
+        timed_out["v"] = True
+        _kill_proc_tree(proc)
+
+    timer = threading.Timer(1200.0, _kill_on_timeout)
+    timer.daemon = True
+    timer.start()
+    try:
+        for line in proc.stdout:
+            line = line.rstrip("\r\n")
+            if not line:
+                continue
+            lines.append(line)
+            if len(lines) > 80:
+                lines = lines[-80:]
+            if line.startswith("FILE:"):
+                filepath = line[5:].strip()
+                if filepath and not os.path.isabs(filepath):
+                    filepath = os.path.join(out_dir, filepath)
+            elif progress_key and time.time() - last_progress_log > 15:
+                m = re.search(r"\[download\]\s+([\d.]+)%", line)
+                if m:
+                    last_progress_log = time.time()
+                    _event("browser-progress", key=progress_key, percent=float(m.group(1)),
+                           site=site, title=title_hint[:60])
+        rc = proc.wait()
+    except Exception as e:
+        lines.append("worker-error: " + repr(e)[:160])
+        _kill_proc_tree(proc)
+        rc = -1
+    finally:
+        timer.cancel()
+    return rc, filepath, timed_out["v"], lines
+
+
+def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kind="page", ext_hint=".mp4", progress_key=""):
+    is_bili = _is_bili_page_url(url)
+    if extra_kind == "page" and is_bili:
+        fp, err = _run_bili_ytdlp(url, title_hint=title_hint, site=site, referer=referer,
+                                  user_agent=user_agent, ext_hint=ext_hint, progress_key=progress_key)
+        if fp:
+            return fp, ""
+    ytdlp = _ytdlp_path()
+    if not ytdlp:
+        return None, "便携运行环境缺少 yt-dlp"
+    ffmpeg = _ffmpeg_path()
+    jar = _write_cookie_jar()
+    out_dir = OUT
+    os.makedirs(out_dir, exist_ok=True)
+    fmt = os.environ.get("DY_LINK_FORMAT", "h264") or "h264"
+    selector = _format_selector(fmt, bool(ffmpeg), hls=(extra_kind == "hls"))
+    retries = "2" if _SAFE_MODE else "4"
+    frag_retries = "4" if _SAFE_MODE else "12"
+    base_args = _ytdlp_cmd(ytdlp, url, {}) + [
+        "--no-playlist", "--newline", "--no-colors", "--no-warnings", "--encoding", "utf-8",
+        "--windows-filenames", "--socket-timeout", "30", "--retries", retries,
+        "--fragment-retries", frag_retries,
+        "-P", out_dir, "-o", "%(title).80B_%(id)s.%(ext)s",
+        "-f", selector, "--merge-output-format", "mp4",
+        "--print", "after_move:FILE:%(filepath)s",
+    ]
+    if ffmpeg:
+        base_args += ["--ffmpeg-location", ffmpeg]
+    # 安全模式：B站页面兜底也始终直连，不走外网代理；普通模式：有上游代理时允许代理兜底。
+    # HLS/DASH 直链与直链下载走同一套媒体代理策略：B站官方 CDN 始终直连（普通模式也不绕外网节点）。
+    use_proxy = _proxy_for_media_url(url) if extra_kind == "hls" else _proxy_for_request(url)
+    if use_proxy:
+        base_args += ["--proxy", use_proxy]
+    if _SAFE_MODE:
+        base_args += ["--sleep-requests", "0.5"]
+    if jar:
+        base_args += ["--cookies", jar]
+    if user_agent:
+        base_args += ["--user-agent", user_agent]
+    if referer:
+        base_args += ["--referer", referer]
+
+    before = set(os.listdir(out_dir))
+    attempts = [None] + _youtube_fallback_arg_sets(url)
+    last_lines = []
+    for attempt_i, extra_args in enumerate(attempts):
+        if attempt_i > 0:
+            if progress_key:
+                _event("browser-progress", key=progress_key, site=site, title=title_hint[:60],
+                       msg="YouTube 检测到人机验证，自动切换解析通道重试（第 %d 次）" % attempt_i)
+            _log({"t": _now_t(), "event": "ytdlp-youtube-retry", "key": progress_key,
+                  "title": title_hint[:60], "attempt": attempt_i,
+                  "args": " ".join(extra_args or [])[:160]})
+        args = base_args + list(extra_args or []) + [url]
+        rc, filepath, timed_out, lines = _run_ytdlp_once(
+            args, out_dir, site=site, title_hint=title_hint, progress_key=progress_key)
+        last_lines = lines[-80:] if not last_lines else (last_lines + lines)[-80:]
+        if timed_out:
+            _cleanup_partial_files(out_dir, before)
+            return None, "下载超时（超过 20 分钟）"
+        if rc == 0 and filepath and os.path.isfile(filepath) and os.path.getsize(filepath) > 30 * 1024:
+            return filepath, ""
+        # 有时 after_move 没打印（旧版模板差异）：找新增文件
+        if rc == 0:
+            cands = []
+            for n in set(os.listdir(out_dir)) - before:
+                fp = os.path.join(out_dir, n)
+                if os.path.isfile(fp) and os.path.getsize(fp) > 30 * 1024 and os.path.splitext(n)[1].lower() in (".mp4", ".mkv", ".webm"):
+                    cands.append(fp)
+            if cands:
+                return max(cands, key=lambda x: os.path.getmtime(x)), ""
+        recent_text = "\n".join(lines[-20:])
+        can_retry = attempt_i < len(attempts) - 1 and _is_youtube_bot_error(recent_text)
+        _cleanup_partial_files(out_dir, before)
+        if can_retry:
+            continue
+        err = _humanize_error("\n".join(last_lines[-20:]))
+        return None, err
+    err = _humanize_error("\n".join(last_lines[-20:]))
+    _cleanup_partial_files(out_dir, before)
+    return None, err
+
+
+def _repair_file(path, ext=""):
+    """某些下载结果虽然完整但扩展名不规范；体积够大且 head 正常就直接接受。"""
+    try:
+        if not path or not os.path.isfile(path):
+            return False
+        if os.path.getsize(path) < 30 * 1024:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+# ======================================================================
+# 直播流录制（HLS / DASH / FLV / 支持解析的直播页；默认不限时，可设上限）
+#   · 与普通视频分开在后台线程录制，不阻塞其他保存任务
+#   · 先用 TS 落盘（断流/强停也能播放），结束后无转码封装为 MP4，失败则保留 TS
+# ======================================================================
+def _http_get_text(url, hdr=None, proxy="", timeout=6.0, max_bytes=300000):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(
+        {"http": proxy, "https": proxy} if proxy else {}))
+    h = hdr or {}
+    ua = h.get("user_agent") or h.get("User-Agent") or (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+    req_h = {"User-Agent": ua}
+    ref = h.get("referer") or h.get("Referer") or ""
+    if ref:
+        req_h["Referer"] = ref
+    ck = h.get("cookie") or h.get("Cookie") or ""
+    if ck:
+        req_h["Cookie"] = ck
+    req = urllib.request.Request(url, headers=req_h)
+    with opener.open(req, timeout=timeout) as r:
+        data = r.read(max_bytes)
+        cs = r.headers.get_content_charset() or "utf-8"
+    return data.decode(cs, "replace")
+
+
+def _hls_live_state(text):
+    """返回 True=直播媒体清单，False=点播，None=无法判断；主清单返回 ('master', 子清单URL)。"""
+    up = (text or "").upper()
+    if "#EXTM3U" not in up:
+        return None
+    if "#EXT-X-STREAM-INF" in up:
+        lines = (text or "").splitlines()
+        want = False
+        for ln in lines:
+            s = ln.strip()
+            if not s:
+                continue
+            if s.upper().startswith("#EXT-X-STREAM-INF"):
+                want = True
+                continue
+            if want and not s.startswith("#"):
+                return ("master", s)
+        return None
+    if "#EXT-X-ENDLIST" in up or "#EXT-X-PLAYLIST-TYPE:VOD" in up:
+        return False
+    if "#EXT-X-TARGETDURATION" in up or "#EXTINF" in up or "#EXT-X-MEDIA-SEQUENCE" in up:
+        return True
+    return None
+
+
+def _probe_hls_live(url, hdr, proxy="", depth=0):
+    try:
+        text = _http_get_text(url, hdr, proxy, timeout=6.0, max_bytes=512 * 1024)
+    except Exception:
+        return None
+    st = _hls_live_state(text)
+    if isinstance(st, tuple) and st[0] == "master" and depth < 2:
+        try:
+            sub = urllib.parse.urljoin(url, st[1])
+        except Exception:
+            return None
+        return _probe_hls_live(sub, hdr, proxy, depth + 1)
+    if st is True:
+        return True
+    if st is False:
+        return False
+    return None
+
+
+def _probe_dash_live(url, hdr, proxy=""):
+    try:
+        text = _http_get_text(url, hdr, proxy, timeout=6.0, max_bytes=512 * 1024)
+    except Exception:
+        return None
+    low = (text or "").lower()
+    if "<mpd" not in low:
+        return None
+    m = re.search(r"<mpd\b[^>]*>", text or "", re.I)
+    tag = m.group(0) if m else (text or "")[:2000]
+    if re.search(r"type\s*=\s*[\"']dynamic[\"']", tag, re.I):
+        return True
+    if re.search(r"type\s*=\s*[\"']static[\"']", tag, re.I):
+        return False
+    if re.search(r"minimumUpdatePeriod\s*=", tag, re.I):
+        return True
+    return None
+
+
+_LIVE_CHANNEL_HOSTS = ("twitch.tv", "kick.com", "douyu.com", "huya.com",
+                       "afreecatv.com", "showroom-live.com", "openrec.tv")
+
+
+def _page_live_candidate(job):
+    """快速判断页面是否值得用 yt-dlp 做直播元数据检查（只在后台分类线程里执行，不阻塞主循环）。"""
+    if job.get("live_hint"):
+        return True
+    for u in (job.get("url") or "", job.get("page_url") or ""):
+        try:
+            p = urllib.parse.urlparse(str(u))
+            path = (p.path or "").lower()
+            host = (p.hostname or "").lower().rstrip(".")
+        except Exception:
+            path = host = ""
+        if "/live" in path or "/broadcasts/" in path or host.startswith("live."):
+            return True
+        if host and any(host == d or host.endswith("." + d) for d in _LIVE_CHANNEL_HOSTS):
+            return True
+    return False
+
+
+def _ytdlp_live_info(job):
+    """用 yt-dlp 元数据判断页面是否正在直播；直播时取出视频/音频清单 URL 供 ffmpeg 录制。"""
+    url = job.get("url") or ""
+    if not url:
+        return None
+    ytdlp = _ytdlp_path()
+    if not ytdlp:
+        return None
+    hdr = job.get("headers") or {}
+    ffmpeg = _ffmpeg_path()
+    fmt = os.environ.get("DY_LINK_FORMAT", "h264") or "h264"
+    selector = _format_selector(fmt, bool(ffmpeg), hls=True)
+    base_args = _ytdlp_cmd(ytdlp, url, {}) + [
+        "--no-playlist", "--no-warnings", "--skip-download", "--dump-single-json",
+        "--encoding", "utf-8", "--socket-timeout", "30", "--retries", "2",
+        "-f", selector, "--no-check-formats",
+    ]
+    jar = _write_cookie_jar()
+    proxy = _proxy_for_request(url)
+    if proxy:
+        base_args += ["--proxy", proxy]
+    if jar:
+        base_args += ["--cookies", jar]
+    if hdr.get("user_agent"):
+        base_args += ["--user-agent", hdr.get("user_agent")]
+    if hdr.get("referer") or url:
+        base_args += ["--referer", hdr.get("referer") or url]
+
+    attempts = [None] + _youtube_fallback_arg_sets(url)
+    out = ""
+    info = None
+    for attempt_i, extra_args in enumerate(attempts):
+        if attempt_i > 0:
+            _log({"t": _now_t(), "event": "ytdlp-youtube-retry", "key": job.get("key") or "",
+                  "title": (job.get("title") or "")[:60], "attempt": attempt_i,
+                  "args": " ".join(extra_args or [])[:160], "stage": "live_info"})
+        try:
+            r = subprocess.run(base_args + list(extra_args or []) + [url],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                               env=_strip_proxy_env(os.environ), timeout=75)
+        except Exception:
+            if attempt_i < len(attempts) - 1:
+                continue
+            return None
+        out = (r.stdout or b"").decode("utf-8", "replace").strip()
+        err = (r.stderr or b"").decode("utf-8", "replace")
+        parsed = None
+        parse_ok = False
+        if out:
+            try:
+                parsed = json.loads(out)
+                parse_ok = True
+            except Exception:
+                i0, i1 = out.find("{"), out.rfind("}")
+                if i0 >= 0 and i1 > i0:
+                    try:
+                        parsed = json.loads(out[i0:i1 + 1])
+                        parse_ok = True
+                    except Exception:
+                        parse_ok = False
+        if parse_ok and isinstance(parsed, dict):
+            info = parsed
+            break
+        if attempt_i < len(attempts) - 1 and _is_youtube_bot_error(out + "\n" + err):
+            continue
+        return None
+    if not isinstance(info, dict):
+        return None
+    if not (info.get("is_live") or info.get("live_status") == "is_live"):
+        return None
+    try:
+        fmts = info.get("requested_formats") or []
+        if not isinstance(fmts, list) or not fmts:
+            fmts = [info]
+        picked = []
+        for f in fmts:
+            if not isinstance(f, dict):
+                continue
+            u = f.get("manifest_url") or f.get("url") or ""
+            if not u:
+                continue
+            if str(f.get("vcodec") or "") == "none" and str(f.get("acodec") or "") == "none":
+                continue
+            picked.append((f, str(u)))
+        if not picked:
+            return None
+        video = None
+        audio = None
+        for f, u in picked:
+            vc = str(f.get("vcodec") or "").lower()
+            ac = str(f.get("acodec") or "").lower()
+            if video is None and vc not in ("none", "") and vc != "images":
+                video = (f, u)
+            if audio is None and ac not in ("none", ""):
+                # 单文件同时含音视频时不要再把同一 URL 当第二输入
+                if video is not None and video[1] == u:
+                    continue
+                audio = (f, u)
+        sel = []
+        if video:
+            sel.append(video)
+        if audio and (not sel or audio[1] != sel[0][1]):
+            sel.append(audio)
+        if not sel:
+            sel = [picked[0]]
+        urls = [u for _f, u in sel[:2]]
+        # ffmpeg 请求头：优先采用 yt-dlp 返回的格式请求头，缺的用浏览器的补齐
+        merged = {
+            "referer": hdr.get("referer") or "",
+            "user_agent": hdr.get("user_agent") or "",
+            "cookie": hdr.get("cookie") or "",
+            "origin": hdr.get("origin") or "",
+        }
+        fmt_seen = set()
+        for f, _u in sel[:2]:
+            fh = f.get("http_headers") or {}
+            if not isinstance(fh, dict):
+                continue
+            for k, v in fh.items():
+                kl = str(k).lower()
+                keymap = {"referer": "referer", "user-agent": "user_agent",
+                          "cookie": "cookie", "origin": "origin"}
+                mk = keymap.get(kl)
+                if mk and v and mk not in fmt_seen:
+                    merged[mk] = str(v)
+                    fmt_seen.add(mk)
+        return {"urls": urls, "headers": merged,
+                "title": str(info.get("title") or job.get("title") or "")[:160]}
+    except Exception:
+        return None
+
+
+def _classify_live_job(job):
+    """判断任务是否为直播流；不是返回 None。探测失败按非直播处理，保留原有下载路径。"""
+    kind = job.get("kind") or ""
+    url = job.get("url") or ""
+    if not url:
+        return None
+    hdr = job.get("headers") or {}
+    if kind == "direct":
+        ext = str(job.get("ext") or "").lower()
+        ct = str(job.get("content_type") or "").lower()
+        try:
+            proxy = _proxy_for_media_url(url)
+        except Exception:
+            proxy = ""
+        if ext == ".m3u8" or "mpegurl" in ct:
+            if _probe_hls_live(url, hdr, proxy) is True:
+                return {"type": "direct", "live_kind": "hls"}
+            return None
+        if ext == ".mpd" or "dash+xml" in ct:
+            if _probe_dash_live(url, hdr, proxy) is True:
+                return {"type": "direct", "live_kind": "dash"}
+            return None
+        if ext == ".flv":
+            try:
+                flv_size = int(job.get("clen") or 0)
+            except Exception:
+                flv_size = 0
+            if job.get("live_hint") or flv_size <= 0:
+                return {"type": "direct", "live_kind": "flv"}
+        return None
+    if kind == "page" and _page_live_candidate(job):
+        info = _ytdlp_live_info(job)
+        if info:
+            out = {"type": "page", "live_kind": "page"}
+            out.update(info)
+            return out
+    return None
+
+
+def _is_live_candidate(job):
+    """无需联网的快速候选判断；真正的 HLS/DASH/yt-dlp 探测放到后台线程，避免卡住普通视频保存队列。"""
+    kind = job.get("kind") or ""
+    url = job.get("url") or ""
+    if not url:
+        return False
+    if kind == "direct":
+        ext = str(job.get("ext") or "").lower()
+        ct = str(job.get("content_type") or "").lower()
+        if ext == ".m3u8" or "mpegurl" in ct or ext == ".mpd" or "dash+xml" in ct:
+            return True
+        if ext == ".flv":
+            try:
+                flv_size = int(job.get("clen") or 0)
+            except Exception:
+                flv_size = 0
+            return bool(job.get("live_hint") or flv_size <= 0)
+        return False
+    return kind == "page" and _page_live_candidate(job)
+
+
+def _live_stream_fp(job):
+    """同一观看页下，同一 CDN 域名+路径、仅 query 不同的多码率 HLS/DASH 清单属于同一路直播。
+    返回去重指纹；不同域名/路径（例如主备 CDN）或无 group 时返回空串，按原逻辑各管各的。"""
+    try:
+        if (job.get("kind") or "") != "direct":
+            return ""
+        group = str(job.get("group") or "")
+        if not group:
+            return ""
+        u = urllib.parse.urlparse(str(job.get("url") or ""))
+        host = (u.hostname or "").lower()
+        path = re.sub(r"/+$", "", u.path or "")
+        if not host or not path:
+            return ""
+        return group + "|" + host + "|" + path
+    except Exception:
+        return ""
+
+
+def _live_fp_release_locked(key, fp):
+    """调用方必须已持有 _LIVE_LOCK。释放该任务占用的直播流指纹。"""
+    if not fp:
+        return
+    s = _LIVE_FP_KEYS.get(fp)
+    if s:
+        s.discard(key)
+        if not s:
+            _LIVE_FP_KEYS.pop(fp, None)
+
+
+def _ffmpeg_header_block(hdr):
+    h = hdr or {}
+    lines = []
+    for name, keys in (("Referer", ("referer", "Referer")),
+                       ("Origin", ("origin", "Origin")),
+                       ("Cookie", ("cookie", "Cookie"))):
+        v = ""
+        for k in keys:
+            if h.get(k):
+                v = str(h.get(k))
+                break
+        if v:
+            v = v.replace("\r", "").replace("\n", "")
+            lines.append("%s: %s" % (name, v))
+    return ("\r\n".join(lines) + "\r\n") if lines else ""
+
+
+def _run_live_ffmpeg_once(urls, dest, hdr, max_sec, transcode_audio=False,
+                          transcode_video=False, proxy="", idle_timeout=None):
+    ffmpeg = _ffmpeg_path()
+    if not ffmpeg:
+        return -1, "缺少 ffmpeg，无法录制直播流", False
+    unlimited = max_sec is None or int(max_sec) < 0
+    hb = _ffmpeg_header_block(hdr)
+    ua = (hdr or {}).get("user_agent") or (hdr or {}).get("User-Agent") or (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+    use_proxy = str(proxy or "").strip()
+    if not use_proxy.lower().startswith(("http://", "https://")):
+        use_proxy = ""
+    cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostdin"]
+    for u in urls:
+        if use_proxy:
+            cmd += ["-http_proxy", use_proxy]
+        if hb:
+            cmd += ["-headers", hb]
+        cmd += ["-user_agent", ua, "-i", u]
+    if len(urls) >= 2:
+        cmd += ["-map", "0:v:0?", "-map", "1:a:0?"]
+    if not unlimited:
+        cmd += ["-t", str(int(max_sec))]
+    if transcode_video:
+        cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]
+    else:
+        cmd += ["-c:v", "copy"]
+    cmd += ["-c:a", "aac", "-b:a", "160k"] if transcode_audio else ["-c:a", "copy"]
+    # 实时刷新到临时 TS：既是断流/退出时能保留已录内容，也让不限时录制的空闲看门狗能准确看到输出增长
+    cmd += ["-flush_packets", "1", "-f", "mpegts", dest]
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                            text=True, encoding="utf-8", errors="replace",
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                            env=_strip_proxy_env(os.environ))
+    with _LIVE_PROCS_LOCK:
+        _LIVE_PROCS.add(proc)
+    err = ""
+    timed_out = False
+    try:
+        if unlimited:
+            # 不限时：一直等待到流自然结束/断流；用输出文件是否持续增长做空闲看门狗，
+            # 防止直播端既不更新也不关闭连接时 ffmpeg 永远挂着（有内容时仍会保存已录部分）。
+            chunks = []
+            def _drain_stderr():
+                try:
+                    chunks.append(proc.stderr.read() if proc.stderr is not None else "")
+                except Exception:
+                    pass
+            rt = threading.Thread(target=_drain_stderr, daemon=True)
+            rt.start()
+            idle_limit = LIVE_IDLE_TIMEOUT if idle_timeout is None else float(idle_timeout)
+            last_size = -1
+            last_growth = time.monotonic()
+            killed_idle = False
+            while proc.poll() is None:
+                time.sleep(0.25)
+                try:
+                    cur_size = os.path.getsize(dest) if os.path.isfile(dest) else 0
+                except Exception:
+                    cur_size = 0
+                now = time.monotonic()
+                if cur_size > last_size:
+                    last_size = cur_size
+                    last_growth = now
+                elif idle_limit > 0 and now - last_growth >= idle_limit:
+                    killed_idle = True
+                    _kill_proc_tree(proc)
+                    break
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    _kill_proc_tree(proc)
+                except Exception:
+                    pass
+            rt.join(timeout=2)
+            err = "".join(chunks).strip()
+            if killed_idle:
+                msg = "直播流长时间没有新数据，已停止录制"
+                err = (err + "\n" + msg).strip()
+                timed_out = True
+        else:
+            try:
+                _o, err = proc.communicate(timeout=float(max_sec) + 75.0)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_proc_tree(proc)
+                try:
+                    _o, err = proc.communicate(timeout=5)
+                except Exception:
+                    pass
+    finally:
+        with _LIVE_PROCS_LOCK:
+            _LIVE_PROCS.discard(proc)
+    return proc.returncode if proc.returncode is not None else -1, (err or "").strip(), timed_out
+
+
+def _live_codec_retryable(err):
+    """只有编解码/封装不兼容才值得换转码参数重试；连接失败、超时等网络错误重试只会白等。"""
+    low = (err or "").lower()
+    if any(k in low for k in ("connection to", "error opening input", "failed to resolve",
+                              "name or service", "server returned", "http error", "timed out",
+                              "connection refused", "connection reset", "ssl", "tls", "no route")):
+        return False
+    return any(k in low for k in ("codec", "tag", "muxer", "container", "could not write header",
+                                  "not supported", "invalid argument", "stream"))
+
+
+def _record_live_ts(urls, dest, hdr, max_sec, proxy=""):
+    # 依次尝试：直接复制音视频；音频转 AAC；视频转 H.264 + 音频转 AAC（兼容 Opus/VP9 等不适合 MPEG-TS 的流）
+    last_err = ""
+    last_timeout = False
+    for transcode_audio, transcode_video in ((False, False), (True, False), (True, True)):
+        try:
+            if os.path.exists(dest):
+                os.remove(dest)
+        except Exception:
+            pass
+        rc, err, timed_out = _run_live_ffmpeg_once(
+            urls, dest, hdr, max_sec, transcode_audio=transcode_audio,
+            transcode_video=transcode_video, proxy=proxy)
+        last_err = err or last_err
+        last_timeout = last_timeout or timed_out
+        if os.path.isfile(dest) and os.path.getsize(dest) >= 30 * 1024:
+            return True, err, timed_out
+        if timed_out:
+            # 已经等到上限仍无有效数据：不再重复等待多轮
+            return False, (err or "直播流录制超时"), True
+        if not _live_codec_retryable(err):
+            return False, (err or "直播流录制失败"), False
+    return False, (last_err or "直播流录制失败"), last_timeout
+
+
+def _finalize_live_ts(temp_ts, safe, tag):
+    """把录好的 TS 无转码封装成 MP4（faststart）；封装失败则保留可直接播放的 TS。"""
+    ffmpeg = _ffmpeg_path()
+    mp4_path = _unique_path(os.path.join(OUT, "%s_直播_%s.mp4" % (safe, tag)))
+    if ffmpeg:
+        cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+               "-i", temp_ts, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", mp4_path]
+        try:
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                               text=True, encoding="utf-8", errors="replace",
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                               timeout=300)
+            if r.returncode == 0 and _quick_file_ok(mp4_path, ".mp4"):
+                return mp4_path
+        except Exception:
+            pass
+    try:
+        if os.path.exists(mp4_path):
+            os.remove(mp4_path)
+    except Exception:
+        pass
+    ts_path = _unique_path(os.path.join(OUT, "%s_直播_%s.ts" % (safe, tag)))
+    try:
+        shutil.move(temp_ts, ts_path)
+        if _quick_file_ok(ts_path, ".ts"):
+            return ts_path
+    except Exception:
+        pass
+    try:
+        if os.path.exists(ts_path):
+            os.remove(ts_path)
+    except Exception:
+        pass
+    return ""
+
+
+def _process_live_job(job, live_info):
+    key = job.get("key") or ""
+    kind = job.get("kind") or "direct"
+    url = job.get("url") or ""
+    site = job.get("site") or "网页视频"
+    title = job.get("title") or ""
+    job_ts = job.get("ts") or 0
+    if LIVE_MAX_SECONDS == 0:
+        err = "直播录制已在设置中关闭"
+        _event("browser-failed", key=key, kind=kind, site=site, title=(title or url)[:80],
+               url=url[:200], err=err)
+        return {"status": "failed", "err": err, "ts": time.time(), "job_ts": job_ts}
+    if not _ffmpeg_path():
+        err = "缺少 ffmpeg，无法录制直播流"
+        _event("browser-failed", key=key, kind=kind, site=site, title=(title or url)[:80],
+               url=url[:200], err=err)
+        return {"status": "failed", "err": err, "ts": time.time(), "job_ts": job_ts}
+    info = live_info or {}
+    hdr = dict(job.get("headers") or {})
+    if info.get("type") == "page":
+        urls = [str(u) for u in (info.get("urls") or []) if u][:2]
+        if info.get("title") and not title:
+            title = info["title"]
+        if isinstance(info.get("headers"), dict):
+            for k, v in info["headers"].items():
+                if v:
+                    hdr[k] = v
+    else:
+        urls = [url] if url else []
+    if not urls:
+        err = "未找到可录制的直播流地址"
+        _event("browser-failed", key=key, kind=kind, site=site, title=(title or url)[:80],
+               url=url[:200], err=err)
+        return {"status": "failed", "err": err, "ts": time.time(), "job_ts": job_ts}
+    unlimited = LIVE_MAX_SECONDS < 0
+    minutes = 0 if unlimited else max(1, int(round(LIVE_MAX_SECONDS / 60.0)))
+    _event("browser-live", key=key, kind=kind, site=site,
+           title=(title or site or url)[:80], minutes=minutes, unlimited=unlimited,
+           live_kind=info.get("live_kind") or "")
+    t0 = time.time()
+    tag = hashlib_sha1((key or "") + (urls[0] or ""))
+    safe = _safe_title(title or "直播", "直播")
+    if not safe or safe == "视频":
+        safe = _site_label_fallback(site)
+    temp_ts = os.path.join(ROOT, "live_%s_%d.ts" % (tag, int(time.time() * 1000)))
+    try:
+        proxy = _proxy_for_media_url(urls[0])
+    except Exception:
+        proxy = ""
+    err = ""
+    fp = ""
+    try:
+        os.makedirs(ROOT, exist_ok=True)
+        os.makedirs(OUT, exist_ok=True)
+        if proxy:
+            ok, ferr, timed_out = _record_live_ts(urls, temp_ts, hdr, LIVE_MAX_SECONDS, proxy=proxy)
+        else:
+            ok, ferr, timed_out = _record_live_ts(urls, temp_ts, hdr, LIVE_MAX_SECONDS)
+        if not ok:
+            if ferr and "没有新数据" in ferr:
+                err = "直播流已结束或未收到媒体数据"
+            elif timed_out:
+                err = "直播流录制超时"
+            else:
+                err = "直播流录制失败：" + (ferr.splitlines()[-1][:160] if ferr else "未知错误")
+            if "缺少 ffmpeg" in (ferr or ""):
+                err = "缺少 ffmpeg，无法录制直播流"
+        else:
+            fp = _finalize_live_ts(temp_ts, safe, tag)
+            if not fp:
+                err = "直播流录制结果不是有效视频"
+    except Exception as e:
+        err = _humanize_error(repr(e))
+        fp = ""
+    finally:
+        try:
+            if temp_ts and os.path.exists(temp_ts):
+                os.remove(temp_ts)
+        except Exception:
+            pass
+    if fp and os.path.isfile(fp):
+        try:
+            sz = os.path.getsize(fp)
+        except Exception:
+            sz = 0
+        if sz >= 30 * 1024:
+            secs = round(time.time() - t0, 1)
+            _event("browser-saved", key=key, kind=kind, site=site,
+                   title=(title or os.path.basename(fp))[:80], file=fp, bytes=sz,
+                   size_text=_fmt_bytes(sz), secs=secs, live=True)
+            return {"status": "saved", "file": fp, "ts": time.time(), "job_ts": job_ts, "live": True}
+    err = err or "直播流录制结果不是有效视频"
+    _event("browser-failed", key=key, kind=kind, site=site, title=(title or url)[:80],
+           url=url[:200], err=err)
+    return {"status": "failed", "err": err, "ts": time.time(), "job_ts": job_ts}
+
+
+def _live_thread_main(job, live_info, key, state, processed):
+    try:
+        result = _process_live_job(job, live_info)
+    except Exception as e:
+        err = _humanize_error(repr(e))
+        _event("browser-failed", key=key, kind=job.get("kind") or "",
+               site=job.get("site") or "", title=(job.get("title") or job.get("url") or key)[:80],
+               url=str(job.get("url") or "")[:200], err=err)
+        result = {"status": "failed", "err": err, "ts": time.time()}
+    result["job_ts"] = job.get("ts") or 0
+    with _STATE_LOCK:
+        processed[key] = result
+        _save_state(state)
+    with _LIVE_LOCK:
+        _LIVE_ACTIVE.discard(key)
+        _live_fp_release_locked(key, _live_stream_fp(job))
+
+
+def _handle_normal_job(job, key, state, processed):
+    try:
+        result = process_job(job)
+    except Exception as e:
+        # 单个任务内部异常不能把这一行任务吞掉：记录失败结果，后续新任务仍可正常处理
+        err = _humanize_error(repr(e))
+        _event("browser-failed", key=key, kind=job.get("kind") or "",
+               site=job.get("site") or "", title=(job.get("title") or job.get("url") or key)[:80],
+               url=str(job.get("url") or "")[:200], err=err)
+        result = {"status": "failed", "err": err, "ts": time.time()}
+    result["job_ts"] = job.get("ts") or 0
+    with _STATE_LOCK:
+        processed[key] = result
+        _save_state(state)
+
+
+def _live_classify_thread(job, key, state, processed):
+    """后台探测直播候选：真正直播则转入直播录制；点播/探测失败则交回主循环按普通任务顺序下载。"""
+    live_info = None
+    try:
+        with _LIVE_CLASSIFY_SEM:
+            try:
+                live_info = _classify_live_job(job)
+            except Exception:
+                live_info = None
+        if live_info:
+            with _LIVE_LOCK:
+                _LIVE_ACTIVE.add(key)
+                _LIVE_CLASSIFY_PENDING.discard(key)
+            with _STATE_LOCK:
+                processed[key] = {"status": "recording", "ts": time.time(),
+                                  "job_ts": job.get("ts") or 0}
+                _save_state(state)
+            _live_thread_main(job, live_info, key, state, processed)
+        else:
+            with _LIVE_LOCK:
+                _LIVE_CLASSIFY_PENDING.discard(key)
+                _live_fp_release_locked(key, _live_stream_fp(job))
+            job["_live_classified"] = True
+            _LIVE_NORMAL_QUEUE.put((job, key))
+    except Exception as e:
+        with _LIVE_LOCK:
+            _LIVE_CLASSIFY_PENDING.discard(key)
+            _LIVE_ACTIVE.discard(key)
+            _live_fp_release_locked(key, _live_stream_fp(job))
+        err = _humanize_error(repr(e))
+        _event("browser-failed", key=key, kind=job.get("kind") or "",
+               site=job.get("site") or "", title=(job.get("title") or job.get("url") or key)[:80],
+               url=str(job.get("url") or "")[:200], err=err)
+        with _STATE_LOCK:
+            processed[key] = {"status": "failed", "err": err, "ts": time.time(),
+                              "job_ts": job.get("ts") or 0}
+            _save_state(state)
+
+
+def _cleanup_stale_live_temps():
+    """启动时清理上次退出遗留的直播临时 TS（只清本模块命名格式，不碰保存目录）。"""
+    try:
+        for n in os.listdir(ROOT):
+            if n.startswith("live_") and n.endswith(".ts"):
+                try:
+                    os.remove(os.path.join(ROOT, n))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def _cleanup_live_procs():
+    with _LIVE_PROCS_LOCK:
+        procs = list(_LIVE_PROCS)
+    for p in procs:
+        try:
+            _kill_proc_tree(p)
+        except Exception:
+            pass
+
+
+def _save_direct_job(job):
+    url = job.get("url") or ""
+    hdr = job.get("headers") or {}
+    title = job.get("title") or ""
+    site = job.get("site") or "网页视频"
+    ext = job.get("ext") or ".mp4"
+    if ext in (".m3u8", ".mpd"):
+        fp, err = _run_ytdlp(url, title_hint=title, site=site, referer=hdr.get("referer") or "",
+                             user_agent=hdr.get("user_agent") or "", extra_kind="hls", progress_key=job.get("key"))
+        if not fp:
+            return None, err or "流媒体下载失败"
+        return fp, ""
+    keyhash = hashlib_sha1((urllib.parse.urlparse(url).hostname or "") + urllib.parse.urlparse(url).path + (job.get("key") or ""))
+    safe = _safe_title(title or "网页视频")
+    if not safe or safe == "视频":
+        safe = _site_label_fallback(site)
+    dest = _unique_path(os.path.join(OUT, "%s_%s%s" % (safe, keyhash, ext)))
+    _download_direct(url, dest, hdr)
+    if not _quick_file_ok(dest, ext):
+        try:
+            os.remove(dest)
+        except Exception:
+            pass
+        return None, "下载结果不是有效视频文件（可能被站点拦截或为广告分片）"
+    return dest, ""
+
+
+def hashlib_sha1(s):
+    import hashlib
+    return hashlib.sha1(s.encode("utf-8", "replace")).hexdigest()[:10]
+
+
+def _site_label_fallback(site):
+    return _safe_title(site or "网页视频", "网页视频")
+
+
+def _yt_video_id_from_job(job):
+    """从 YouTube 页面任务 / 直链兜底任务里取出 11 位视频 ID（用于跨类型去重）。"""
+    vid = str(job.get("video_id") or "").strip()
+    if re.fullmatch(r"[0-9A-Za-z_-]{11}", vid):
+        return vid
+    key = str(job.get("key") or "")
+    cand = ""
+    if key.startswith("yt:"):
+        cand = key[3:].split(":")[0]
+    elif key.startswith("ytstream:"):
+        cand = key.split(":", 1)[1].split(":")[0]
+    if not cand:
+        try:
+            cand = (urllib.parse.parse_qs(urllib.parse.urlparse(str(job.get("url") or "")).query).get("v") or [""])[0]
+        except Exception:
+            cand = ""
+    return cand if re.fullmatch(r"[0-9A-Za-z_-]{11}", cand or "") else ""
+
+
+def _yt_existing_file(vid, exclude=""):
+    """查保存目录里是否已有该 YouTube 视频（文件名以 _<vid>[_数字].mp4/.mkv/.webm 结尾；
+    同时兼容旧版另存副本；带「_旧版」后缀的保留文件不算当前版本）。同视频多份时取最新一份。"""
+    if not vid or len(vid) != 11:
+        return ""
+    tail_re = re.compile(r"_" + re.escape(vid) + r"(?:_\d+)?\.(?:mp4|mkv|webm)$", re.I)
+    best = ""
+    best_key = None
+    try:
+        for n in os.listdir(OUT):
+            if not tail_re.search(n):
+                continue
+            fp = os.path.join(OUT, n)
+            try:
+                if (os.path.isfile(fp) and os.path.getsize(fp) > 30 * 1024
+                        and os.path.abspath(fp) != os.path.abspath(exclude or "")):
+                    key = (os.path.getmtime(fp), os.path.getsize(fp))
+                    if best_key is None or key > best_key:
+                        best = fp
+                        best_key = key
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return best
+
+
+def _meta_load(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _meta_save(path, data):
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _yt_job_rank(job):
+    """任务清晰度排序值（由 addon 写入 quality_rank；旧任务按 streams 里的 height/clen 兜底计算）。"""
+    try:
+        r = int(job.get("quality_rank") or 0)
+        if r > 0:
+            return r
+    except Exception:
+        pass
+    streams = job.get("streams") or {}
+    src = streams.get("video") or streams.get("muxed") or {}
+    try:
+        h = int(src.get("height") or 0)
+    except Exception:
+        h = 0
+    try:
+        c = int(src.get("clen") or 0)
+    except Exception:
+        c = 0
+    return h * (10 ** 12) + max(0, c)
+
+
+def _yt_saved_record(vid, existing=""):
+    """返回保存目录里该视频的清晰度记录；文件已不存在或路径对不上时返回空。"""
+    if not vid:
+        return None
+    data = _meta_load(YT_META)
+    rec = data.get(vid)
+    if not isinstance(rec, dict):
+        return None
+    fp = rec.get("file") or ""
+    try:
+        if fp and os.path.isfile(fp) and os.path.getsize(fp) > 30 * 1024:
+            if not existing or os.path.normcase(os.path.abspath(fp)) == os.path.normcase(os.path.abspath(existing)):
+                return rec
+    except Exception:
+        pass
+    return None
+
+
+def _yt_record_saved(vid, fp, job):
+    if not vid or not fp:
+        return
+    try:
+        data = _meta_load(YT_META)
+        # 清理已不存在文件的记录，只保留最近 600 个视频
+        for k in list(data):
+            p = (data.get(k) or {}).get("file") if isinstance(data.get(k), dict) else ""
+            if not p or not os.path.isfile(p):
+                data.pop(k, None)
+        data[vid] = {"file": fp, "size": os.path.getsize(fp) if os.path.isfile(fp) else 0,
+                     "rank": _yt_job_rank(job), "kind": job.get("kind") or "page",
+                     "quality": job.get("quality") or "", "ts": time.time(),
+                     "key": job.get("key") or ""}
+        if len(data) > 600:
+            keep = sorted(data, key=lambda k: float((data.get(k) or {}).get("ts") or 0), reverse=True)[:400]
+            data = {k: data[k] for k in keep if k in data}
+        _meta_save(YT_META, data)
+    except Exception:
+        pass
+
+
+def _direct_group_get(group):
+    if not group:
+        return None
+    data = _meta_load(DIRECT_META)
+    rec = data.get(group)
+    if not isinstance(rec, dict):
+        return None
+    fp = rec.get("file") or ""
+    try:
+        if fp and os.path.isfile(fp) and os.path.getsize(fp) > 30 * 1024:
+            return rec
+    except Exception:
+        pass
+    return None
+
+
+def _direct_group_skip(group, new_clen, new_is_hls=False, new_key=""):
+    """同一观看页已有文件：新流已知更小/同大 → 跳过；已知更大 → 下载后比较替换。
+    HLS/DASH 清单体积不能代表清晰度：不同清单任务（不同清晰度 key）放行下载后按成片实际体积比较；
+    完全相同的清单任务（直播刷新/重试）直接跳过。"""
+    rec = _direct_group_get(group)
+    if not rec:
+        return None
+    if new_is_hls:
+        # 清单体积（几百字节~几 KB）不能代表清晰度：同一份清单（直播刷新/重试）跳过；
+        # 换清晰度/换协议得到的不同清单放行，完成后由 commit 比较成片实际体积决定留哪份。
+        if bool(rec.get("is_hls")):
+            old_key = rec.get("key") or ""
+            if new_key and old_key and new_key != old_key:
+                return None
+            return rec
+        return None
+    try:
+        oc = int(rec.get("clen") or 0)
+        nc = int(new_clen or 0)
+    except Exception:
+        oc, nc = 0, 0
+    if oc > 0 and nc > 0 and nc <= oc:
+        return rec
+    return None
+
+
+def _inside_out(path):
+    try:
+        out_abs = os.path.normcase(os.path.abspath(OUT))
+        p_abs = os.path.normcase(os.path.abspath(path))
+        return os.path.commonpath([out_abs, p_abs]) == out_abs
+    except Exception:
+        return False
+
+
+def _restore_yt_preserved(preserved, original):
+    """升级下载失败时把预先改名的旧视频恢复回原文件名；本次失败下载留下的同名残留会被清理。"""
+    if not preserved or not original:
+        return False
+    try:
+        if not (os.path.isfile(preserved) and _inside_out(preserved) and _inside_out(original)):
+            return False
+        if os.path.exists(original):
+            if not (os.path.isfile(original) and _inside_out(original)):
+                return False
+            try:
+                os.remove(original)
+            except Exception:
+                try:
+                    os.replace(original, _variant_path(original, "未完成"))
+                except Exception:
+                    return False
+        os.replace(preserved, original)
+        return True
+    except Exception:
+        return False
+
+
+def _direct_group_commit(job, fp):
+    """直链/流媒体任务完成后按同一观看页去重：默认仅保留体积更大（更清晰）的一份；
+    关闭「自动替换旧视频」时保留旧文件，高清新版另存一份并把记录指向新版。"""
+    group = job.get("group") or ""
+    if not group or not fp:
+        return fp, False
+    try:
+        new_size = os.path.getsize(fp)
+        data = _meta_load(DIRECT_META)
+        rec = data.get(group)
+        old_fp = (rec.get("file") or "") if isinstance(rec, dict) else ""
+        old_kept = ""
+        if old_fp and _inside_out(old_fp) and os.path.isfile(old_fp) and os.path.normcase(os.path.abspath(old_fp)) != os.path.normcase(os.path.abspath(fp)):
+            old_size = os.path.getsize(old_fp)
+            if new_size <= old_size:
+                # 新流不比旧文件大：视为同画质/低画质重复请求，删掉新文件保留旧文件
+                if _inside_out(fp):
+                    try:
+                        os.remove(fp)
+                    except Exception:
+                        pass
+                return old_fp, True
+            # 新流体积更大 → 判定为切换到了更高清晰度
+            if REPLACE_OLD_ON_UPGRADE:
+                try:
+                    os.remove(old_fp)
+                except Exception:
+                    pass
+            else:
+                old_kept = old_fp
+        for k in list(data):
+            p = (data.get(k) or {}).get("file") if isinstance(data.get(k), dict) else ""
+            if not p or not os.path.isfile(p):
+                data.pop(k, None)
+        data[group] = {"file": fp, "size": new_size,
+                       "clen": int(job.get("clen") or 0) or new_size,
+                       "is_hls": str(job.get("media_type") or "") in ("hls", "dash"),
+                       "title": job.get("title") or "", "key": job.get("key") or "",
+                       "ts": time.time()}
+        if len(data) > 800:
+            keep = sorted(data, key=lambda k: float((data.get(k) or {}).get("ts") or 0), reverse=True)[:500]
+            data = {k: data[k] for k in keep if k in data}
+        _meta_save(DIRECT_META, data)
+        if old_kept:
+            _event("browser-upgraded", key=job.get("key") or "", kind=job.get("kind") or "direct",
+                   site=job.get("site") or "网页视频", title=(job.get("title") or os.path.basename(fp))[:80],
+                   file=fp, old_file=old_kept, msg="已保存更高清晰度版本（旧视频已保留）")
+        return fp, False
+    except Exception:
+        return fp, False
+
+
+def _run_ytstreams_job(job):
+    ffmpeg = _ffmpeg_path()
+    streams = job.get("streams") or {}
+    vid = str(job.get("video_id") or "")
+    title = job.get("title") or vid or "YouTube视频"
+    hdr_extra = job.get("headers") or {}
+    hdr = {
+        "referer": hdr_extra.get("referer") or "https://www.youtube.com/",
+        "origin": hdr_extra.get("origin") or "https://www.youtube.com",
+        "user_agent": hdr_extra.get("user_agent") or "",
+        "cookie": hdr_extra.get("cookie") or "",
+    }
+    tag = vid if re.fullmatch(r"[0-9A-Za-z_-]{11}", vid) else hashlib_sha1(vid + str(job.get("key") or ""))
+    temps = []
+    try:
+        if "muxed" in streams:
+            src = streams["muxed"]
+            if not src.get("url"):
+                return None, "缺少媒体直链"
+            m_ext = ".webm" if "webm" in str(src.get("mime") or "").lower() else ".mp4"
+            safe = _safe_title(title)
+            dest = _unique_path(os.path.join(OUT, "%s_%s%s" % (safe, tag, m_ext)))
+            tmp = os.path.join(ROOT, "ytstream_%s_v.part" % tag)
+            temps.append(tmp)
+            _download_direct(src["url"], tmp, hdr)
+            shutil.move(tmp, dest)
+            if not _quick_file_ok(dest, m_ext):
+                try: os.remove(dest)
+                except Exception: pass
+                return None, "下载的视频不是有效视频文件"
+            return dest, ""
+        v = (streams.get("video") or {})
+        a = (streams.get("audio") or {})
+        if not v.get("url") or not a.get("url"):
+            return None, "缺少视频或音频直链"
+        if not ffmpeg:
+            return None, "缺少 ffmpeg，无法合并 YouTube 音视频"
+        tmp_v = os.path.join(ROOT, "ytstream_%s_v.part" % tag)
+        tmp_a = os.path.join(ROOT, "ytstream_%s_a.part" % tag)
+        temps += [tmp_v, tmp_a]
+        _download_direct(v["url"], tmp_v, hdr)
+        _download_direct(a["url"], tmp_a, hdr)
+        mimes = (str(v.get("mime") or "") + " " + str(a.get("mime") or "")).lower()
+        ext = ".mkv" if "webm" in mimes else ".mp4"
+        out_tmp = os.path.join(ROOT, "ytstream_%s_merge%s" % (tag, ext))
+        temps.append(out_tmp)
+        safe = _safe_title(title)
+        dest = _unique_path(os.path.join(OUT, "%s_%s%s" % (safe, tag, ext)))
+        extra_out = ["-movflags", "+faststart"] if ext == ".mp4" else []
+        cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", tmp_v, "-i", tmp_a,
+               "-c", "copy"] + extra_out + [out_tmp]
+        def _run_ffmpeg(c):
+            try:
+                return subprocess.run(c, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=600), ""
+            except subprocess.TimeoutExpired:
+                return None, "ffmpeg 合并超时"
+
+        r, ferr = _run_ffmpeg(cmd)
+        if ferr:
+            return None, ferr
+        if r.returncode != 0 or not os.path.isfile(out_tmp) or os.path.getsize(out_tmp) < 30 * 1024:
+            # 尝试视频直接复制、音频转 AAC
+            cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", tmp_v, "-i", tmp_a,
+                   "-c:v", "copy", "-c:a", "aac", "-b:a", "192k"] + extra_out + [out_tmp]
+            r, ferr = _run_ffmpeg(cmd)
+            if ferr:
+                return None, ferr
+        if r.returncode != 0 or not os.path.isfile(out_tmp) or os.path.getsize(out_tmp) < 30 * 1024:
+            err = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+            return None, "ffmpeg 合并失败：" + ((err[-1] if err else "未知错误")[:150])
+        shutil.move(out_tmp, dest)
+        if not _quick_file_ok(dest, ext):
+            try: os.remove(dest)
+            except Exception: pass
+            return None, "合并结果不是有效视频（可能为分片流）"
+        return dest, ""
+    finally:
+        for p in temps:
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+
+
+def _douyin_aweme_id(job):
+    key = str(job.get("key") or "")
+    if key.startswith("dy:") and key[3:].isdigit():
+        return key[3:]
+    url = str(job.get("url") or "")
+    m = re.search(r"/(?:video|note|share/video)/(\d{8,})", url)
+    if m:
+        return m.group(1)
+    if douyin_share is not None:
+        try:
+            aid = str(douyin_share.douyin_aweme_id(url) or "")
+            if aid.isdigit():
+                return aid
+        except Exception:
+            pass
+    return ""
+
+
+def _douyin_aid_tail_match(name, aid):
+    """抖音文件名尾部匹配：_<id后8位>.mp4，或重名时 douyin_share 追加的 _2/_3.mp4。"""
+    if not aid or len(aid) < 8:
+        return False
+    return bool(re.search(r"_" + re.escape(aid[-8:]) + r"(?:_\d+)?\.mp4$", str(name or ""), re.I))
+
+
+def _douyin_desktop_file(aid, exclude=""):
+    """查桌面端抓流是否已保存该抖音视频（saved_aweme.json 或 _<id后8位>.mp4）。"""
+    if not aid or len(aid) < 8:
+        return ""
+    try:
+        with open(os.path.join(ROOT, "saved_aweme.json"), "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict) and aid in d:
+            fp = os.path.join(OUT, str(d[aid] or ""))
+            if os.path.isfile(fp) and os.path.getsize(fp) > 50 * 1024 and os.path.abspath(fp) != os.path.abspath(exclude or ""):
+                return fp
+    except Exception:
+        pass
+    try:
+        for n in os.listdir(OUT):
+            if _douyin_aid_tail_match(n, aid):
+                fp = os.path.join(OUT, n)
+                try:
+                    if (os.path.isfile(fp) and os.path.getsize(fp) > 50 * 1024
+                            and os.path.abspath(fp) != os.path.abspath(exclude or "")):
+                        return fp
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return ""
+
+
+def _wait_douyin_desktop_save(job, timeout=30.0):
+    """桌面端抖音抓流可能也在保存同一视频：等它先落盘，避免浏览器链路重复下载。"""
+    aid = _douyin_aweme_id(job)
+    if not aid:
+        return ""
+    fp = _douyin_desktop_file(aid)
+    if fp:
+        return fp
+    _event("browser-progress", key=job.get("key"), site="抖音", title=(job.get("title") or "抖音视频")[:60],
+           msg="等待抖音自动保存结果（避免重复保存）…")
+    deadline = time.time() + max(0.0, timeout)
+    while time.time() < deadline:
+        time.sleep(1.5)
+        fp = _douyin_desktop_file(aid)
+        if fp:
+            return fp
+    return ""
+
+
+def _run_page_job(job):
+    url = job.get("url") or ""
+    site = job.get("site") or ""
+    title = job.get("title") or ""
+    hdr = job.get("headers") or {}
+    # 抖音：优先原生无水印解析
+    if site == "抖音" and douyin_share is not None:
+        try:
+            # 桌面端抓流可能已保存过同一个抖音视频（文件名尾部 _<id后8位>.mp4），避免重复
+            aid = ""
+            try:
+                aid = douyin_share.douyin_aweme_id(url)
+            except Exception:
+                aid = ""
+            if aid and len(aid) >= 8:
+                try:
+                    for n in os.listdir(OUT):
+                        if _douyin_aid_tail_match(n, aid):
+                            fp0 = os.path.join(OUT, n)
+                            if os.path.getsize(fp0) > 50 * 1024:
+                                return fp0, ""
+                except Exception:
+                    pass
+            handled = False
+            try:
+                handled = bool(douyin_share.is_douyin_video_url(url))
+            except Exception:
+                handled = "douyin.com" in url
+            if handled:
+                os.makedirs(OUT, exist_ok=True)
+                res = douyin_share.download_douyin_share(
+                    url, OUT,
+                    on_line=lambda m: _event("browser-progress", key=job.get("key"), site="抖音",
+                                             title=(title or "抖音视频")[:60], msg=str(m)[:80]),
+                    on_progress=lambda p: None)
+                if isinstance(res, (tuple, list)) and len(res) >= 4:
+                    ok, msg, path = bool(res[1]), str(res[2] or ""), str(res[3] or "")
+                else:
+                    ok, msg, path = False, "原生解析返回异常", ""
+                if ok and path and _repair_file(path):
+                    return path, ""
+                if msg:
+                    _event("browser-progress", key=job.get("key"), site=site, title=(title or url)[:60],
+                           msg="原生无水印解析未成功，改用 yt-dlp：" + msg[:80])
+                # 原生失败则继续尝试 yt-dlp
+        except Exception as e:
+            _event("browser-progress", key=job.get("key"), site=site, title=(title or url)[:60],
+                   msg="原生解析异常，改用 yt-dlp：" + repr(e)[:80])
+    # 百度好看等已知 yt-dlp 不支持的页面（addon 不会再入队 page，这里兜底）
+    fp, err = _run_ytdlp(url, title_hint=title, site=site, referer=hdr.get("referer") or url,
+                         user_agent=hdr.get("user_agent") or "", extra_kind="page",
+                         progress_key=job.get("key"))
+    if fp and _repair_file(fp):
+        return fp, ""
+    return None, err or "下载失败"
+
+
+def _direct_existing_duplicate(job):
+    """页面任务刚保存了同一视频（标题前缀一致且字节数完全相同）时，通用直链兜底任务直接跳过，
+    避免同一视频同时留下「_BV号/页面标题」和「_hash」两份内容相同的文件。"""
+    try:
+        if (job.get("kind") or "") != "direct":
+            return ""
+        try:
+            clen = int(job.get("clen") or 0)
+        except Exception:
+            clen = 0
+        if clen < 30 * 1024:
+            return ""
+        title = _safe_title(job.get("title") or "", "")
+        if not title:
+            return ""
+        prefix = title[:10]
+        now = time.time()
+        try:
+            names = os.listdir(OUT)
+        except Exception:
+            return ""
+        for n in names:
+            low = n.lower()
+            if not low.endswith((".mp4", ".mkv", ".webm")):
+                continue
+            fp = os.path.join(OUT, n)
+            try:
+                if not os.path.isfile(fp):
+                    continue
+                if now - os.path.getmtime(fp) > 1800:
+                    continue
+                if os.path.getsize(fp) != clen:
+                    continue
+            except Exception:
+                continue
+            base = os.path.splitext(n)[0]
+            if base.startswith(prefix) or prefix in base:
+                return fp
+        return ""
+    except Exception:
+        return ""
+
+
+def process_job(job):
+    key = job.get("key") or ""
+    kind = job.get("kind") or "page"
+    url = job.get("url") or ""
+    site = job.get("site") or ""
+    title = job.get("title") or ""
+    # 直播流：录制（默认不限时）+ 后台线程执行（见 _classify_live_job/_process_live_job）
+    if not job.get("_live_classified"):
+        live_info = _classify_live_job(job)
+        if live_info:
+            return _process_live_job(job, live_info)
+    # 抖音与桌面客户端抓流去重：桌面端正在保存/已保存时，浏览器链路直接跳过，避免同一视频存两份
+    if kind == "page" and site == "抖音" and DOUYIN_CAPTURE:
+        native_fp = _wait_douyin_desktop_save(job, timeout=_DOUYIN_WAIT_SEC)
+        if native_fp:
+            _event("browser-skip", key=key, kind=kind, site=site,
+                   title=(title or os.path.basename(native_fp))[:80], file=native_fp,
+                   why="抖音桌面端已保存，跳过重复下载")
+            return {"status": "skipped", "file": native_fp, "ts": time.time(), "job_ts": job.get("ts") or 0}
+    # YouTube 去重 / 清晰度升级：
+    # 同一个视频可能同时有 yt-dlp 页面任务和 googlevideo 直链兜底任务；页面任务最优，
+    # 直链兜底之间则允许「更高清晰度」覆盖旧文件（切清晰度后不会还停留在低清）。
+    yt_existing = ""
+    yt_allow_upgrade = False
+    yt_vid = ""
+    yt_preserved = ""
+    yt_old_original = ""
+    if site == "YouTube" or kind == "ytstreams":
+        yvid = _yt_video_id_from_job(job)
+        yt_vid = yvid
+        existing = _yt_existing_file(yvid)
+        if existing:
+            rec = _yt_saved_record(yvid, existing)
+            old_kind = (rec or {}).get("kind") or ""
+            old_rank = int((rec or {}).get("rank") or 0)
+            new_rank = _yt_job_rank(job)
+            if rec and kind == "ytstreams" and old_kind == "ytstreams" and new_rank > old_rank:
+                yt_allow_upgrade = True
+            elif rec and kind == "page" and old_kind == "ytstreams":
+                yt_allow_upgrade = True
+            if yt_allow_upgrade:
+                yt_existing = existing
+                # 升级前先把旧文件改名保护：下载失败可原样恢复；关闭替换时这就是保留的旧版；
+                # 开启替换时下载成功后再清理旧版，始终只留一份。
+                if not _inside_out(existing):
+                    _event("browser-skip", key=key, kind=kind, site="YouTube",
+                           title=(title or os.path.basename(existing))[:80], file=existing,
+                           why="旧视频路径不在保存目录，跳过升级")
+                    return {"status": "skipped", "file": existing, "ts": time.time(), "job_ts": job.get("ts") or 0}
+                try:
+                    preserved = _variant_path(existing, "旧版")
+                    os.replace(existing, preserved)
+                    yt_preserved = preserved
+                    yt_old_original = existing
+                except Exception as e_bak:
+                    _event("browser-skip", key=key, kind=kind, site="YouTube",
+                           title=(title or os.path.basename(existing))[:80], file=existing,
+                           why="无法备份旧视频，已跳过升级：" + repr(e_bak)[:80])
+                    return {"status": "skipped", "file": existing, "ts": time.time(), "job_ts": job.get("ts") or 0}
+                _event("browser-progress", key=key, kind=kind, site="YouTube",
+                       title=(title or os.path.basename(existing))[:80],
+                       msg=("检测到更高清晰度，开始升级替换旧文件…" if REPLACE_OLD_ON_UPGRADE
+                            else "检测到更高清晰度，开始下载高清版（旧视频会保留）…"))
+            else:
+                _event("browser-skip", key=key, kind=kind, site="YouTube",
+                       title=(title or os.path.basename(existing))[:80], file=existing,
+                       why="该 YouTube 视频已保存，跳过重复下载")
+                return {"status": "skipped", "file": existing, "ts": time.time(), "job_ts": job.get("ts") or 0}
+    # 通用直链：同一观看页（同一视频）已有文件时，已知更小/同大的清晰度直接跳过，避免多份低清文件
+    if kind == "direct":
+        dup_fp = _direct_existing_duplicate(job)
+        if dup_fp:
+            _event("browser-skip", key=key, kind=kind, site=site,
+                   title=(title or os.path.basename(dup_fp))[:80], file=dup_fp,
+                   why="页面任务已保存同一视频，跳过重复直链下载")
+            return {"status": "skipped", "file": dup_fp, "ts": time.time(),
+                    "job_ts": job.get("ts") or 0}
+        drec = _direct_group_skip(job.get("group") or "", job.get("clen") or 0,
+                                  str(job.get("media_type") or "") in ("hls", "dash"), new_key=key)
+        if drec:
+            _event("browser-skip", key=key, kind=kind, site=site,
+                   title=(title or os.path.basename(drec.get("file") or ""))[:80],
+                   file=drec.get("file") or "", why="同一视频已有相同或更高清晰度版本，跳过重复下载")
+            return {"status": "skipped", "file": drec.get("file") or "", "ts": time.time(),
+                    "job_ts": job.get("ts") or 0}
+    t0 = time.time()
+    _event("browser-start", key=key, kind=kind, site=site, title=(title or url)[:80])
+    err = ""
+    fp = None
+    try:
+        if kind == "page":
+            fp, err = _run_page_job(job)
+        elif kind == "direct":
+            fp, err = _save_direct_job(job)
+        elif kind == "ytstreams":
+            fp, err = _run_ytstreams_job(job)
+        else:
+            err = "未知任务类型：" + str(kind)
+    except Exception as e:
+        err = _humanize_error(repr(e))
+        fp = None
+    if fp and os.path.isfile(fp):
+        # 抓流期间桌面端恰好也保存了同一个抖音视频：删掉本次多出来的一份
+        if site == "抖音":
+            aid = _douyin_aweme_id(job)
+            other = _douyin_desktop_file(aid, exclude=fp)
+            if other:
+                try:
+                    if os.path.abspath(fp) != os.path.abspath(other):
+                        os.remove(fp)
+                except Exception:
+                    pass
+                fp = other
+        # YouTube：更高清晰度下载成功后，按开关决定替换旧文件或保留旧版另存高清
+        if site == "YouTube" or kind == "ytstreams":
+            try:
+                if yt_allow_upgrade and yt_existing:
+                    old_fp = yt_old_original or yt_existing
+                    if REPLACE_OLD_ON_UPGRADE:
+                        placed = True
+                        if os.path.normcase(os.path.abspath(fp)) != os.path.normcase(os.path.abspath(old_fp)):
+                            placed = False
+                            try:
+                                if os.path.exists(old_fp):
+                                    os.remove(old_fp)
+                                os.replace(fp, old_fp)
+                                fp = old_fp
+                                placed = True
+                            except Exception as e2:
+                                _event("browser-progress", key=key, kind=kind, site="YouTube",
+                                       title=(title or os.path.basename(fp))[:80],
+                                       msg="升级改为替换旧文件名失败（新旧版本都已保留）：" + repr(e2)[:100])
+                        if placed:
+                            if yt_preserved and os.path.isfile(yt_preserved):
+                                try:
+                                    os.remove(yt_preserved)
+                                except Exception:
+                                    pass
+                            _event("browser-upgraded", key=key, kind=kind, site="YouTube",
+                                   title=(title or os.path.basename(fp))[:80], file=fp,
+                                   msg="已用更高清晰度版本替换旧文件")
+                        else:
+                            _event("browser-upgraded", key=key, kind=kind, site="YouTube",
+                                   title=(title or os.path.basename(fp))[:80], file=fp,
+                                   old_file=yt_preserved or "",
+                                   msg="已保存更高清晰度版本（旧版保留）")
+                    else:
+                        _event("browser-upgraded", key=key, kind=kind, site="YouTube",
+                               title=(title or os.path.basename(fp))[:80], file=fp,
+                               old_file=yt_preserved or "",
+                               msg="已保存更高清晰度版本（旧视频已保留）")
+                if yt_vid or _yt_video_id_from_job(job):
+                    _yt_record_saved(yt_vid or _yt_video_id_from_job(job), fp, job)
+            except Exception:
+                pass
+        # 通用直链/流媒体：同一观看页只保留体积更大（更清晰）的一份
+        if kind == "direct":
+            try:
+                new_fp, kept_old = _direct_group_commit(job, fp)
+            except Exception as e:
+                err = _humanize_error("保存结果处理异常：" + repr(e))
+                fp = None
+            else:
+                if kept_old:
+                    _event("browser-skip", key=key, kind=kind, site=site,
+                           title=(title or os.path.basename(new_fp))[:80], file=new_fp,
+                           why="同一视频已有相同或更高清晰度版本，跳过重复下载")
+                    return {"status": "skipped", "file": new_fp, "ts": time.time(), "job_ts": job.get("ts") or 0}
+                fp = new_fp
+        if fp:
+            try:
+                sz = os.path.getsize(fp)
+            except Exception as e:
+                err = _humanize_error(repr(e))
+                fp = None
+        if fp:
+            secs = round(time.time() - t0, 1)
+            _event("browser-saved", key=key, kind=kind, site=site, title=(title or os.path.basename(fp))[:80],
+                   file=fp, bytes=sz, size_text=_fmt_bytes(sz), secs=secs)
+            return {"status": "saved", "file": fp, "ts": time.time(), "job_ts": job.get("ts") or 0}
+    if yt_preserved and yt_old_original:
+        restored = _restore_yt_preserved(yt_preserved, yt_old_original)
+        _event("browser-progress", key=key, kind=kind, site="YouTube",
+               title=(title or os.path.basename(yt_old_original))[:80],
+               msg=("升级下载失败，已恢复旧视频" if restored else
+                    "升级下载失败，旧视频已保留为：" + os.path.basename(yt_preserved)))
+    err = err or "下载失败"
+    _event("browser-failed", key=key, kind=kind, site=site, title=(title or url)[:80], url=url[:200], err=err)
+    return {"status": "failed", "err": err, "ts": time.time(), "job_ts": job.get("ts") or 0}
+
+
+def _load_state():
+    try:
+        with open(STATE, "r", encoding="utf-8") as f:
+            s = json.load(f)
+        if isinstance(s, dict) and isinstance(s.get("processed"), dict):
+            return s
+    except Exception:
+        pass
+    return {"processed": {}}
+
+
+def _save_state(state):
+    with _STATE_LOCK:
+        try:
+            proc = state.get("processed") or {}
+            if len(proc) > 3000:
+                # 优先保留已保存记录，其次保留最近记录
+                items = sorted(proc.items(), key=lambda kv: (kv[1].get("status") == "saved", kv[1].get("ts", 0)), reverse=True)
+                state["processed"] = dict(items[:2200])
+            tmp = STATE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False)
+            os.replace(tmp, STATE)
+        except Exception:
+            pass
+
+
+def _should_skip(rec, job):
+    if not isinstance(rec, dict):
+        return False
+    if rec.get("status") == "recording":
+        # 录制中不靠旧状态跳过（活动中的重复任务由 _LIVE_ACTIVE 拦住）；
+        # 若 worker 在录制中途正常重启，旧记录不应让这条直播永远卡在 recording。
+        return False
+    if rec.get("status") == "saved":
+        fp = rec.get("file") or ""
+        if fp and os.path.isfile(fp) and os.path.getsize(fp) > 30 * 1024:
+            return True
+        # 成品已被删除：只有比这条保存记录更新的任务（用户重新观看产生的新任务）才重新下载；
+        # 服务重启时回放历史任务（同一 job_ts）不能把用户删掉的旧视频全部重新下载一遍。
+        try:
+            return float(job.get("ts") or 0) <= float(rec.get("job_ts") or rec.get("ts") or 0) + 1e-6
+        except Exception:
+            return True
+    # 失败记录：同一条任务（job_ts 相同或更旧）不再反复重试；用户重新播放产生新任务再试
+    try:
+        if float(rec.get("job_ts") or 0) >= float(job.get("ts") or 0) - 1e-6:
+            return True
+    except Exception:
+        return True
+    return False
+
+
+# ======================================================================
+# 哔哩哔哩桌面客户端监听（不经过代理）
+#   实测 B站 PC 客户端（Electron）会用自己的网络配置覆盖 --proxy-server，
+#   因此不强行代理它，而是监听它自己写出的运行日志：
+#     · logs/main.log    → “Open player window: {bvid, p...}”（用户打开视频/番剧）
+#     · logs/request.log → 播放器实际拉取的媒体流地址（含 cid，可识别分 P/合集切换）
+#   识别到后写入同一个 browser_jobs.jsonl，由本 worker 用 yt-dlp 下载到保存目录。
+# ======================================================================
+BILI_CAPTURE = os.environ.get("DY_BILI_CAPTURE", "0").strip() == "1"
+BILI_HB = os.path.join(ROOT, "bili_watch.hb")
+BILI_OPEN_RE = re.compile(r"Open player window:\s*(\{.*\})\s*$")
+BILI_CID_RE = re.compile(r"/upgcxcode/(?:\d+/){2}(\d{6,})/")
+_BILI_JOBS_LOCK = threading.Lock()
+_BILI_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+
+
+def _bili_log_paths():
+    ud = (os.environ.get("DY_BILI_USER_DIR") or "").strip()
+    if not ud:
+        ud = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "bilibili")
+    md = (os.environ.get("DY_BILI_MAIN_LOG") or "").strip() or os.path.join(ud, "logs", "main.log")
+    rq = (os.environ.get("DY_BILI_REQ_LOG") or "").strip() or os.path.join(ud, "logs", "request.log")
+    return md, rq
+
+
+def _bili_http_json(url, timeout=4.5):
+    try:
+        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(url, headers={
+            "User-Agent": _BILI_UA, "Referer": "https://www.bilibili.com/", "Accept": "application/json"})
+        with op.open(req, timeout=timeout) as r:
+            return json.loads(r.read(2 * 1024 * 1024).decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def _bili_enqueue(key, url, title="", via=""):
+    """追加一条 B站下载任务到 browser_jobs.jsonl（与网页视频任务同一队列）。"""
+    try:
+        job = {
+            "key": key, "kind": "page", "url": url, "site": "B站",
+            "title": title or "", "headers": {"referer": "https://www.bilibili.com/"},
+            "ts": time.time(), "via": "bili-desktop" + ((":" + via) if via else ""),
+        }
+        line = json.dumps(job, ensure_ascii=False) + "\n"
+        os.makedirs(ROOT, exist_ok=True)
+        with _BILI_JOBS_LOCK:
+            with open(JOBS, "a", encoding="utf-8") as f:
+                f.write(line)
+                f.flush()
+        _event("browser-queued", key=key, kind="page", site="B站",
+               title=(title or url)[:90], via="bili-desktop")
+        return True
+    except Exception as e:
+        _event("worker-error", err="bili enqueue: " + repr(e)[:160])
+        return False
+
+
+class BiliLogWatcher:
+    """处理 worker 启动之后新产生的日志，不把历史观看记录刷下来；
+    启动时只读取 main.log 末尾最近一次“打开视频”状态，用于接管开启前已在播放的当前会话。"""
+
+    def __init__(self):
+        self.main_path, self.req_path = _bili_log_paths()
+        self.main_off = self._size(self.main_path)
+        self.req_off = self._size(self.req_path)
+        self.last_ugc = {"bvid": "", "page": 1, "ts": 0.0}
+        self.last_ogv = {"season": 0, "ts": 0.0}
+        self.view_cache = {}    # bvid -> {ts, title, cid_map}
+        self.view_fail = {}     # bvid -> ts（接口失败/限流时短暂退避）
+        self.ogv_cache = {}     # season -> {ts, cid_map}
+        self.ogv_fail = {}      # season -> ts
+        self.pending_cids = {}  # cid -> ts（等待 view 缓存/主日志就绪）
+        self.seen_cids = {}     # cid -> ts（短时间内去重）
+        self.last_enq = {}      # key -> ts
+        self.opened_keys = {}   # key -> ts（客户端打开时已入队的视频，媒体 cid 短时间内不再重复入队）
+        self.last_hb = 0.0
+        self.last_notes = 0.0
+        self._restore_last_open()
+
+    def _restore_last_open(self):
+        """只扫描 main.log 末尾 256KB，恢复“当前正在看的视频/番剧”上下文；不会入队历史任务。"""
+        try:
+            sz = self._size(self.main_path)
+            if sz <= 0:
+                return
+            with open(self.main_path, "rb") as f:
+                f.seek(max(0, sz - 256 * 1024))
+                data = f.read()
+            for ln in reversed(data.decode("utf-8", "replace").splitlines()):
+                m = BILI_OPEN_RE.search(ln)
+                if not m:
+                    continue
+                try:
+                    obj = json.loads(m.group(1))
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                typ = str(obj.get("type") or "").lower()
+                now = time.time()
+                if typ == "ugc":
+                    bvid = self._norm_bv(obj.get("bvid") or "")
+                    if not bvid:
+                        continue
+                    try:
+                        pno = max(1, int(obj.get("p") or 1))
+                    except Exception:
+                        pno = 1
+                    self.last_ugc = {"bvid": bvid, "page": pno, "ts": now}
+                    self.last_ogv = {"season": 0, "ts": 0.0}
+                    return
+                if typ in ("ogv", "pgc", "bangumi"):
+                    try:
+                        season = int(obj.get("seasonId") or obj.get("season_id") or 0)
+                    except Exception:
+                        season = 0
+                    if season:
+                        self.last_ogv = {"season": season, "ts": now}
+                        self.last_ugc = {"bvid": "", "page": 1, "ts": 0.0}
+                        return
+        except Exception:
+            pass
+
+    @staticmethod
+    def _size(p):
+        try:
+            return os.path.getsize(p) if os.path.isfile(p) else 0
+        except Exception:
+            return 0
+
+    def _read_new(self, path, off):
+        try:
+            if not os.path.isfile(path):
+                return [], 0
+            sz = os.path.getsize(path)
+            if sz < off:
+                off = 0
+            if sz <= off:
+                return [], off
+            with open(path, "rb") as f:
+                f.seek(off)
+                data = f.read(min(sz - off, 4 * 1024 * 1024))
+            cut = data.rfind(b"\n")
+            if cut < 0:
+                if len(data) >= 4 * 1024 * 1024:
+                    # 单行异常长：丢弃这段防止读取位置永远卡住
+                    return [], off + len(data)
+                return [], off
+            consumed = data[:cut + 1]
+            return consumed.decode("utf-8", "replace").splitlines(), off + len(consumed)
+        except Exception:
+            return [], off
+
+    @staticmethod
+    def _norm_bv(s):
+        s = str(s or "").strip()
+        if len(s) == 12 and s[:2].lower() == "bv" and re.fullmatch(r"[0-9A-Za-z]{10}", s[2:]):
+            s = "BV" + s[2:]
+        return s if re.fullmatch(r"BV[0-9A-Za-z]{10}", s) else ""
+
+    def _note(self, ev, msg):
+        now = time.time()
+        if now - self.last_notes >= 3.0:
+            self.last_notes = now
+            _event(ev, msg=msg)
+
+    def _enqueue_once(self, key, url, title="", via="", gap=6.0):
+        now = time.time()
+        if now - float(self.last_enq.get(key) or 0) < gap:
+            return
+        self.last_enq[key] = now
+        _bili_enqueue(key, url, title=title, via=via)
+
+    def _get_view_map(self, bvid, force=False):
+        now = time.time()
+        ent = self.view_cache.get(bvid)
+        if ent and not force and now - ent.get("ts", 0) < 600:
+            return ent
+        if not force and now - float(self.view_fail.get(bvid) or 0) < 8:
+            return ent
+        j = _bili_http_json("https://api.bilibili.com/x/web-interface/view?bvid=" + urllib.parse.quote(bvid))
+        if not isinstance(j, dict) or j.get("code") != 0:
+            self.view_fail[bvid] = now
+            return ent
+        d = j.get("data") or {}
+        title = str(d.get("title") or "")
+        cmap = {}
+        # 1) 分 P 视频：pages[].cid → (bvid, page)
+        for pg in d.get("pages") or []:
+            try:
+                cid = str(pg.get("cid") or "")
+                pno = int(pg.get("page") or 1)
+                ptitle = str(pg.get("part") or title)
+                if cid:
+                    cmap[cid] = (bvid, pno, ptitle)
+            except Exception:
+                continue
+        # 2) 合集/系列（ugc_season）：每一集可能是独立视频，也可能是多 P
+        ug = d.get("ugc_season")
+        if isinstance(ug, dict):
+            for sec in ug.get("sections") or []:
+                for ep in sec.get("episodes") or []:
+                    try:
+                        eb = self._norm_bv(ep.get("bvid") or "")
+                        if not eb:
+                            continue
+                        et = str(ep.get("title") or title)
+                        ecid = str(ep.get("cid") or "")
+                        pg_obj = ep.get("page") if isinstance(ep.get("page"), dict) else {}
+                        if ecid:
+                            pno = int(pg_obj.get("page") or 1)
+                            cmap[ecid] = (eb, pno, et)
+                        # 某些合集条目带 pages 列表
+                        for pg in ep.get("pages") or []:
+                            cid2 = str(pg.get("cid") or "")
+                            if cid2:
+                                pno2 = int(pg.get("page") or 1)
+                                cmap[cid2] = (eb, pno2, str(pg.get("part") or et))
+                    except Exception:
+                        continue
+        ent = {"ts": now, "title": title, "cid_map": cmap, "pages": len(d.get("pages") or [])}
+        self.view_cache[bvid] = ent
+        if len(self.view_cache) > 10:
+            for k in sorted(self.view_cache, key=lambda x: self.view_cache[x].get("ts", 0))[:-10]:
+                self.view_cache.pop(k, None)
+        return ent
+
+    def _get_ogv_map(self, season_id):
+        season_id = int(season_id or 0)
+        if not season_id:
+            return None
+        now = time.time()
+        ent = self.ogv_cache.get(season_id)
+        if ent and now - ent.get("ts", 0) < 600:
+            return ent
+        if now - float(self.ogv_fail.get(season_id) or 0) < 8:
+            return ent
+        j = _bili_http_json("https://api.bilibili.com/pgc/view/web/season?season_id=%d" % season_id)
+        if not isinstance(j, dict) or j.get("code") != 0:
+            self.ogv_fail[season_id] = now
+            return ent
+        res = j.get("result") or {}
+        cmap = {}
+        for ep in res.get("episodes") or []:
+            try:
+                cid = str(ep.get("cid") or "")
+                ep_id = ep.get("id")
+                et = str(ep.get("share_copy") or ep.get("long_title") or ep.get("title") or "")
+                if cid and ep_id:
+                    cmap[cid] = (ep_id, et)
+            except Exception:
+                continue
+        ent = {"ts": now, "cid_map": cmap}
+        self.ogv_cache[season_id] = ent
+        if len(self.ogv_cache) > 8:
+            for k in sorted(self.ogv_cache, key=lambda x: self.ogv_cache[x].get("ts", 0))[:-8]:
+                self.ogv_cache.pop(k, None)
+        return ent
+
+    def _handle_open(self, obj):
+        now = time.time()
+        typ = str(obj.get("type") or "").lower()
+        if typ == "ugc":
+            bvid = self._norm_bv(obj.get("bvid") or "")
+            if not bvid:
+                return
+            try:
+                pno = int(obj.get("p") or 1)
+            except Exception:
+                pno = 1
+            pno = max(1, pno)
+            self.last_ugc = {"bvid": bvid, "page": pno, "ts": now}
+            self.last_ogv = {"season": 0, "ts": 0.0}
+            key = "bili:" + bvid + ((":p%d" % pno) if pno > 1 else "")
+            url = "https://www.bilibili.com/video/" + bvid + (("?p=%d" % pno) if pno > 1 else "")
+            self.opened_keys[key] = now
+            self._enqueue_once(key, url, via="open")
+            self._note("bili-open", "B站客户端打开视频：%s%s" % (bvid, (" P%d" % pno) if pno > 1 else ""))
+        elif typ in ("ogv", "pgc", "bangumi"):
+            try:
+                season = int(obj.get("seasonId") or obj.get("season_id") or 0)
+            except Exception:
+                season = 0
+            if season:
+                self.last_ogv = {"season": season, "ts": now}
+                self.last_ugc = {"bvid": "", "page": 1, "ts": 0.0}
+                self._get_ogv_map(season)
+                self._note("bili-open", "B站客户端打开番剧/影视：seasonId=%d" % season)
+
+    def _resolve_cid(self, cid, force=False):
+        now = time.time()
+        ent = self.seen_cids.get(cid)
+        if ent and not force and now - ent < 60:
+            return True
+        # 1) 当前打开的视频（含分 P、合集）
+        ugc = self.last_ugc
+        if ugc.get("bvid") and now - float(ugc.get("ts") or 0) < 6 * 3600:
+            vm = self._get_view_map(ugc["bvid"], force=force)
+            if vm:
+                hit = (vm.get("cid_map") or {}).get(str(cid))
+                if hit:
+                    tb, pno, title = hit
+                    key = "bili:" + tb + ((":p%d" % pno) if pno > 1 else "")
+                    url = "https://www.bilibili.com/video/" + tb + (("?p=%d" % pno) if pno > 1 else "")
+                    # 客户端打开时已经入队（或刚入队）的同一视频，媒体流 cid 短时间内不再重复入队；
+                    # 只去重 20 秒，之后切集切回来（或之前失败）还能重新尝试保存
+                    if now - float(self.opened_keys.get(key) or 0) < _BILI_OPEN_DEDUP_SEC:
+                        self.seen_cids[cid] = now
+                        return True
+                    self._enqueue_once(key, url, title=title, via="cid")
+                    self.seen_cids[cid] = now
+                    self._note("bili-cid", "B站播放媒体 cid=%s → %s%s" % (cid, tb, (" P%d" % pno) if pno > 1 else ""))
+                    return True
+        # 2) 番剧/影视（seasonId）
+        ogv = self.last_ogv
+        if ogv.get("season") and now - float(ogv.get("ts") or 0) < 6 * 3600:
+            om = self._get_ogv_map(ogv["season"])
+            if om:
+                hit2 = (om.get("cid_map") or {}).get(str(cid))
+                if hit2:
+                    ep_id, title = hit2
+                    self._enqueue_once("bili:ep%s" % ep_id,
+                                       "https://www.bilibili.com/bangumi/play/ep%s" % ep_id,
+                                       title=title, via="cid")
+                    self.seen_cids[cid] = now
+                    self._note("bili-cid", "B站播放媒体 cid=%s → 番剧 ep%s" % (cid, ep_id))
+                    return True
+        return False
+
+    def _handle_req_line(self, line):
+        if "bilipc/player.html" not in line or "/upgcxcode/" not in line:
+            return
+        m = BILI_CID_RE.search(line)
+        if not m:
+            return
+        cid = m.group(1)
+        now = time.time()
+        seen = self.seen_cids.get(cid)
+        if seen and now - seen < 60:
+            return
+        if self._resolve_cid(cid):
+            return
+        # 暂时解析不了：可能是主日志稍后才写到，先挂起重试
+        if cid not in self.pending_cids:
+            self.pending_cids[cid] = now
+        if len(self.pending_cids) > 40:
+            for k in sorted(self.pending_cids, key=lambda x: self.pending_cids[x])[:-30]:
+                self.pending_cids.pop(k, None)
+
+    def poll(self):
+        now = time.time()
+        if now - self.last_hb >= 1.0:
+            self.last_hb = now
+            try:
+                os.makedirs(ROOT, exist_ok=True)
+                with open(BILI_HB, "w", encoding="utf-8") as f:
+                    f.write(str(now))
+            except Exception:
+                pass
+        # 重新读取日志路径（B站可能还没安装/还没运行；路径固定，缺少文件会自动等待）
+        lines, self.main_off = self._read_new(self.main_path, self.main_off)
+        for ln in lines:
+            m = BILI_OPEN_RE.search(ln)
+            if not m:
+                continue
+            try:
+                obj = json.loads(m.group(1))
+                if isinstance(obj, dict):
+                    self._handle_open(obj)
+            except Exception:
+                continue
+        lines2, self.req_off = self._read_new(self.req_path, self.req_off)
+        for ln in lines2:
+            self._handle_req_line(ln)
+        if self.pending_cids and (self.last_ugc.get("bvid") or self.last_ogv.get("season")):
+            for cid in list(self.pending_cids.keys()):
+                t0 = self.pending_cids[cid]
+                if now - t0 > 120:
+                    self.pending_cids.pop(cid, None)
+                    continue
+                if now - t0 >= 1.0:
+                    if self._resolve_cid(cid):
+                        self.pending_cids.pop(cid, None)
+
+    def run(self):
+        _event("bili-watch-started", main_log=self.main_path, req_log=self.req_path)
+        while True:
+            try:
+                self.poll()
+            except Exception as e:
+                _event("worker-error", err="bili watcher: " + repr(e)[:160])
+            time.sleep(0.45)
+
+
+def _start_bili_watcher():
+    if not BILI_CAPTURE:
+        return None
+    w = BiliLogWatcher()
+    t = threading.Thread(target=w.run, name="bili-log-watcher", daemon=True)
+    t.start()
+    return t
+
+
+def main():
+    os.makedirs(ROOT, exist_ok=True)
+    os.makedirs(OUT, exist_ok=True)
+    _cleanup_stale_live_temps()
+    try:
+        with open(PIDFILE, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+    except Exception:
+        pass
+    atexit.register(lambda: _cleanup_pid())
+    atexit.register(_cleanup_live_procs)
+    _event("browser-worker-started", upstream=UPSTREAM or "直连", ffmpeg=bool(_ffmpeg_path()),
+           ytdlp=bool(_ytdlp_path()), replace_old=bool(REPLACE_OLD_ON_UPGRADE))
+    try:
+        _start_bili_watcher()
+    except Exception as e:
+        _event("worker-error", err="bili watcher start: " + repr(e)[:160])
+    state = _load_state()
+    processed = state.setdefault("processed", {})
+    offset = 0
+    # 启动时跳过已处理的历史任务；历史中未处理/失败(旧 job_ts)的任务会按顺序补做
+    try:
+        if os.path.isfile(JOBS):
+            offset = 0
+    except Exception:
+        pass
+    last_hb = 0.0
+    while True:
+        now = time.time()
+        if now - last_hb > 1.0:
+            last_hb = now
+            try:
+                with open(HB, "w", encoding="utf-8") as f:
+                    f.write(str(now))
+            except Exception:
+                pass
+        try:
+            # 1) 先处理后台分类完成、确认是普通点播的任务（仍在主线程里顺序下载）
+            while True:
+                try:
+                    qjob, qkey = _LIVE_NORMAL_QUEUE.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    if not _should_skip(processed.get(qkey), qjob):
+                        _handle_normal_job(qjob, qkey, state, processed)
+                finally:
+                    with _LIVE_LOCK:
+                        _LIVE_CLASSIFY_PENDING.discard(qkey)
+            if not os.path.isfile(JOBS):
+                time.sleep(0.15)
+                continue
+            sz = os.path.getsize(JOBS)
+            if sz < offset:
+                offset = 0
+            if sz == offset:
+                time.sleep(0.15)
+                continue
+            with open(JOBS, "r", encoding="utf-8", errors="replace") as f:
+                f.seek(offset)
+                while True:
+                    line = f.readline()
+                    if not line:
+                        break
+                    if not line.endswith("\n"):
+                        # 可能还在写，回退
+                        break
+                    offset = f.tell()
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        job = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(job, dict):
+                        continue
+                    key = job.get("key") or ""
+                    if not key:
+                        continue
+                    with _LIVE_LOCK:
+                        if key in _LIVE_ACTIVE or key in _LIVE_CLASSIFY_PENDING:
+                            continue
+                    rec = processed.get(key)
+                    if _should_skip(rec, job):
+                        continue
+                    # 直播候选（HLS/DASH/FLV/直播页）：联网探测与录制都放到后台线程，
+                    # 主循环继续立即处理后续普通视频，探测最长也不会卡住保存队列。
+                    if _is_live_candidate(job):
+                        live_fp = _live_stream_fp(job)
+                        with _LIVE_LOCK:
+                            if key in _LIVE_ACTIVE or key in _LIVE_CLASSIFY_PENDING:
+                                continue
+                            # 同一观看页下同域名同路径、仅 query 不同的多码率直播清单只录一路，避免重复录像
+                            if live_fp:
+                                others = _LIVE_FP_KEYS.get(live_fp) or set()
+                                if any(ok != key and (ok in _LIVE_ACTIVE or ok in _LIVE_CLASSIFY_PENDING)
+                                       for ok in others):
+                                    continue
+                            _LIVE_CLASSIFY_PENDING.add(key)
+                            if live_fp:
+                                _LIVE_FP_KEYS.setdefault(live_fp, set()).add(key)
+                        try:
+                            threading.Thread(target=_live_classify_thread,
+                                             args=(job, key, state, processed),
+                                             daemon=True, name="live-cls-" + key[:24]).start()
+                        except Exception:
+                            with _LIVE_LOCK:
+                                _LIVE_CLASSIFY_PENDING.discard(key)
+                                _live_fp_release_locked(key, live_fp)
+                            # 线程启动失败（极端情况）：交给 process_job 内部同步分类/录制，任务不丢
+                            _handle_normal_job(job, key, state, processed)
+                        continue
+                    job["_live_classified"] = True
+                    _handle_normal_job(job, key, state, processed)
+        except Exception as e:
+            _event("worker-error", err="browser_worker: " + repr(e)[:200])
+            time.sleep(1.0)
+        time.sleep(0.25)
+
+
+def _cleanup_pid():
+    try:
+        if os.path.isfile(PIDFILE):
+            with open(PIDFILE, "r", encoding="utf-8") as f:
+                pid = f.read().strip()
+            if pid == str(os.getpid()):
+                os.remove(PIDFILE)
+    except Exception:
+        pass
+    try:
+        if os.path.isfile(BILI_HB):
+            os.remove(BILI_HB)
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

@@ -1,0 +1,49 @@
+name: 问题反馈 / Bug report
+description: 报告可复现的功能缺陷 / Report a reproducible bug
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请勿粘贴 Cookie、Token、账号、邮箱、本地用户名路径或未打码截图。
+        Thanks for reporting. Do not paste cookies, tokens, accounts, emails, or local user paths.
+  - type: textarea
+    id: what
+    attributes:
+      label: 问题描述 / What happened
+      description: 实际发生了什么？预期是什么？ / What happened and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / Version
+      placeholder: v3.7.6
+  - type: dropdown
+    id: source
+    attributes:
+      label: 来源 / Source
+      options:
+        - 抖音客户端 / Douyin desktop
+        - 哔哩哔哩客户端 / Bilibili desktop
+        - Edge / Chrome 网页 / Web
+        - 链接下载 / Link download
+        - 直播流 / Live stream
+        - 界面 / UI
+        - 其他 / Other
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志 / Sanitized logs
+      description: 请删除用户名、邮箱、Cookie、Token、本地路径等信息。

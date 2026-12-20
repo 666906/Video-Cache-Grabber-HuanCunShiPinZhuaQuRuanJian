@@ -1,0 +1,8 @@
+# Runtime dependencies (Windows, Python 3.13)
+PySide6-Essentials==6.12.1
+mitmproxy==12.3.2
+yt-dlp==2026.12.12
+psutil==7.2.2
+
+# Optional packaging dependency:
+# PyInstaller==6.22.3

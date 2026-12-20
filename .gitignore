@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Local runtime / build artifacts (keep binaries out of Git)
+runtime/
+portable/
+dist/
+build/
+*.spec
+*.exe
+*.dll
+*.pyd
+*.ico
+
+# Local data, logs, cookies, media samples
+config.json
+logs/
+preview/
+*.log
+*.mp4
+*.mkv
+*.webm
+*.ts
+*.flv
+*.m3u8
+*.mpd
+cookies*.json
+browser_cookies.json

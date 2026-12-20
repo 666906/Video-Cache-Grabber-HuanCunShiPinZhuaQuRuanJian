@@ -1,0 +1,26 @@
+name: 功能建议 / Feature request
+description: 提出非商业性的功能或站点适配建议 / Suggest a non-commercial feature or site adapter
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        本项目的功能建议不得涉及商业化、广告推广、DRM/付费墙/验证码绕过。
+        Suggestions must not involve commercialization, ads, or DRM/paywall/CAPTCHA bypass.
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景 / Use case
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议方案 / Proposal
+    validations:
+      required: true
+  - type: input
+    id: site
+    attributes:
+      label: 相关站点（如适用）/ Related site (if any)

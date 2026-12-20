@@ -1,0 +1,2629 @@
+# -*- coding: utf-8 -*-
+# ============================================================
+#  视频缓存抓取 / Video Cache Grabber
+#  License: Non-Commercial License (see LICENSE)
+# ============================================================
+"""缓存视频抓取软件 v3 · 图形界面（Qt / PySide6，便携精简版）
+
+五个页签：
+  · 自动保存：一键开启 / 停止（抖音 + 所选 Edge/Chrome）；已保存列表；打开保存文件夹
+  · 网页视频：Edge / Chrome 勾选、安装状态、运行状态、记录；支持 B站/抖音网页/百度好看/YouTube/X 等
+  · 链接下载：粘贴链接 / 自动识别剪贴板抖音链接，无水印原片/单文件 MP4 直下
+  · 功能介绍：用日常说法说明每个功能做什么、怎么用
+  · 设置：视频保存位置、链接下载位置、抖音/哔哩哔哩客户端程序、服务端口、自动恢复、剪贴板识别、退出行为
+检查与日志收进「检查与日志」弹窗。
+
+设计约束：
+  · 绝不修改系统代理（只给抖音/浏览器进程加独立网络参数；Hiddify 等外部代理保留不动）
+  · 不写任何开机自启
+  · 退出软件默认停止保存服务并把抖音与浏览器恢复为普通联网
+"""
+import ctypes
+import json
+import os
+import sys
+import threading
+import time
+import traceback
+
+from PySide6.QtCore import Qt, QTimer, QObject, Signal, QUrl, QRect, QPoint, QSize
+from PySide6.QtGui import QFont, QIcon, QDesktopServices, QPalette, QColor
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QLayout, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
+    QPushButton, QFrame, QTabWidget, QTreeWidget, QTreeWidgetItem, QHeaderView, QTextEdit,
+    QLineEdit, QProgressBar, QCheckBox, QComboBox, QSpinBox, QFileDialog, QMessageBox,
+    QAbstractItemView, QScrollArea, QSizePolicy, QDialog,
+)
+
+import app_core as core
+import i18n as _i18n
+import site_registry as _sites
+from i18n import T, TF, get_language, set_language
+
+APP_TITLE_CN = core.APP_NAME
+APP_TITLE_EN = "Cache Video Capture"
+VERSION = core.APP_VERSION
+
+
+def app_title():
+    return T(APP_TITLE_CN, APP_TITLE_EN)
+
+
+class FlowLayout(QLayout):
+    """自动换行标签布局：按可用宽度排满后换行，中英文长短站名都不会横向溢出。"""
+
+    def __init__(self, parent=None, hspacing=6, vspacing=5):
+        super().__init__(parent)
+        self._items = []
+        self._hspace = hspacing
+        self._vspace = vspacing
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, index):
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index):
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._do_layout(QRect(0, 0, width, 0), True)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._do_layout(rect, False)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def minimumSize(self):
+        size = QSize(0, 0)
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        return size + QSize(m.left() + m.right(), m.top() + m.bottom())
+
+    def _do_layout(self, rect, test_only):
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x, y, line_h = eff.x(), eff.y(), 0
+        for item in self._items:
+            w = item.widget()
+            if w is not None and w.isHidden():
+                continue
+            hint = item.sizeHint()
+            next_x = x + hint.width() + self._hspace
+            if next_x - self._hspace > eff.right() + 1 and line_h > 0:
+                x = eff.x()
+                y += line_h + self._vspace
+                next_x = x + hint.width() + self._hspace
+                line_h = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x = next_x
+            line_h = max(line_h, hint.height())
+        return y + line_h - rect.y() + m.bottom()
+
+
+class FlowScrollArea(QScrollArea):
+    """内容高度随自动换行布局变化：宽度改变时同步最小高度，保证纵向滚动能滚到最后一个网站。"""
+
+    def sync_height(self):
+        w = self.widget()
+        if w is None or w.layout() is None:
+            return
+        width = self.viewport().width()
+        if width <= 1:
+            width = 960
+        try:
+            h = w.heightForWidth(width) if w.hasHeightForWidth() else -1
+            if not h or h <= 0:
+                lay = w.layout()
+                h = lay.totalHeightForWidth(width) if lay.hasHeightForWidth() else lay.sizeHint().height()
+            if h and h > 0 and abs(w.minimumHeight() - h) > 1:
+                w.setMinimumHeight(int(h))
+        except Exception:
+            pass
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self.sync_height()
+
+QSS = """
+QWidget#root { background: #f4f5f7; }
+QWidget { font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; font-size: 13px; color: #161823; }
+QFrame#header { background: #ffffff; border-bottom: 1px solid #e4e7ec; }
+QLabel#appTitle { color: #111827; font-size: 21px; font-weight: 800; }
+QLabel#appSub { color: #6b7280; font-size: 12px; }
+QLabel#pill { border-radius: 14px; padding: 6px 16px; font-size: 12px; font-weight: 700; background: #f1f3f5; color: #6b7280; }
+QLabel#footer { color: #9aa3af; font-size: 11px; }
+QTabWidget::pane { border: 1px solid #e2e5ea; background: #ffffff; border-radius: 12px; top: -1px; }
+QTabBar::tab { background: transparent; color: #6b7280; padding: 10px 22px; font-size: 14px; font-weight: 700; border: none; border-bottom: 2px solid transparent; margin-right: 2px; }
+QTabBar::tab:selected { color: #111827; border-bottom: 2px solid #fe2c55; background: #ffffff; }
+QTabBar::tab:hover:!selected { color: #374151; }
+QFrame#card { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px; }
+QFrame#infoBox { background: #f8f9fb; border: 1px solid #edf0f3; border-radius: 8px; }
+QLabel#bigStatus { font-size: 26px; font-weight: 800; }
+QLabel#msg { color: #6b7280; font-size: 13px; }
+QLabel#stats { font-size: 13px; font-weight: 700; color: #374151; }
+QLabel#hint { color: #8b93a1; font-size: 12px; }
+QLabel#infoText { color: #4b5563; font-size: 12px; }
+QLabel#sitePanelTitle { color: #111827; font-size: 13px; font-weight: 700; }
+QLabel#siteCatTitle { color: #374151; font-size: 12px; font-weight: 700; }
+QLabel#siteChip { background: #eef2ff; color: #3730a3; border: 1px solid #dbe3ff; border-radius: 9px; padding: 2px 7px; font-size: 12px; }
+QLabel#siteChipSniff { background: #f3f4f6; color: #4b5563; border: 1px solid #e5e7eb; border-radius: 9px; padding: 2px 7px; font-size: 12px; }
+QScrollArea#siteScroll { border: 1px solid #e5e7eb; border-radius: 8px; background: #fbfcfe; }
+QLabel#statusText { color: #4b5563; font-size: 15px; }
+QLabel#secTitle { font-size: 15px; font-weight: 700; color: #1f2937; }
+QLabel#featureTitle { font-size: 14px; font-weight: 700; color: #111827; }
+QLabel#featureDesc { font-size: 13px; color: #5b6472; }
+QPushButton { background: #f1f3f5; color: #161823; border: none; border-radius: 7px; padding: 8px 15px; font-size: 13px; }
+QPushButton:hover { background: #e4e7eb; }
+QPushButton:pressed { background: #d5d9df; }
+QPushButton:disabled { background: #e5e7eb; color: #9ca3af; }
+QPushButton#outline { background: #ffffff; border: 1px solid #d7dce3; }
+QPushButton#outline:hover { background: #f8f9fb; }
+QPushButton#toggleBtn { border-radius: 10px; color: white; font-size: 17px; font-weight: 800; padding: 15px 26px; min-width: 220px; }
+QPushButton#toggleBtn[state="off"] { background: #00a870; }
+QPushButton#toggleBtn[state="off"]:hover { background: #008c5d; }
+QPushButton#toggleBtn[state="on"] { background: #e5484d; }
+QPushButton#toggleBtn[state="on"]:hover { background: #c93a3f; }
+QPushButton#toggleBtn[state="abnormal"] { background: #d97706; }
+QPushButton#toggleBtn[state="abnormal"]:hover { background: #b45309; }
+QPushButton#toggleBtn[state="busy"] { background: #9ca3af; }
+QPushButton#primary { background: #fe2c55; color: white; font-weight: 700; }
+QPushButton#primary:hover { background: #e02048; }
+QPushButton#green { background: #00a870; color: white; font-weight: 700; }
+QPushButton#green:hover { background: #008c5d; }
+QLineEdit { border: 1px solid #d5d9e0; border-radius: 7px; padding: 7px 10px; background: #ffffff; font-size: 13px; selection-background-color: #b9e3d2; }
+QLineEdit:focus { border: 1px solid #00a870; }
+QComboBox { border: 1px solid #d5d9e0; border-radius: 7px; padding: 6px 10px; background: #ffffff; }
+QComboBox::drop-down { border: none; width: 22px; }
+QSpinBox { border: 1px solid #d5d9e0; border-radius: 7px; padding: 6px 9px; background: #ffffff; }
+QSpinBox::up-button, QSpinBox::down-button { width: 0px; height: 0px; border: none; }
+QSpinBox::up-arrow, QSpinBox::down-arrow { width: 0px; height: 0px; }
+QCheckBox { font-size: 13px; spacing: 8px; }
+QTreeWidget { border: none; font-size: 13px; alternate-background-color: #fafbfc; outline: none; }
+QTreeWidget::item { height: 34px; }
+QTreeWidget::item:selected { background: #d6e9ff; color: #161823; }
+QHeaderView::section { background: #f1f3f5; border: none; padding: 8px 8px; font-weight: 700; color: #4b5563; }
+QTextEdit#console { background: #0f1117; color: #d7dce5; border: none; border-radius: 8px; font-family: "Consolas", "Cascadia Mono", monospace; font-size: 12px; selection-background-color: #334155; }
+QTextEdit#diag { background: #ffffff; color: #1f2937; border: 1px solid #e2e5ea; border-radius: 8px; font-family: "Consolas", "Cascadia Mono", monospace; font-size: 12px; }
+QProgressBar { background: #e5e7eb; border: none; border-radius: 5px; height: 10px; text-align: center; color: transparent; }
+QProgressBar::chunk { background: #fe2c55; border-radius: 5px; }
+QScrollArea { border: none; background: #ffffff; }
+QWidget#settingsHolder { background: #ffffff; }
+QDialog { background: #f4f5f7; }
+QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
+QScrollBar::handle:vertical { background: #c7cdd6; border-radius: 4px; min-height: 24px; }
+QScrollBar::handle:vertical:hover { background: #a8b0bc; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+"""
+
+
+def _ok_span(text):
+    return f'<span style="color:#00a870; font-weight:700;">{text}</span>'
+
+
+def _off_span(text):
+    return f'<span style="color:#6b7280;">{text}</span>'
+
+
+def _warn_span(text):
+    return f'<span style="color:#d97706; font-weight:700;">{text}</span>'
+
+
+def _bad_span(text):
+    return f'<span style="color:#e5484d; font-weight:700;">{text}</span>'
+
+
+def _status_html(lines):
+    return "".join(f'<p style="margin:0 0 4px 0;">{ln}</p>' for ln in lines)
+
+
+def fmt_size(n):
+    try:
+        n = float(n)
+    except Exception:
+        return "-"
+    if n >= 1048576:
+        return f"{n / 1048576:.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.0f} KB"
+    return f"{int(n)} B"
+
+
+def fmt_mtime(ts):
+    try:
+        t = time.localtime(ts)
+        today = time.localtime()
+        if (t.tm_year, t.tm_mon, t.tm_mday) == (today.tm_year, today.tm_mon, today.tm_mday):
+            return f"{T('今天', 'Today')} {time.strftime('%H:%M', t)}"
+        return time.strftime("%m-%d %H:%M", t)
+    except Exception:
+        return "-"
+
+
+def resource_path(name):
+    cands = []
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        cands.append(os.path.join(base, name))
+    cands.append(os.path.join(core.APP_DIR, name))
+    try:
+        cands.append(os.path.join(os.path.dirname(os.path.abspath(sys.executable)), name))
+    except Exception:
+        pass
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    return None
+
+
+def repolish(w):
+    try:
+        w.style().unpolish(w)
+        w.style().polish(w)
+    except Exception:
+        pass
+
+
+class Bridge(QObject):
+    sig = Signal(str, object)
+
+
+# ======================================================================
+# 检查与日志弹窗
+# ======================================================================
+class DiagDialog(QDialog):
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.bridge = Bridge()
+        self.bridge.sig.connect(self._on_event)
+        self.setWindowTitle(T("检查与日志", "Checks & Log"))
+        self.resize(880, 700)
+        self.setMinimumSize(720, 560)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(9)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        bar.addWidget(win._btn(T("开始检查", "Run checks"), self.run_selfcheck, kind="green", bold=True))
+        self.btn_repair = win._btn(T("恢复正常网络", "Recover network"), self._repair, kind="outline")
+        bar.addWidget(self.btn_repair)
+        bar.addWidget(win._btn(T("复制检查结果", "Copy results"), self.copy_diag))
+        bar.addWidget(win._btn(T("打开数据目录", "Open data folder"), self.open_data_dir))
+        bar.addWidget(win._btn(T("刷新日志", "Refresh log"), lambda: self.win.refresh_log(force=True)))
+        bar.addStretch(1)
+        lay.addLayout(bar)
+
+        t1 = QLabel(T("检查结果", "Check results"))
+        t1.setObjectName("secTitle")
+        lay.addWidget(t1)
+        self.txt_diag = QTextEdit()
+        self.txt_diag.setObjectName("diag")
+        self.txt_diag.setReadOnly(True)
+        self.txt_diag.setFixedHeight(210)
+        lay.addWidget(self.txt_diag)
+        self.txt_diag.setPlainText(T("点「开始检查」检查程序组件、安全证书、服务端口、网络和保存位置。",
+                                     "Click \"Run checks\" to verify components, security certificate, service port, network and save folder."))
+
+        t2 = QLabel(T("运行日志（实时）", "Live log"))
+        t2.setObjectName("secTitle")
+        lay.addWidget(t2)
+        self.txt_log = QTextEdit()
+        self.txt_log.setObjectName("console")
+        self.txt_log.setReadOnly(True)
+        win._style_console_placeholder(self.txt_log)
+        lay.addWidget(self.txt_log, 1)
+
+        foot = QHBoxLayout()
+        hint = QLabel(TF("数据目录：{data}\n配置：{cfg}", "Data folder: {data}\nConfig: {cfg}",
+                         data=core.DATA_DIR, cfg=core.CONFIG))
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        hint.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        foot.addWidget(hint, 1)
+        lay.addLayout(foot)
+        self.set_log_text(win._last_log_text or T("（暂无保存记录）", "(No capture records yet)"))
+
+    def set_log_text(self, text):
+        if self.txt_log.toPlainText() != text:
+            sb = self.txt_log.verticalScrollBar()
+            self.txt_log.setPlainText(text)
+            sb.setValue(sb.maximum())
+
+    def _on_event(self, kind, data):
+        if kind == "diag_done":
+            self.txt_diag.setPlainText(str(data))
+
+    def run_selfcheck(self):
+        self.txt_diag.setPlainText(T("正在自检…", "Running checks…"))
+        cfg = dict(self.win.cfg)
+        lg = get_language()
+
+        def worker():
+            try:
+                text = core.format_diagnostics(core.run_diagnostics(cfg, lang=lg), lang=lg)
+            except Exception:
+                text = T("自检出错：\n", "Check failed:\n") + traceback.format_exc()
+            self.bridge.sig.emit("diag_done", text)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _repair(self):
+        self.win.on_repair()
+
+    def copy_diag(self):
+        diag = self.txt_diag.toPlainText().strip()
+        extra = TF("\n\n[{name} v{ver}] 状态快照：\n{snap}\n配置：{cfg}\n程序目录：{app}\n数据目录：{data}",
+                   "\n\n[{name} v{ver}] State snapshot:\n{snap}\nConfig: {cfg}\nApp folder: {app}\nData folder: {data}",
+                   name=app_title(), ver=VERSION, snap=self.win.snap, cfg=self.win.cfg,
+                   app=core.APP_DIR, data=core.DATA_DIR)
+        try:
+            QApplication.clipboard().setText(diag + extra)
+            QMessageBox.information(self, T("已复制", "Copied"), T("诊断信息已复制到剪贴板。", "Diagnostic information copied to clipboard."))
+        except Exception as e:
+            QMessageBox.warning(self, T("复制失败", "Copy failed"), str(e))
+
+    def open_data_dir(self):
+        try:
+            os.makedirs(core.DATA_DIR, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(core.DATA_DIR))
+        except Exception as e:
+            QMessageBox.warning(self, T("打不开目录", "Could not open folder"), str(e))
+
+
+# ======================================================================
+# 主窗口
+# ======================================================================
+class MainWindow(QMainWindow):
+    def __init__(self, smoke=False):
+        super().__init__()
+        self.smoke = smoke
+        self.cfg = core.load_config()
+        set_language(self.cfg.get("language", "zh"))
+        self.snap = {"state": "off", "port": self.cfg.get("port", 8080)}
+        self.busy = False
+        self.busy_text = ""
+        self.prev_state = None
+        self.last_log_size = -1
+        self._last_log_text = ""
+        self._last_browser_log_text = ""
+        self.saved_items = []
+        self._saved_sig = None
+        self.dl_running = False
+        self.dl_job = 0
+        self.dl_cancel = None
+        self.dl_proc_holder = {}
+        self.clip_handled = set()
+        self.clip_initialized = False
+        self.last_clip = ""
+        self._reset_browser_defaults_pending = False
+        self.diag_dialog = None
+        self.msg_default = T(
+            "点击「开启自动保存」，在抖音、哔哩哔哩电脑客户端或浏览器里播放视频，完整视频会自动保存到电脑。停止后会恢复普通联网，不会改动系统代理。",
+            "Click \"Start auto-save\" and play videos in Douyin, the Bilibili desktop app, or a browser — complete videos are saved to your PC automatically. Stopping restores normal networking and never changes the system proxy.")
+        self.msg_text = self.msg_default
+        self.msg_ok = True
+
+        # 启动时自动识别抖音与哔哩哔哩客户端（找不到也没关系，设置里可重新识别/手动选择）
+        if not core._is_douyin_exe(self.cfg.get("douyin_exe") or ""):
+            try:
+                core.ensure_douyin_exe(self.cfg)
+            except Exception:
+                pass
+        if self.cfg.get("bili_capture", True) and not core._is_bili_exe(self.cfg.get("bili_exe") or ""):
+            try:
+                core.ensure_bili_exe(self.cfg)
+            except Exception:
+                pass
+
+        self.setWindowTitle(TF("{name}  v{ver}", "{name}  v{ver}", name=app_title(), ver=VERSION))
+        self.setMinimumSize(960, 660)
+        self.resize(1120, 780)
+        ic = resource_path("app_icon.ico")
+        if ic:
+            self.setWindowIcon(QIcon(ic))
+
+        self.bridge = Bridge()
+        self.bridge.sig.connect(self.on_ui_event)
+
+        self._build_ui()
+        self.edt_douyin_exe.setText(self.cfg.get("douyin_exe") or "")
+        self.edt_bili_exe.setText(self.cfg.get("bili_exe") or "")
+        self._update_auto_label()
+        self._update_bili_label()
+        if (not core._is_douyin_exe(self.cfg.get("douyin_exe") or "")
+                and not core._is_bili_exe(self.cfg.get("bili_exe") or "")
+                and not core.selected_browsers(self.cfg)):
+            self.set_msg(T("还没有识别到抖音或哔哩哔哩客户端，也没有可用的 Edge/Chrome 浏览器：请到「设置」识别程序，或在「网页视频」勾选浏览器。",
+                       "Neither Douyin nor the Bilibili desktop app was detected, and no Edge/Chrome browser is available. Detect apps in Settings or select a browser under Web Video."), ok=False)
+        self._apply_snapshot(core.snapshot(self.cfg), initial=True)
+        self.refresh_saved()
+        self.refresh_log(force=True)
+
+        self.timer_status = QTimer(self)
+        self.timer_status.timeout.connect(self.poll_status)
+        self.timer_status.start(900)
+        self.timer_clip = QTimer(self)
+        self.timer_clip.timeout.connect(self.clip_tick)
+        self.timer_clip.start(1000)
+
+    # ================================================================== 界面搭建
+    def _build_ui(self):
+        root = QWidget()
+        root.setObjectName("root")
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        head = QFrame()
+        head.setObjectName("header")
+        head.setFixedHeight(70)
+        hl = QHBoxLayout(head)
+        hl.setContentsMargins(24, 8, 24, 8)
+        tl = QVBoxLayout()
+        tl.setSpacing(2)
+        t1 = QLabel(app_title())
+        t1.setObjectName("appTitle")
+        t2 = QLabel(T("抖音 / 哔哩哔哩客户端 / 网页视频 / 链接下载 · 自动保存",
+                      "Douyin / Bilibili app / Web video / Link download · Auto-save"))
+        t2.setObjectName("appSub")
+        tl.addWidget(t1)
+        tl.addWidget(t2)
+        hl.addLayout(tl)
+        hl.addStretch(1)
+        self.lbl_pill = QLabel(T("● 已停止", "● Stopped"))
+        self.lbl_pill.setObjectName("pill")
+        hl.addWidget(self.lbl_pill)
+        outer.addWidget(head)
+
+        wrap = QVBoxLayout()
+        wrap.setContentsMargins(16, 10, 16, 4)
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        wrap.addWidget(self.tabs)
+        outer.addLayout(wrap, 1)
+
+        self.page_home = QWidget()
+        self.page_browser = QWidget()
+        self.page_link = QWidget()
+        self.page_info = QWidget()
+        self.page_set = QWidget()
+        self._build_home(self.page_home)
+        self._build_browser(self.page_browser)
+        self._build_link(self.page_link)
+        self._build_info(self.page_info)
+        self._build_settings(self.page_set)
+        self.tabs.addTab(self.page_home, T("自动保存", "Auto-save"))
+        self.tabs.addTab(self.page_browser, T("网页视频", "Web video"))
+        self.tabs.addTab(self.page_link, T("链接下载", "Link download"))
+        self.tabs.addTab(self.page_info, T("功能介绍", "Features"))
+        self.tabs.addTab(self.page_set, T("设置", "Settings"))
+
+        foot = QHBoxLayout()
+        foot.setContentsMargins(20, 2, 20, 8)
+        self.lbl_foot = QLabel(TF(
+            "v{ver}  ·  便携版  ·  不修改系统代理  ·  不设置开机自启  ·  视频缓存抓取",
+            "v{ver}  ·  Portable  ·  Never changes the system proxy  ·  No startup entry  ·  Video Cache Grabber",
+            ver=VERSION))
+        self.lbl_foot.setObjectName("footer")
+        foot.addWidget(self.lbl_foot)
+        foot.addStretch(1)
+        outer.addLayout(foot)
+
+    def _btn(self, text, slot, kind=None, bold=False):
+        b = QPushButton(text)
+        if kind:
+            b.setObjectName(kind)
+        b.setCursor(Qt.PointingHandCursor)
+        b.clicked.connect(slot)
+        if bold:
+            f = b.font()
+            f.setBold(True)
+            b.setFont(f)
+        return b
+
+    def _style_console_placeholder(self, w):
+        try:
+            pal = w.palette()
+            pal.setColor(QPalette.PlaceholderText, QColor("#8b93a1"))
+            w.setPalette(pal)
+        except Exception:
+            pass
+
+    # ================================================================== 自动保存页
+    def _build_home(self, page):
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(20, 16, 20, 14)
+        lay.setSpacing(10)
+
+        card = QFrame()
+        card.setObjectName("card")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(24, 18, 24, 16)
+        cl.setSpacing(12)
+
+        top = QHBoxLayout()
+        top.setSpacing(16)
+        left = QVBoxLayout()
+        left.setSpacing(6)
+        self.lbl_big = QLabel(T("● 已停止", "● Stopped"))
+        self.lbl_big.setObjectName("bigStatus")
+        self.lbl_big.setStyleSheet("color: #6b7280;")
+        self.lbl_msg = QLabel(self.msg_text)
+        self.lbl_msg.setObjectName("msg")
+        self.lbl_msg.setWordWrap(True)
+        self.lbl_msg.setMinimumHeight(36)
+        self.lbl_msg.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        left.addWidget(self.lbl_big)
+        left.addWidget(self.lbl_msg)
+        top.addLayout(left, 1)
+        self.btn_toggle = QPushButton(T("▶  开启自动保存", "▶  Start auto-save"))
+        self.btn_toggle.setObjectName("toggleBtn")
+        self.btn_toggle.setCursor(Qt.PointingHandCursor)
+        self.btn_toggle.setProperty("state", "off")
+        self.btn_toggle.clicked.connect(self.on_toggle)
+        top.addWidget(self.btn_toggle, 0, Qt.AlignVCenter)
+        cl.addLayout(top)
+
+        infobox = QFrame()
+        infobox.setObjectName("infoBox")
+        il = QVBoxLayout(infobox)
+        il.setContentsMargins(16, 10, 16, 10)
+        il.setSpacing(4)
+        self.lbl_info = QLabel("")
+        self.lbl_info.setObjectName("statusText")
+        self.lbl_info.setTextFormat(Qt.RichText)
+        self.lbl_info.setWordWrap(True)
+        il.addWidget(self.lbl_info)
+        cl.addWidget(infobox)
+        lay.addWidget(card)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        bar.addWidget(self._btn(T("打开保存文件夹", "Open save folder"), self.open_save_folder))
+        bar.addWidget(self._btn(T("播放所选", "Play selected"), self.play_selected))
+        bar.addWidget(self._btn(T("刷新列表", "Refresh list"), lambda: self.refresh_saved()))
+        bar.addWidget(self._btn(T("检查与日志", "Checks & Log"), self.open_diag, kind="outline"))
+        hint = QLabel(T("双击列表中的视频可直接播放", "Double-click a video in the list to play it"))
+        hint.setObjectName("hint")
+        bar.addSpacing(4)
+        bar.addWidget(hint)
+        bar.addStretch(1)
+        lay.addLayout(bar)
+
+        self.lbl_stats = QLabel("")
+        self.lbl_stats.setObjectName("stats")
+        self.lbl_stats.setWordWrap(True)
+        lay.addWidget(self.lbl_stats)
+
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(3)
+        self.tree.setHeaderLabels([T("保存时间", "Saved"), T("标题", "Title"), T("大小", "Size")])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tree.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.tree.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        hdr = self.tree.header()
+        hdr.setSectionResizeMode(QHeaderView.Interactive)
+        hdr.setSectionResizeMode(1, QHeaderView.Stretch)
+        self.tree.setColumnWidth(0, 120)
+        self.tree.setColumnWidth(2, 100)
+        self.tree.itemDoubleClicked.connect(lambda *a: self.play_selected())
+        lay.addWidget(self.tree, 1)
+
+    # ================================================================== 网页视频页
+    def _build_browser(self, page):
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(20, 16, 20, 14)
+        lay.setSpacing(10)
+
+        card = QFrame()
+        card.setObjectName("card")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(22, 16, 22, 16)
+        cl.setSpacing(9)
+        title = QLabel(T("网页视频与哔哩哔哩客户端自动保存", "Web video & Bilibili desktop auto-save"))
+        title.setObjectName("secTitle")
+        cl.addWidget(title)
+
+        desc = QLabel(T(
+            "开启「自动保存」后，在 Edge 或 Chrome 里播放网页视频，软件会自动保存完整视频；不会修改系统代理。\n"
+            "播放中切换清晰度：自动升级为更高清，默认替换旧文件（可在「设置」关闭替换，改为保留旧视频另存高清）；切换视频：自动识别新视频分别保存，不会混流或多存重复文件。\n"
+            "哔哩哔哩电脑客户端（桌面版）同样支持：在客户端里看视频会自动保存，支持分 P、合集、切集以及切换清晰度；客户端保持普通联网，不需要代理。\n"
+            "支持网站按类别列在下方：蓝色为专用适配/页面解析型，灰色为通用媒体嗅探型；部分视频需要先登录对应账号，付费 DRM 内容除外。",
+            "With Auto-save running, play web videos in Edge or Chrome and the app saves the complete video automatically; the system proxy is never changed.\n"
+            "Quality changes while playing: automatically upgrades to higher quality and replaces the old file by default (turn replacement off in Settings to keep the old video and save the HD copy separately). Switching videos: each new video is detected and saved separately — no mixed streams or extra duplicate files.\n"
+            "The Bilibili desktop app is also supported: videos watched in the app are saved automatically, including parts, collections, episode switches and quality changes; the app keeps normal networking and needs no proxy.\n"
+            "Supported sites are listed by category below: blue = dedicated adapter / page parser, grey = generic media sniffing. Some videos require signing in first; paid DRM content is excluded."))
+        desc.setObjectName("infoText")
+        desc.setTextFormat(Qt.PlainText)
+        desc.setWordWrap(True)
+        cl.addWidget(desc)
+
+        # ---- 支持网站分类（每个网站名单独展示）----
+        site_panel = QFrame()
+        site_panel.setObjectName("infoBox")
+        spl = QVBoxLayout(site_panel)
+        spl.setContentsMargins(12, 8, 12, 8)
+        spl.setSpacing(5)
+        n_sites = _sites.count_sites()
+        spt = QLabel(TF("支持网站分类（共 {n} 个，每个网站单独列出）",
+                        "Supported sites by category ({n} sites, each listed separately)", n=n_sites))
+        spt.setObjectName("sitePanelTitle")
+        spl.addWidget(spt)
+        legend = QLabel(T("蓝色 = 专用适配/页面解析型；灰色 = 通用媒体嗅探型；未列出的普通网站，只要播放标准 MP4/WebM/FLV/HLS/DASH 媒体流也会自动抓取。"
+                          "付费 DRM 和需要登录/验证码但未登录的内容除外；检测到直播流时默认不限时录制，直到直播结束（也可在设置里改为限时录制 1–180 分钟或关闭）。",
+                          "Blue = dedicated adapter / page parser; grey = generic media sniffing. Unlisted ordinary sites are also captured when they play standard MP4/WebM/FLV/HLS/DASH streams. "
+                          "Paid DRM and login/captcha content (when not signed in) are excluded; live streams are recorded without a time limit by default, until the stream ends; you can also switch to a 1–180 minute limit or disable live recording in Settings."))
+        legend.setObjectName("hint")
+        legend.setWordWrap(True)
+        spl.addWidget(legend)
+        site_scroll = FlowScrollArea()
+        site_scroll.setObjectName("siteScroll")
+        site_scroll.setWidgetResizable(True)
+        site_scroll.setMinimumHeight(132)
+        site_scroll.setMaximumHeight(190)
+        site_holder = QWidget()
+        site_holder.setObjectName("settingsHolder")
+        svl = QVBoxLayout(site_holder)
+        svl.setContentsMargins(10, 8, 10, 8)
+        svl.setSpacing(6)
+        for cat in _sites.CATEGORIES:
+            cat_row = QHBoxLayout()
+            cat_row.setSpacing(6)
+            ct = QLabel(T(cat["zh"], cat["en"]))
+            ct.setObjectName("siteCatTitle")
+            cat_row.addWidget(ct)
+            cc = QLabel("(%d)" % len(cat["sites"]))
+            cc.setObjectName("hint")
+            cat_row.addWidget(cc)
+            cat_row.addStretch(1)
+            svl.addLayout(cat_row)
+            flow_host = QWidget()
+            flow_host.setObjectName("siteFlowHost")
+            grid = FlowLayout(flow_host, hspacing=6, vspacing=5)
+            sp = flow_host.sizePolicy()
+            sp.setHeightForWidth(True)
+            flow_host.setSizePolicy(sp)
+            for idx, site in enumerate(cat["sites"]):
+                chip = QLabel(T(site["zh"], site["en"]))
+                chip.setObjectName("siteChipSniff" if site.get("mode") == "sniff" else "siteChip")
+                chip.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+                if site.get("mode") == "sniff":
+                    chip.setToolTip(T("通用媒体嗅探：播放时抓取 MP4/WebM/FLV/HLS/DASH",
+                                      "Generic media sniffing: captures MP4/WebM/FLV/HLS/DASH during playback"))
+                elif site.get("mode") == "special":
+                    chip.setToolTip(T("专用适配：页面识别/API 识别，失败时由媒体嗅探兜底",
+                                      "Dedicated adapter: page/API detection with media-sniffing fallback"))
+                else:
+                    chip.setToolTip(T("页面解析型：自动识别页面并交给 yt-dlp 解析下载",
+                                      "Page parser: detects the page and downloads via yt-dlp"))
+                grid.addWidget(chip)
+            svl.addWidget(flow_host)
+        svl.addStretch(1)
+        site_scroll.setWidget(site_holder)
+        site_scroll.sync_height()
+        QTimer.singleShot(0, site_scroll.sync_height)
+        spl.addWidget(site_scroll)
+        cl.addWidget(site_panel)
+        self.site_scroll = site_scroll
+
+        self.chk_browser_capture = QCheckBox(T("启用网页视频自动保存（与抖音共用首页的「开启自动保存」）",
+                                                "Enable web video auto-save (shares the Auto-save switch on the home page)"))
+        self.chk_browser_capture.toggled.connect(self._sync_browser_checks)
+        cl.addWidget(self.chk_browser_capture)
+
+        browser_row = QHBoxLayout()
+        browser_row.setSpacing(24)
+        self.chk_browser_edge = QCheckBox("Edge")
+        self.chk_browser_chrome = QCheckBox("Chrome")
+        browser_row.addWidget(self.chk_browser_edge)
+        browser_row.addWidget(self.chk_browser_chrome)
+        browser_row.addStretch(1)
+        cl.addLayout(browser_row)
+
+        bili_row = QHBoxLayout()
+        bili_row.setSpacing(10)
+        self.chk_bili_capture = QCheckBox(T("哔哩哔哩电脑客户端（在客户端里看视频也自动保存，默认开启）",
+                                           "Bilibili desktop app (also save videos watched in the app; on by default)"))
+        bili_row.addWidget(self.chk_bili_capture)
+        bili_row.addStretch(1)
+        cl.addLayout(bili_row)
+
+        self.lbl_browser_installed = QLabel("")
+        self.lbl_browser_installed.setObjectName("hint")
+        self.lbl_browser_installed.setWordWrap(True)
+        self.lbl_browser_installed.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        cl.addWidget(self.lbl_browser_installed)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(self._btn(T("保存选项", "Save options"), self.save_browser_options, kind="green", bold=True))
+        self.btn_restart_browsers = self._btn(T("重新打开所选浏览器", "Reopen selected browsers"), self.restart_browsers_now, kind="outline")
+        row.addWidget(self.btn_restart_browsers)
+        hint = QLabel(T("开启自动保存后，这里可以立即让所选浏览器重新打开并生效",
+                        "While auto-save is on, reopen the selected browsers here to apply settings immediately"))
+        hint.setObjectName("hint")
+        row.addWidget(hint)
+        row.addStretch(1)
+        cl.addLayout(row)
+
+        self.lbl_browser_runtime = QLabel("")
+        self.lbl_browser_runtime.setObjectName("statusText")
+        self.lbl_browser_runtime.setTextFormat(Qt.RichText)
+        self.lbl_browser_runtime.setWordWrap(True)
+        cl.addWidget(self.lbl_browser_runtime)
+        lay.addWidget(card)
+
+        lt = QLabel(T("保存记录", "Capture log"))
+        lt.setObjectName("secTitle")
+        lay.addWidget(lt)
+        self.txt_browser_log = QTextEdit()
+        self.txt_browser_log.setObjectName("console")
+        self.txt_browser_log.setReadOnly(True)
+        self.txt_browser_log.setPlaceholderText(T(
+            "开启自动保存后，在 Edge/Chrome 里播放网页视频，或在哔哩哔哩电脑客户端里看视频，这里会显示识别、保存进度和结果…",
+            "After starting auto-save, play web videos in Edge/Chrome or videos in the Bilibili desktop app — detection, progress and results appear here…"))
+        self._style_console_placeholder(self.txt_browser_log)
+        lay.addWidget(self.txt_browser_log, 1)
+
+        foot = QHBoxLayout()
+        bh = QLabel(T("更详细的检查信息在首页「检查与日志」；网页视频和哔哩哔哩客户端视频都会保存到设置中的「视频保存位置」。",
+                      "Detailed checks are under \"Checks & Log\" on the home page; web and Bilibili desktop videos are saved to the \"Video save folder\" set in Settings."))
+        bh.setObjectName("hint")
+        foot.addWidget(bh)
+        foot.addStretch(1)
+        lay.addLayout(foot)
+
+        self._load_browser_options_to_ui()
+        self._update_browser_labels()
+
+    def _load_browser_options_to_ui(self):
+        self.chk_browser_capture.setChecked(bool(self.cfg.get("browser_capture", True)))
+        self.chk_browser_edge.setChecked(bool(self.cfg.get("browser_edge", True)))
+        self.chk_browser_chrome.setChecked(bool(self.cfg.get("browser_chrome", True)))
+        self.chk_bili_capture.setChecked(bool(self.cfg.get("bili_capture", True)))
+        self._sync_browser_checks()
+
+    def _sync_browser_checks(self, *_a):
+        try:
+            on = self.chk_browser_capture.isChecked()
+            self.chk_browser_edge.setEnabled(on)
+            self.chk_browser_chrome.setEnabled(on)
+        except Exception:
+            pass
+
+    def _update_browser_labels(self):
+        try:
+            inst = core.detect_browsers()
+            e = inst.get("edge") or ""
+            c = inst.get("chrome") or ""
+            etxt = TF("✓ 已安装：{p}", "✓ Installed: {p}", p=e) if e else T("✖ 未安装", "✖ Not installed")
+            ctxt = TF("✓ 已安装：{p}", "✓ Installed: {p}", p=c) if c else T("✖ 未安装", "✖ Not installed")
+            bexe = (self.cfg.get("bili_exe") if core._is_bili_exe(self.cfg.get("bili_exe") or "")
+                    else core.detect_bili_exe(""))
+            btxt = (TF("✓ 已安装：{p}", "✓ Installed: {p}", p=bexe) if bexe
+                    else T("✖ 未检测到（可在「设置」手动选择）", "✖ Not detected (select manually in Settings)"))
+            self.lbl_browser_installed.setText(TF(
+                "本机浏览器  Edge：{e}    Chrome：{c}\n哔哩哔哩电脑客户端：{b}\n"
+                "提示：第一次开启时，所选浏览器会自动重新打开一次以应用设置（保留登录状态和标签页）；"
+                "有未保存的网页内容请先保存。哔哩哔哩客户端无需关闭，保持普通联网即可。",
+                "Local browsers  Edge: {e}    Chrome: {c}\nBilibili desktop app: {b}\n"
+                "Tip: the first time you start auto-save, selected browsers reopen once to apply settings (sign-ins and tabs are kept); save any unsaved web pages first. The Bilibili desktop app does not need to close and keeps normal networking.",
+                e=etxt, c=ctxt, b=btxt))
+        except Exception:
+            pass
+
+    def _update_browser_runtime(self, snap):
+        if not hasattr(self, "lbl_browser_runtime"):
+            return
+        up = snap.get("upstream") or {}
+        if up.get("url"):
+            up_html = _ok_span(T("● 已连接", "● Connected"))
+        elif up.get("stale"):
+            up_html = _warn_span(T("⚠ 代理异常", "⚠ Proxy abnormal"))
+        else:
+            up_html = _off_span(T("○ 未连接", "○ Not connected"))
+        b = snap.get("browsers") or {}
+        parts = []
+        for key, name in (("edge", "Edge"), ("chrome", "Chrome")):
+            bi = b.get(key) or {}
+            if not bi.get("installed"):
+                state = _off_span(T("未安装", "Not installed"))
+            elif not self.cfg.get("browser_capture", True):
+                state = _off_span(T("未启用", "Disabled"))
+            elif not self.cfg.get(f"browser_{key}", True):
+                state = _off_span(T("未勾选", "Not selected"))
+            elif bi.get("proxied_on_port"):
+                state = _ok_span(T("● 自动保存中", "● Capturing"))
+            elif bi.get("proxied"):
+                state = _warn_span(T("⚠ 端口不符", "⚠ Port mismatch"))
+            elif bi.get("running"):
+                state = _off_span(T("○ 普通模式", "○ Normal mode"))
+            else:
+                state = _off_span(T("○ 未运行", "○ Not running"))
+            parts.append(f"{name}{T('：', ': ')}{state}")
+        bili = snap.get("bili") or {}
+        if not bili.get("installed"):
+            bstate = _off_span(T("未检测到", "Not detected"))
+        elif not self.cfg.get("bili_capture", True):
+            bstate = _off_span(T("未启用", "Disabled"))
+        elif bili.get("watching"):
+            bstate = _ok_span(T("● 自动保存中", "● Capturing"))
+        elif bili.get("running"):
+            bstate = _off_span(T("○ 普通模式（等待开启）", "○ Normal mode (waiting for start)"))
+        else:
+            bstate = _off_span(T("○ 未运行", "○ Not running"))
+        parts.append(f"{T('哔哩哔哩客户端', 'Bilibili app')}{T('：', ': ')}{bstate}")
+        state = snap.get("state", "off")
+        if snap.get("running") or state == "on":
+            auto_html = _ok_span(T("● 已开启", "● On"))
+        elif state == "abnormal":
+            auto_html = _warn_span(T("● 异常", "● Abnormal"))
+        else:
+            auto_html = _off_span(T("○ 未开启", "○ Off"))
+        worker_html = _ok_span(T("● 运行中", "● Running")) if snap.get("browser_worker") else _off_span(T("○ 空闲", "○ Idle"))
+        self.lbl_browser_runtime.setText(_status_html([
+            f"{T('自动保存', 'Auto-save')}{T('：', ': ')}{auto_html}&nbsp;&nbsp;&nbsp;&nbsp;{T('保存任务', 'Save worker')}{T('：', ': ')}{worker_html}",
+            T("浏览器与客户端：", "Browsers & apps: ") + "&nbsp;&nbsp;&nbsp;&nbsp;".join(parts),
+            f"{T('海外网站网络', 'Overseas network')}{T('：', ': ')}{up_html}",
+        ]))
+
+    def save_browser_options(self):
+        if self.busy:
+            return
+        old = dict(self.cfg)
+        new = dict(old)
+        new["browser_capture"] = bool(self.chk_browser_capture.isChecked())
+        new["browser_edge"] = bool(self.chk_browser_edge.isChecked())
+        new["browser_chrome"] = bool(self.chk_browser_chrome.isChecked())
+        new["bili_capture"] = bool(self.chk_bili_capture.isChecked())
+        if new["bili_capture"] and not core._is_bili_exe(new.get("bili_exe") or ""):
+            try:
+                core.ensure_bili_exe(new)
+            except Exception:
+                pass
+        try:
+            core.save_config(new)
+        except Exception as e:
+            QMessageBox.critical(self, T("保存失败", "Save failed"), TF("写入配置失败：{e}", "Could not write config: {e}", e=e))
+            return
+        self.cfg = new
+        self._reset_browser_defaults_pending = False
+        self._update_browser_labels()
+        if hasattr(self, "edt_bili_exe"):
+            self.edt_bili_exe.setText(new.get("bili_exe") or "")
+            self._update_bili_label()
+        changed = any(old.get(k) != new.get(k) for k in
+                      ("browser_capture", "browser_edge", "browser_chrome", "bili_capture", "bili_exe"))
+        running = core.snapshot(old).get("running")
+        if changed and running:
+            self.set_msg(T("选项已保存，正在按新选项重启自动保存…", "Options saved; restarting auto-save with the new options…"), ok=True)
+
+            def restart_job(log):
+                try:
+                    core.stop_capture(dict(old), log)
+                except Exception as e:
+                    log(TF("停止旧保存任务时出错：{e}", "Error stopping old save worker: {e}", e=e))
+                return core.start_capture(new, log)
+
+            self._run_busy(T("正在应用选项…", "Applying options…"), restart_job)
+        elif changed:
+            self.set_msg(T("✔ 网页视频与哔哩哔哩选项已保存，下次点「开启自动保存」时生效。",
+                           "✔ Web video and Bilibili options saved; they take effect the next time you click \"Start auto-save\"."), ok=True)
+        else:
+            self.set_msg(T("✔ 网页视频与哔哩哔哩选项已保存。", "✔ Web video and Bilibili options saved."), ok=True)
+
+    def restart_browsers_now(self):
+        if self.busy:
+            return
+        if not self.cfg.get("browser_capture", True):
+            QMessageBox.information(self, T("网页视频自动保存已关闭", "Web video auto-save is off"),
+                                    T("请先勾选「启用网页视频自动保存」并点击「保存选项」。",
+                                      "Select \"Enable web video auto-save\" and click \"Save options\" first."))
+            return
+        if not core.selected_browsers(self.cfg):
+            QMessageBox.information(self, T("没有可用的浏览器", "No browser available"),
+                                    T("请在当前页面勾选已安装的 Edge 或 Chrome 并保存选项。",
+                                      "Select an installed Edge or Chrome on this page and save the options."))
+            return
+        if not core.snapshot(self.cfg).get("running"):
+            QMessageBox.information(self, T("自动保存未开启", "Auto-save is not running"),
+                                    T("请先回首页点「开启自动保存」，网页视频保存会随首页开关一起启动。",
+                                      "Click \"Start auto-save\" on the home page first; web video capture starts with that switch."))
+            return
+        cfg = dict(self.cfg)
+
+        def job(log):
+            res, errs = core.restart_selected_browsers(cfg, True, log)
+            ok_names = [n for n, ok, _m in res if ok]
+            if not res:
+                return False, T("没有可重启的浏览器：请勾选并保存 Edge/Chrome。",
+                                "No browser to reopen: select and save Edge/Chrome.")
+            if get_language() == "en":
+                errs = [core.localize_ui_message(e, lang="en") for e in errs]
+            if not errs:
+                return True, T("已重新打开浏览器：", "Browsers reopened: ") + T("、", ", ").join(ok_names)
+            return False, T("部分浏览器启动失败：", "Some browsers failed to start: ") + T("；", "; ").join(errs[:2])
+
+        self._run_busy(T("正在重新打开浏览器…", "Reopening browsers…"), job)
+
+    def set_msg(self, text, ok=True):
+        self.msg_text = text
+        self.msg_ok = ok
+        try:
+            self.lbl_msg.setText(text)
+            self.lbl_msg.setStyleSheet("color: #6b7280;" if ok else "color: #e5484d;")
+        except Exception:
+            pass
+
+    def _apply_snapshot(self, snap, initial=False):
+        self.snap = snap
+        st = snap.get("state", "off")
+        port = snap.get("port", self.cfg.get("port", 8080))
+
+        if self.busy:
+            self.lbl_big.setText("● " + (self.busy_text or T("处理中…", "Working…")))
+            self.lbl_big.setStyleSheet("color: #d97706;")
+            self.btn_toggle.setText(T("⏳ 处理中…", "⏳ Working…"))
+            self.btn_toggle.setProperty("state", "busy")
+            self.btn_toggle.setEnabled(False)
+        elif st == "on":
+            self.lbl_big.setText(T("● 正在自动保存", "● Auto-save is on"))
+            self.lbl_big.setStyleSheet("color: #00a870;")
+            self.btn_toggle.setText(T("■  停止自动保存", "■  Stop auto-save"))
+            self.btn_toggle.setProperty("state", "on")
+            self.btn_toggle.setEnabled(True)
+        elif st == "abnormal":
+            self.lbl_big.setText(T("● 状态异常", "● Status abnormal"))
+            self.lbl_big.setStyleSheet("color: #e5484d;")
+            self.btn_toggle.setText(T("▶  重新开启自动保存", "▶  Restart auto-save"))
+            self.btn_toggle.setProperty("state", "abnormal")
+            self.btn_toggle.setEnabled(True)
+        else:
+            self.lbl_big.setText(T("● 已停止", "● Stopped"))
+            self.lbl_big.setStyleSheet("color: #6b7280;")
+            self.btn_toggle.setText(T("▶  开启自动保存", "▶  Start auto-save"))
+            self.btn_toggle.setProperty("state", "off")
+            self.btn_toggle.setEnabled(True)
+        repolish(self.btn_toggle)
+
+        if st == "on":
+            self.lbl_pill.setText(T("● 运行中", "● Running"))
+            self.lbl_pill.setStyleSheet("background:#e8f7f0; color:#0f8a5f;")
+        elif st == "abnormal":
+            self.lbl_pill.setText(T("● 状态异常", "● Abnormal"))
+            self.lbl_pill.setStyleSheet("background:#fef2f2; color:#dc2626;")
+        else:
+            self.lbl_pill.setText(T("● 已停止", "● Stopped"))
+            self.lbl_pill.setStyleSheet("background:#f1f3f5; color:#6b7280;")
+
+        if snap.get("running"):
+            proxy_html = _ok_span(TF("● 运行中（127.0.0.1:{port}，{n} 个连接）",
+                                     "● Running (127.0.0.1:{port}, {n} connections)",
+                                     port=port, n=snap.get("conns", 0)))
+        elif snap.get("listening"):
+            proxy_html = _warn_span(TF("⚠ 端口 {port} 被占用", "⚠ Port {port} is in use", port=port))
+        else:
+            proxy_html = _off_span(T("○ 未运行", "○ Not running"))
+        exe_ok = core._is_douyin_exe(self.cfg.get("douyin_exe") or "")
+        if not exe_ok:
+            dy_html = _off_span(T("— 未识别", "— Not detected"))
+        elif snap.get("douyin_proxied", 0) > 0:
+            dy_html = _ok_span(TF("● 自动保存中（{n} 个窗口）", "● Capturing ({n} windows)", n=snap.get("douyin_main", 0)))
+        elif snap.get("douyin_all", 0) > 0:
+            dy_html = _off_span(TF("○ 普通模式（{n} 个进程）", "○ Normal mode ({n} processes)", n=snap.get("douyin_all", 0)))
+        else:
+            dy_html = _off_span(T("○ 未运行", "○ Not running"))
+
+        browsers = snap.get("browsers") or {}
+        bparts = []
+        for key, name in (("edge", "Edge"), ("chrome", "Chrome")):
+            bi = browsers.get(key) or {}
+            if not bi.get("installed"):
+                bstate = _off_span(T("未安装", "Not installed"))
+            elif not self.cfg.get("browser_capture", True) or not self.cfg.get(f"browser_{key}", True):
+                bstate = _off_span(T("未启用", "Disabled"))
+            elif bi.get("proxied_on_port"):
+                bstate = _ok_span(T("● 自动保存中", "● Capturing"))
+            elif bi.get("proxied"):
+                bstate = _warn_span(T("⚠ 端口不符", "⚠ Port mismatch"))
+            elif bi.get("running"):
+                bstate = _off_span(T("○ 普通模式", "○ Normal mode"))
+            else:
+                bstate = _off_span(T("○ 未运行", "○ Not running"))
+            bparts.append(f"{name} {bstate}")
+        if self.cfg.get("browser_capture", True):
+            browser_html = "&nbsp;&nbsp;&nbsp;&nbsp;".join(bparts) if bparts else _off_span(T("未检测到 Edge / Chrome", "No Edge / Chrome detected"))
+        else:
+            browser_html = _off_span(T("— 网页视频已关闭", "— Web video is off"))
+
+        bili = snap.get("bili") or {}
+        if not core._is_bili_exe(self.cfg.get("bili_exe") or "") and not bili.get("installed"):
+            bili_html = _off_span(T("— 未识别", "— Not detected"))
+        elif not self.cfg.get("bili_capture", True):
+            bili_html = _off_span(T("— 已关闭", "— Disabled"))
+        elif bili.get("watching"):
+            bili_html = _ok_span(T("● 自动保存中", "● Capturing"))
+        elif bili.get("running"):
+            bili_html = _off_span(T("○ 普通模式（等待开启）", "○ Normal mode (waiting)"))
+        elif bili.get("installed"):
+            bili_html = _off_span(T("○ 未运行", "○ Not running"))
+        else:
+            bili_html = _off_span(T("— 未识别", "— Not detected"))
+
+        up = snap.get("upstream") or {}
+        if up.get("url"):
+            up_html = _ok_span(T("● 已连接", "● Connected"))
+        elif up.get("stale"):
+            up_html = _warn_span(T("⚠ 代理异常", "⚠ Proxy abnormal"))
+        else:
+            up_html = _off_span(T("○ 未连接", "○ Not connected"))
+        if snap.get("proxy_risky"):
+            sys_html = _bad_span(T("⚠ 异常（去「检查与日志」恢复正常网络）",
+                                   "⚠ Abnormal (use \"Recover network\" in Checks & Log)"))
+        elif snap.get("proxy_external"):
+            owner = str(snap.get("proxy_owner") or "")
+            if not owner or "hiddify" in owner.lower():
+                owner = T("本地代理", "local proxy")
+            sys_html = _ok_span(TF("● 正常（{owner} 接管）", "● Normal ({owner} active)", owner=owner))
+        else:
+            sys_html = _ok_span(T("● 正常", "● Normal"))
+        if self.cfg.get("use_watchdog", True):
+            dog_html = _ok_span(T("● 已开启", "● On")) if snap.get("watchdog") else _off_span(T("○ 未运行", "○ Not running"))
+        else:
+            dog_html = _off_span(T("— 未开启", "— Off"))
+        cert_st, _thumb, _cmsg = core.cert_status()
+        cert_map = {"trusted": _ok_span(T("● 已安装", "● Installed")),
+                    "untrusted": _off_span(T("○ 待安装", "○ Pending install")),
+                    "missing": _off_span(T("○ 首次开启时生成", "○ Created on first start"))}
+        cert_html = cert_map.get(cert_st, _off_span("○"))
+        self.lbl_info.setText(_status_html([
+            f"{T('保存服务', 'Save service')}{T('：', ': ')}{proxy_html}&nbsp;&nbsp;&nbsp;&nbsp;{T('自动恢复', 'Auto-recover')}{T('：', ': ')}{dog_html}&nbsp;&nbsp;&nbsp;&nbsp;{T('安全证书', 'Certificate')}{T('：', ': ')}{cert_html}",
+            f"{T('抖音', 'Douyin')}{T('：', ': ')}{dy_html}&nbsp;&nbsp;&nbsp;&nbsp;{T('哔哩哔哩', 'Bilibili')}{T('：', ': ')}{bili_html}",
+            f"{T('网页视频', 'Web video')}{T('：', ': ')}{browser_html}",
+            f"{T('网络', 'Network')}{T('：', ': ')}{sys_html}&nbsp;&nbsp;&nbsp;&nbsp;{T('海外网站', 'Overseas')}{T('：', ': ')}{up_html}",
+        ]))
+        try:
+            self._update_browser_runtime(snap)
+        except Exception:
+            pass
+
+        if (not initial and not getattr(self, "_suppress_transition_msg", False)
+                and self.prev_state is not None and self.prev_state != st and not self.busy):
+            if self.prev_state == "on" and st == "off":
+                self.set_msg(T("自动保存已停止，抖音与浏览器已恢复普通联网。需要时再点「开启自动保存」。",
+                               "Auto-save stopped; Douyin and browsers are back on normal networking. Click \"Start auto-save\" whenever needed."), ok=True)
+            elif self.prev_state == "on" and st == "abnormal":
+                self.set_msg(T("自动保存服务异常退出。请打开「检查与日志」，点击「恢复正常网络」后重新开启。",
+                               "The auto-save service exited unexpectedly. Open \"Checks & Log\", click \"Recover network\", then start auto-save again."), ok=False)
+            elif st == "on":
+                self.set_msg(T("✔ 自动保存已开启：去抖音、哔哩哔哩客户端或浏览器里播放视频，保存完成的视频会出现在下方列表。",
+                               "✔ Auto-save is on: play videos in Douyin, the Bilibili app or a browser; finished videos appear in the list below."), ok=True)
+        self.prev_state = st
+
+    def on_toggle(self):
+        if self.busy:
+            return
+        snap = core.snapshot(self.cfg)
+        if snap["running"]:
+            self._run_busy(T("正在停止…", "Stopping…"), lambda log: core.stop_capture(self.cfg, log))
+        else:
+            self._run_busy(T("正在开启…", "Starting…"), lambda log: core.start_capture(self.cfg, log))
+
+    def on_repair(self):
+        if self.busy:
+            return
+        self._run_busy(T("正在恢复正常网络…", "Recovering network…"), lambda log: core.emergency_restore(self.cfg, log))
+
+    def open_save_folder(self):
+        try:
+            os.makedirs(self.cfg["save_dir"], exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self.cfg["save_dir"]))
+        except Exception as e:
+            QMessageBox.warning(self, T("打不开文件夹", "Could not open folder"), str(e))
+
+    def open_diag(self):
+        if self.diag_dialog is not None and not self.diag_dialog.isVisible():
+            old = self.diag_dialog
+            self.diag_dialog = None
+            try:
+                old.deleteLater()
+            except Exception:
+                pass
+        if self.diag_dialog is None:
+            self.diag_dialog = DiagDialog(self)
+        self.diag_dialog.show()
+        self.diag_dialog.raise_()
+        self.diag_dialog.activateWindow()
+        self.refresh_log(force=True)
+
+    def play_selected(self):
+        it = self.tree.currentItem()
+        if not it:
+            return
+        path = it.data(0, Qt.UserRole)
+        if path and os.path.isfile(path):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+    def refresh_saved(self, force=False):
+        items = core.list_saved_videos(self.cfg["save_dir"])
+        self.saved_items = items
+        today0 = time.mktime(time.strptime(time.strftime("%Y-%m-%d"), "%Y-%m-%d"))
+        today_n = sum(1 for it in items if it["mtime"] >= today0)
+        total_size = sum(it["size"] for it in items)
+        self.lbl_stats.setText(
+            TF("已保存 {n} 个视频（共 {size}，今天新增 {today} 个）    ·    保存位置：{dir}",
+               "{n} videos saved ({size} total, {today} added today)    ·    Save folder: {dir}",
+               n=len(items), size=fmt_size(total_size), today=today_n, dir=self.cfg["save_dir"]))
+        cur = self.tree.currentItem()
+        cur_path = cur.data(0, Qt.UserRole) if cur else None
+        self.tree.clear()
+        restore_item = None
+        for it in items[:150]:
+            node = QTreeWidgetItem([fmt_mtime(it["mtime"]), it["title"], fmt_size(it["size"])])
+            node.setData(0, Qt.UserRole, it["path"])
+            node.setToolTip(1, it["path"])
+            node.setToolTip(2, it["name"])
+            self.tree.addTopLevelItem(node)
+            if cur_path and it["path"] == cur_path:
+                restore_item = node
+        if restore_item is not None:
+            self.tree.setCurrentItem(restore_item)
+
+    # ================================================================== 链接下载页
+    def _build_link(self, page):
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(18, 14, 18, 12)
+        lay.setSpacing(10)
+
+        card = QFrame()
+        card.setObjectName("card")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(22, 16, 22, 16)
+        cl.setSpacing(9)
+        t = QLabel(T("粘贴视频链接（抖音链接直接保存无水印原片，免登录；其他网站自动解析下载）",
+                     "Paste a video link (Douyin links save the watermark-free original without login; other sites are parsed automatically)"))
+        t.setObjectName("secTitle")
+        cl.addWidget(t)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.edt_link = QLineEdit()
+        self.edt_link.setPlaceholderText(T("例如：https://v.douyin.com/xxxxxxx/  或  https://www.douyin.com/video/7xxxxxxxx",
+                                           "e.g. https://v.douyin.com/xxxxxxx/  or  https://www.douyin.com/video/7xxxxxxxx"))
+        self.edt_link.returnPressed.connect(self.start_download)
+        row.addWidget(self.edt_link, 1)
+        row.addWidget(self._btn(T("粘贴", "Paste"), self.paste_clipboard))
+        self.btn_dl = self._btn(T("⬇  开始下载", "⬇  Download"), self.start_download, kind="primary", bold=True)
+        row.addWidget(self.btn_dl)
+        self.btn_dl_cancel = self._btn(T("取消", "Cancel"), self.cancel_download)
+        self.btn_dl_cancel.setEnabled(False)
+        row.addWidget(self.btn_dl_cancel)
+        cl.addLayout(row)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(12)
+        self.pb = QProgressBar()
+        self.pb.setRange(0, 100)
+        self.pb.setValue(0)
+        self.pb.setFixedWidth(420)
+        self.pb.setTextVisible(False)
+        row2.addWidget(self.pb)
+        self.lbl_dl = QLabel(T("空闲", "Idle"))
+        self.lbl_dl.setStyleSheet("color:#6b7280;")
+        row2.addWidget(self.lbl_dl)
+        row2.addStretch(1)
+        self.lbl_dl_dir = QLabel(TF("保存到：{p}", "Save to: {p}", p=self.cfg['link_dir']))
+        self.lbl_dl_dir.setObjectName("hint")
+        row2.addWidget(self.lbl_dl_dir)
+        cl.addLayout(row2)
+        lay.addWidget(card)
+
+        self.txt_dl = QTextEdit()
+        self.txt_dl.setObjectName("console")
+        self.txt_dl.setReadOnly(True)
+        self.txt_dl.setPlaceholderText(T("下载进度和结果会显示在这里…", "Download progress and results appear here…"))
+        self._style_console_placeholder(self.txt_dl)
+        lay.addWidget(self.txt_dl, 1)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        bar.addWidget(self._btn(T("打开下载文件夹", "Open download folder"), self.open_link_folder))
+        hint = QLabel(T("支持抖音无水印原片和其他常见视频网站；复制抖音分享链接会自动识别并开始下载。",
+                        "Supports watermark-free Douyin originals and other common video sites; copying a Douyin share link starts a download automatically."))
+        hint.setObjectName("hint")
+        bar.addWidget(hint)
+        bar.addStretch(1)
+        lay.addLayout(bar)
+
+    def paste_clipboard(self):
+        try:
+            txt = QApplication.clipboard().text()
+        except Exception:
+            txt = ""
+        u = core.extract_url(txt)
+        if u:
+            self.edt_link.setText(u)
+        else:
+            QMessageBox.information(self, T("剪贴板里没有链接", "No link in clipboard"),
+                                    T("当前剪贴板里没有找到 http(s) 链接。", "No http(s) link was found in the clipboard."))
+
+    def open_link_folder(self):
+        try:
+            os.makedirs(self.cfg["link_dir"], exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self.cfg["link_dir"]))
+        except Exception as e:
+            QMessageBox.warning(self, T("打不开文件夹", "Could not open folder"), str(e))
+
+    def start_download(self, url=None):
+        if self.dl_running:
+            return
+        if not isinstance(url, str):
+            url = None
+        raw_text = self.edt_link.text().strip()
+        url = url or core.extract_url(raw_text)
+        if not url:
+            if raw_text:
+                QMessageBox.warning(
+                    self, T("没有找到链接", "No link found"),
+                    T("没有找到可识别的视频网址。请粘贴完整链接（例如 https://www.douyin.com/video/...，以 http:// 或 https:// 开头）。",
+                      "No recognizable video URL was found. Paste a full link (for example https://www.douyin.com/video/..., starting with http:// or https://)."))
+            else:
+                QMessageBox.warning(self, T("没有链接", "No link"), T("请先粘贴一个视频链接。", "Paste a video link first."))
+            return
+        if not core.is_douyin_video_url(url) and not core.has_ytdlp():
+            QMessageBox.critical(self, T("运行环境不完整", "Incomplete runtime"),
+                                 T("找不到内置 yt-dlp。请保留整个「缓存视频抓取软件」文件夹（特别是 runtime 目录）后再试。",
+                                   "Built-in yt-dlp was not found. Keep the entire app folder (especially the runtime folder) and try again."))
+            return
+        try:
+            os.makedirs(self.cfg["link_dir"], exist_ok=True)
+        except Exception as e:
+            QMessageBox.critical(self, T("目录不可用", "Folder unavailable"),
+                                 TF("链接下载目录无法创建：{e}", "Could not create the link download folder: {e}", e=e))
+            return
+        self.dl_job += 1
+        job = self.dl_job
+        self.dl_last_url = url
+        self.dl_running = True
+        self.dl_cancel = threading.Event()
+        self.dl_proc_holder = {}
+        self.dl_pct = 0.0
+        self.edt_link.setText(url)
+        self.txt_dl.setPlainText(TF("链接：{url}", "Link: {url}", url=url))
+        self.pb.setValue(0)
+        self.lbl_dl.setText(T("正在解析链接…", "Resolving link…"))
+        self.lbl_dl.setStyleSheet("color:#6b7280;")
+        self.btn_dl.setEnabled(False)
+        self.btn_dl_cancel.setEnabled(True)
+        cfg_snapshot = dict(self.cfg)
+
+        def worker():
+            try:
+                ok, msg, path = core.run_link_download(
+                    url, cfg_snapshot,
+                    on_line=lambda s: self.bridge.sig.emit("dl_line", (job, s)),
+                    on_progress=lambda p: self.bridge.sig.emit("dl_progress", (job, p)),
+                    cancel_event=self.dl_cancel,
+                    proc_holder=self.dl_proc_holder,
+                )
+                self.bridge.sig.emit("dl_done", (job, ok, msg, path))
+            except Exception as e:
+                self.bridge.sig.emit("dl_done", (job, False, f"{type(e).__name__}: {e}", ""))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def cancel_download(self):
+        if not self.dl_running or not self.dl_cancel:
+            return
+        self.dl_cancel.set()
+        self.lbl_dl.setText(T("正在取消…", "Cancelling…"))
+        self.lbl_dl.setStyleSheet("color:#d97706;")
+        proc = self.dl_proc_holder.get("proc")
+        if proc is not None:
+            try:
+                core.terminate_process_tree(proc, timeout=3.0)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+
+    # ================================================================== 功能介绍页
+    def _build_info(self, page):
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        holder = QWidget()
+        holder.setObjectName("settingsHolder")
+        vl = QVBoxLayout(holder)
+        vl.setContentsMargins(18, 14, 18, 16)
+        vl.setSpacing(10)
+        scroll.setWidget(holder)
+        outer.addWidget(scroll)
+
+        head = QVBoxLayout()
+        head.setSpacing(3)
+        title = QLabel(T("功能介绍", "Features"))
+        title.setObjectName("secTitle")
+        sub = QLabel(T("下面用日常说法说明每个功能是做什么的、应该怎么用。",
+                       "A plain-language guide to what each feature does and how to use it."))
+        sub.setObjectName("hint")
+        head.addWidget(title)
+        head.addWidget(sub)
+        vl.addLayout(head)
+
+        quick = QFrame()
+        quick.setObjectName("infoBox")
+        ql = QHBoxLayout(quick)
+        ql.setContentsMargins(16, 10, 16, 10)
+        ql.setSpacing(18)
+        steps = [
+            ("1", T("到「设置」确认视频保存位置", "Confirm the video save folder in Settings")),
+            ("2", T("回「自动保存」点开启", "Go back to Auto-save and click Start")),
+            ("3", T("正常播放视频，完成后在列表查看", "Play videos normally, then find them in the list")),
+        ]
+        for num, text in steps:
+            step_box = QHBoxLayout()
+            step_box.setSpacing(7)
+            no = QLabel(num)
+            no.setFixedSize(22, 22)
+            no.setAlignment(Qt.AlignCenter)
+            no.setStyleSheet("background:#00a870; color:#ffffff; border-radius:11px; font-weight:700;")
+            lab = QLabel(text)
+            lab.setObjectName("infoText")
+            step_box.addWidget(no)
+            step_box.addWidget(lab)
+            ql.addLayout(step_box)
+        ql.addStretch(1)
+        vl.addWidget(quick)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(10)
+
+        def feature(title_text, desc_text):
+            card = QFrame()
+            card.setObjectName("card")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(18, 13, 18, 13)
+            cl.setSpacing(5)
+            t = QLabel(title_text)
+            t.setObjectName("featureTitle")
+            d = QLabel(desc_text)
+            d.setObjectName("featureDesc")
+            d.setWordWrap(True)
+            d.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+            d.setMinimumHeight(54)
+            cl.addWidget(t)
+            cl.addWidget(d)
+            return card
+
+        cards = [
+            (T("自动保存", "Auto-save"),
+             T("点击首页「开启自动保存」，在抖音、哔哩哔哩客户端或浏览器里正常播放视频，完整视频会自动保存到电脑。再点一次即可停止，并自动恢复普通联网。",
+               "Click \"Start auto-save\" on the home page and play videos normally in Douyin, the Bilibili desktop app or a browser — complete videos are saved to your PC automatically. Click again to stop and restore normal networking.")),
+            (T("网页视频", "Web video"),
+             TF("自动保存 Edge 和 Chrome 里播放的网页视频，支持 B站、抖音网页版、百度好看、微博、小红书、快手、YouTube、X 等；「网页视频」页按类别单独列出全部支持网站（共 {n} 个，含国外视频、短视频、新闻媒体、电视课程等）；播放中切换清晰度会保留更高清的一份，默认替换低清旧文件，可在「设置」关闭替换以保留旧视频；切换视频会分别保存且不混流；部分视频需要先登录对应账号。",
+               "Automatically saves web videos played in Edge and Chrome, including Bilibili, Douyin web, Baidu Haokan, Weibo, Xiaohongshu, Kuaishou, YouTube, X and more. The Web video page lists every supported site by category ({n} sites in total, including global video, short-video, news, TV and courses). Changing quality while playing keeps the higher-quality copy and replaces the old file by default (turn replacement off in Settings to keep the old video). Switching videos saves each one separately without mixing streams. Some videos require signing in first.", n=_sites.count_sites())),
+            (T("哔哩哔哩电脑客户端", "Bilibili desktop app"),
+             T("在哔哩哔哩电脑客户端里看视频时自动保存原画视频，支持分 P、合集、番剧切集以及播放中切换清晰度；客户端保持普通联网，不需要代理。开关在「网页视频」页，默认开启。",
+               "Saves original-quality videos watched in the Bilibili desktop app, including parts, collections, episode switches and quality changes while playing. The app keeps normal networking and needs no proxy. The switch is on the Web video page and is on by default.")),
+            (T("链接下载", "Link download"),
+             T("粘贴视频链接即可下载：抖音链接会直接保存无水印原片，其他网站自动解析。复制抖音分享链接时也会自动识别并下载，可在设置中关闭。",
+               "Paste a video link to download it: Douyin links save the watermark-free original directly, while other sites are parsed automatically. Copying a Douyin share link also starts a download automatically and can be turned off in Settings.")),
+            (T("设置", "Settings"),
+             T("可以更改视频保存位置、链接下载位置、抖音和哔哩哔哩客户端程序位置、界面语言、服务端口、视频画质、抓取模式、清晰度升级时是否自动替换旧视频，以及自动恢复、剪贴板识别和退出时恢复联网等选项。",
+               "Change the video save folder, link download folder, Douyin and Bilibili app paths, interface language, service port, video quality, capture mode, whether to replace old videos when quality is upgraded, auto-recovery, clipboard detection, restore networking on exit and more.")),
+            (T("抓取模式", "Capture mode"),
+             T("普通模式（默认）方便抓取：等待更短、重试更多，B站解析失败时可用电脑上的上游代理兜底；安全模式更保守：等更久收齐清晰度、请求更少、退避更慢、B站始终直连。可在「设置」随时切换。",
+               "Normal mode (default) favors convenience: shorter waits, more retries, and proxy fallback for Bilibili parsing failures. Safe mode is more conservative: longer waits to collect quality streams, fewer requests, slower backoff, and Bilibili always connects directly. Switch anytime in Settings.")),
+            (T("检查与日志", "Checks & Log"),
+             T("查看程序组件、安全证书、服务端口、网络和保存位置是否正常；遇到网络异常时，点击「恢复正常网络」即可恢复。",
+               "Check whether components, the security certificate, service port, network and save folder are healthy; if networking looks abnormal, click \"Recover network\".")),
+            (T("使用提示", "Tips"),
+             T("本软件不设置开机自启，也不修改系统代理；只有点击「开启自动保存」后才会运行。关闭软件时默认停止自动保存并恢复普通联网。",
+               "This app never adds a startup entry and never changes the system proxy; it only runs after you click \"Start auto-save\". Closing the app stops auto-save and restores normal networking by default.")),
+        ]
+        for i, (ft, fd) in enumerate(cards):
+            grid.addWidget(feature(ft, fd), i // 2, i % 2)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        vl.addLayout(grid)
+
+        tip = QLabel(T("遇到问题可先到「检查与日志」点「开始检查」，检查结果可直接复制；需要更完整的说明可查看便携文件夹里的「使用说明.txt」。",
+                       "If something goes wrong, open \"Checks & Log\" and click \"Run checks\"; results can be copied directly. For a fuller guide, see 使用说明.txt (Chinese) or User Guide (EN).txt in the portable folder."))
+        tip.setObjectName("hint")
+        tip.setWordWrap(True)
+        vl.addWidget(tip)
+
+        vl.addStretch(1)
+
+    # ================================================================== 设置页
+    def _build_settings(self, page):
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        holder = QWidget()
+        holder.setObjectName("settingsHolder")
+        hl = QVBoxLayout(holder)
+        hl.setContentsMargins(16, 12, 16, 10)
+        hl.setSpacing(10)
+        scroll.setWidget(holder)
+        outer.addWidget(scroll, 1)
+
+        # ---- 卡片零：界面语言
+        card0 = QFrame()
+        card0.setObjectName("card")
+        g0 = QGridLayout(card0)
+        g0.setContentsMargins(22, 12, 22, 12)
+        g0.setHorizontalSpacing(10)
+        g0.setVerticalSpacing(5)
+        g0.setColumnStretch(0, 0)
+        g0.setColumnStretch(1, 1)
+        t0 = QLabel(T("界面语言", "Language"))
+        t0.setObjectName("secTitle")
+        g0.addWidget(t0, 0, 0, 1, 2)
+        g0.addWidget(QLabel(T("显示语言", "Interface language")), 1, 0)
+        self.cmb_language = QComboBox()
+        self.cmb_language.addItem("简体中文", "zh")
+        self.cmb_language.addItem("English", "en")
+        self.cmb_language.setCurrentIndex(1 if core._norm_language(self.cfg.get("language", "zh")) == "en" else 0)
+        self.cmb_language.setFixedWidth(220)
+        g0.addWidget(self.cmb_language, 1, 1, Qt.AlignLeft)
+        hint_lang = QLabel(T("选择后点击下方「保存设置」立即切换界面语言，无需重启软件；切换时正在进行的链接下载需先完成或取消。",
+                             "Choose a language and click \"Save settings\" below to switch immediately — no restart needed. If a link download is running, finish or cancel it before switching."))
+        hint_lang.setObjectName("hint")
+        hint_lang.setWordWrap(True)
+        g0.addWidget(hint_lang, 2, 1)
+        hl.addWidget(card0)
+
+        # ---- 卡片一：保存位置
+        card1 = QFrame()
+        card1.setObjectName("card")
+        g1 = QGridLayout(card1)
+        g1.setContentsMargins(22, 12, 22, 12)
+        g1.setHorizontalSpacing(10)
+        g1.setVerticalSpacing(5)
+        g1.setColumnStretch(0, 0)
+        g1.setColumnStretch(1, 1)
+        t1 = QLabel(T("保存位置", "Save locations"))
+        t1.setObjectName("secTitle")
+        g1.addWidget(t1, 0, 0, 1, 2)
+
+        g1.addWidget(QLabel(T("视频保存位置", "Video save folder")), 1, 0)
+        row_s = QHBoxLayout()
+        row_s.setSpacing(8)
+        self.edt_save_dir = QLineEdit(self.cfg["save_dir"])
+        row_s.addWidget(self.edt_save_dir, 1)
+        row_s.addWidget(self._btn(T("更改位置…", "Change…"), lambda: self._browse_dir_into(self.edt_save_dir), kind="outline"))
+        row_s.addWidget(self._btn(T("打开", "Open"), lambda: self._open_dir_from_field(self.edt_save_dir), kind="outline"))
+        g1.addLayout(row_s, 1, 1)
+        hint_s = QLabel(T("抖音、哔哩哔哩客户端和网页视频会自动保存到这个文件夹；更改后点击下方「保存设置」生效，只影响之后保存的视频。",
+                          "Douyin, Bilibili desktop app and web videos are saved to this folder; click \"Save settings\" below to apply, affecting only videos saved afterwards."))
+        hint_s.setObjectName("hint")
+        hint_s.setWordWrap(True)
+        g1.addWidget(hint_s, 2, 1)
+
+        g1.addWidget(QLabel(T("链接下载位置", "Link download folder")), 3, 0)
+        row_l = QHBoxLayout()
+        row_l.setSpacing(8)
+        self.edt_link_dir = QLineEdit(self.cfg["link_dir"])
+        row_l.addWidget(self.edt_link_dir, 1)
+        row_l.addWidget(self._btn(T("更改位置…", "Change…"), lambda: self._browse_dir_into(self.edt_link_dir), kind="outline"))
+        row_l.addWidget(self._btn(T("打开", "Open"), lambda: self._open_dir_from_field(self.edt_link_dir), kind="outline"))
+        g1.addLayout(row_l, 3, 1)
+        hl.addWidget(card1)
+
+        # ---- 卡片二：抖音程序
+        card2 = QFrame()
+        card2.setObjectName("card")
+        g2 = QGridLayout(card2)
+        g2.setContentsMargins(22, 12, 22, 12)
+        g2.setHorizontalSpacing(10)
+        g2.setVerticalSpacing(5)
+        g2.setColumnStretch(0, 0)
+        g2.setColumnStretch(1, 1)
+        t2 = QLabel(T("抖音程序", "Douyin app"))
+        t2.setObjectName("secTitle")
+        g2.addWidget(t2, 0, 0, 1, 2)
+        g2.addWidget(QLabel(T("抖音程序位置", "Douyin app path")), 1, 0)
+        row_dy = QHBoxLayout()
+        row_dy.setSpacing(8)
+        self.edt_douyin_exe = QLineEdit()
+        self.edt_douyin_exe.setPlaceholderText(T("例如：D:\\douyin\\douyin.exe", "e.g. D:\\douyin\\douyin.exe"))
+        row_dy.addWidget(self.edt_douyin_exe, 1)
+        row_dy.addWidget(self._btn(T("自动识别", "Auto-detect"), self.auto_detect_now, kind="green", bold=True))
+        row_dy.addWidget(self._btn(T("更改程序…", "Change app…"), lambda: self._browse_exe_into(self.edt_douyin_exe), kind="outline"))
+        g2.addLayout(row_dy, 1, 1)
+        self.lbl_auto_status = QLabel("")
+        self.lbl_auto_status.setWordWrap(True)
+        g2.addWidget(self.lbl_auto_status, 2, 1)
+        hl.addWidget(card2)
+
+        # ---- 卡片二B：哔哩哔哩客户端程序
+        card2b = QFrame()
+        card2b.setObjectName("card")
+        g2b = QGridLayout(card2b)
+        g2b.setContentsMargins(22, 12, 22, 12)
+        g2b.setHorizontalSpacing(10)
+        g2b.setVerticalSpacing(5)
+        g2b.setColumnStretch(0, 0)
+        g2b.setColumnStretch(1, 1)
+        t2b = QLabel(T("哔哩哔哩客户端", "Bilibili desktop app"))
+        t2b.setObjectName("secTitle")
+        g2b.addWidget(t2b, 0, 0, 1, 2)
+        g2b.addWidget(QLabel(T("客户端程序位置", "App path")), 1, 0)
+        row_bl = QHBoxLayout()
+        row_bl.setSpacing(8)
+        self.edt_bili_exe = QLineEdit()
+        self.edt_bili_exe.setPlaceholderText(T("例如：D:\\Program Files\\bilibili\\哔哩哔哩.exe",
+                                               "e.g. D:\\Program Files\\bilibili\\bilibili.exe"))
+        row_bl.addWidget(self.edt_bili_exe, 1)
+        row_bl.addWidget(self._btn(T("自动识别", "Auto-detect"), self.auto_detect_bili_now, kind="green", bold=True))
+        row_bl.addWidget(self._btn(T("更改程序…", "Change app…"), lambda: self._browse_bili_exe_into(), kind="outline"))
+        g2b.addLayout(row_bl, 1, 1)
+        self.lbl_bili_auto_status = QLabel("")
+        self.lbl_bili_auto_status.setWordWrap(True)
+        g2b.addWidget(self.lbl_bili_auto_status, 2, 1)
+        hint_bili = QLabel(T("在哔哩哔哩电脑客户端里看视频时自动保存（无需代理，客户端照常联网）；开关在「网页视频」页，默认开启。",
+                             "Saves videos watched in the Bilibili desktop app (no proxy needed; the app keeps normal networking). The switch is on the Web video page and is on by default."))
+        hint_bili.setObjectName("hint")
+        hint_bili.setWordWrap(True)
+        g2b.addWidget(hint_bili, 3, 1)
+        hl.addWidget(card2b)
+
+        # ---- 卡片三：运行选项
+        card3 = QFrame()
+        card3.setObjectName("card")
+        g3 = QGridLayout(card3)
+        g3.setContentsMargins(22, 12, 22, 12)
+        g3.setHorizontalSpacing(10)
+        g3.setVerticalSpacing(6)
+        g3.setColumnStretch(0, 0)
+        g3.setColumnStretch(1, 1)
+        t3 = QLabel(T("运行选项", "Runtime options"))
+        t3.setObjectName("secTitle")
+        g3.addWidget(t3, 0, 0, 1, 2)
+
+        g3.addWidget(QLabel(T("服务端口", "Service port")), 1, 0)
+        pf = QHBoxLayout()
+        pf.setSpacing(10)
+        self.spn_port = QSpinBox()
+        self.spn_port.setRange(1024, 65535)
+        try:
+            self.spn_port.setValue(int(self.cfg.get("port", 8080)))
+        except Exception:
+            self.spn_port.setValue(8080)
+        self.spn_port.setFixedWidth(110)
+        pf.addWidget(self.spn_port)
+        hintp = QLabel(T("仅本机使用；被占用时，开启会自动换一个空闲端口",
+                         "Local use only; if occupied, a free port is chosen automatically when starting"))
+        hintp.setObjectName("hint")
+        pf.addWidget(hintp)
+        pf.addStretch(1)
+        g3.addLayout(pf, 1, 1)
+
+        g3.addWidget(QLabel(T("视频画质", "Video quality")), 2, 0)
+        self.cmb_fmt = QComboBox()
+        self.cmb_fmt.addItems([T("优先原画（H.264+AAC，兼容性最好）", "Prefer original (H.264+AAC, best compatibility)"),
+                               T("最佳画质（自动选择）", "Best quality (auto select)")])
+        self.cmb_fmt.setCurrentIndex(0 if self.cfg.get("link_format", "h264") == "h264" else 1)
+        self.cmb_fmt.setFixedWidth(340)
+        g3.addWidget(self.cmb_fmt, 2, 1, Qt.AlignLeft)
+
+        g3.addWidget(QLabel(T("抓取模式", "Capture mode")), 3, 0)
+        mode_box = QWidget()
+        mb = QVBoxLayout(mode_box)
+        mb.setContentsMargins(0, 0, 0, 0)
+        mb.setSpacing(2)
+        self.cmb_mode = QComboBox()
+        self.cmb_mode.addItems([T("普通模式（方便抓取，默认）", "Normal mode (convenient, default)"),
+                                T("安全模式（保守少请求，更稳）", "Safe mode (conservative, fewer requests)")])
+        self.cmb_mode.setCurrentIndex(1 if core._norm_capture_mode(self.cfg.get("capture_mode", "normal")) == "safe" else 0)
+        self.cmb_mode.setFixedWidth(340)
+        mb.addWidget(self.cmb_mode, 0, Qt.AlignLeft)
+        hint_m = QLabel(T("普通模式：等待更短、重试更多，B站解析失败时可用上游代理兜底；"
+                          "安全模式：等更久收齐清晰度、请求更少、退避更慢、B站始终直连。切换后保存设置生效。",
+                          "Normal mode: shorter waits, more retries, and upstream proxy fallback for Bilibili parsing failures. "
+                          "Safe mode: longer waits to collect quality streams, fewer requests, slower backoff, and Bilibili always connects directly. Save settings to apply."))
+        hint_m.setObjectName("hint")
+        hint_m.setWordWrap(True)
+        mb.addWidget(hint_m)
+        g3.addWidget(mode_box, 3, 1)
+
+        g3.addWidget(QLabel(T("直播流录制", "Live recording")), 4, 0)
+        live_box = QWidget()
+        lb = QVBoxLayout(live_box)
+        lb.setContentsMargins(0, 0, 0, 0)
+        lb.setSpacing(2)
+        self.cmb_live = QComboBox()
+        live_choices = [(-1, T("不限时（录到直播结束）", "Unlimited (record until live ends)")),
+                        (-2, T("限时录制（可自定义 1–180 分钟）", "Timed recording (custom 1–180 minutes)")),
+                        (0, T("不录制直播", "Do not record live streams"))]
+        for mins, label in live_choices:
+            self.cmb_live.addItem(label, mins)
+        try:
+            cur_live = int(self.cfg.get("live_record_minutes", -1))
+        except Exception:
+            cur_live = -1
+        live_spin_value = 10
+        if cur_live < 0:
+            live_sel = -1
+        elif cur_live == 0:
+            live_sel = 0
+        else:
+            live_sel = -2
+            live_spin_value = max(1, min(180, cur_live))
+        self.cmb_live.setCurrentIndex(max(0, self.cmb_live.findData(live_sel)))
+        self.cmb_live.setFixedWidth(560)
+        lb.addWidget(self.cmb_live, 0, Qt.AlignLeft)
+
+        self.live_limit_row = QWidget()
+        lr = QHBoxLayout(self.live_limit_row)
+        lr.setContentsMargins(0, 0, 0, 0)
+        lr.setSpacing(8)
+        self.lbl_live_minutes = QLabel(T("录制时长（1–180 分钟）：", "Duration (1–180 min):"))
+        self.spn_live = QSpinBox()
+        self.spn_live.setRange(1, 180)
+        self.spn_live.setValue(live_spin_value)
+        self.spn_live.setSuffix(T(" 分钟", " min"))
+        self.spn_live.setFixedWidth(150)
+        lr.addWidget(self.lbl_live_minutes)
+        lr.addWidget(self.spn_live)
+        lr.addStretch(1)
+        lb.addWidget(self.live_limit_row, 0, Qt.AlignLeft)
+        self.cmb_live.currentIndexChanged.connect(self._sync_live_limit_ui)
+        self._sync_live_limit_ui()
+
+        hint_live = QLabel(T("检测到直播流（HLS/DASH/FLV/支持解析的直播页）时，后台线程用 ffmpeg 录制；"
+                             "可选择「不限时」一直录到直播结束（断流或约 2 分钟无新数据时自动封装保存），"
+                             "也可选择「限时录制」自定义 1–180 分钟上限；"
+                             "设为「不录制直播」则跳过直播流。录制不影响其他视频保存，保存设置后生效。",
+                             "When a live stream is detected (HLS/DASH/FLV or a supported live page), a background thread records it with ffmpeg. "
+                             "Choose \"Unlimited\" to record until the live stream ends (saved automatically after a drop or about 2 minutes without new data), "
+                             "or choose \"Timed recording\" and set any limit from 1 to 180 minutes. "
+                             "Choose \"Do not record live streams\" to skip them. Other saves continue normally; save settings to apply."))
+        hint_live.setObjectName("hint")
+        hint_live.setWordWrap(True)
+        lb.addWidget(hint_live)
+        g3.addWidget(live_box, 4, 1)
+
+        self.chk_replace_old = QCheckBox(T("清晰度升级时自动替换旧视频", "Replace old video automatically when quality is upgraded"))
+        self.chk_watchdog = QCheckBox(T("启用自动恢复（推荐）", "Enable auto-recovery (recommended)"))
+        self.chk_clip = QCheckBox(T("识别剪贴板中的抖音链接并自动下载", "Detect Douyin links in the clipboard and download automatically"))
+        self.chk_restore = QCheckBox(T("退出软件时停止自动保存并恢复普通联网", "Stop auto-save and restore normal networking when exiting"))
+        self.chk_replace_old.setChecked(bool(self.cfg.get("replace_old_on_upgrade", True)))
+        self.chk_watchdog.setChecked(bool(self.cfg.get("use_watchdog", True)))
+        self.chk_clip.setChecked(bool(self.cfg.get("clipboard_watch", True)))
+        self.chk_restore.setChecked(bool(self.cfg.get("restore_on_exit", True)))
+        opts = [
+            (self.chk_replace_old, T("开启（推荐）：同一网页视频切到更高清晰度后，用高清新版替换旧低清文件，目录只留一份；"
+                                     "关闭：保留旧视频（文件名带「_旧版」），高清新版另存一份。切换后保存设置生效，只影响之后的升级。",
+                                     "On (recommended): when the same web video switches to a higher quality, replace the old lower-quality file so only one copy remains. "
+                                     "Off: keep the old video (the old copy is kept separately under a backup name) and save the HD copy separately. Save settings to apply; affects later upgrades only.")),
+            (self.chk_watchdog, T("保存服务万一意外退出时，自动把抖音和浏览器恢复为普通联网，避免打不开网。",
+                                  "If the save service exits unexpectedly, automatically restore Douyin and browsers to normal networking so the internet keeps working.")),
+            (self.chk_clip, T("复制一条抖音分享链接后，自动切到「链接下载」并开始下载；不想自动下载可关闭。",
+                              "After copying a Douyin share link, switch to Link download and start downloading; turn this off if you prefer manual downloads.")),
+            (self.chk_restore, T("推荐开启：关掉本软件即干净停止；不勾选则关闭界面后，自动保存仍在后台继续。",
+                                 "Recommended: stopping cleanly when the app closes. If unchecked, auto-save continues in the background after the window closes.")),
+        ]
+        r = 5
+        for chk, desc in opts:
+            box = QWidget()
+            vb = QVBoxLayout(box)
+            vb.setContentsMargins(0, 1, 0, 1)
+            vb.setSpacing(0)
+            vb.addWidget(chk, 0, Qt.AlignLeft)
+            dl = QLabel(desc)
+            dl.setObjectName("hint")
+            dl.setWordWrap(True)
+            dl.setMinimumHeight(16)
+            dl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+            vb.addWidget(dl)
+            g3.addWidget(box, r, 0, 1, 2)
+            r += 1
+        hl.addWidget(card3)
+        hl.addStretch(1)
+
+        # ---- 底部保存栏
+        footer = QFrame()
+        footer.setObjectName("card")
+        fl = QHBoxLayout(footer)
+        fl.setContentsMargins(18, 8, 18, 8)
+        fl.setSpacing(10)
+        fl.addWidget(self._btn(T("保存设置", "Save settings"), self.save_settings, kind="green", bold=True))
+        fl.addWidget(self._btn(T("恢复默认设置", "Reset defaults"), self.reset_defaults, kind="outline"))
+        self.lbl_set_msg = QLabel(TF("设置保存在：{p}", "Settings saved to: {p}", p=core.CONFIG))
+        self.lbl_set_msg.setObjectName("hint")
+        self.lbl_set_msg.setWordWrap(True)
+        fl.addWidget(self.lbl_set_msg, 1)
+        outer.addWidget(footer)
+
+    def _update_auto_label(self):
+        exe = self.edt_douyin_exe.text().strip()
+        if core._is_douyin_exe(exe):
+            self.lbl_auto_status.setText(TF("✓ 已识别抖音：{p}", "✓ Douyin detected: {p}", p=exe))
+            self.lbl_auto_status.setStyleSheet("color: #00a870; font-size: 12px;")
+        else:
+            self.lbl_auto_status.setText(T("○ 尚未识别抖音程序：点「自动识别」，或点「更改程序…」手动选择 douyin.exe",
+                                           "○ Douyin app not detected: click \"Auto-detect\" or \"Change app…\" to select douyin.exe manually"))
+            self.lbl_auto_status.setStyleSheet("color: #d97706; font-size: 12px;")
+
+    def auto_detect_now(self):
+        try:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            found = core.detect_douyin_exe(self.edt_douyin_exe.text().strip() or self.cfg.get("douyin_exe") or "")
+        except Exception:
+            found = ""
+        finally:
+            try:
+                QApplication.restoreOverrideCursor()
+            except Exception:
+                pass
+        if found:
+            self.edt_douyin_exe.setText(found)
+            self._update_auto_label()
+            self.lbl_auto_status.setText(TF("✓ 已识别：{p}（点「保存设置」后生效）",
+                                            "✓ Detected: {p} (click \"Save settings\" to apply)", p=found))
+            self.lbl_auto_status.setStyleSheet("color: #00a870; font-size: 12px;")
+            self.lbl_set_msg.setStyleSheet("color: #00a870;")
+            self.lbl_set_msg.setText(T("已识别到抖音程序，点「保存设置」保存", "Douyin app detected; click \"Save settings\" to keep it"))
+        else:
+            self._update_auto_label()
+            self.lbl_set_msg.setStyleSheet("color: #d97706;")
+            self.lbl_set_msg.setText(T("没有找到抖音程序，请点「更改程序…」手动选择 douyin.exe",
+                                       "Douyin app not found; click \"Change app…\" to select douyin.exe manually"))
+
+    def _update_bili_label(self):
+        exe = self.edt_bili_exe.text().strip()
+        if core._is_bili_exe(exe):
+            self.lbl_bili_auto_status.setText(TF("✓ 已识别哔哩哔哩客户端：{p}", "✓ Bilibili app detected: {p}", p=exe))
+            self.lbl_bili_auto_status.setStyleSheet("color: #00a870; font-size: 12px;")
+        else:
+            self.lbl_bili_auto_status.setText(T("○ 尚未识别哔哩哔哩客户端：点「自动识别」，或点「更改程序…」手动选择 哔哩哔哩.exe",
+                                                "○ Bilibili app not detected: click \"Auto-detect\" or \"Change app…\" to select bilibili.exe manually"))
+            self.lbl_bili_auto_status.setStyleSheet("color: #d97706; font-size: 12px;")
+
+    def auto_detect_bili_now(self):
+        try:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            found = core.detect_bili_exe(self.edt_bili_exe.text().strip() or self.cfg.get("bili_exe") or "",
+                                         use_cache=False)
+        except Exception:
+            found = ""
+        finally:
+            try:
+                QApplication.restoreOverrideCursor()
+            except Exception:
+                pass
+        if found:
+            self.edt_bili_exe.setText(found)
+            self._update_bili_label()
+            self.lbl_bili_auto_status.setText(TF("✓ 已识别：{p}（点「保存设置」后生效）",
+                                                 "✓ Detected: {p} (click \"Save settings\" to apply)", p=found))
+            self.lbl_bili_auto_status.setStyleSheet("color: #00a870; font-size: 12px;")
+            self.lbl_set_msg.setStyleSheet("color: #00a870;")
+            self.lbl_set_msg.setText(T("已识别到哔哩哔哩客户端，点「保存设置」保存",
+                                       "Bilibili app detected; click \"Save settings\" to keep it"))
+        else:
+            self._update_bili_label()
+            self.lbl_set_msg.setStyleSheet("color: #d97706;")
+            self.lbl_set_msg.setText(T("没有找到哔哩哔哩客户端，请点「更改程序…」手动选择 哔哩哔哩.exe",
+                                       "Bilibili app not found; click \"Change app…\" to select bilibili.exe manually"))
+
+    def _browse_bili_exe_into(self):
+        start = os.path.dirname(self.edt_bili_exe.text()) if os.path.isdir(os.path.dirname(self.edt_bili_exe.text())) else "C:\\"
+        f, _ = QFileDialog.getOpenFileName(self, T("选择哔哩哔哩客户端程序（哔哩哔哩.exe）", "Select Bilibili app (bilibili.exe)"), start,
+                                           T("可执行程序 (*.exe);;所有文件 (*.*)", "Executable (*.exe);;All files (*.*)"))
+        if f:
+            self.edt_bili_exe.setText(os.path.normpath(f))
+            self._update_bili_label()
+
+    def _open_dir_from_field(self, ed):
+        p = ed.text().strip().strip('"')
+        if not p:
+            QMessageBox.information(self, T("没有设置位置", "No folder set"),
+                                    T("请先填写或选择一个文件夹。", "Enter or select a folder first."))
+            return
+        try:
+            os.makedirs(p, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(p))
+        except Exception as e:
+            QMessageBox.warning(self, T("打不开文件夹", "Could not open folder"), str(e))
+
+    def _browse_dir_into(self, ed):
+        start = ed.text() if os.path.isdir(ed.text()) else os.path.expanduser("~")
+        d = QFileDialog.getExistingDirectory(self, T("选择文件夹", "Select folder"), start)
+        if d:
+            ed.setText(os.path.normpath(d))
+
+    def _browse_exe_into(self, ed):
+        start = os.path.dirname(ed.text()) if os.path.isdir(os.path.dirname(ed.text())) else "C:\\"
+        f, _ = QFileDialog.getOpenFileName(self, T("选择抖音程序（douyin.exe）", "Select Douyin app (douyin.exe)"), start,
+                                           T("可执行程序 (*.exe);;所有文件 (*.*)", "Executable (*.exe);;All files (*.*)"))
+        if f:
+            ed.setText(os.path.normpath(f))
+            self._update_auto_label()
+
+    def _sync_live_limit_ui(self, *_):
+        """仅在选择「限时录制」时显示分钟数输入框。"""
+        row = getattr(self, "live_limit_row", None)
+        if row is not None:
+            try:
+                row.setVisible(self.cmb_live.currentData() == -2)
+            except Exception:
+                pass
+
+    def _rebuild_ui_for_language(self):
+        """保存语言设置后原地重建界面（不重启进程、不影响正在运行的保存任务）。"""
+        try:
+            idx = self.tabs.currentIndex()
+        except Exception:
+            idx = 0
+        if self.diag_dialog is not None:
+            try:
+                self.diag_dialog.close()
+                self.diag_dialog.deleteLater()
+            except Exception:
+                pass
+            self.diag_dialog = None
+        self.msg_default = T(
+            "点击「开启自动保存」，在抖音、哔哩哔哩电脑客户端或浏览器里播放视频，完整视频会自动保存到电脑。停止后会恢复普通联网，不会改动系统代理。",
+            "Click \"Start auto-save\" and play videos in Douyin, the Bilibili desktop app, or a browser — complete videos are saved to your PC automatically. Stopping restores normal networking and never changes the system proxy.")
+        old_link_text = ""
+        old_dl_log = ""
+        try:
+            old_link_text = self.edt_link.text()
+        except Exception:
+            pass
+        try:
+            old_dl_log = self.txt_dl.toPlainText()
+        except Exception:
+            pass
+        self.msg_text = self.msg_default
+        self.msg_ok = True
+        self.setWindowTitle(TF("{name}  v{ver}", "{name}  v{ver}", name=app_title(), ver=VERSION))
+        try:
+            app = QApplication.instance()
+            if app is not None:
+                app.setFont(QFont(T("Microsoft YaHei UI", "Segoe UI"), 10))
+        except Exception:
+            pass
+        try:
+            old_root = self.takeCentralWidget()
+            if old_root is not None:
+                old_root.setParent(None)
+                old_root.deleteLater()
+        except Exception:
+            pass
+        self._build_ui()
+        # 切换语言重建界面时保留链接下载页里尚未提交的链接和已有下载日志，避免用户输入/记录凭空消失
+        try:
+            if old_link_text:
+                self.edt_link.setText(old_link_text)
+            if old_dl_log:
+                self.txt_dl.setPlainText(old_dl_log)
+        except Exception:
+            pass
+        self.edt_douyin_exe.setText(self.cfg.get("douyin_exe") or "")
+        self.edt_bili_exe.setText(self.cfg.get("bili_exe") or "")
+        self._update_auto_label()
+        self._update_bili_label()
+        self._apply_snapshot(core.snapshot(self.cfg), initial=True)
+        self.refresh_saved()
+        self._last_log_size = -1
+        self.refresh_log(force=True)
+        try:
+            self.tabs.setCurrentIndex(max(0, min(idx, self.tabs.count() - 1)))
+        except Exception:
+            pass
+
+    def save_settings(self):
+        if self.busy:
+            return
+
+        def norm(field):
+            p = field.strip().strip('"')
+            return os.path.normpath(p) if p else ""
+
+        sel_lang = core._norm_language(self.cmb_language.currentData() if hasattr(self, "cmb_language") else self.cfg.get("language", "zh"))
+        live_sel = self.cmb_live.currentData() if hasattr(self, "cmb_live") else self.cfg.get("live_record_minutes", -1)
+        if live_sel == -2:
+            live_minutes = int(self.spn_live.value()) if hasattr(self, "spn_live") else 10
+        else:
+            live_minutes = int(live_sel if live_sel is not None else 0)
+        raw = {
+            "save_dir": norm(self.edt_save_dir.text()),
+            "link_dir": norm(self.edt_link_dir.text()),
+            "douyin_exe": norm(self.edt_douyin_exe.text()),
+            "bili_exe": norm(self.edt_bili_exe.text()),
+            "port": int(self.spn_port.value()),
+            "use_watchdog": bool(self.chk_watchdog.isChecked()),
+            "clipboard_watch": bool(self.chk_clip.isChecked()),
+            "restore_on_exit": bool(self.chk_restore.isChecked()),
+            "link_format": "h264" if self.cmb_fmt.currentIndex() == 0 else "best",
+            "capture_mode": "safe" if self.cmb_mode.currentIndex() == 1 else "normal",
+            "replace_old_on_upgrade": bool(self.chk_replace_old.isChecked()),
+            "live_record_minutes": live_minutes,
+            "language": sel_lang,
+        }
+        # 「恢复默认设置」也重置了网页视频/哔哩哔哩开关；若用户随后点「保存设置」，
+        # 需要把这些跨页签的默认值一并写入，否则界面勾选状态与配置会不一致。
+        if getattr(self, "_reset_browser_defaults_pending", False):
+            try:
+                raw["browser_capture"] = bool(self.chk_browser_capture.isChecked())
+                raw["browser_edge"] = bool(self.chk_browser_edge.isChecked())
+                raw["browser_chrome"] = bool(self.chk_browser_chrome.isChecked())
+                raw["bili_capture"] = bool(self.chk_bili_capture.isChecked())
+            except Exception:
+                pass
+        if sel_lang != get_language() and self.dl_running:
+            QMessageBox.information(
+                self, _i18n.pick(sel_lang, "正在下载", "Download in progress"),
+                _i18n.pick(sel_lang, "请等待当前链接下载完成或取消后，再切换界面语言。",
+                           "Wait for the current link download to finish or cancel it before switching languages."))
+            return
+        errs = core.validate_config(raw, require_douyin=False)
+        if errs:
+            QMessageBox.critical(self, _i18n.pick(sel_lang, "设置有误", "Invalid settings"),
+                                 "\n".join("· " + e for e in errs))
+            return
+        if raw["douyin_exe"] and not core._is_douyin_exe(raw["douyin_exe"]):
+            QMessageBox.critical(self, _i18n.pick(sel_lang, "设置有误", "Invalid settings"),
+                                 _i18n.pick(sel_lang, "抖音程序路径无效，应选择名为 douyin.exe 的文件。",
+                                            "Invalid Douyin app path; select a file named douyin.exe."))
+            return
+        if raw["bili_exe"] and not core._is_bili_exe(raw["bili_exe"]):
+            QMessageBox.critical(self, _i18n.pick(sel_lang, "设置有误", "Invalid settings"),
+                                 _i18n.pick(sel_lang, "哔哩哔哩客户端路径无效，应选择名为 哔哩哔哩.exe 或 bilibili.exe 的文件。",
+                                            "Invalid Bilibili app path; select a file named 哔哩哔哩.exe or bilibili.exe."))
+            return
+        old_cfg = dict(self.cfg)
+        new_cfg = dict(old_cfg)
+        new_cfg.update(raw)
+        core.ensure_dirs(new_cfg)
+        for key_dir, label_dir, label_en in (
+                ("save_dir", "视频保存位置", "Video save folder"),
+                ("link_dir", "链接下载位置", "Link download folder")):
+            ok_d, detail_d = core._dir_writable(new_cfg[key_dir])
+            if not ok_d:
+                QMessageBox.critical(self, _i18n.pick(sel_lang, "目录不可写", "Folder not writable"),
+                                     _i18n.pickf(sel_lang, "{label}无法写入：{detail}", "{label} is not writable: {detail}",
+                                                 label=_i18n.pick(sel_lang, label_dir, label_en), detail=detail_d))
+                return
+        try:
+            core.save_config(new_cfg)
+        except Exception as e:
+            QMessageBox.critical(self, _i18n.pick(sel_lang, "保存失败", "Save failed"),
+                                 _i18n.pickf(sel_lang, "写入配置失败：{e}", "Could not write config: {e}", e=e))
+            return
+        self.cfg = new_cfg
+        self._reset_browser_defaults_pending = False
+        try:
+            core.save_runtime_settings(new_cfg)
+        except Exception:
+            pass
+        # 剪贴板识别开关被改动时，立即把当前剪贴板内容记为基线，避免把之前复制的旧链接当成新复制
+        if (bool(old_cfg.get("clipboard_watch", True)) != bool(new_cfg.get("clipboard_watch", True))):
+            try:
+                self.last_clip = QApplication.clipboard().text() or ""
+                self.clip_initialized = True
+            except Exception:
+                pass
+        lang_changed = (sel_lang != get_language())
+        if lang_changed:
+            set_language(sel_lang)
+            self._rebuild_ui_for_language()
+        self._update_auto_label()
+        self._update_bili_label()
+        self.lbl_set_msg.setStyleSheet("color: #00a870;")
+        has_bili_client = bool(new_cfg.get("bili_capture", True)) and core._is_bili_exe(new_cfg.get("bili_exe") or "")
+        if not raw["douyin_exe"]:
+            if core.selected_browsers(new_cfg) or has_bili_client:
+                self.lbl_set_msg.setStyleSheet("color: #00a870;")
+                self.lbl_set_msg.setText(T("✔ 设置已保存（未识别抖音程序，仍可使用哔哩哔哩客户端/网页视频保存）",
+                                           "✔ Settings saved (Douyin not detected; Bilibili desktop / web video capture still works)"))
+                self.set_msg(T("✔ 设置已保存：未识别抖音程序，仍可使用哔哩哔哩客户端或 Edge/Chrome 网页视频保存。",
+                               "✔ Settings saved: Douyin was not detected, but Bilibili desktop or Edge/Chrome web video capture is still available."), ok=True)
+            else:
+                self.lbl_set_msg.setStyleSheet("color: #d97706;")
+                self.lbl_set_msg.setText(T("设置已保存，但尚未识别到抖音或哔哩哔哩客户端，也没有可用浏览器；开启前请先识别程序或勾选浏览器。",
+                                           "Settings saved, but neither Douyin nor the Bilibili app was detected and no browser is available; detect an app or select a browser before starting."))
+                self.set_msg(T("设置已保存，但尚未识别到抖音或哔哩哔哩客户端：请到「设置」点「自动识别」，或在「网页视频」勾选浏览器。",
+                               "Settings saved, but neither Douyin nor the Bilibili app was detected: click \"Auto-detect\" in Settings or select a browser under Web Video."), ok=False)
+        else:
+            self.lbl_set_msg.setStyleSheet("color: #00a870;")
+            self.lbl_set_msg.setText(TF("✔ 设置已保存（{t}）", "✔ Settings saved ({t})", t=time.strftime("%H:%M:%S")))
+        self._update_browser_labels()
+        self.lbl_dl_dir.setText(TF("保存到：{p}", "Save to: {p}", p=self.cfg['link_dir']))
+        self.refresh_saved()
+
+        running = core.snapshot(old_cfg)["running"]
+        hard_keys = ("save_dir", "port", "use_watchdog", "douyin_exe", "bili_exe",
+                     "browser_capture", "browser_edge", "browser_chrome", "bili_capture", "capture_mode")
+        need_restart = any(old_cfg.get(k) != new_cfg.get(k) for k in hard_keys)
+        need_worker_reload = any(old_cfg.get(k) != new_cfg.get(k)
+                                 for k in ("link_format", "replace_old_on_upgrade", "live_record_minutes"))
+        if running and need_restart:
+            self.set_msg(T("设置已保存，正在按新设置重新启动自动保存…", "Settings saved; restarting auto-save with the new settings…"), ok=True)
+
+            def restart_job(log):
+                # 停止时使用旧配置，才能正确按旧的程序路径/端口恢复抖音与浏览器
+                try:
+                    core.stop_capture(dict(old_cfg), log)
+                except Exception as e:
+                    log(TF("停止旧保存服务时出错：{e}", "Error stopping old save service: {e}", e=e))
+                return core.start_capture(new_cfg, log)
+
+            self._run_busy(T("正在应用新设置…", "Applying new settings…"), restart_job)
+        elif running and need_worker_reload:
+            self.set_msg(T("设置已保存，正在应用新的保存任务选项…", "Settings saved; applying new save-worker options…"), ok=True)
+
+            def reload_worker_job(log):
+                snap_w = core.snapshot(new_cfg)
+                had_worker = bool(snap_w.get("browser_worker_pids"))
+                need_worker = (bool(new_cfg.get("browser_capture", True)) and bool(core.selected_browsers(new_cfg))) or \
+                              (bool(new_cfg.get("bili_capture", True)) and core._is_bili_exe(new_cfg.get("bili_exe") or ""))
+                if not had_worker and not need_worker:
+                    return True, T("设置已保存，新的保存任务选项将在下次点「开启自动保存」时生效",
+                                   "Settings saved; the new save-worker options will apply the next time \"Start auto-save\" is clicked")
+                if had_worker:
+                    core._kill_pids(snap_w["browser_worker_pids"], timeout=3.0)
+                core._clear_bili_hb()
+                time.sleep(0.3)
+                up = core.worker_upstream_now(int(new_cfg.get("port", 8080)))
+                ok_w, msg_w = core.start_browser_worker(new_cfg, up, log)
+                if not ok_w:
+                    return False, msg_w
+                if new_cfg.get("bili_capture", True) and core._is_bili_exe(new_cfg.get("bili_exe") or ""):
+                    ok_b, msg_b = core.ensure_bili_watcher(new_cfg, up, log)
+                    if not ok_b:
+                        return False, msg_b
+                return True, T("设置已保存，新的保存任务选项已立即生效",
+                               "Settings saved; the new save-worker options are now active")
+
+            self._run_busy(T("正在应用新设置…", "Applying new settings…"), reload_worker_job)
+        elif running:
+            self.set_msg(T("✔ 设置已保存。剪贴板识别、退出行为等选项已即时生效。",
+                           "✔ Settings saved. Clipboard detection, exit behavior and similar options are active now."), ok=True)
+        else:
+            if raw["douyin_exe"] or has_bili_client or core.selected_browsers(new_cfg):
+                self.set_msg(T("✔ 设置已保存，下次点「开启自动保存」时生效。",
+                               "✔ Settings saved; they take effect the next time you click \"Start auto-save\"."), ok=True)
+
+    def reset_defaults(self):
+        d = core.DEFAULT_CONFIG
+        self.edt_save_dir.setText(d["save_dir"])
+        self.edt_link_dir.setText(d["link_dir"])
+        self.edt_douyin_exe.setText(d["douyin_exe"])
+        self.edt_bili_exe.setText(d.get("bili_exe", ""))
+        self.spn_port.setValue(int(d["port"]))
+        self.chk_watchdog.setChecked(d["use_watchdog"])
+        self.chk_clip.setChecked(d["clipboard_watch"])
+        self.chk_restore.setChecked(d["restore_on_exit"])
+        if hasattr(self, "chk_replace_old"):
+            self.chk_replace_old.setChecked(bool(d.get("replace_old_on_upgrade", True)))
+        if hasattr(self, "cmb_language"):
+            self.cmb_language.setCurrentIndex(0)
+        self.cmb_fmt.setCurrentIndex(0)
+        if hasattr(self, "cmb_mode"):
+            self.cmb_mode.setCurrentIndex(0)
+        d_live = int(d.get("live_record_minutes", -1))
+        if hasattr(self, "cmb_live"):
+            if d_live < 0:
+                live_sel = -1
+            elif d_live == 0:
+                live_sel = 0
+            else:
+                live_sel = -2
+            self.cmb_live.setCurrentIndex(max(0, self.cmb_live.findData(live_sel)))
+        if hasattr(self, "spn_live"):
+            self.spn_live.setValue(max(1, min(180, d_live)) if d_live > 0 else 10)
+        if hasattr(self, "_sync_live_limit_ui"):
+            self._sync_live_limit_ui()
+        try:
+            if hasattr(self, "chk_browser_capture"):
+                self.chk_browser_capture.setChecked(bool(d.get("browser_capture", True)))
+                self.chk_browser_edge.setChecked(bool(d.get("browser_edge", True)))
+                self.chk_browser_chrome.setChecked(bool(d.get("browser_chrome", True)))
+                if hasattr(self, "chk_bili_capture"):
+                    self.chk_bili_capture.setChecked(bool(d.get("bili_capture", True)))
+                self._sync_browser_checks()
+                self._reset_browser_defaults_pending = True
+        except Exception:
+            pass
+        self._update_auto_label()
+        self._update_bili_label()
+        self.lbl_set_msg.setStyleSheet("color: #d97706;")
+        self.lbl_set_msg.setText(T("已填入默认值（还没有保存，点「保存设置」后生效；程序路径可点「自动识别」）",
+                                   "Defaults filled in (not saved yet; click \"Save settings\" to apply; use \"Auto-detect\" for app paths)"))
+
+    # ================================================================== 日志 / 后台事件
+    def refresh_log(self, force=False):
+        try:
+            size = core.autolog_size()
+        except Exception:
+            size = 0
+        if not force and size == self.last_log_size:
+            if self.diag_dialog is not None and self.diag_dialog.isVisible() and self._last_log_text:
+                self.diag_dialog.set_log_text(self._last_log_text)
+            return
+        self.last_log_size = size
+        evs = core.read_autolog_tail(160)
+        lines = [s for s in (core.translate_event(ev) for ev in evs) if s]
+        if not lines:
+            lines = [T("（暂无保存记录：开启自动保存并在抖音、哔哩哔哩客户端或浏览器里播放视频后，这里会实时显示）",
+                       "(No capture records yet: start auto-save and play videos in Douyin, the Bilibili app or a browser — events appear here live)")]
+        text = "\n".join(lines[-120:])
+        self._last_log_text = text
+        b_lines = []
+        for ev in evs:
+            if str(ev.get("event") or "").startswith("browser-"):
+                s = core.translate_event(ev)
+                if s:
+                    b_lines.append(s)
+        b_text = ("\n".join(b_lines[-100:]) if b_lines else
+                  T("（暂无网页视频/哔哩哔哩保存记录：开启自动保存后，在 Edge/Chrome 里播放网页视频，或在哔哩哔哩电脑客户端里看视频，这里会显示识别与保存进度）",
+                    "(No web video / Bilibili capture records yet: start auto-save and play web videos in Edge/Chrome or videos in the Bilibili desktop app — detection and progress appear here)"))
+        self._last_browser_log_text = b_text
+        if hasattr(self, "txt_browser_log") and self.txt_browser_log.toPlainText() != b_text:
+            sb = self.txt_browser_log.verticalScrollBar()
+            self.txt_browser_log.setPlainText(b_text)
+            sb.setValue(sb.maximum())
+        if self.diag_dialog is not None and self.diag_dialog.isVisible():
+            self.diag_dialog.set_log_text(text)
+
+    def _run_busy(self, label, fn, quiet=False):
+        if self.busy:
+            return False
+        self.busy = True
+        self._busy_quiet = bool(quiet)
+        self.busy_text = label
+        self._apply_snapshot(self.snap)
+
+        def log(s):
+            self.bridge.sig.emit("busy_log", str(s))
+
+        def worker():
+            try:
+                ok, msg = fn(log)
+            except Exception as e:
+                ok, msg = False, f"{type(e).__name__}: {e}"
+            self.bridge.sig.emit("busy_done", (bool(ok), str(msg)))
+
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def on_ui_event(self, kind, data):
+        try:
+            if kind == "busy_log":
+                if get_language() == "zh":
+                    self.set_msg(f"⏳ {self.busy_text}  {data}", ok=True)
+                else:
+                    self.set_msg(f"⏳ {self.busy_text}", ok=True)
+            elif kind == "busy_done":
+                ok, msg = data
+                quiet = bool(getattr(self, "_busy_quiet", False))
+                self._busy_quiet = False
+                if get_language() == "en":
+                    msg = core.localize_ui_message(str(msg), lang="en")
+                self.busy = False
+                self.busy_text = ""
+                if ok:
+                    self.set_msg("✔ " + msg, ok=True)
+                else:
+                    self.set_msg("✖ " + msg.split("\n")[0], ok=False)
+                self.refresh_log(force=True)
+                self._suppress_transition_msg = True
+                try:
+                    self._apply_snapshot(core.snapshot(self.cfg))
+                finally:
+                    self._suppress_transition_msg = False
+                try:
+                    # 端口被占用时 start_capture 会自动换端口并写回配置，设置页端口框要同步显示新端口
+                    if hasattr(self, "spn_port"):
+                        self.spn_port.setValue(int(self.cfg.get("port", 8080)))
+                except Exception:
+                    pass
+                self.refresh_saved()
+                if not ok and not quiet:
+                    QMessageBox.critical(self, T("操作失败", "Operation failed"), msg)
+            elif kind == "dl_line":
+                job, line = data
+                if job == self.dl_job and not line.startswith("FILE:"):
+                    self.txt_dl.append(line)
+            elif kind == "dl_progress":
+                job, pct = data
+                if job == self.dl_job and self.dl_running:
+                    try:
+                        pct = max(0.0, min(100.0, float(pct)))
+                    except Exception:
+                        return
+                    # B站等站点会分别下载视频流和音频流，第二条流从 0% 重新开始；进度条只增不减。
+                    # 单条流到 100% 时另一条流可能还没下完，所以下载期间最高显示 99%，完成后再显示 100%。
+                    if pct >= 100.0:
+                        pct = 99.0
+                    if pct <= getattr(self, "dl_pct", 0.0):
+                        return
+                    self.dl_pct = pct
+                    self.pb.setValue(int(pct))
+                    self.lbl_dl.setText(TF("正在下载… {pct:.1f}%", "Downloading… {pct:.1f}%", pct=pct))
+                    self.lbl_dl.setStyleSheet("color:#6b7280;")
+            elif kind == "dl_done":
+                job, ok, msg, path = data
+                if job != self.dl_job:
+                    return
+                self.dl_running = False
+                self.btn_dl.setEnabled(True)
+                self.btn_dl_cancel.setEnabled(False)
+                if ok:
+                    self.pb.setValue(100)
+                    self.lbl_dl.setText(T("✔ 下载完成", "✔ Download complete"))
+                    self.lbl_dl.setStyleSheet("color:#00a870;")
+                    self.txt_dl.append(TF("✔ 下载完成：{p}", "✔ Download complete: {p}", p=path))
+                elif msg in ("已取消", "Cancelled"):
+                    self.lbl_dl.setText(T("已取消", "Cancelled"))
+                    self.lbl_dl.setStyleSheet("color:#d97706;")
+                    self.txt_dl.append(T("已取消下载", "Download cancelled"))
+                else:
+                    self.lbl_dl.setText(T("✖ 下载失败", "✖ Download failed"))
+                    self.lbl_dl.setStyleSheet("color:#e5484d;")
+                    self.txt_dl.append(T("✖ 下载失败：", "✖ Download failed: ") + str(msg))
+                    # 失败后允许复制同一个抖音链接再次自动重试（之前 handled 集合会永久拦住）
+                    try:
+                        if getattr(self, "dl_last_url", "") in self.clip_handled:
+                            self.clip_handled.discard(self.dl_last_url)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def _maybe_refresh_upstream(self, snap):
+        """运行中检测到系统代理状态变化（开启/关闭/切端口）时，后台静默切换保存服务上游。"""
+        try:
+            if self.busy or self.smoke or not snap.get("running"):
+                return
+            if not core.upstream_needs_refresh(self.cfg, snap):
+                return
+            port = int(self.cfg.get("port", 8080))
+            sig = ((snap.get("upstream") or {}).get("url") or "",
+                   core.active_mitm_upstream(port) or "")
+            skip = getattr(self, "_upstream_refresh_skip", None) or {}
+            if skip.get("sig") == sig and time.time() - float(skip.get("ts") or 0) < 30.0:
+                return
+            self._upstream_refresh_skip = {"sig": sig, "ts": time.time()}
+            self._run_busy(
+                T("检测到网络代理变化，正在自动切换…", "Network proxy changed; switching…"),
+                lambda log: core.refresh_capture_upstream(self.cfg, log),
+                quiet=True,
+            )
+        except Exception:
+            pass
+
+    def poll_status(self):
+        if self.smoke:
+            return
+        if not self.busy:
+            try:
+                snap = core.snapshot(self.cfg)
+                self._apply_snapshot(snap)
+                self._maybe_refresh_upstream(snap)
+            except Exception:
+                pass
+        try:
+            self.refresh_log(force=False)
+        except Exception:
+            pass
+        try:
+            items = core.list_saved_videos(self.cfg["save_dir"], 1)
+            sig = (len(items), items[0]["mtime"] if items else 0, items[0]["name"] if items else "")
+            if sig != self._saved_sig:
+                self._saved_sig = sig
+                self.refresh_saved()
+        except Exception:
+            pass
+
+    def clip_tick(self):
+        try:
+            if not self.clip_initialized:
+                self.clip_initialized = True
+                try:
+                    self.last_clip = QApplication.clipboard().text() or ""
+                except Exception:
+                    self.last_clip = ""
+            elif not self.cfg.get("clipboard_watch", True):
+                # 关闭剪贴板识别期间仍同步当前剪贴板，避免重新开启时把之前复制的旧链接当成新复制的自动下载
+                try:
+                    self.last_clip = QApplication.clipboard().text() or ""
+                except Exception:
+                    pass
+            elif not self.dl_running and not self.busy:
+                try:
+                    txt = QApplication.clipboard().text() or ""
+                except Exception:
+                    txt = ""
+                if txt and txt != self.last_clip:
+                    self.last_clip = txt
+                    u = core.extract_douyin_url(txt)
+                    if u and u not in self.clip_handled:
+                        self.clip_handled.add(u)
+                        if len(self.clip_handled) > 80:
+                            self.clip_handled.clear()
+                        self.tabs.setCurrentWidget(self.page_link)
+                        self.start_download(url=u)
+        except Exception:
+            pass
+
+    # ================================================================== 关闭
+    def closeEvent(self, event):
+        if self.busy:
+            r = QMessageBox.question(self, T("正在处理中", "Working"),
+                                     T("后台任务还在进行中，确定要退出吗？", "A background task is still running. Exit anyway?"),
+                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if r != QMessageBox.Yes:
+                event.ignore()
+                return
+        if self.dl_running and self.dl_cancel:
+            self.dl_cancel.set()
+            proc = self.dl_proc_holder.get("proc")
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+        if self.diag_dialog is not None:
+            try:
+                self.diag_dialog.close()
+            except Exception:
+                pass
+        if self.cfg.get("restore_on_exit", True):
+            try:
+                snap = core.snapshot(self.cfg)
+                need = bool(snap.get("mitm_pids") or snap.get("watchdog_pids")
+                            or snap.get("browser_worker_pids") or snap.get("douyin_proxied")
+                            or snap.get("browser_proxied") or snap.get("proxy_risky"))
+                if need:
+                    self.hide()
+                    QApplication.processEvents()
+                    core.stop_capture(self.cfg)
+            except Exception:
+                pass
+        event.accept()
+
+
+def run_smoke(win):
+    out = os.environ.get("DY_SMOKE_OUT") or os.path.join(core.DATA_DIR, "smoke_result.txt")
+    try:
+        for i in range(win.tabs.count()):
+            win.tabs.setCurrentIndex(i)
+            QApplication.processEvents()
+        win.tabs.setCurrentIndex(0)
+        win.refresh_saved()
+        win.refresh_log(force=True)
+        win.open_diag()
+        QApplication.processEvents()
+        win.diag_dialog.run_selfcheck()
+        QApplication.processEvents()
+    except Exception:
+        try:
+            with open(out, "w", encoding="utf-8") as f:
+                f.write("SMOKE_FAIL\n" + traceback.format_exc())
+        except Exception:
+            pass
+        QApplication.quit()
+        return
+
+    def finish():
+        try:
+            diag = win.diag_dialog.txt_diag.toPlainText().strip()
+            result = (f"SMOKE_OK tabs={win.tabs.count()} state={win.snap.get('state')} "
+                      f"diag_lines={len(diag.splitlines())} exe={win.cfg.get('douyin_exe')}")
+            with open(out, "w", encoding="utf-8") as f:
+                f.write(result)
+        except Exception:
+            try:
+                with open(out, "w", encoding="utf-8") as f:
+                    f.write("SMOKE_FAIL\n" + traceback.format_exc())
+            except Exception:
+                pass
+        QApplication.quit()
+
+    if os.environ.get("DY_SMOKE_DOWNLOAD"):
+        url = os.environ.get("DY_SMOKE_DOWNLOAD")
+        state = {"done": False, "res": (False, "timeout", ""), "t0": time.time()}
+
+        log_path = out + ".log"
+
+        def dlog(s):
+            try:
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write(f"[{time.strftime('%H:%M:%S')}] {s}\n")
+            except Exception:
+                pass
+
+        def dl_worker():
+            try:
+                dlog(f"worker start url={url} cfg_link_dir={win.cfg.get('link_dir')}")
+                state["res"] = core.run_link_download(url, dict(win.cfg), on_line=dlog,
+                                                      on_progress=lambda p: None)
+                dlog("worker done " + repr(state["res"]))
+            except Exception as e:
+                state["res"] = (False, f"{type(e).__name__}: {e}", "")
+                dlog("worker exception " + traceback.format_exc())
+            state["done"] = True
+
+        threading.Thread(target=dl_worker, daemon=True).start()
+        timer = QTimer(win)
+        timer.setInterval(300)
+
+        def tick_dl():
+            if state["done"] or time.time() - state["t0"] > 90:
+                timer.stop()
+                ok, msg, path = state["res"]
+                sz = os.path.getsize(path) if path and os.path.isfile(path) else 0
+                with open(out, "w", encoding="utf-8") as f:
+                    f.write(("SMOKE_DOWNLOAD_OK " if (ok and sz > 100000) else "SMOKE_DOWNLOAD_FAIL ")
+                            + json.dumps({"ok": ok, "msg": msg, "size": sz}, ensure_ascii=False))
+                QApplication.quit()
+
+        timer.timeout.connect(tick_dl)
+        timer.start()
+        return
+
+    if os.environ.get("DY_SMOKE_CAPTURE") == "1":
+        try:
+            win.diag_dialog.close()
+        except Exception:
+            pass
+        win.tabs.setCurrentIndex(0)
+        st = {"stage": "starting", "t0": time.time(), "started": False, "stopped": False,
+              "snap1": {}, "snap2": {}, "err": ""}
+        try:
+            win.on_toggle()
+        except Exception:
+            st["err"] = traceback.format_exc()
+            st["stage"] = "done"
+        timer = QTimer(win)
+        timer.setInterval(250)
+
+        def tick():
+            try:
+                if st["stage"] == "starting":
+                    if time.time() - st["t0"] > 95:
+                        st["err"] = "start timeout: " + win.msg_text
+                        st["stage"] = "done"
+                    elif not win.busy:
+                        s1 = core.snapshot(win.cfg)
+                        st["snap1"] = {k: s1.get(k) for k in ("state", "running", "port", "watchdog",
+                                                              "douyin_proxied", "browser_worker",
+                                                              "browser_proxied", "browsers", "upstream",
+                                                              "proxy_risky", "proxy_external")}
+                        st["started"] = bool(s1.get("state") == "on" and s1.get("running"))
+                        st["stage"] = "stopping"
+                        st["t0"] = time.time()
+                        win.on_toggle()
+                elif st["stage"] == "stopping":
+                    if time.time() - st["t0"] > 85:
+                        st["err"] = "stop timeout: " + win.msg_text
+                        st["stage"] = "done"
+                    elif not win.busy:
+                        s2 = core.snapshot(win.cfg)
+                        st["snap2"] = {k: s2.get(k) for k in ("state", "running", "watchdog",
+                                                              "douyin_proxied", "browser_proxied",
+                                                              "browser_worker", "proxy_risky",
+                                                              "proxy_external")}
+                        st["stopped"] = bool(s2.get("state") == "off" and s2.get("douyin_proxied") == 0
+                                             and s2.get("browser_proxied") == 0
+                                             and not s2.get("browser_worker")
+                                             and not s2.get("proxy_risky"))
+                        st["stage"] = "done"
+                if st["stage"] == "done":
+                    timer.stop()
+                    ok = st["started"] and st["stopped"] and not st["err"]
+                    result = (("SMOKE_CAPTURE_OK " if ok else "SMOKE_CAPTURE_FAIL ")
+                              + json.dumps(st, ensure_ascii=False))
+                    try:
+                        with open(out, "w", encoding="utf-8") as f:
+                            f.write(result)
+                    except Exception:
+                        pass
+                    QApplication.quit()
+            except Exception:
+                st["err"] = traceback.format_exc()
+                st["stage"] = "done"
+
+        timer.timeout.connect(tick)
+        timer.start()
+        return
+
+    # 等待「检查与日志」自检真正跑完再写结果（原来固定 1.8 秒，只拿到“正在自检”一行）
+    wait_t0 = time.time()
+    wait_timer = QTimer(win)
+    wait_timer.setInterval(200)
+
+    def tick_smoke():
+        try:
+            txt = win.diag_dialog.txt_diag.toPlainText() if win.diag_dialog is not None else ""
+            done_tags = ("[正常]", "[异常]", "[警告]", "[OK]", "[ERROR]", "[WARN]")
+            done = any(tag in txt for tag in done_tags) and "正在自检" not in txt and "Running checks…" not in txt
+            if done or time.time() - wait_t0 > 25.0:
+                wait_timer.stop()
+                finish()
+        except Exception:
+            wait_timer.stop()
+            finish()
+
+    wait_timer.timeout.connect(tick_smoke)
+    wait_timer.start()
+    return
+
+
+def main():
+    smoke = "--smoke" in sys.argv
+    app = QApplication(sys.argv)
+    try:
+        set_language(core.load_config().get("language", "zh"))
+    except Exception:
+        set_language("zh")
+    app.setFont(QFont(T("Microsoft YaHei UI", "Segoe UI"), 10))
+    app.setStyleSheet(QSS)
+
+    mutex_handle = None
+    if not smoke and "--allow-multi" not in sys.argv:
+        try:
+            mutex_handle = ctypes.windll.kernel32.CreateMutexW(None, False, "DouyinVideoHelper_SingleInstance_v2")
+            app._single_instance_mutex = mutex_handle  # 持有句柄直到进程退出，防止单实例互斥体被回收
+            if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+                QMessageBox.information(None, app_title(), T("缓存视频抓取软件已经在运行了，请在任务栏中切换过去。",
+                                                            "Cache Video Capture is already running. Switch to it from the taskbar."))
+                return 0
+        except Exception:
+            pass
+
+    win = MainWindow(smoke=smoke)
+    screen = app.primaryScreen()
+    if screen is not None:
+        geo = screen.availableGeometry()
+        win.move(geo.center().x() - win.width() // 2, max(geo.top(), geo.center().y() - win.height() // 2 - 10))
+    win.show()
+    if smoke:
+        QTimer.singleShot(300, lambda: run_smoke(win))
+    rc = app.exec()
+    try:
+        if smoke and win.diag_dialog is not None:
+            win.diag_dialog.close()
+    except Exception:
+        pass
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
