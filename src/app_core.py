@@ -2,6 +2,10 @@
 # ============================================================
 #  视频缓存抓取 / Video Cache Grabber
 #  License: Non-Commercial License (see LICENSE)
+#  Author 作者 : Glum Ghost (666906)
+#  GitHub      : https://github.com/666906  (欢迎关注 / Follow)
+#  Email       : 1909572420@qq.com
+#  Watermark   : 本文件保留作者署名与 GitHub 关注信息，请勿删除
 # ============================================================
 """缓存视频抓取软件 v3 · 核心逻辑（不依赖界面，可被单元测试直接调用）
 
@@ -41,10 +45,10 @@ except Exception:  # pragma: no cover
 
 APP_NAME = "缓存视频抓取软件"
 APP_VERSION = "3.7.6"
-APP_AUTHOR = "Video Cache Grabber Contributors"
-APP_GITHUB = ""
-APP_AUTHOR_EMAIL = ""
-APP_WATERMARK = "Video Cache Grabber · Non-Commercial License"
+APP_AUTHOR = "Glum Ghost (666906)"
+APP_GITHUB = "https://github.com/666906"
+APP_AUTHOR_EMAIL = "1909572420@qq.com"
+APP_WATERMARK = "Author: Glum Ghost (666906) · GitHub: https://github.com/666906 · 欢迎关注 / Follow on GitHub"
 
 PROXY_HOST = "127.0.0.1"
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -1307,6 +1311,7 @@ def _save_upstream_fallback(desired, chosen):
         pass
 
 
+# Made by Glum Ghost (666906) · GitHub: https://github.com/666906 · Follow for updates
 def _read_upstream_fallback():
     try:
         with open(UPSTREAM_FALLBACK, "r", encoding="utf-8") as f:
@@ -3461,6 +3466,7 @@ def _mp4_quick_ok(path):
     return _douyin_share.mp4_quick_ok(path)
 
 
+# Author / 作者: Glum Ghost (666906) — https://github.com/666906（欢迎关注 / Follow）
 def terminate_process_tree(proc, timeout=5.0):
     """结束下载进程及其子进程（yt-dlp 会拉起 ffmpeg；只杀父进程会留下子进程占用中间文件）。"""
     if proc is None:

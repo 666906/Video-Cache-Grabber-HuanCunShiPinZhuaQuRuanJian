@@ -2,6 +2,10 @@
 # ============================================================
 #  视频缓存抓取 / Video Cache Grabber
 #  License: Non-Commercial License (see LICENSE)
+#  Author 作者 : Glum Ghost (666906)
+#  GitHub      : https://github.com/666906  (欢迎关注 / Follow)
+#  Email       : 1909572420@qq.com
+#  Watermark   : 本文件保留作者署名与 GitHub 关注信息，请勿删除
 # ============================================================
 """缓存视频抓取软件 v3 · 图形界面（Qt / PySide6，便携精简版）
 
@@ -359,6 +363,7 @@ class DiagDialog(QDialog):
         cfg = dict(self.win.cfg)
         lg = get_language()
 
+        # [Author Watermark] Glum Ghost (666906) · GitHub: https://github.com/666906 · 欢迎关注 / Follow on GitHub
         def worker():
             try:
                 text = core.format_diagnostics(core.run_diagnostics(cfg, lang=lg), lang=lg)
@@ -523,8 +528,8 @@ class MainWindow(QMainWindow):
         foot = QHBoxLayout()
         foot.setContentsMargins(20, 2, 20, 8)
         self.lbl_foot = QLabel(TF(
-            "v{ver}  ·  便携版  ·  不修改系统代理  ·  不设置开机自启  ·  视频缓存抓取",
-            "v{ver}  ·  Portable  ·  Never changes the system proxy  ·  No startup entry  ·  Video Cache Grabber",
+            "v{ver}  ·  便携版  ·  不修改系统代理  ·  不设置开机自启  ·  作者：Glum Ghost (666906)  ·  GitHub：github.com/666906（欢迎关注）",
+            "v{ver}  ·  Portable  ·  Never changes the system proxy  ·  No startup entry  ·  By Glum Ghost (666906)  ·  GitHub: github.com/666906 (follow!)",
             ver=VERSION))
         self.lbl_foot.setObjectName("footer")
         foot.addWidget(self.lbl_foot)
@@ -936,6 +941,7 @@ class MainWindow(QMainWindow):
         else:
             self.set_msg(T("✔ 网页视频与哔哩哔哩选项已保存。", "✔ Web video and Bilibili options saved."), ok=True)
 
+    # 版权与作者水印：Glum Ghost (666906) · GitHub: https://github.com/666906 · 请勿删除
     def restart_browsers_now(self):
         if self.busy:
             return
@@ -1461,6 +1467,37 @@ class MainWindow(QMainWindow):
         tip.setWordWrap(True)
         vl.addWidget(tip)
 
+        # ---- 作者水印与 GitHub 关注卡片 ----
+        author = QFrame()
+        author.setObjectName("infoBox")
+        al = QHBoxLayout(author)
+        al.setContentsMargins(16, 10, 16, 10)
+        al.setSpacing(12)
+        av = QLabel()
+        av.setFixedSize(56, 56)
+        av.setAlignment(Qt.AlignCenter)
+        try:
+            pm = QIcon(resource_path("app_icon.ico")).pixmap(56, 56)
+            if not pm.isNull():
+                av.setPixmap(pm)
+        except Exception:
+            pass
+        al.addWidget(av)
+        avcol = QVBoxLayout()
+        avcol.setSpacing(2)
+        lbl_a1 = QLabel(TF("作者：{name}  ·  欢迎关注 GitHub 支持更新",
+                           "Author: {name}  ·  Follow on GitHub for updates", name=core.APP_AUTHOR))
+        lbl_a1.setObjectName("featureTitle")
+        lbl_a2 = QLabel("GitHub: " + core.APP_GITHUB + "  ·  Email: " + core.APP_AUTHOR_EMAIL)
+        lbl_a2.setObjectName("hint")
+        lbl_a2.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        avcol.addWidget(lbl_a1)
+        avcol.addWidget(lbl_a2)
+        al.addLayout(avcol, 1)
+        gh_url = core.APP_GITHUB
+        al.addWidget(self._btn(T("关注 GitHub（@666906）", "Follow @666906 on GitHub"),
+                               lambda: QDesktopServices.openUrl(QUrl(gh_url)), kind="green", bold=True))
+        vl.addWidget(author)
         vl.addStretch(1)
 
     # ================================================================== 设置页

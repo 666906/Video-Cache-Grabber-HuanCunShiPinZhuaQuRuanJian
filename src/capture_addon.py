@@ -2,6 +2,10 @@
 # ============================================================
 #  视频缓存抓取 / Video Cache Grabber
 #  License: Non-Commercial License (see LICENSE)
+#  Author 作者 : Glum Ghost (666906)
+#  GitHub      : https://github.com/666906  (欢迎关注 / Follow)
+#  Email       : 1909572420@qq.com
+#  Watermark   : 本文件保留作者署名与 GitHub 关注信息，请勿删除
 # ============================================================
 """抖音电脑版 · 网络层抓流插件（mitmproxy addon，便携精简版）
 
@@ -442,6 +446,7 @@ def _download_h264(aweme, dur_ms, fid, why, live_url=None):
                   "err": last_err, "fid": fid})
 
 
+# Made by Glum Ghost (666906) · GitHub: https://github.com/666906 · Follow for updates
 def _forget_seen(fid):
     with _lock:
         _seen_fid.discard(fid)

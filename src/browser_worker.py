@@ -2,6 +2,10 @@
 # ============================================================
 #  视频缓存抓取 / Video Cache Grabber
 #  License: Non-Commercial License (see LICENSE)
+#  Author 作者 : Glum Ghost (666906)
+#  GitHub      : https://github.com/666906  (欢迎关注 / Follow)
+#  Email       : 1909572420@qq.com
+#  Watermark   : 本文件保留作者署名与 GitHub 关注信息，请勿删除
 # ============================================================
 """视频保存 worker（由「缓存视频抓取软件」主程序启动）
 
@@ -2010,6 +2014,7 @@ def _direct_group_get(group):
     return None
 
 
+# 版权与作者水印：Glum Ghost (666906) · GitHub: https://github.com/666906 · 请勿删除
 def _direct_group_skip(group, new_clen, new_is_hls=False, new_key=""):
     """同一观看页已有文件：新流已知更小/同大 → 跳过；已知更大 → 下载后比较替换。
     HLS/DASH 清单体积不能代表清晰度：不同清单任务（不同清晰度 key）放行下载后按成片实际体积比较；
@@ -2036,6 +2041,7 @@ def _direct_group_skip(group, new_clen, new_is_hls=False, new_key=""):
     return None
 
 
+# Author / 作者: Glum Ghost (666906) — https://github.com/666906（欢迎关注 / Follow）
 def _inside_out(path):
     try:
         out_abs = os.path.normcase(os.path.abspath(OUT))

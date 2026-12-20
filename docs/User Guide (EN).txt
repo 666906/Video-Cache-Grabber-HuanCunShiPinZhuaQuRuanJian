@@ -1,6 +1,7 @@
 Cache Video Capture v3.7.6 — Portable Edition User Guide (English)
 ==================================================================
 
+[Author watermark] Author: Glum Ghost (666906)  ·  GitHub: https://github.com/666906 (welcome to follow)  ·  Email: 1909572420@qq.com
 
 [Portable: copy the whole folder]
 Copy the entire "缓存视频抓取软件_便携版" folder (do not copy the exe alone) to another
@@ -209,6 +210,17 @@ are not copied with the portable folder.
 - Port in use: a free port is chosen automatically at start.
 - Certificate: installed only in the current user's trusted root store. To remove it, delete only the
   mitmproxy certificate issued for this app in certmgr.msc (its certificate file is in the data folder).
+
+============================================================
+[Author Watermark]
+  Author: Glum Ghost (666906)
+  GitHub: https://github.com/666906  (welcome to follow for updates)
+  Email: 1909572420@qq.com
+  This app and its guides are created and maintained by Glum Ghost (666906).
+  Please keep this attribution and GitHub follow link when sharing, copying or modifying.
+  For feedback or updates, visit GitHub and follow / star: https://github.com/666906
+============================================================
+
 
 ============================================================
 [License]

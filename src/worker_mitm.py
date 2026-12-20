@@ -2,6 +2,10 @@
 # ============================================================
 #  视频缓存抓取 / Video Cache Grabber
 #  License: Non-Commercial License (see LICENSE)
+#  Author 作者 : Glum Ghost (666906)
+#  GitHub      : https://github.com/666906  (欢迎关注 / Follow)
+#  Email       : 1909572420@qq.com
+#  Watermark   : 本文件保留作者署名与 GitHub 关注信息，请勿删除
 # ============================================================
 """便携运行时入口：用真实 Python 解释器运行 mitmdump（避免 PyInstaller 打包 mitmproxy 联网异常）。"""
 import os

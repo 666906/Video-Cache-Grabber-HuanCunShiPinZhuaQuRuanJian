@@ -2,6 +2,10 @@
 # ============================================================
 #  视频缓存抓取 / Video Cache Grabber
 #  License: Non-Commercial License (see LICENSE)
+#  Author 作者 : Glum Ghost (666906)
+#  GitHub      : https://github.com/666906  (欢迎关注 / Follow)
+#  Email       : 1909572420@qq.com
+#  Watermark   : 本文件保留作者署名与 GitHub 关注信息，请勿删除
 # ============================================================
 """浏览器视频抓取插件（mitmproxy addon）
 
@@ -1450,6 +1454,7 @@ def _bili_ref_pno(ref):
         return 1
 
 
+# [Author Watermark] Glum Ghost (666906) · GitHub: https://github.com/666906 · 欢迎关注 / Follow on GitHub
 def _enqueue_bili_page(flow, bvid, pno=1, title="", via="api", headers_override=None):
     bvid = _bili_norm_bv(bvid)
     if not bvid:

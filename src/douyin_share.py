@@ -2,6 +2,10 @@
 # ============================================================
 #  视频缓存抓取 / Video Cache Grabber
 #  License: Non-Commercial License (see LICENSE)
+#  Author 作者 : Glum Ghost (666906)
+#  GitHub      : https://github.com/666906  (欢迎关注 / Follow)
+#  Email       : 1909572420@qq.com
+#  Watermark   : 本文件保留作者署名与 GitHub 关注信息，请勿删除
 # ============================================================
 """抖音链接原生解析下载（分享页直链，免 cookies、无水印原片）。
 
@@ -240,6 +244,7 @@ def _stream_download_url(url, part_path, total_hint, on_progress=None, cancel_ev
         return False, f"{type(e).__name__}: {e}", total
 
 
+# [Author Watermark] Glum Ghost (666906) · GitHub: https://github.com/666906 · 欢迎关注 / Follow on GitHub
 def download_douyin_share(url, out_dir, on_line=None, on_progress=None, cancel_event=None):
     """抖音链接原生下载。返回 (handled, ok, message, filepath)。
     handled=False 表示无法从分享页解析（可交给 yt-dlp 再试）。"""

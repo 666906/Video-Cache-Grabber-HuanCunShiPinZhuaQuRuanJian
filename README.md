@@ -1,5 +1,7 @@
 # 视频缓存抓取 / Video Cache Grabber
 
+**作者 / Author:** Glum Ghost (666906) · [GitHub](https://github.com/666906)（欢迎关注 / Follow for updates）
+
 **中文** | [English](#english)
 
 > **严禁商业化 / Non-Commercial Only**
@@ -183,3 +185,15 @@ To prepare a source environment:
 ### Disclaimer
 
 This project is intended for personal, lawful video backup and learning/research only. Users must comply with applicable laws and the terms of service of video platforms, and respect copyright. Do not use this project to save or distribute infringing content, and do not use it for any commercial purpose.
+
+---
+
+## 作者水印 / Author Watermark
+
+**Glum Ghost (666906)**
+
+- GitHub: https://github.com/666906 （欢迎关注 / Follow for updates）
+- Email: 1909572420@qq.com
+- 本软件及文档由 Glum Ghost (666906) 制作并维护；转发、复制或修改时请保留本署名与 GitHub 关注信息。
+- Created and maintained by Glum Ghost (666906). Please keep this attribution and GitHub follow link when sharing, copying or modifying.
+- 本项目仅限非商业使用，严禁商业化。 / Non-commercial use only; commercial use is strictly prohibited.

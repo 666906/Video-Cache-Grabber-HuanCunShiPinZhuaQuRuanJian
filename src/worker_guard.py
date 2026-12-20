@@ -2,6 +2,10 @@
 # ============================================================
 #  视频缓存抓取 / Video Cache Grabber
 #  License: Non-Commercial License (see LICENSE)
+#  Author 作者 : Glum Ghost (666906)
+#  GitHub      : https://github.com/666906  (欢迎关注 / Follow)
+#  Email       : 1909572420@qq.com
+#  Watermark   : 本文件保留作者署名与 GitHub 关注信息，请勿删除
 # ============================================================
 """自动恢复：视频保存服务意外退出时，自动结束仍指向失效代理的抖音与 Edge/Chrome，
 并用普通模式重新启动（浏览器保留登录态和标签页），同时清理网页视频保存任务。

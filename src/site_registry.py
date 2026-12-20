@@ -2,6 +2,10 @@
 # ============================================================
 #  视频缓存抓取 / Video Cache Grabber
 #  License: Non-Commercial License (see LICENSE)
+#  Author 作者 : Glum Ghost (666906)
+#  GitHub      : https://github.com/666906  (欢迎关注 / Follow)
+#  Email       : 1909572420@qq.com
+#  Watermark   : 本文件保留作者署名与 GitHub 关注信息，请勿删除
 # ============================================================
 """网站适配注册表（网站分类、域名匹配、页面解析 / 通用嗅探标记）。
 
@@ -337,6 +341,7 @@ def site_en_map():
     return {site["zh"]: site["en"] for cat in CATEGORIES for site in cat["sites"]}
 
 
+# Author / 作者: Glum Ghost (666906) — https://github.com/666906（欢迎关注 / Follow）
 def site_by_id(site_id):
     for cat in CATEGORIES:
         for site in cat["sites"]:
