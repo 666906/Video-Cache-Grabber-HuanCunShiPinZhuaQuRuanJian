@@ -31,6 +31,7 @@
      分享页解析兜底，不在错误路径上浪费用户时间；
   5. 任何异常都不抛出，统一返回 {"ok": False, ...}；摘要/错误文本绝不包含带签名 URL。
 """
+import gzip
 import http.cookiejar
 import json
 import random
@@ -40,6 +41,23 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
+
+
+def _ssl_context():
+    """系统证书库 + certifi 补充（Windows 便携 runtime 缺部分公共根证书时仍可正常校验）。"""
+    try:
+        ctx = ssl.create_default_context()
+    except Exception:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.check_hostname = True
+    try:
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+    except Exception:
+        pass
+    return ctx
 
 from douyin_abogus import ABogus, browser_info_from_screen
 import douyin_websign
@@ -177,6 +195,35 @@ def _parse_cookie_header(cookie):
     return out
 
 
+def _decode_body(raw, headers=None):
+    if not raw or headers is None:
+        return raw or b""
+    try:
+        ce = str(headers.get("Content-Encoding") or "").lower().strip()
+    except Exception:
+        ce = ""
+    if not ce or ce == "identity" or "br" in ce:
+        return raw
+    if "gzip" in ce or "x-gzip" in ce:
+        try:
+            return gzip.decompress(raw)
+        except Exception:
+            try:
+                d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                return d.decompress(raw) + d.flush()
+            except Exception:
+                return raw
+    if "deflate" in ce:
+        try:
+            return zlib.decompress(raw)
+        except Exception:
+            try:
+                return zlib.decompress(raw, -zlib.MAX_WBITS)
+            except Exception:
+                return raw
+    return raw
+
+
 # ======================================================================
 # HTTP 会话（标准库，独立 CookieJar，默认绕过系统代理）
 # ======================================================================
@@ -193,7 +240,7 @@ class _Session:
         else:
             handlers.append(urllib.request.ProxyHandler({}))
         try:
-            handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+            handlers.append(urllib.request.HTTPSHandler(context=_ssl_context()))
         except Exception:
             pass
         self.opener = urllib.request.build_opener(*handlers)
@@ -215,15 +262,19 @@ class _Session:
     def request(self, method, url, headers=None, data=None, timeout=None, max_bytes=3_000_000):
         """返回 (status, raw_bytes)；网络异常统一折成 status=0，不抛异常。"""
         try:
-            req = urllib.request.Request(str(url), data=data, headers=headers or {}, method=method)
+            hdrs = dict(headers or {})
+            if not any(str(k).lower() == "accept-encoding" for k in hdrs):
+                hdrs["Accept-Encoding"] = "gzip, deflate"
+            req = urllib.request.Request(str(url), data=data, headers=hdrs, method=method)
             with self.opener.open(req, timeout=timeout or self.timeout) as r:
-                raw = r.read(int(max_bytes))
+                raw = _decode_body(r.read(int(max_bytes)), r.headers)
                 return int(r.getcode() or 200), raw
         except urllib.error.HTTPError as e:
             try:
                 raw = e.read(200_000)
             except Exception:
                 raw = b""
+            raw = _decode_body(raw, getattr(e, "headers", None))
             return int(e.code or 0), raw
         except Exception:
             return 0, b""

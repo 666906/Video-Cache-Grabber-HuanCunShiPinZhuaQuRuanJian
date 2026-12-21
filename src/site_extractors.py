@@ -46,6 +46,7 @@ v4.3.0 再为全部海外注册站补上 yt-dlp 失败后的二级原生兜底�
 上游许可：yt-dlp（Unlicense）、lux（MIT）、Douyin_TikTok_Download_API（Apache-2.0）、
 DouyinLiveRecorder（MIT），本项目均保留了源项目署名与许可说明。
 """
+import gzip
 import http.cookiejar
 import json
 import re
@@ -53,6 +54,7 @@ import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 try:
     import site_registry as _sr
@@ -187,6 +189,63 @@ _QUALITY_HEIGHT = {
 # ======================================================================
 # HTTP 会话（stdlib：urllib + CookieJar；直连/代理可选；限制读取大小）
 # ======================================================================
+def _decompress_body(raw, headers=None):
+    """按 Content-Encoding 解压 gzip/deflate 响应；兼容服务端未协商也返回 gzip 的情况。
+    截断的压缩流用 decompressobj 尽量还原已收到的部分，绝不把压缩字节当文本解析。"""
+    if not raw or headers is None:
+        return raw if isinstance(raw, (bytes, bytearray)) else b""
+    try:
+        ce = str(headers.get("Content-Encoding") or "").lower().strip()
+    except Exception:
+        ce = ""
+    if not ce or ce == "identity" or "br" in ce:
+        return raw
+    if "gzip" in ce or "x-gzip" in ce:
+        try:
+            return gzip.decompress(raw)
+        except Exception:
+            try:
+                d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                return d.decompress(raw) + d.flush()
+            except Exception:
+                return raw
+    if "deflate" in ce:
+        try:
+            return zlib.decompress(raw)
+        except Exception:
+            try:
+                return zlib.decompress(raw, -zlib.MAX_WBITS)
+            except Exception:
+                return raw
+    return raw
+
+
+def _safe_err_text(exc, limit=100):
+    s = " ".join(str(exc or "").split())
+    if not s:
+        return type(exc).__name__
+    return s[:limit]
+
+
+def _ssl_context():
+    """标准 TLS 校验上下文：系统证书库 + certifi 公共根证书补充。
+    Windows 便携 runtime 的系统证书库可能缺少部分公共根证书（如 ok.ru），
+    只靠 ssl.create_default_context() 会报 CERTIFICATE_VERIFY_FAILED；
+    在保留系统证书（含企业/代理自签根）的基础上追加 certifi，二者取并集。"""
+    try:
+        ctx = ssl.create_default_context()
+    except Exception:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.check_hostname = True
+    try:
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+    except Exception:
+        pass
+    return ctx
+
+
 class _Http:
     """极简 HTTP 客户端：自动维护 Cookie（含服务端 Set-Cookie），默认直连不走系统代理。"""
 
@@ -200,7 +259,7 @@ class _Http:
         else:
             handlers.append(urllib.request.ProxyHandler({}))
         try:
-            ctx = ssl.create_default_context()
+            ctx = _ssl_context()
             handlers.append(urllib.request.HTTPSHandler(context=ctx))
         except Exception:
             pass
@@ -209,6 +268,7 @@ class _Http:
             "User-Agent": _DESKTOP_UA,
             "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.6",
+            "Accept-Encoding": "gzip, deflate",
         }
         if headers:
             for k, v in headers.items():
@@ -238,19 +298,28 @@ class _Http:
             hdrs["Cookie"] = self.cookie_string()
         if headers:
             for k, v in headers.items():
-                if v is not None:
-                    hdrs[str(k)] = str(v)
+                if v is None:
+                    continue
+                ks = str(k)
+                for _ek in list(hdrs.keys()):
+                    if _ek.lower() == ks.lower():
+                        hdrs.pop(_ek, None)
+                hdrs[ks] = str(v)
         req = urllib.request.Request(str(url), data=data, headers=hdrs, method=method)
         try:
             with self.opener.open(req, timeout=timeout or self.timeout) as r:
                 raw = r.read(int(max_bytes or self.max_bytes))
-                return r.getcode() or 200, r.geturl() or str(url), r.headers, raw
+                hd = r.headers
+                raw = _decompress_body(raw, hd)
+                return r.getcode() or 200, r.geturl() or str(url), hd, raw
         except urllib.error.HTTPError as e:
             try:
                 raw = e.read(200_000)
             except Exception:
                 raw = b""
-            return int(e.code or 0), str(url), getattr(e, "headers", None), raw
+            hd = getattr(e, "headers", None)
+            raw = _decompress_body(raw, hd)
+            return int(e.code or 0), str(url), hd, raw
 
     def get_bytes(self, url, headers=None, timeout=None, max_bytes=None):
         return self._req(url, "GET", None, headers, timeout, max_bytes)
@@ -1100,11 +1169,13 @@ def is_overseas_url(url):
     if _sr is not None:
         try:
             for _cat in getattr(_sr, "CATEGORIES", []):
-                if _cat.get("id") in ("cn_video", "cn_short"):
-                    for _site in _cat.get("sites", []):
-                        for _d in _site.get("domains", []):
-                            if host == _d or host.endswith("." + _d):
-                                return False
+                for _site in _cat.get("sites", []):
+                    _sid_cat = str(_site.get("id") or "")
+                    if hasattr(_sr, "is_overseas_site") and _sr.is_overseas_site(_sid_cat):
+                        continue
+                    for _d in _site.get("domains", []):
+                        if host == _d or host.endswith("." + _d):
+                            return False
         except Exception:
             pass
     return True
@@ -1223,13 +1294,17 @@ def is_live_url(url, site_id="", live_hint=False):
     # ---- v4.4.0：剩余 DLR 直播平台（站点属性为直播的站点直接认定为直播） ----
     live_only = {
         "bigo", "pandatv", "winktv", "flextv", "popkontv", "liveme", "faceit",
-        "blued", "qiandurebo", "maoerfm", "looklive", "kugou", "huajiao", "liuxing",
+        "blued", "qiandurebo", "maoerfm", "looklive", "huajiao", "liuxing",
         "changliao", "yingke", "yinbo", "haixiu", "vvxqiu", "pplive", "sixroom",
         "taobao", "jd", "baidu_live", "lianjie", "laixiu",
     }
     if sid in live_only:
         _sp = urllib.parse.urlsplit(str(url or ""))
         return bool(path.strip("/") or _sp.query or _sp.fragment)
+    if sid == "kugou":
+        # kugou.com 也是音乐站点：只有繁星/直播子域或 /live/ 路径才视为直播，避免把普通歌曲页当直播。
+        return (host.startswith(("fanxing.", "fanxing2.", "live."))
+                or "/live/" in path or path.rstrip("/") == "/live")
     if sid == "yy":
         seg = path.strip("/").split("/")[0] if path.strip("/") else ""
         return bool(seg and not seg.startswith(("static", "download", "login", "help", "about", "channel", "ent", "category", "search", "index")))
@@ -1298,7 +1373,7 @@ def extract(url, site_id="", headers=None, cookie="", log=None, timeout=10.0, pr
             res.setdefault("engine", "native")
         return res
     except Exception as e:
-        return _fail(sid or _norm_site_id(site_id), "原生适配异常：" + type(e).__name__)
+        return _fail(sid or _norm_site_id(site_id), "原生适配异常：" + _safe_err_text(e))
 
 
 def extract_fallback(url, site_id="", headers=None, cookie="", log=None, timeout=10.0, proxy=""):
@@ -1354,7 +1429,7 @@ def extract_fallback(url, site_id="", headers=None, cookie="", log=None, timeout
             res.setdefault("engine", "native")
         return res
     except Exception as e:
-        return _fail(sid or _norm_site_id(site_id), "原生兜底异常：" + type(e).__name__)
+        return _fail(sid or _norm_site_id(site_id), "原生兜底异常：" + _safe_err_text(e))
 
 
 def extract_live(url, site_id="", headers=None, cookie="", log=None, timeout=10.0, proxy=""):
@@ -1375,7 +1450,7 @@ def extract_live(url, site_id="", headers=None, cookie="", log=None, timeout=10.
             res.setdefault("engine", "native")
         return res
     except Exception as e:
-        return {"ok": False, "site": sid or _norm_site_id(site_id), "error": "直播原生适配异常：" + type(e).__name__}
+        return {"ok": False, "site": sid or _norm_site_id(site_id), "error": "直播原生适配异常：" + _safe_err_text(e)}
 
 
 def best_stream(result_or_entry):

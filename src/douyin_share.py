@@ -14,6 +14,7 @@
     统一交给 runtime\\python.exe 子进程执行。
   · 只下载把 playwm 换成 play 后的无水印地址；如果只有带水印地址，宁可放弃也不下载带水印版本。
 """
+import gzip
 import json
 import os
 import re
@@ -21,10 +22,27 @@ import ssl
 import threading
 import urllib.parse
 import urllib.request
+import zlib
 
 DOUYIN_MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
                     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
                     "Mobile/15E148 Safari/604.1")
+
+
+def _ssl_context():
+    """系统证书库 + certifi 补充（Windows 便携 runtime 缺部分公共根证书时仍可正常校验）。"""
+    try:
+        ctx = ssl.create_default_context()
+    except Exception:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.check_hostname = True
+    try:
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+    except Exception:
+        pass
+    return ctx
 
 
 def sanitize_filename(s, n=60):
@@ -89,17 +107,48 @@ def douyin_aweme_id(u):
     return ""
 
 
+def _decode_body(raw, headers=None):
+    """解压 gzip/deflate 页面响应（抖音分享页/重定向页可能压缩）。"""
+    if not raw or headers is None:
+        return raw or b""
+    try:
+        ce = str(headers.get("Content-Encoding") or "").lower().strip()
+    except Exception:
+        ce = ""
+    if not ce or ce == "identity" or "br" in ce:
+        return raw
+    if "gzip" in ce or "x-gzip" in ce:
+        try:
+            return gzip.decompress(raw)
+        except Exception:
+            try:
+                d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                return d.decompress(raw) + d.flush()
+            except Exception:
+                return raw
+    if "deflate" in ce:
+        try:
+            return zlib.decompress(raw)
+        except Exception:
+            try:
+                return zlib.decompress(raw, -zlib.MAX_WBITS)
+            except Exception:
+                return raw
+    return raw
+
+
 def _http_get_text(url, log=None, limit=2_000_000, timeout=15):
     req = urllib.request.Request(url, headers={
         "User-Agent": DOUYIN_MOBILE_UA,
         "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9",
+        "Accept-Encoding": "gzip, deflate",
     })
-    ctx = ssl.create_default_context()
+    ctx = _ssl_context()
     openers = [urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx)]
     with urllib.request.build_opener(*openers).open(req, timeout=timeout) as r:
         final = r.geturl()
-        raw = r.read(limit)
+        raw = _decode_body(r.read(limit), r.headers)
         enc = "utf-8"
         try:
             enc = r.headers.get_content_charset() or "utf-8"
@@ -231,8 +280,9 @@ def _stream_download_url(url, part_path, total_hint, on_progress=None, cancel_ev
     req = urllib.request.Request(url, headers={
         "User-Agent": DOUYIN_MOBILE_UA,
         "Accept": "*/*",
+        "Accept-Encoding": "identity",
     })
-    ctx = ssl.create_default_context()
+    ctx = _ssl_context()
     total = int(total_hint or 0)
     got = 0
     cl = 0
@@ -334,7 +384,7 @@ def download_douyin_share(url, out_dir, on_line=None, on_progress=None, cancel_e
             cand_hints[u2] = raw_hints.get(u, 0)
     if not cands:
         return True, False, "分享页只给出了带水印地址，已放弃（不下载带水印版本）", ""
-    title = re.split(r"#", desc, 1)[0].strip() or desc or "抖音视频"
+    title = re.split(r"#", desc, maxsplit=1)[0].strip() or desc or "抖音视频"
     base = f"{sanitize_filename(title, 60)}_{str(aid)[-8:]}"
     dest = os.path.join(out_dir, base + ".mp4")
     n = 2

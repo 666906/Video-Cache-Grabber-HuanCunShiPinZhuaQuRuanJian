@@ -17,11 +17,13 @@
 """
 import atexit
 import json
+import gzip
 import os
 import queue
 import random
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import threading
@@ -29,6 +31,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -48,6 +51,22 @@ try:
     import site_extractors
 except Exception:
     site_extractors = None
+
+
+def _ssl_context():
+    """标准 TLS 校验上下文：系统证书库 + certifi 公共根证书补充（避免 Windows 缺根证书报错）。"""
+    try:
+        ctx = ssl.create_default_context()
+    except Exception:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.check_hostname = True
+    try:
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+    except Exception:
+        pass
+    return ctx
 
 ROOT = os.environ.get("DY_CAPTURE_ROOT") or os.path.join(
     os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "DouyinVideoHelper", "capture")
@@ -1009,8 +1028,12 @@ def _open_url(url, headers=None, timeout=45, use_range=True):
     else:
         handlers.append(urllib.request.ProxyHandler({}))
     handlers.append(_SafeRedirectHandler())
+    handlers.append(urllib.request.HTTPSHandler(context=_ssl_context()))
     opener = urllib.request.build_opener(*handlers)
-    req = urllib.request.Request(url, headers=headers or {})
+    hdrs = dict(headers or {})
+    if not any(str(k).lower() == "accept-encoding" for k in hdrs):
+        hdrs["Accept-Encoding"] = "identity"
+    req = urllib.request.Request(url, headers=hdrs)
     if use_range:
         req.add_header("Range", "bytes=0-")
     return opener.open(req, timeout=timeout)
@@ -1241,6 +1264,7 @@ def _download_direct_parallel(url, dest, base_h, total, timeout=45, page_url="",
                     urllib.request.ProxyHandler({"http": media_proxy, "https": media_proxy} if media_proxy else {}),
                     _SafeRedirectHandler(lambda newurl, _pu=page_url, _sid=site_id, _site=site:
                                          _cookie_header_for_url(newurl, page_url=_pu, site_id=_sid, site=_site)),
+                    urllib.request.HTTPSHandler(context=_ssl_context()),
                 ]
                 req = urllib.request.Request(url, headers=h)
                 got = 0
@@ -1317,6 +1341,8 @@ def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 
     ad = _site_adapter_for(url=url, site_id=site_id, site=site) or (
         _site_adapter_for(url=page_url, site_id=site_id, site=site) if page_url else None)
     base_h = _direct_base_headers(headers, page_url, ad, url, site_id, site)
+    if not any(str(k).lower() == "accept-encoding" for k in base_h):
+        base_h["Accept-Encoding"] = "identity"
     raw_fallback_pending = bool(_sanitize_active() and raw_headers != headers)
     tmp = dest + ".part"
     try:
@@ -1349,6 +1375,7 @@ def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 
                 urllib.request.ProxyHandler({"http": media_proxy, "https": media_proxy} if media_proxy else {}),
                 _SafeRedirectHandler(lambda newurl, _pu=page_url, _sid=site_id, _site=site:
                                      _cookie_header_for_url(newurl, page_url=_pu, site_id=_sid, site=_site)),
+                urllib.request.HTTPSHandler(context=_ssl_context()),
             ]
             progressed = False
             try:
@@ -1772,6 +1799,7 @@ def _run_bili_ytdlp(url, title_hint="", site="", referer="", user_agent="", ext_
         "format": selector, "outtmpl": {"default": _ytdlp_outtmpl_env()},
         "paths": {"home": out_dir}, "socket_timeout": 30,
         "retries": 2 if _SAFE_MODE else 4, "cachedir": False,
+        "proxy": "",
     }
     # B站客户端本来就是普通国内联网：下载也不走上游代理，避免外网节点触发地区/风控限制
     if jar:
@@ -1811,6 +1839,7 @@ def _run_bili_ytdlp(url, title_hint="", site="", referer="", user_agent="", ext_
         "--newline", "--no-colors", "--no-warnings", "--encoding", "utf-8",
         "--windows-filenames", "--socket-timeout", "30",
         "--retries", "2" if _SAFE_MODE else "4",
+        "--proxy", "",
         "--fragment-retries", "4" if _SAFE_MODE else "12",
         "--concurrent-fragments", ("1" if (_SAFE_MODE or not _flag("concurrent_fragments"))
                                    else NORMAL_FRAGMENT_CONCURRENCY),
@@ -1896,7 +1925,7 @@ def _run_bili_ytdlp(url, title_hint="", site="", referer="", user_agent="", ext_
     if timed_out["v"]:
         _cleanup_partial_files(out_dir, before)
         return None, "下载超时（超过 20 分钟）"
-    if rc == 0 and filepath and os.path.isfile(filepath) and os.path.getsize(filepath) > 30 * 1024:
+    if rc == 0 and filepath and os.path.isfile(filepath) and os.path.getsize(filepath) >= _min_media_bytes_for_path(filepath):
         return filepath, ""
     if rc == 0:
         cands = []
@@ -2274,6 +2303,9 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
             a += ["--ffmpeg-location", ffmpeg]
         if use_proxy:
             a += ["--proxy", use_proxy]
+        else:
+            # 显式空值：忽略 Windows 系统代理/环境代理，确保 B站直连与按策略的直连不被系统代理接管
+            a += ["--proxy", ""]
         if _SAFE_MODE:
             a += ["--sleep-requests", "0.5"]
             if _flag("safe_limit_rate"):
@@ -2331,7 +2363,7 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
                 if timed_out:
                     _cleanup_partial_files(out_dir, before)
                     return None, "下载超时（超过 20 分钟）"
-                if rc == 0 and filepath and os.path.isfile(filepath) and os.path.getsize(filepath) > 30 * 1024:
+                if rc == 0 and filepath and os.path.isfile(filepath) and os.path.getsize(filepath) >= _min_media_bytes_for_path(filepath):
                     return filepath, ""
                 # 有时 after_move 没打印（旧版模板差异）：找新增文件
                 if rc == 0:
@@ -2357,12 +2389,31 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
         except Exception:
             pass
 
+def _min_media_bytes_for_path(path):
+    e = os.path.splitext(str(path or ""))[1].lower()
+    if e in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif"):
+        return 1024
+    if e in (".mp3", ".m4a", ".aac", ".wav", ".ogg", ".flac", ".opus"):
+        return 8 * 1024
+    return 30 * 1024
+
+
 def _repair_file(path, ext=""):
-    """某些下载结果虽然完整但扩展名不规范；体积够大且 head 正常就直接接受。"""
+    """某些下载结果虽然完整但扩展名不规范；体积够大且 head 正常就直接接受。
+    图片/音频站（图集、播客/音乐直链）允许比视频更小的文件，避免几百 KB 以下的合法图片被误判失败。"""
     try:
         if not path or not os.path.isfile(path):
             return False
-        if os.path.getsize(path) < 30 * 1024:
+        e = str(ext or os.path.splitext(str(path))[1] or "").lower()
+        if e and not e.startswith("."):
+            e = "." + e
+        if e in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif"):
+            min_size = 1024
+        elif e in (".mp3", ".m4a", ".aac", ".wav", ".ogg", ".flac", ".opus"):
+            min_size = 8 * 1024
+        else:
+            min_size = 30 * 1024
+        if os.path.getsize(path) < min_size:
             return False
         return True
     except Exception:
@@ -2374,10 +2425,41 @@ def _repair_file(path, ext=""):
 #   · 与普通视频分开在后台线程录制，不阻塞其他保存任务
 #   · 先用 TS 落盘（断流/强停也能播放），结束后无转码封装为 MP4，失败则保留 TS
 # ======================================================================
+def _decode_http_body(raw, headers=None):
+    """按 Content-Encoding 解压 gzip/deflate；避免把压缩字节交给 HLS/JSON 解析器。"""
+    if not raw or headers is None:
+        return raw or b""
+    try:
+        ce = str(headers.get("Content-Encoding") or "").lower().strip()
+    except Exception:
+        ce = ""
+    if not ce or ce == "identity" or "br" in ce:
+        return raw
+    if "gzip" in ce or "x-gzip" in ce:
+        try:
+            return gzip.decompress(raw)
+        except Exception:
+            try:
+                d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                return d.decompress(raw) + d.flush()
+            except Exception:
+                return raw
+    if "deflate" in ce:
+        try:
+            return zlib.decompress(raw)
+        except Exception:
+            try:
+                return zlib.decompress(raw, -zlib.MAX_WBITS)
+            except Exception:
+                return raw
+    return raw
+
+
 def _http_get_text(url, hdr=None, proxy="", timeout=6.0, max_bytes=300000):
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {}),
         _SafeRedirectHandler(),
+        urllib.request.HTTPSHandler(context=_ssl_context()),
     )
     h = hdr or {}
     if _sanitize_active():
@@ -2385,10 +2467,13 @@ def _http_get_text(url, hdr=None, proxy="", timeout=6.0, max_bytes=300000):
     ua = h.get("user_agent") or h.get("User-Agent") or (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
-    req_h = {"User-Agent": ua}
+    req_h = {"User-Agent": ua, "Accept-Encoding": "gzip, deflate"}
     ref = h.get("referer") or h.get("Referer") or ""
     if ref:
         req_h["Referer"] = ref
+    org = h.get("origin") or h.get("Origin") or ""
+    if org:
+        req_h["Origin"] = org
     ck = h.get("cookie") or h.get("Cookie") or ""
     if ck:
         req_h["Cookie"] = ck
@@ -2396,7 +2481,7 @@ def _http_get_text(url, hdr=None, proxy="", timeout=6.0, max_bytes=300000):
         req_h = {k: _sanitize_header_value(v) for k, v in req_h.items()}
     req = urllib.request.Request(url, headers=req_h)
     with opener.open(req, timeout=timeout) as r:
-        data = r.read(max_bytes)
+        data = _decode_http_body(r.read(max_bytes), r.headers)
         cs = r.headers.get_content_charset() or "utf-8"
     return data.decode(cs, "replace")
 
@@ -2532,11 +2617,19 @@ def _page_has_live_hint(key):
 
 def _page_live_candidate(job):
     """快速判断页面是否值得用 yt-dlp 做直播元数据检查（只在后台分类线程里执行，不阻塞主循环）。"""
-    if job.get("live_hint"):
-        return True
-    if _page_has_live_hint(job.get("key") or ""):
+    _hint = bool(job.get("live_hint") or _page_has_live_hint(job.get("key") or ""))
+    if _hint:
         return True
     for u in (job.get("url") or "", job.get("page_url") or ""):
+        if not u:
+            continue
+        # 与站点适配器共用同一套 is_live_url 规则，避免像咪咕 /channel/、/match/、?liveid=
+        # 或新增直播站点被这里的关键词启发式漏掉而进不了直播分类。
+        try:
+            if site_extractors is not None and site_extractors.is_live_url(u, live_hint=False):
+                return True
+        except Exception:
+            pass
         try:
             p = urllib.parse.urlparse(str(u))
             path = (p.path or "").lower()
@@ -2575,6 +2668,8 @@ def _ytdlp_live_info(job):
     proxy = _proxy_for_request(url)
     if proxy:
         base_args += ["--proxy", proxy]
+    else:
+        base_args += ["--proxy", ""]
     if jar:
         base_args += ["--cookies", jar]
     if hdr.get("user_agent"):
@@ -4039,6 +4134,71 @@ def _wait_douyin_desktop_save(job, timeout=30.0):
     return ""
 
 
+def _save_extracted_result(res, job, site="", site_id="", title="", hdr=None, label="原生适配"):
+    """下载原生/兜底解析结果：单视频沿用旧逻辑；多条目图集/合集逐条保存全部条目。
+    返回 (first_filepath, error)。至少成功保存一个条目即视为成功，其余条目失败会继续尝试并记录日志。"""
+    if site_extractors is None or not isinstance(res, dict):
+        return "", "解析结果异常"
+    entries = res.get("entries")
+    if not isinstance(entries, list) or not entries:
+        entries = [res]
+    usable = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        st = site_extractors.best_stream(entry)
+        if st and st.get("url"):
+            usable.append((entry, st))
+    if not usable:
+        return "", "解析结果未返回可用媒体流"
+    multi = len(usable) > 1
+    parent_title = str(res.get("title") or title or "")
+    parent_id = str(res.get("id") or "")
+    parent_author = str(res.get("author") or "")
+    key = job.get("key") or ""
+    hdr = dict(hdr or {})
+    files = []
+    last_err = ""
+    seen_bases = set()
+    for idx, (entry, st) in enumerate(usable):
+        etitle = str(entry.get("title") or parent_title or title or "")
+        eid = str(entry.get("id") or parent_id or "")
+        eauthor = str(entry.get("author") or parent_author or "")
+        default_base = "_".join([x for x in (etitle, eid) if x])[:100] or "视频"
+        if multi and not eid:
+            default_base = "%s_%02d" % ((etitle or "视频")[:90], idx + 1)
+        fields = {"title": etitle, "id": eid, "site": site or site_id,
+                  "uploader": eauthor, "date": time.strftime("%Y%m%d")}
+        out_base = _render_save_name(fields, "", default_base)
+        if out_base in seen_bases:
+            out_base = _render_save_name(fields, "", default_base, suffix="_%02d" % (idx + 1))
+        seen_bases.add(out_base)
+        if multi:
+            _event("browser-progress", key=key, site=site or site_id,
+                   title=(title or etitle or res.get("title") or "")[:60],
+                   msg="%s：正在保存第 %d/%d 项…" % (label, idx + 1, len(usable)))
+        fp, err = _run_ytdlp(
+            st["url"], title_hint=etitle or title, site=site,
+            referer=st.get("referer") or hdr.get("referer") or "",
+            user_agent=st.get("user_agent") or hdr.get("user_agent") or "",
+            extra_kind="page", progress_key=job.get("key"), site_id=site_id,
+            out_base=out_base or "", stream_headers=site_extractors.ytdlp_header_args(st))
+        if fp and _repair_file(fp):
+            files.append(fp)
+            if multi:
+                _event("browser-progress", key=key, site=site or site_id,
+                       title=(title or etitle or res.get("title") or "")[:60],
+                       file=fp,
+                       msg="%s：已保存第 %d/%d 项：%s" % (label, idx + 1, len(usable), os.path.basename(fp)))
+        else:
+            last_err = str(err or "下载失败")
+            _log({"t": _now_t(), "event": "native-entry-miss", "site": site_id or site,
+                  "key": key, "index": idx + 1, "total": len(usable), "err": last_err[:120]})
+    if files:
+        return files[0], ""
+    return "", last_err or "下载失败"
+
+
 def _run_page_job(job):
     url = job.get("url") or ""
     site = job.get("site") or ""
@@ -4120,25 +4280,13 @@ def _run_page_job(job):
                 _nx_st = site_extractors.best_stream(_nx) if isinstance(_nx, dict) and _nx.get("ok") else None
                 if _nx_st:
                     _nx_title = str(_nx.get("title") or title or "")
-                    _nx_id = str(_nx.get("id") or "")
-                    _nx_author = str(_nx.get("author") or "")
                     _event("browser-progress", key=job.get("key"), site=site or _nx_sid,
                            title=(title or _nx_title or url)[:60],
                            msg=site_extractors.summarize(_nx)[:90])
-                    # 输出命名：沿用文件名模板（若设置）否则默认「标题_站点ID」
-                    _nx_default = "_".join([x for x in (_nx_title, _nx_id) if x])[:100] or "视频"
-                    _nx_base = _render_save_name(
-                        {"title": _nx_title, "id": _nx_id, "site": site or _nx_sid,
-                         "uploader": _nx_author, "date": time.strftime("%Y%m%d")},
-                        "", _nx_default)
-                    _nx_out = _nx_base or ""   # % 转义统一由 _run_ytdlp 的 out_base 处理一次
-                    fp, err = _run_ytdlp(
-                        _nx_st["url"], title_hint=_nx_title or title, site=site,
-                        referer=_nx_st.get("referer") or _nx_hdr.get("referer") or "",
-                        user_agent=_nx_st.get("user_agent") or _nx_hdr.get("user_agent") or "",
-                        extra_kind="page", progress_key=job.get("key"), site_id=_nx_sid,
-                        out_base=_nx_out, stream_headers=site_extractors.ytdlp_header_args(_nx_st))
-                    if fp and _repair_file(fp):
+                    fp, err = _save_extracted_result(
+                        _nx, job, site=site, site_id=_nx_sid, title=title, hdr=_nx_hdr,
+                        label="原生适配")
+                    if fp:
                         return fp, ""
                     _event("browser-progress", key=job.get("key"), site=site or _nx_sid,
                            title=(title or _nx_title or url)[:60],
@@ -4191,23 +4339,13 @@ def _run_page_job(job):
                 _fb_st = site_extractors.best_stream(_fb) if isinstance(_fb, dict) and _fb.get("ok") else None
                 if _fb_st and _fb_st.get("url"):
                     _fb_title = str(_fb.get("title") or title or "")
-                    _fb_id = str(_fb.get("id") or "")
-                    _fb_author = str(_fb.get("author") or "")
                     _event("browser-progress", key=job.get("key"), site=site or _final_sid,
                            title=(title or _fb_title or url)[:60],
                            msg=site_extractors.summarize(_fb)[:90])
-                    _fb_default = "_".join([x for x in (_fb_title, _fb_id) if x])[:100] or "视频"
-                    _fb_base = _render_save_name(
-                        {"title": _fb_title, "id": _fb_id, "site": site or _final_sid,
-                         "uploader": _fb_author, "date": time.strftime("%Y%m%d")},
-                        "", _fb_default)
-                    _bp, _berr = _run_ytdlp(
-                        _fb_st["url"], title_hint=_fb_title or title, site=site,
-                        referer=_fb_st.get("referer") or hdr.get("referer") or "",
-                        user_agent=_fb_st.get("user_agent") or hdr.get("user_agent") or "",
-                        extra_kind="page", progress_key=job.get("key"), site_id=_final_sid,
-                        out_base=_fb_base or "", stream_headers=site_extractors.ytdlp_header_args(_fb_st))
-                    if _bp and _repair_file(_bp):
+                    _bp, _berr = _save_extracted_result(
+                        _fb, job, site=site, site_id=_final_sid, title=title, hdr=hdr,
+                        label="站点原生兜底")
+                    if _bp:
                         return _bp, ""
                     _log({"t": _now_t(), "event": "native-fallback-download-miss",
                           "site": _final_sid, "key": job.get("key") or "",
@@ -4554,11 +4692,14 @@ def _bili_log_paths():
 
 def _bili_http_json(url, timeout=4.5):
     try:
-        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        op = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                         urllib.request.HTTPSHandler(context=_ssl_context()))
         req = urllib.request.Request(url, headers={
-            "User-Agent": _BILI_UA, "Referer": "https://www.bilibili.com/", "Accept": "application/json"})
+            "User-Agent": _BILI_UA, "Referer": "https://www.bilibili.com/", "Accept": "application/json",
+            "Accept-Encoding": "gzip, deflate"})
         with op.open(req, timeout=timeout) as r:
-            return json.loads(r.read(2 * 1024 * 1024).decode("utf-8", "replace"))
+            raw = _decode_http_body(r.read(2 * 1024 * 1024), r.headers)
+            return json.loads(raw.decode("utf-8", "replace"))
     except Exception:
         return None
 

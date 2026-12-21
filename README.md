@@ -9,12 +9,28 @@
 > This project is for personal, educational and non-commercial use only. **Any commercial use is strictly prohibited** without prior written permission, including resale, paid distribution, paid services, advertising or monetization, commercial deployment, and integration into commercial products.
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
-![Version](https://img.shields.io/badge/version-v4.4.0-green)
+![Version](https://img.shields.io/badge/version-v4.4.1-green)
 ![License](https://img.shields.io/badge/license-Non--Commercial-red)
 
 ---
 
 ## 中文
+
+### v4.4.1 更新摘要（对比 v4.4.0：全盘逐段复查与真实联网修复）
+
+**本次不改站点数量，集中修复隐藏 bug、边界崩溃与下载体验问题**：
+
+- **gzip/deflate 响应解压（关键）**：实测发现 `_Http` 未按 `Content-Encoding` 解压，斗鱼等返回 gzip 的站点页面被当成乱码解析；已为 `site_extractors._Http`、`browser_worker` HLS/DASH 探测与 B站桌面 JSON、`douyin_share`、`douyin_web` 统一补上 gzip/deflate 解压（含截断流容错），媒体直链请求显式 `Accept-Encoding: identity`。真实联网验证解压后的斗鱼页面、YY、六间房、虎扑、pixivision 正常解析。
+- **斗鱼直播新版 WebEncrypt V1 签名**：2026 斗鱼前端已改用 `getEncryption → getH5PlayV1`（临时 key + 多轮 MD5 auth + `enc_data`），旧 `md5(rid+did+tt+v)` 实测返回 403。已纯 Python 实现 V1 签名并保留旧接口/页面兜底；实测开播房间成功返回 FLV 流并验证首包为 `FLV` 数据。
+- **花椒主播主页**：补上 DLR 的 `/user/<uid>` 主播主页路线（`getUserFeeds` → `substream`），修复主页链接无法录制；保留 `/l/<id>` 短链路线与明确错误提示。
+- **京东直播 fragment 丢失**：HTTP 请求会丢弃 `#/12345?origin=0`，导致识别不到直播间；现同时解析原始/跳转后 fragment（兼容无 `?origin`），并加固主播内容接口空列表异常。
+- **快手直播坏数据阻断兜底**：API 中非 URL 字符串/异常列表会让 hls/flv 非空而跳过页面兜底，最终被 `_uniq` 过滤成空流；现只接受 `http(s)` 地址并安全遍历多清晰度数组，同时合并默认 `did` Cookie。
+- **直播候选判定统一**：`browser_worker._page_live_candidate()` 直接复用 `site_extractors.is_live_url()`，修复咪咕 `/channel/`、`/match/`、`?liveid=` 等链接漏归类；酷狗普通歌曲页不再误判为直播，仅繁星/直播子域与 `/live/` 视作直播。
+- **代理策略一致性**：链接下载 `_url_should_use_upstream()` 改用 `is_overseas_url()`，新移植的国内站（斗鱼/虎扑/糖豆等）不再被错误送进上游代理，海外新站走代理；新增代理传递回归测试。
+- **其它解析修复**：修复 `st >= 400 and not html` 应作 `or` 的状态判断（芒果TV、海外通用兜底）；知乎 `/video/<id>` 视频页不再被拒；微博直播 `stream_info`/TV `urls` 非字典防护；FlexTV 合并全部 sources；PopkonTV 从房间数据补 `mcPartnerCode`；淘宝直播按 `ud→hd→md→ld→lld` 排序并同时刷新 `_m_h5_tk_enc`；`is_overseas_url` 覆盖全部国内注册站点；SOOP 允许 `/bj/1` 短号路径。
+- **小体积图片/音频被误判失败**：`_repair_file` 与 yt-dlp 完成判定原先硬编码 30KB，几百 KB 以下合法图片/短音频会被丢弃；现按扩展名放宽为图片 1KB / 音频 8KB / 视频 30KB，并用本地 HTTP 服务实测 JPG、MP3 直链下载通过。
+- **错误信息与兜底提示**：原生适配/兜底异常不再只显示异常类名而丢失网络/代理原因；兜底日志文案由「海外站点原生兜底」改为「站点原生兜底适配」；HLS 探测补传 `Origin`。
+- **回归测试**：新增 `tests/test_v441_audit_fixes.py` 16 条（gzip/deflate、斗鱼 V1 签名、花椒主页、京东 fragment、快手坏数据、FlexTV/PopkonTV、淘宝排序、代理策略、小文件阈值、咪咕/酷狗直播判定等），全量 **539 passed**；真实联网冒烟通过：斗鱼直播、YY、六间房、虎扑视频兜底、pixivision 图集。海外站点与需登录站点仍以固定夹具验证。
 
 ### v4.4.0 更新摘要（对比 v4.3.0：全量移植 lux 剩余提取器 + DLR 剩余全部直播平台 + JS 签名纯 Python 重写 + 新增 42 站）
 
@@ -257,6 +273,22 @@
 ---
 
 ## English
+
+### What's New in v4.4.1 (vs v4.4.0: full code audit and real-network fixes)
+
+**No site-count changes; focused on hidden bugs, edge-case crashes and download UX**:
+
+- **gzip/deflate decoding (critical)**: `_Http` previously treated compressed responses as text, breaking gzip-returning sites such as Douyu. Added Content-Encoding decoding (gzip/deflate + tolerant truncated-stream fallback) to `site_extractors._Http`, `browser_worker` HLS/DASH probes and Bilibili desktop JSON, `douyin_share`, and `douyin_web`; media requests now send `Accept-Encoding: identity`. Verified live parsing of Douyu, YY, 6Room, Hupu and pixivision.
+- **Douyu WebEncrypt V1 live signature**: Douyu's 2026 frontend moved to `getEncryption → getH5PlayV1` (temporary key + multi-round MD5 auth + `enc_data`); the legacy `md5(rid+did+tt+v)` returned HTTP 403 in live tests. Added a pure-Python V1 implementation with legacy/page fallback; verified a live room returns a playable FLV stream (first bytes checked).
+- **Huajiao anchor homepage**: added `/user/<uid>` support (`getUserFeeds → substream`) alongside `/l/<id>`, with clear login/offline messages.
+- **JD Live fragment loss**: HTTP requests drop `#/12345?origin=0`; now parse the original/final fragment (also without `?origin`) and guard malformed title payloads.
+- **Kuaishou malformed API values**: non-URL tokens could make hls/flv look non-empty and block page fallback; now only `http(s)` URLs are accepted, multi-resolution arrays are safely traversed, and the default `did` cookie is merged.
+- **Unified live candidate detection**: `browser_worker._page_live_candidate()` now uses `site_extractors.is_live_url()`, fixing Migu `/channel/`, `/match/`, `?liveid=` links; Kugou music pages are no longer misclassified as live.
+- **Proxy consistency**: link download `_url_should_use_upstream()` now uses `is_overseas_url()` so newly ported domestic sites stay direct while overseas sites use the upstream proxy; regression test covers domestic/overseas proxy propagation.
+- **Other parser fixes**: corrected `st >= 400 and not html` to `or` (Mango TV, generic overseas fallback); Zhihu `/video/<id>` accepted; Weibo live non-dict guards; FlexTV merges all sources; PopkonTV uses the room's `mcPartnerCode`; Taobao live quality sorting and `_m_h5_tk_enc` refresh; `is_overseas_url` covers all registered domestic sites; SOOP `/bj/1` short room path.
+- **Small images/audio falsely rejected**: `_repair_file` and yt-dlp completion checks used a hard 30KB threshold; now extension-aware (images 1KB, audio 8KB, video 30KB), verified with local HTTP JPG/MP3 downloads.
+- **Error reporting**: native adapter/fallback errors include the concise underlying reason instead of only the exception class; fallback log wording is now generic (no longer "overseas" for domestic sites); HLS probe forwards `Origin`.
+- **Tests**: new `tests/test_v441_audit_fixes.py` (16 tests) plus full regression **539 passed**; live smoke passed for Douyu live, YY, 6Room, Hupu video fallback and pixivision gallery. Overseas/login-gated sites remain fixture-verified.
 
 ### What's New in v4.4.0 (vs v4.3.0: all remaining lux extractors + all remaining DLR live platforms + JS signatures rewritten in pure Python + 42 new sites)
 

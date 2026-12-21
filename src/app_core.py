@@ -51,7 +51,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "4.4.0"
+APP_VERSION = "4.4.1"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -5336,6 +5336,11 @@ def _url_should_use_upstream(url):
             return False
         if host.endswith((".local", ".lan", ".internal", ".localhost", ".home.arpa")):
             return False
+    if _site_extractors is not None:
+        try:
+            return bool(_site_extractors.is_overseas_url(url))
+        except Exception:
+            pass
     if any(host == d or host.endswith("." + d) for d in _DIRECT_LINK_DOMAINS):
         return False
     return True
@@ -5366,7 +5371,7 @@ def _youtube_link_fallback_arg_sets(url):
     ]
 
 
-def build_ytdlp_args(url, cfg, out_dir, proxy="", cookie_jar=""):
+def build_ytdlp_args(url, cfg, out_dir, proxy="", cookie_jar="", unique_names=False):
     fmt = _norm_link_format(cfg.get("link_format", "h264"))
     has_ff = os.path.isfile(FFMPEG)
     if fmt == "best":
@@ -5395,8 +5400,8 @@ def build_ytdlp_args(url, cfg, out_dir, proxy="", cookie_jar=""):
         frag_parallel = YTDLP_FRAGMENT_CONCURRENCY_NORMAL
     playlist = bool(cfg.get("link_playlist", False))
     outtmpl = ytdlp_outtmpl(cfg.get("filename_template", ""))
-    if playlist and "%(id)s" not in outtmpl and outtmpl.endswith(".%(ext)s"):
-        # 合集批量下载：模板里没有 {id} 时强制补 %(id)s，避免同标题条目互相覆盖或被 yt-dlp 当作已存在而跳过
+    if (playlist or unique_names) and "%(id)s" not in outtmpl and outtmpl.endswith(".%(ext)s"):
+        # 合集/多条目图集：模板里没有 {id} 时强制补 %(id)s，避免同标题条目互相覆盖或被 yt-dlp 当作已存在而跳过
         outtmpl = outtmpl[:-len(".%(ext)s")] + "_%(id)s.%(ext)s"
     args = [PYTHON, "-m", "yt_dlp", "--yes-playlist" if playlist else "--no-playlist",
             "--newline", "--progress", "--no-colors", "--no-warnings",
@@ -5439,6 +5444,10 @@ def build_ytdlp_args(url, cfg, out_dir, proxy="", cookie_jar=""):
         args += ["--merge-output-format", "mp4", "--ffmpeg-location", FFMPEG]
     if proxy:
         args += ["--proxy", proxy]
+    else:
+        # Windows 系统代理（如 Hiddify 系统代理）会被 urllib 自动读取；显式空值强制直连，
+        # 保证「国内站点直连、海外站点走上游」策略不被系统代理绕过。
+        args += ["--proxy", ""]
     if cookie_jar:
         # v4.2.0：把浏览器抓取时采集到的该站登录 Cookie 交给 yt-dlp 上游提取器
         # （B站高清晰度/大会员、YouTube 年龄限制、微博/小红书登录可见内容等），任务结束后临时文件即删除
@@ -5742,6 +5751,29 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
                 pass
 
 
+def _extract_result_streams(res):
+    """把站点原生/兜底结果展开成可下载流列表：多条目图集/合集返回每项最佳流，单条返回 1 项。"""
+    try:
+        if not isinstance(res, dict) or not res.get("ok") or _site_extractors is None:
+            return []
+        entries = res.get("entries")
+        streams = []
+        if isinstance(entries, list) and entries:
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                st = _site_extractors.best_stream(entry)
+                if st and st.get("url"):
+                    streams.append(st)
+        if not streams:
+            st = _site_extractors.best_stream(res)
+            if st and st.get("url"):
+                streams.append(st)
+        return streams
+    except Exception:
+        return []
+
+
 def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_event=None,
                             proc_holder=None, cookie_jar=""):
     """下载一个链接（阻塞，必须在后台线程调用）。返回 (ok, message, filepath)。"""
@@ -5816,23 +5848,31 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
             except Exception:
                 _nx_cookie = ""
             _nx = _site_extractors.extract(url, timeout=10.0, proxy=link_proxy, cookie=_nx_cookie)
-            _nx_stream = _site_extractors.best_stream(_nx) if isinstance(_nx, dict) and _nx.get("ok") else None
-            if _nx_stream and _nx_stream.get("url"):
+            _nx_streams = _extract_result_streams(_nx)
+            if _nx_streams:
                 on_line(_i18n.pickf(lg, "站点原生适配：{s}", "Native site adapter: {s}",
                                     s=_site_extractors.summarize(_nx)))
-                _nargs = build_ytdlp_args(_nx_stream["url"], cfg, out_dir, proxy=link_proxy, cookie_jar=cookie_jar)
-                _hdr_args = _site_extractors.ytdlp_header_args(_nx_stream)
+                _nx_urls = [s["url"] for s in _nx_streams]
+                _nx_multi = len(_nx_urls) > 1
+                _nargs = build_ytdlp_args(_nx_urls[0], cfg, out_dir, proxy=link_proxy,
+                                          cookie_jar=cookie_jar, unique_names=_nx_multi)
+                _hdr_args = _site_extractors.ytdlp_header_args(_nx_streams[0])
                 if _hdr_args:
-                    _nargs = list(_nargs[:-1]) + list(_hdr_args) + [_nargs[-1]]
+                    _nargs = list(_nargs[:-1]) + list(_hdr_args) + (list(_nx_urls) if _nx_multi else [_nx_urls[0]])
+                elif _nx_multi:
+                    _nargs = list(_nargs[:-1]) + list(_nx_urls)
                 native_args = _nargs
+                if _nx_multi:
+                    on_line(_i18n.pickf(lg, "图集/合集共 {n} 项，将逐项全部下载…",
+                                        "Gallery/collection has {n} items; downloading all…", n=len(_nx_urls)))
             elif isinstance(_nx, dict) and _nx.get("error"):
                 # 仅原生站点（抖音/快手/好看）未命中时提示，随后照常走 yt-dlp 通用解析
                 on_line(_i18n.pickf(lg, "原生适配未命中（{e}），改用 yt-dlp…",
                                     "Native adapter missed ({e}); using yt-dlp…", e=str(_nx.get("error") or "")[:80]))
         except Exception:
             native_args = None
-    # v4.3.0/v4.4.0：yt-dlp 主引擎失败后，自动再跑一遍本软件的原生兜底适配（lux / DTDA /
-    # DLR 全量移植 + 国内新站点专属解析 + 通用页面兜底），保留 yt-dlp 的完整能力优先权。
+    # 站点原生兜底计划（__overseas_fallback__）：yt-dlp 主引擎失败后自动再跑一遍本软件的原生
+    # 兜底适配（lux / DTDA / DLR 全量移植 + 国内新站点专属解析 + 通用页面兜底），保留 yt-dlp 的完整能力优先权。
     _overseas_fallback = False
     if (_site_extractors is not None and native_args is None
             and not bool(cfg.get("link_playlist", False))
@@ -5858,8 +5898,8 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
             _cleanup_partial_files(out_dir, before_files)
             if cancel_event.is_set() or shutdown_requested():
                 return False, _i18n.pick(lg, "已取消", "Cancelled"), ""
-            on_line(_i18n.pick(lg, "yt-dlp 未成功，尝试海外站点原生兜底适配…",
-                               "yt-dlp failed; trying native overseas fallback…"))
+            on_line(_i18n.pick(lg, "yt-dlp 未成功，尝试站点原生兜底适配…",
+                               "yt-dlp failed; trying native site fallback…"))
             try:
                 _fb_cookie = _link_cookie_header(url)
             except Exception:
@@ -5869,17 +5909,24 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                     url, site_id=_sid_video, cookie=_fb_cookie, timeout=10.0, proxy=link_proxy)
             except Exception:
                 _fb = None
-            _fb_stream = (_site_extractors.best_stream(_fb)
-                          if isinstance(_fb, dict) and _fb.get("ok") else None)
-            if _fb_stream and _fb_stream.get("url"):
+            _fb_streams = _extract_result_streams(_fb)
+            if _fb_streams:
                 on_line(_i18n.pickf(lg, "站点原生兜底适配：{s}", "Native fallback adapter: {s}",
                                     s=_site_extractors.summarize(_fb)))
-                _fb_args = build_ytdlp_args(_fb_stream["url"], cfg, out_dir, proxy=link_proxy, cookie_jar=cookie_jar)
-                _fb_hdrs = _site_extractors.ytdlp_header_args(_fb_stream)
+                _fb_urls = [s["url"] for s in _fb_streams]
+                _fb_multi = len(_fb_urls) > 1
+                _fb_args = build_ytdlp_args(_fb_urls[0], cfg, out_dir, proxy=link_proxy,
+                                            cookie_jar=cookie_jar, unique_names=_fb_multi)
+                _fb_hdrs = _site_extractors.ytdlp_header_args(_fb_streams[0])
                 if _fb_hdrs:
-                    _fb_args = list(_fb_args[:-1]) + list(_fb_hdrs) + [_fb_args[-1]]
+                    _fb_args = list(_fb_args[:-1]) + list(_fb_hdrs) + (list(_fb_urls) if _fb_multi else [_fb_urls[0]])
+                elif _fb_multi:
+                    _fb_args = list(_fb_args[:-1]) + list(_fb_urls)
                 _plan_base = _fb_args
                 _plan_overseas_fallback = True
+                if _fb_multi:
+                    on_line(_i18n.pickf(lg, "图集/合集共 {n} 项，将逐项全部下载…",
+                                        "Gallery/collection has {n} items; downloading all…", n=len(_fb_urls)))
                 try:
                     before_files = set(os.listdir(out_dir))
                 except Exception:

@@ -20,10 +20,10 @@
   · ihmily/DouyinLiveRecorder（MIT）：YouTube / Twitch / TikTok / SOOP / CHZZK /
     Showroom / TwitCasting / 17LIVE / LangLive / Picarto / Shopee Live 海外直播；
   · yt-dlp（Unlicense）：运行时第一提取引擎；本模块仅在 yt-dlp 失败时接管或处理其
-    没有提取器的站点（Threads / OK.ru / Kwai / Triller）。
+    没有提取器的站点（Threads / Kwai / Triller；OK.ru 原生优先，yt-dlp OdnoklassnikiIE 兜底）。
 
 另外补了：
-  · OK.ru（videoPlayerMetadata）、Kwai、Triller 的原生解析（内置 yt-dlp 无提取器）；
+  · OK.ru（API metadata + 页面 flashvars metadata 双路解析）、Kwai、Triller 的原生解析（内置 yt-dlp 无提取器）；
   · 对任意海外网页的通用兜底（JSON-LD VideoObject / og:video / <video><source> / HLS/MP4）；
   · 所有请求只读取站点本就公开返回给普通播放器的页面/接口数据，不破解 DRM、不绕过付费墙、
     登录或验证码；任何异常都返回 ok=False，由调用方给出明确错误并保留 yt-dlp 原始信息。
@@ -1805,7 +1805,7 @@ def _ex_threads(url, ctx):
 
 
 # ======================================================================
-# 15. OK.ru（yt-dlp 当前无提取器，videoPlayerMetadata 原生解析）
+# 15. OK.ru（匿名 API 常返回登录页；同时解析页面 flashvars metadata，yt-dlp OdnoklassnikiIE 兜底）
 # ======================================================================
 def _ex_ok(url, ctx):
     site = "ok"
@@ -1829,6 +1829,45 @@ def _ex_ok(url, ctx):
     streams = []
     title = ""
     author = ""
+
+    def _add_from_metadata(j):
+        nonlocal title, author
+        if not isinstance(j, dict):
+            return
+        movie = j.get("movie") if isinstance(j.get("movie"), dict) else {}
+        if not title:
+            title = str(movie.get("title") or "")
+        if not author:
+            author = str(movie.get("user") or "")
+        for v in (j.get("videos") or []):
+            if not isinstance(v, dict) or not v.get("url"):
+                continue
+            name = str(v.get("name") or "")
+            low = name.lower()
+            h = _height_of(name)
+            if not h:
+                if any(k in low for k in ("2160", "4k")):
+                    h = 2160
+                elif any(k in low for k in ("1440", "2k")):
+                    h = 1440
+                elif any(k in low for k in ("1080", "full")):
+                    h = 1080
+                elif any(k in low for k in ("720", "hd")) or "high" in low:
+                    h = 720
+                elif any(k in low for k in ("480", "sd")) or "medium" in low:
+                    h = 480
+                elif any(k in low for k in ("mobile", "lowest")):
+                    h = 240
+                elif "low" in low:
+                    h = 360
+            s = _mk_stream(v.get("url"), quality=(("%dP" % h) if h else (name or "默认画质")),
+                           height=h, ext=_ext_of(v.get("url")),
+                           size=_to_int(v.get("size")), referer="https://ok.ru/video/%s" % vid,
+                           origin="https://ok.ru", user_agent=_DESKTOP_UA)
+            if s:
+                streams.append(s)
+
+    page_html = ""
     try:
         api = "https://ok.ru/dk?cmd=videoPlayerMetadata&mid=%s" % vid
         st, j = _get_json(http, api, headers={
@@ -1836,50 +1875,33 @@ def _ex_ok(url, ctx):
             "X-Requested-With": "XMLHttpRequest",
         }, max_bytes=2_000_000)
         if isinstance(j, dict):
-            movie = j.get("movie") if isinstance(j.get("movie"), dict) else {}
-            title = str(movie.get("title") or "")
-            author = str(movie.get("user") or "")
-            for v in (j.get("videos") or []):
-                if not isinstance(v, dict) or not v.get("url"):
-                    continue
-                name = str(v.get("name") or "")
-                low = name.lower()
-                h = _height_of(name)
-                if not h:
-                    if any(k in low for k in ("2160", "4k")):
-                        h = 2160
-                    elif any(k in low for k in ("1440", "2k")):
-                        h = 1440
-                    elif any(k in low for k in ("1080", "full")):
-                        h = 1080
-                    elif any(k in low for k in ("720", "hd")) or "high" in low:
-                        h = 720
-                    elif any(k in low for k in ("480", "sd")) or "medium" in low:
-                        h = 480
-                    elif any(k in low for k in ("mobile", "lowest")):
-                        h = 240
-                    elif "low" in low:
-                        h = 360
-                s = _mk_stream(v.get("url"), quality=(("%dP" % h) if h else (name or "默认画质")),
-                               height=h, ext=_ext_of(v.get("url")),
-                               size=_to_int(v.get("size")), referer="https://ok.ru/video/%s" % vid,
-                               origin="https://ok.ru", user_agent=_DESKTOP_UA)
-                if s:
-                    streams.append(s)
+            _add_from_metadata(j)
     except Exception:
         pass
     if not streams:
         try:
             st, _f, html = http.get_text(url, max_bytes=2_500_000)
-            title = title or _chrome_title(html)
-            for obj in _json_ld_video_objects(html):
+            page_html = html or ""
+            title = title or _chrome_title(page_html)
+            # OK.ru 新版页面把播放器 metadata JSON 放在 HTML 转义后的 flashvars 里：
+            # &quot;metadata&quot;:{...&quot;movie&quot;...&quot;videos&quot;...}；API 对匿名请求可能返回登录页，
+            # 此时直接解析页面内嵌 metadata（与 yt-dlp OdnoklassnikiIE 同源思路，不绕过登录）。
+            unescaped = page_html
+            try:
+                unescaped = _html.unescape(page_html)
+                meta = _json_after_marker(unescaped, '"metadata":', limit=3)
+                if isinstance(meta, dict):
+                    _add_from_metadata(meta)
+            except Exception:
+                pass
+            for obj in _json_ld_video_objects(page_html):
                 u = obj.get("contentUrl")
                 if u:
                     s = _mk_stream(u, ext=_ext_of(u), referer="https://ok.ru/",
                                    origin="https://ok.ru", user_agent=_DESKTOP_UA)
                     if s:
                         streams.append(s)
-            for mm2 in re.finditer(r'https?:\\?/\\?/vd\d+\.okcdn\.ru/[^"\']+?\.mp4[^"\']*', html or ""):
+            for mm2 in re.finditer(r'https?://vd\d+\.okcdn\.ru/[^"\'\s<>]+?\.mp4(?:\?[^"\'\s<>]*)?', unescaped):
                 s = _mk_stream(_unescape(mm2.group(0)), ext=".mp4",
                                referer="https://ok.ru/", origin="https://ok.ru",
                                user_agent=_DESKTOP_UA)
@@ -2012,7 +2034,7 @@ def _ex_triller(url, ctx):
 def _ex_generic_page(url, ctx, site="overseas"):
     http = ctx.http(referer=url, cookie=ctx.cookie)
     st, final_u, html = http.get_text(url, max_bytes=3_000_000)
-    if st >= 400 and not html:
+    if st >= 400 or not html:
         return _fail(site, "页面请求失败（HTTP %s）" % st)
     title = _chrome_title(html)
     streams = []
@@ -2756,8 +2778,8 @@ ADAPTER_INFO = {
     "ok": {
         "zh": "OK.ru", "en": "OK.ru", "kind": "video", "verified": "fixture",
         "engine": "native",
-        "source": "本软件原生 OK.ru videoPlayerMetadata 适配（yt-dlp 2026.12.12 无 OK.ru 提取器）",
-        "desc": "直接调用 OK.ru 播放器元数据接口解析多清晰度视频，失败再回退页面 JSON-LD/直链与 yt-dlp 通用解析",
+        "source": "本软件原生 OK.ru videoPlayerMetadata + 页面 flashvars metadata 适配（yt-dlp OdnoklassnikiIE 兜底）",
+        "desc": "匿名 API 返回登录页时解析页面内嵌 metadata JSON 获取多清晰度视频，失败再回退 JSON-LD/直链与 yt-dlp OdnoklassnikiIE",
     },
     "pinterest": {
         "zh": "Pinterest", "en": "Pinterest", "kind": "video", "verified": "fixture",

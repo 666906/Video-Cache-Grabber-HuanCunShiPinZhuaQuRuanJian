@@ -223,7 +223,7 @@ CATEGORIES = [
              "domains": ["vidyard.com"], "path": r"/(?:watch|embed)/"},
             {"id": "soop", "zh": "SOOP Live", "en": "SOOP Live", "mode": "page",
              "domains": ["sooplive.co.kr", "sooplive.com", "afreecatv.com"],
-             "path": r"^/(?:station/[^/]+|PLAYER/[^/]+|[^/]+/\d{2,}|[A-Za-z0-9_]+/?)$"},
+             "path": r"^/(?:station/[^/]+|PLAYER/[^/]+|[^/]+/\d+|[A-Za-z0-9_]+/?)$"},
             {"id": "chzzk", "zh": "CHZZK", "en": "CHZZK", "mode": "page",
              "domains": ["chzzk.naver.com"], "path": r"/(?:live|video)/[A-Za-z0-9]+"},
             {"id": "twitcasting", "zh": "TwitCasting", "en": "TwitCasting", "mode": "page",

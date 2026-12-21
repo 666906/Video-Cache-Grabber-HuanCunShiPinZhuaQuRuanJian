@@ -2087,7 +2087,7 @@ class MainWindow(QMainWindow):
              T("下载 HLS(m3u8) 视频前先剔除广告分片（#EXT-X-CUE-OUT…IN 广告段与广告 URL 关键词），过滤后下载失败会自动回退原始地址。",
                "Strip ad segments from HLS (m3u8) playlists before downloading (CUE-OUT…IN ad breaks and ad-URL keywords); falls back to the original URL if the filtered playlist fails.")),
             ("native_site_adapters",
-             T("站点专用提取器（v4.4.0）", "Per-site extractors (v4.4.0)"),
+             T("站点专用提取器（v4.4.1）", "Per-site extractors (v4.4.1)"),
              T("共 160 个注册站点（海外 91 个）：B站/腾讯视频/AcFun/微博/小红书/西瓜/YouTube/TikTok 等综合视频站由 yt-dlp 上游完整提取器优先（多清晰度 DASH、字幕、分P/合集、站点签名），失败后自动走移植自 lux / Douyin_TikTok_Download_API / DouyinLiveRecorder 的原生兜底（全部剩余视频提取器与直播平台、JS 签名纯 Python 重写）；Threads/OK.ru/Kwai/Triller、抖音/快手/好看及纯直播站由原生方案直接接管；未命中或下载失败自动回退通用解析。",
                "160 registered sites (91 overseas): Bilibili/Tencent/AcFun/Weibo/Xiaohongshu/Xigua/YouTube/TikTok and more keep yt-dlp's full upstream extractors first (multi-quality DASH, subtitles, parts/playlists, site signatures), then automatically fall back to native parsers ported from lux / Douyin_TikTok_Download_API / DouyinLiveRecorder (all remaining video extractors and live platforms, JS signatures rewritten in pure Python). Threads/OK.ru/Kwai/Triller, Douyin/Kuaishou/Haokan and live-only sites are native-first; misses and failures fall back to generic extraction.")),
         ]

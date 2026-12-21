@@ -25,6 +25,7 @@ import json
 import mmap
 import os
 import re
+import ssl
 import threading
 import time
 import urllib.parse
@@ -60,7 +61,10 @@ for _d in (ROOT, OUT):
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 BASE_HDR = {"User-Agent": UA, "Referer": "https://www.douyin.com/", "Accept": "*/*",
-            "Accept-Language": "zh-CN,zh;q=0.9"}
+            "Accept-Language": "zh-CN,zh;q=0.9", "Accept-Encoding": "identity"}
+# 桌面端无进展片单文件上限：4GB（与 browser_worker 直链上限一致）。旧 500MB 上限会误杀
+# 4K/长视频（如实测 35 分钟 4K 视频超过 500MB 被算作 file too large 而保存失败）。
+MAX_CAPTURE_FILE_BYTES = 4 * 1024 ** 3
 
 _lock = threading.RLock()
 _catalog = {}       # aweme_id -> info
@@ -240,7 +244,23 @@ def _ingest_feed_body(body):
 
 # ---------- HTTP 小工具 ----------
 # 抖音 CDN 为国内直连资源，显式禁用系统/环境代理，避免系统代理残留或外部代理拖慢/切断抓取。
-_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def _ssl_context():
+    """系统证书库 + certifi 补充（Windows 便携 runtime 缺部分公共根证书时仍可正常校验）。"""
+    try:
+        ctx = ssl.create_default_context()
+    except Exception:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.check_hostname = True
+    try:
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+    except Exception:
+        pass
+    return ctx
+
+
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=_ssl_context()))
 def _open(url, rng=None, timeout=30, headers=None):
     h = dict(BASE_HDR)
     if headers:
@@ -363,6 +383,26 @@ def _match_catalog(dur_ms, w, h):
     return best[2], why
 
 
+def _move_into_place(part, dest):
+    """把 .part 原子改名为最终文件；若目标文件正被播放器占用（Windows PermissionError），
+    自动改用带序号的新文件名，避免同一个视频因文件被占用而整次保存失败。"""
+    try:
+        os.replace(part, dest)
+        return dest
+    except PermissionError:
+        base, ext = os.path.splitext(dest)
+        for i in range(2, 100):
+            alt = "%s_%d%s" % (base, i, ext)
+            if os.path.exists(alt):
+                continue
+            try:
+                os.replace(part, alt)
+                return alt
+            except PermissionError:
+                continue
+        raise
+
+
 def _download_h264(aweme, dur_ms, fid, why, live_url=None):
     aweme_id = aweme["aweme_id"]
     skip_file = None
@@ -414,8 +454,8 @@ def _download_h264(aweme, dur_ms, fid, why, live_url=None):
                             break
                         f.write(chunk)
                         total += len(chunk)
-                        if total > 500 * 1024 * 1024:
-                            raise ValueError("file too large")
+                        if total > MAX_CAPTURE_FILE_BYTES:
+                            raise ValueError("file too large (>4GB)")
                 if total < 50000:
                     last_err = "too-small %d" % total
                     continue
@@ -425,14 +465,14 @@ def _download_h264(aweme, dur_ms, fid, why, live_url=None):
                 if not _mp4_ok(part):
                     last_err = "not-h264-mp4"
                     continue
-                os.replace(part, dest)
+                final_dest = _move_into_place(part, dest)
                 secs = time.time() - t0
                 with _lock:
-                    _saved[aweme_id] = fname
+                    _saved[aweme_id] = os.path.basename(final_dest)
                 _persist_saved()
                 _log({"t": time.strftime("%H:%M:%S"), "event": "saved", "aweme_id": aweme_id, "title": desc,
                       "why": why, "dur_ms": dur_ms, "bytes": total, "secs": round(secs, 1),
-                      "file": dest, "fid": fid})
+                      "file": final_dest, "fid": fid})
                 ok = True
                 return
             except Exception as e:

@@ -789,14 +789,15 @@ def _ex_yinyuetai(url, ctx):
 
 def _ex_zhihu(url, ctx):
     site = "zhihu"
-    if "www.zhihu.com/zvideo" not in url and "/zvideo/" not in url:
+    if not re.search(r"zhihu\.com/(?:zvideo|video)/", url):
         return _fail(site, "不是知乎视频页")
     http = ctx.http(referer=url, cookie=ctx.cookie)
     st, _f, html = http.get_text(url, max_bytes=2_500_000)
     if st >= 400 or not html:
         return _fail(site, "知乎页面请求失败 HTTP %s" % st)
     title = _pick_title_author(html, "知乎")
-    m = re.search(r'"videoId"\s*:\s*"(\d+)"', html) or re.search(r"zvideo/(\d+)", url)
+    m = (re.search(r'"videoId"\s*:\s*"(\d+)"', html)
+         or re.search(r"/(?:zvideo|video)/(\d+)", url))
     vid = m.group(1) if m else ""
     streams = []
     if vid:
@@ -991,7 +992,7 @@ def _ex_mgtv(url, ctx):
     site = "mgtv"
     http = ctx.http(referer=url, cookie=ctx.cookie or "PM_CHKID=1")
     st, _f, html = http.get_text(url, max_bytes=2_500_000)
-    if st >= 400 and not html:
+    if st >= 400 or not html:
         return _fail(site, "芒果TV页面请求失败 HTTP %s" % st)
     m = (re.search(r"https?://www\.mgtv\.com/(?:b|l)/\d+/(\d+)\.html", url)
          or re.search(r"https?://www\.mgtv\.com/hz/bdpz/\d+/(\d+)\.html", url)
@@ -1320,6 +1321,11 @@ def _ex_youku(url, ctx):
 # ======================================================================
 # 二、直播公共辅助
 # ======================================================================
+def _is_http_url(u):
+    s = str(u or "").strip()
+    return s.startswith("http://") or s.startswith("https://")
+
+
 def _uniq(items):
     out = []
     seen = set()
@@ -1403,12 +1409,13 @@ def _live_douyu(url, ctx):
     if not rid:
         return _fail(site, "无法从链接识别斗鱼直播间号")
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:124.0) Gecko/20100101 Firefox/124.0"
-    http = ctx.http(referer="https://www.douyu.com/%s" % rid, cookie=ctx.cookie)
+    ref = "https://www.douyu.com/%s" % rid
+    http = ctx.http(referer=ref, cookie=ctx.cookie)
     hls, flv, title, author = [], [], "", ""
     # 1) 房间信息
     try:
         _st, jb = _get_json(http, "https://www.douyu.com/betard/%s" % rid,
-                            headers={"User-Agent": ua, "Referer": "https://www.douyu.com/%s" % rid},
+                            headers={"User-Agent": ua, "Referer": ref},
                             max_bytes=400_000)
         room = (jb or {}).get("room") if isinstance(jb, dict) else None
         if isinstance(room, dict):
@@ -1418,58 +1425,99 @@ def _live_douyu(url, ctx):
                 return _fail(site, "斗鱼主播当前未开播")
     except Exception:
         pass
-    # 2) 页面里公开的 v 与播放地址
-    html = ""
-    try:
-        _st2, _f2, html = http.get_text("https://www.douyu.com/%s" % rid, headers={"User-Agent": ua}, max_bytes=2_500_000)
-    except Exception:
-        html = ""
-    v = "22011191"
-    mv = re.search(r"v=(\d+)", html or "")
-    if mv:
-        v = mv.group(1)
-    did = "10000000000000000000000000003306"
-    tt = str(int(time.time()))
-    sign = hashlib.md5((rid + did + tt + v).encode("utf-8")).hexdigest()
-    form = {"v": v, "did": did, "tt": tt, "sign": sign, "ver": "22011191", "rid": rid, "rate": "-1"}
-    api = "https://www.douyu.com/lapi/live/getH5Play/%s" % rid
-    try:
-        _st3, _f3, _hd3, raw = http.post(api, form=form, headers={
-            "User-Agent": ua, "Referer": "https://www.douyu.com/%s" % rid,
-            "Accept": "application/json, text/plain, */*"}, max_bytes=500_000)
-        j = json.loads(raw.decode("utf-8", "replace")) if raw else None
-    except Exception:
-        j = None
-    if isinstance(j, dict):
-        data = j.get("data") if isinstance(j.get("data"), dict) else {}
+
+    def _consume_play_data(data):
+        if not isinstance(data, dict):
+            return
         rtmp_url = str(data.get("rtmp_url") or "").rstrip("/")
         rtmp_live = str(data.get("rtmp_live") or "")
         if rtmp_url and rtmp_live:
             if rtmp_live.startswith(("http://", "https://")):
                 full = rtmp_live
+            elif rtmp_live.startswith("//"):
+                full = "https:" + rtmp_live
             else:
                 full = rtmp_url + "/" + rtmp_live.lstrip("/")
-            if ".m3u8" in full:
-                hls.append(full)
-            else:
-                flv.append(full)
-        # 多清晰度/多 CDN
+            if _is_http_url(full):
+                if ".m3u8" in full.lower():
+                    hls.append(full)
+                else:
+                    flv.append(full)
+        # 旧版字段：cdnsWithName 里是完整的 http 地址时也加入备选
         for cd in data.get("cdnsWithName") or []:
             if isinstance(cd, dict):
                 cu = str(cd.get("cdn") or "")
-                if cu.startswith("http"):
+                if _is_http_url(cu):
                     flv.append(cu)
         for m3 in re.finditer(r'"url"\s*:\s*"(https?://[^"]+?\.m3u8[^"]*)"', json.dumps(data, ensure_ascii=False)):
             hls.append(_esc(m3.group(1)))
-    # 3) 页面兜底
+
+    # 2) 新版 WebEncrypt 签名接口（getH5PlayV1）：2026 斗鱼前端改用
+    #    /wgapi/livenc/liveweb/websec/getEncryption 下发临时 key/enc_data，再用多轮 MD5 生成 auth。
+    cm = re.search(r"(?:^|;\s*)(?:dy_did|acf_did)=([^;]+)", ctx.cookie or "")
+    did = cm.group(1).strip() if cm else "10000000000000000000000000001501"
+    try:
+        _st, jen = _get_json(http, "https://www.douyu.com/wgapi/livenc/liveweb/websec/getEncryption?did=" +
+                             urllib.parse.quote(did, safe=""),
+                             headers={"User-Agent": ua, "Referer": ref}, max_bytes=300_000)
+        ek = (jen or {}).get("data") if isinstance(jen, dict) and not jen.get("error") else None
+    except Exception:
+        ek = None
+    if isinstance(ek, dict) and ek.get("key") and ek.get("rand_str") and ek.get("enc_data"):
+        try:
+            ts = int(time.time())
+            s = str(ek.get("rand_str") or "")
+            key = str(ek.get("key") or "")
+            for _ in range(max(0, min(5, _to_int(ek.get("enc_time"), 0)))):
+                s = hashlib.md5((s + key).encode("utf-8")).hexdigest()
+            payload_o = "" if _to_int(ek.get("is_special"), 0) == 1 else (rid + str(ts))
+            auth = hashlib.md5((s + key + payload_o).encode("utf-8")).hexdigest()
+            form = {"enc_data": str(ek.get("enc_data") or ""), "tt": ts, "did": did, "auth": auth,
+                    "cdn": "", "ver": "Douyu_new", "rate": "-1", "hevc": 0, "fa": 0, "ive": 0}
+            _st3, _f3, _hd3, raw = http.post(
+                "https://www.douyu.com/lapi/live/getH5PlayV1/%s" % rid, form=form,
+                headers={"User-Agent": ua, "Referer": ref, "Origin": "https://www.douyu.com",
+                         "Content-Type": "application/x-www-form-urlencoded",
+                         "Accept": "application/json, text/plain, */*"}, max_bytes=500_000)
+            jv = json.loads(raw.decode("utf-8", "replace")) if raw else None
+            if isinstance(jv, dict) and not _to_int(jv.get("error"), 0) and isinstance(jv.get("data"), dict):
+                _consume_play_data(jv["data"])
+        except Exception:
+            pass
+    # 3) 旧版 getH5Play 兜底（保留给仍走旧接口的页面/历史环境）
+    html = ""
+    if not hls and not flv:
+        try:
+            _st2, _f2, html = http.get_text(ref, headers={"User-Agent": ua}, max_bytes=2_500_000)
+        except Exception:
+            html = ""
+        v = "22011191"
+        mv = re.search(r"\bv=(\d{7,9})\b", html or "")
+        if mv:
+            v = mv.group(1)
+        did_old = "10000000000000000000000000003306"
+        tt = str(int(time.time()))
+        sign = hashlib.md5((rid + did_old + tt + v).encode("utf-8")).hexdigest()
+        form = {"v": v, "did": did_old, "tt": tt, "sign": sign, "ver": "22011191", "rid": rid, "rate": "-1"}
+        try:
+            _st3, _f3, _hd3, raw = http.post("https://www.douyu.com/lapi/live/getH5Play/%s" % rid, form=form,
+                                             headers={"User-Agent": ua, "Referer": ref,
+                                                      "Accept": "application/json, text/plain, */*"},
+                                             max_bytes=500_000)
+            j = json.loads(raw.decode("utf-8", "replace")) if raw else None
+        except Exception:
+            j = None
+        if isinstance(j, dict) and isinstance(j.get("data"), dict):
+            _consume_play_data(j["data"])
+    # 4) 页面直链兜底
     if not hls and not flv and html:
         for m4 in re.finditer(r"https?:\\?/\\?/[^\s\"'<>\\]+?\.(?:m3u8|flv)(?:\?[^\s\"'<>\\]*)?", html, re.I):
             u = _esc(m4.group(0))
             (flv if ".flv" in u.lower() else hls).append(u)
     if not hls and not flv:
-        return _fail(site, "斗鱼直播接口未返回播放流（可能风控或房间未开播）")
+        return _fail(site, "斗鱼直播接口未返回播放流（可能风控、需要登录或房间未开播）")
     return _live(site, title=title, author=author, hls=hls, flv=flv,
-                 referer="https://www.douyu.com/%s" % rid, origin="https://www.douyu.com",
+                 referer=ref, origin="https://www.douyu.com",
                  ua=ua, engine="douyu_dlr_live", vid=rid)
 
 
@@ -2098,15 +2146,24 @@ def _live_flextv(url, ctx):
                            headers=headers, max_bytes=600_000)
     except Exception:
         j = None
-    src = (((j or {}).get("sources")) or []) if isinstance(j, dict) else []
-    if not src or not isinstance(src[0], dict) or not src[0].get("url"):
-        return _fail(site, "FlexTV 直播接口未返回流")
-    u = str(src[0]["url"])
+    src = ((j or {}).get("sources") if isinstance(j, dict) else None)
+    if not isinstance(src, list):
+        src = []
     hls, flv = [], []
-    if ".m3u8" in u:
-        hls = _expand_m3u8(http, u, headers=headers)
-    else:
-        flv.append(u)
+    for item in src:
+        if not isinstance(item, dict):
+            continue
+        u = str(item.get("url") or "")
+        if not u:
+            continue
+        if ".m3u8" in u.lower():
+            for hu in _expand_m3u8(http, u, headers=headers):
+                if hu and hu not in hls:
+                    hls.append(hu)
+        elif u not in flv:
+            flv.append(u)
+    if not hls and not flv:
+        return _fail(site, "FlexTV 直播接口未返回流")
     return _live(site, title=str(channel.get("title") or ""), author=author, hls=hls, flv=flv,
                  referer="https://www.ttinglive.com/", origin="https://www.ttinglive.com",
                  ua=ua, engine="flextv_dlr_live", vid=uid)
@@ -2168,6 +2225,7 @@ def _live_popkontv(url, ctx):
         return _fail(site, "PopkonTV 频道当前未开播")
     if _to_int(room.get("mc_isPrivate")) != 0:
         return _fail(site, "PopkonTV 私密房间需要在链接带房间密码或登录后观看")
+    partner = str(room.get("mcPartnerCode") or partner)
     body = {
         "androidStore": 0, "castCode": "%s-%s" % (room.get("mc_signId") or "", room.get("mc_castStartDate") or ""),
         "castPartnerCode": partner, "castSignId": room.get("mc_signId") or "", "castType": room.get("castType") or "",
@@ -2283,7 +2341,8 @@ def _live_weibo(url, ctx):
     item = data.get("item") if isinstance(data.get("item"), dict) else {}
     if _to_int(item.get("status")) != 1:
         return _fail(site, "微博主播当前未开播")
-    pull = ((item.get("stream_info") or {}).get("pull") or {})
+    sinfo = item.get("stream_info") if isinstance(item.get("stream_info"), dict) else {}
+    pull = sinfo.get("pull") if isinstance(sinfo.get("pull"), dict) else {}
     hls = [str(pull.get("live_origin_hls_url") or "")]
     flv = [str(pull.get("live_origin_flv_url") or "")]
     if hls[0] and "_" in hls[0]:
@@ -2414,44 +2473,80 @@ def _live_huajiao(url, ctx):
     site = "huajiao"
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/115.0"
     http = ctx.http(referer="https://www.huajiao.com/", cookie=ctx.cookie)
-    headers = {"User-Agent": ua, "Referer": "https://www.huajiao.com/"}
+    headers = {"User-Agent": ua, "Referer": "https://www.huajiao.com/",
+               "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6"}
+    mobile_headers = {"User-Agent": "living/9.4.0 (com.huajiao.seeding; build:2410231746; iOS 17.0.0) Alamofire/9.4.0",
+                      "Referer": "https://www.huajiao.com/", "sdk_version": "1", "accept-language": "zh-Hans-US;q=1.0"}
     final = url
     try:
         _st, final, _h = http.get_text(url, headers=headers, max_bytes=1_000_000)
     except Exception:
         final = url
-    if final.rstrip("/") in ("https://www.huajiao.com", "https://m.huajiao.com"):
+    if (final.rstrip("/") in ("https://www.huajiao.com", "https://m.huajiao.com")
+            and not re.search(r"/user/", str(url))):
         return _fail(site, "花椒直播房间地址已失效，请使用主播主页地址")
-    rid = final.split("?")[0].rstrip("/").rsplit("/", 1)[-1]
-    if not rid:
-        return _fail(site, "无法从花椒链接识别直播房间号")
-    # 优先固定短链页面里的 feed
     room_data = None
-    try:
-        _st, _f, html = http.get_text("https://www.huajiao.com/l/%s" % rid, headers=headers, max_bytes=1_500_000)
-        m = re.search(r"var feed = (.*?});", html or "", re.S)
-        if m:
-            j = json.loads(m.group(1))
-            feed = j.get("feed") if isinstance(j.get("feed"), dict) else {}
-            author = j.get("author") if isinstance(j.get("author"), dict) else {}
-            if feed.get("sn"):
-                room_data = {"anchor_name": str(author.get("nickname") or ""), "title": str(feed.get("title") or ""),
-                             "is_live": True, "sn": feed.get("sn"), "liveid": feed.get("relateid") or rid,
-                             "uid": author.get("uid")}
-    except Exception:
-        room_data = None
-    if not room_data:
+    # 主播主页 /user/<uid>：DLR 路线（先查最新 feed 是否开播，需登录 Cookie 才能拿完整数据）
+    um = re.search(r"/user/([^/?#]+)", final) or re.search(r"/user/([^/?#]+)", url)
+    if um:
+        uid = um.group(1)
         try:
-            _st, j = _get_json(http, "https://live.huajiao.com/feed/getFeedInfo?relateid=%s" % rid, headers=headers, max_bytes=500_000)
-            data = (j or {}).get("data") if isinstance(j, dict) else None
-            if isinstance(data, dict) and data.get("creatime"):
-                feed = data.get("feed") if isinstance(data.get("feed"), dict) else {}
-                author = data.get("author") if isinstance(data.get("author"), dict) else {}
-                room_data = {"anchor_name": str(author.get("nickname") or ""), "title": str(feed.get("title") or ""),
-                             "is_live": True, "sn": feed.get("sn"), "liveid": feed.get("relateid") or rid,
-                             "uid": author.get("uid")}
+            _st, j = _get_json(
+                http, "https://webh.huajiao.com/User/getUserFeeds?" + urllib.parse.urlencode(
+                    {"uid": uid, "fmt": "json", "_": str(int(time.time() * 1000))}),
+                headers=headers, max_bytes=600_000)
+        except Exception:
+            j = None
+        feeds = ((((j or {}).get("data") or {}).get("feeds")) or []) if isinstance(j, dict) else []
+        first = feeds[0] if isinstance(feeds, list) and feeds and isinstance(feeds[0], dict) else {}
+        feed = first.get("feed") if isinstance(first.get("feed"), dict) else {}
+        if feed.get("sn"):
+            anchor = ""
+            try:
+                _st, _f, page = http.get_text("https://www.huajiao.com/user/%s" % uid, headers=headers, max_bytes=600_000)
+                tm = re.search(r"<title>(.*?)的主页.*?</title>", page or "", re.S)
+                if tm:
+                    anchor = re.sub(r"<[^>]+>", "", tm.group(1)).strip()
+            except Exception:
+                anchor = ""
+            room_data = {"anchor_name": anchor, "title": str(feed.get("title") or ""),
+                         "is_live": True, "sn": feed.get("sn"), "liveid": feed.get("relateid") or feed.get("sn"),
+                         "uid": uid}
+        elif isinstance(j, dict) and (j.get("errmsg") or j.get("errno")):
+            return _fail(site, "花椒主播主页查询失败，请登录花椒后重试（%s）" % str(j.get("errmsg") or j.get("errno"))[:60])
+        else:
+            return _fail(site, "花椒主播当前未开播或主页未返回有效直播数据%s" % ("（请登录后重试）" if not ctx.cookie else ""))
+    rid = final.split("?")[0].rstrip("/").rsplit("/", 1)[-1] if not um else ""
+    if not um:
+        if not rid:
+            return _fail(site, "无法从花椒链接识别直播房间号")
+        # 优先固定短链页面里的 feed
+        try:
+            _st, _f, html = http.get_text("https://www.huajiao.com/l/%s" % rid, headers=headers, max_bytes=1_500_000)
+            m = re.search(r"var feed = (.*?});", html or "", re.S)
+            if m:
+                j = json.loads(m.group(1))
+                feed = j.get("feed") if isinstance(j.get("feed"), dict) else {}
+                author = j.get("author") if isinstance(j.get("author"), dict) else {}
+                if feed.get("sn"):
+                    room_data = {"anchor_name": str(author.get("nickname") or ""), "title": str(feed.get("title") or ""),
+                                 "is_live": True, "sn": feed.get("sn"), "liveid": feed.get("relateid") or rid,
+                                 "uid": author.get("uid")}
         except Exception:
             room_data = None
+        if not room_data:
+            try:
+                _st, j = _get_json(http, "https://live.huajiao.com/feed/getFeedInfo?relateid=%s" % rid,
+                                   headers=mobile_headers, max_bytes=500_000)
+                data = (j or {}).get("data") if isinstance(j, dict) else None
+                if isinstance(data, dict) and data.get("creatime") and not ((j or {}).get("errmsg")):
+                    feed = data.get("feed") if isinstance(data.get("feed"), dict) else {}
+                    author = data.get("author") if isinstance(data.get("author"), dict) else {}
+                    room_data = {"anchor_name": str(author.get("nickname") or ""), "title": str(feed.get("title") or ""),
+                                 "is_live": True, "sn": feed.get("sn"), "liveid": feed.get("relateid") or rid,
+                                 "uid": author.get("uid")}
+            except Exception:
+                room_data = None
     if not room_data:
         return _fail(site, "花椒主播当前未开播或房间地址已变更")
     params = {"time": int(time.time() * 1000), "version": "1.0.0", "sn": room_data.get("sn") or "",
@@ -2460,14 +2555,14 @@ def _live_huajiao(url, ctx):
         _st, j2 = _get_json(http, "https://live.huajiao.com/live/substream?" + urllib.parse.urlencode(params),
                             headers=headers, max_bytes=500_000)
         data2 = (j2 or {}).get("data") if isinstance(j2, dict) else {}
-        flv_u = str(data2.get("h264_url") or "")
+        flv_u = str((data2 or {}).get("h264_url") or "")
     except Exception:
         flv_u = ""
     if not flv_u:
         return _fail(site, "花椒直播接口未返回 h264 播放地址")
     return _live(site, title=room_data.get("title") or "", author=room_data.get("anchor_name") or "",
                  flv=[flv_u], hls=[], referer=final, origin="https://www.huajiao.com", ua=ua,
-                 engine="huajiao_dlr_live", vid=rid)
+                 engine="huajiao_dlr_live", vid=str(room_data.get("liveid") or rid or room_data.get("sn") or ""))
 
 
 def _live_liuxing(url, ctx):
@@ -2894,21 +2989,26 @@ def _live_taobao(url, ctx):
                 return _fail(site, "淘宝主播当前未开播")
             title = str(data.get("title") or "")
             hls, flv = [], []
-            for item in data.get("liveUrlList") or []:
-                if not isinstance(item, dict):
-                    continue
+            rank_map = {"lld": 0, "ld": 1, "md": 2, "hd": 3, "ud": 4}
+            items = [x for x in (data.get("liveUrlList") or []) if isinstance(x, dict)]
+            items.sort(key=lambda x: rank_map.get(str(x.get("definition") or x.get("newDefinition") or "").lower(), -1),
+                       reverse=True)
+            for item in items:
                 u = str(item.get("url") or item.get("playUrl") or "")
                 if u:
                     (hls if ".m3u8" in u.lower() else flv).append(u)
             return _live(site, title=title, author=author, hls=hls, flv=flv, referer=url,
                          origin="https://www.taobao.com", ua=ua, engine="taobao_dlr_live", vid=live_id)
-        # 刷新 _m_h5_tk
+        # 刷新 _m_h5_tk / _m_h5_tk_enc（保留其它 Cookie）
         try:
             sc = (hd.get("Set-Cookie") if hd is not None else "") or ""
             tk = re.search(r"_m_h5_tk=([^;]+)", sc)
             if tk:
-                cookie = tk.group(0) if "=" in tk.group(0) else cookie
                 http.add_cookie("_m_h5_tk", tk.group(1))
+            enc = re.search(r"_m_h5_tk_enc=([^;]+)", sc)
+            if enc:
+                http.add_cookie("_m_h5_tk_enc", enc.group(1))
+            cookie = http.cookie_string() or cookie
         except Exception:
             pass
     return _fail(site, "淘宝直播接口未返回成功结果（请更新登录 Cookie）")
@@ -2925,16 +3025,25 @@ def _live_jd(url, ctx):
     except Exception:
         final = url
     q = urllib.parse.parse_qs(urllib.parse.urlsplit(final).query or {})
+    if not q:
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query or {})
     author_id = (q.get("authorId") or [""])[0]
     live_id = ""
     author = ""
     if not author_id:
-        m = re.search(r"#/([^?]+)\?origin", final)
-        if not m:
+        # 浏览器/urllib 请求会丢掉 # 片段，必须同时检查原始链接与跳转后链接的 fragment
+        frag = urllib.parse.urlsplit(final).fragment or urllib.parse.urlsplit(url).fragment
+        fm = re.match(r"^/?([^?/]+)(?:\?(.*))?$", frag or "")
+        if not fm:
             return _fail(site, "无法从京东链接识别直播间")
-        live_id = m.group(1)
+        live_id = urllib.parse.unquote(fm.group(1)).strip()
+        fq = urllib.parse.parse_qs(fm.group(2) or "")
+        if not author_id:
+            author_id = (fq.get("authorId") or [""])[0]
+        if not live_id:
+            return _fail(site, "无法从京东链接识别直播间")
         author = "jd_%s" % live_id
-    else:
+    if author_id:
         try:
             _st, _f, _hd, raw = http.post(
                 "https://api.m.jd.com/talent_head_findTalentMsg",
@@ -2952,6 +3061,8 @@ def _live_jd(url, ctx):
         if not isinstance(lj, dict) or not ((lj.get("params") or {}).get("id")):
             return _fail(site, "京东主播当前未开播")
         live_id = str(lj["params"]["id"])
+    if not live_id:
+        return _fail(site, "无法从京东链接识别直播间")
     body = json.dumps({"liveId": live_id})
     api = "https://api.m.jd.com/client.action?" + urllib.parse.urlencode(
         {"body": body, "functionId": "getImmediatePlayToM", "appid": "h5-live"})
@@ -2972,7 +3083,9 @@ def _live_jd(url, ctx):
                                           "offset": "-1", "monitorSource": "1", "pageSize": 1})},
                 headers=headers, max_bytes=400_000)
             j2 = json.loads(raw2.decode("utf-8", "replace")) if raw2 else None
-            title = str((((((j2 or {}).get("result") or {}).get("content")) or [{}])[0]).get("title") or "")
+            content = (((j2 or {}).get("result") or {}).get("content")) if isinstance(j2, dict) else None
+            if isinstance(content, list) and content and isinstance(content[0], dict):
+                title = str(content[0].get("title") or "")
         except Exception:
             pass
     return _live(site, title=title, author=author, hls=[str(data.get("h5VideoUrl") or "")],
@@ -3140,30 +3253,49 @@ def _live_kuaishou(url, ctx):
     if "/u/" in url:
         try:
             eid = url.split("/u/", 1)[1].split("?")[0].strip("/")
+            if not eid:
+                return _fail(site, "无法从快手链接识别主播 ID")
             mua = "ios/7.830 (ios 17.0; ; iPhone 15 (A2846/A3089/A3090/A3092))"
+            ck = ctx.cookie or ""
+            if "did=" not in ck:
+                ck = (ck.rstrip("; ") + "; " if ck else "") + "did=web_e988652e11b545469633396abe85a89f; didv=1796004001000"
             _st, _f, _hd, raw = http.post(
                 "https://livev.m.chenzhongtech.com/rest/k/live/byUser?kpn=GAME_ZONE&captchaToken=",
                 json_body={"source": 5, "eid": eid, "shareMethod": "card", "clientType": "WEB_OUTSIDE_SHARE_H5"},
-                headers={"User-Agent": mua, "Referer": url,
-                         "Cookie": ctx.cookie or "did=web_e988652e11b545469633396abe85a89f; didv=1796004001000"},
+                headers={"User-Agent": mua, "Referer": url, "Cookie": ck},
                 max_bytes=600_000)
             j = json.loads(raw.decode("utf-8", "replace")) if raw else None
             ls = (j or {}).get("liveStream") if isinstance(j, dict) else None
             if isinstance(ls, dict) and ls.get("living"):
                 author = str(((ls.get("user") or {}).get("user_name")) or "")
-                if ls.get("multiResolutionHlsPlayUrls"):
-                    for it in ls["multiResolutionHlsPlayUrls"][0].get("urls", []):
-                        if isinstance(it, dict) and it.get("url"):
-                            hls.append(it["url"])
-                if ls.get("multiResolutionPlayUrls"):
-                    for it in ls["multiResolutionPlayUrls"][0].get("urls", []):
-                        if isinstance(it, dict) and it.get("url"):
-                            flv.append(it["url"])
-                if ls.get("hlsPlayUrl"):
-                    hls.append(ls["hlsPlayUrl"])
-                for it in ls.get("playUrls") or []:
+
+                def _collect_groups(src_list):
+                    out = []
+                    if not isinstance(src_list, list):
+                        return out
+                    for grp in src_list:
+                        if isinstance(grp, dict):
+                            for it in grp.get("urls") or []:
+                                if isinstance(it, dict) and it.get("url"):
+                                    u = str(it["url"]).strip()
+                                    if u.startswith(("http://", "https://")):
+                                        out.append(u)
+                        elif isinstance(grp, str) and grp.startswith(("http://", "https://")):
+                            out.append(grp)
+                    return out
+
+                hls.extend(_collect_groups(ls.get("multiResolutionHlsPlayUrls")))
+                flv.extend(_collect_groups(ls.get("multiResolutionPlayUrls")))
+                hp = str(ls.get("hlsPlayUrl") or "").strip()
+                if hp.startswith(("http://", "https://")):
+                    hls.append(hp)
+                for it in (ls.get("playUrls") if isinstance(ls.get("playUrls"), list) else []):
                     if isinstance(it, dict) and it.get("url"):
-                        flv.append(it["url"])
+                        u = str(it["url"]).strip()
+                        if u.startswith(("http://", "https://")):
+                            flv.append(u)
+                    elif isinstance(it, str) and it.startswith(("http://", "https://")):
+                        flv.append(it)
         except Exception:
             pass
     if not hls and not flv:
@@ -3184,8 +3316,9 @@ def _live_kuaishou(url, ctx):
                     reps = None
                     if "h264" in pu and isinstance(pu["h264"], dict):
                         reps = ((pu["h264"].get("adaptationSet") or {}).get("representation"))
-                    elif isinstance(ls.get("playUrls"), list) and ls["playUrls"]:
-                        reps = (((ls["playUrls"][0] or {}).get("adaptationSet") or {}).get("representation"))
+                    elif (isinstance(ls.get("playUrls"), list) and ls["playUrls"]
+                          and isinstance(ls["playUrls"][0], dict)):
+                        reps = (((ls["playUrls"][0].get("adaptationSet") or {}).get("representation")))
                     for rep in reps or []:
                         if not isinstance(rep, dict):
                             continue
@@ -3888,8 +4021,11 @@ def _ex_weibo_video(url, ctx):
         except Exception:
             j = None
         pi = ((((j or {}).get("data") or {}).get("Component_Play_Playinfo")) or {}) if isinstance(j, dict) else {}
+        if not isinstance(pi, dict):
+            pi = {}
         title = str(pi.get("title") or "微博视频")
-        for q, u in (pi.get("urls") or {}).items():
+        urls_map = pi.get("urls") if isinstance(pi.get("urls"), dict) else {}
+        for q, u in urls_map.items():
             if not isinstance(u, str) or not u:
                 continue
             if not u.startswith("http"):

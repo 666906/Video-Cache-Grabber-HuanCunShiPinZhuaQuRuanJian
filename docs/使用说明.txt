@@ -1,5 +1,5 @@
-缓存视频抓取软件 v4.4.0（便携版）使用说明
-Cache Video Capture v4.4.0 (Portable) — Bilingual User Guide
+缓存视频抓取软件 v4.4.1（便携版）使用说明
+Cache Video Capture v4.4.1 (Portable) — Bilingual User Guide
 ============================================================
 
 【作者水印 / Author Watermark】作者：Glum Ghost (666906) · GitHub：https://github.com/666906（欢迎关注 / Follow） · 邮箱：1909572420@qq.com
@@ -7,6 +7,8 @@ Cache Video Capture v4.4.0 (Portable) — Bilingual User Guide
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 一、中文说明
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+【v4.4.1 修复摘要】修复 gzip/deflate 响应未解压（斗鱼等页面乱码/解析失败）；斗鱼直播改用新版 WebEncrypt V1 签名并真实联网验证；补花椒主播主页；修复京东直播 # fragment 丢失、快手坏数据阻断兜底、芒果TV/海外兜底状态判断、知乎 /video/ 视频页；直播候选复用统一 is_live_url（咪咕/酷狗判定）；链接下载代理策略统一；小体积 JPG/MP3 不再被 30KB 阈值误判失败。
 
 【快速开始】
 1. 将整个便携文件夹（不要只复制 exe）放到桌面、D 盘或文档等可写目录，双击「缓存视频抓取软件.exe」。
@@ -70,7 +72,7 @@ Cache Video Capture v4.4.0 (Portable) — Bilingual User Guide
 - 安全模式不因切清晰度重复下载：安全模式下把同一视频切到更高清晰度时不再额外下载/替换已保存版本。
 - 开关生效方式：点「保存设置」后立即写入开关文件；正在进行的任务沿用开始时的设置，之后新建的任务按新开关执行，无需重启软件，也不会打断正在进行的下载或录制。反复开关不会产生重复任务或损坏配置。
 - HLS 广告分片过滤（v4.0.0 新增，默认开）：录制/下载 HLS 时剔除 CUE-OUT～CUE-IN 广告段分片与命中广告关键词的分片，过滤失败自动回退原始地址重试，不影响正常保存。
-- 站点专用提取器（v4.4.0，默认开）：按站点选择最强提取方案，只读取站点公开页面/接口本来就发送给普通播放器的媒体地址，不破解 DRM、不绕过付费墙/登录/验证码；未命中或原生直链下载失败会自动回退 yt-dlp 通用解析，原本能下的链接不会变差。
+- 站点专用提取器（v4.4.1，默认开）：按站点选择最强提取方案，只读取站点公开页面/接口本来就发送给普通播放器的媒体地址，不破解 DRM、不绕过付费墙/登录/验证码；未命中或原生直链下载失败会自动回退 yt-dlp 通用解析，原本能下的链接不会变差。
   · 走 yt-dlp 上游完整提取器（v4.4.0 中全部海外注册站也保持 yt-dlp 第一优先）：哔哩哔哩（WBI、DASH 1080P+/4K、多 P、番剧、字幕，保留本软件 backupUrl 高速 CDN 补丁）、腾讯视频（cKey 多档 HLS/MP4 + 字幕）、AcFun（多清晰度 m3u8 + 番剧）、微博、小红书、西瓜视频、YouTube（多客户端/JS 挑战/字幕/直播）、TikTok（web/app API 多清晰度）、Twitch、Vimeo、Dailymotion、Reddit 等海外站点；虎牙视频也走 yt-dlp。
   · 海外站点二级原生兜底（v4.4.0 移植）：yt-dlp 失败后自动调用海外适配层（移植自 lux / Douyin_TikTok_Download_API / DouyinLiveRecorder 的页面/接口解析）：17 个海外视频专属解析器（YouTube、X/Twitter、Facebook、Instagram、TikTok、Vimeo、Reddit、Pinterest、Tumblr、VK、Odysee、BitChute、Rumble、Threads、OK.ru、Kwai、Triller）+ 11 个海外直播处理器（YouTube、Twitch、TikTok、SOOP、CHZZK、Showroom、TwitCasting、17LIVE、LangLive、Picarto、Shopee Live）+ 全部海外注册站的通用页面兜底（JSON-LD VideoObject / og:video / video 标签 / m3u8 / mp4）；Threads、OK.ru、Kwai、Triller 以及 LangLive、Shopee Live 改原生优先。TikTok 签名模块 X-Dynosaur / X-Gnarly / X-Bogus 已与上游逐字节校验一致；海外直播保持 yt-dlp 优先、失败后再原生兜底。
   · v4.4.0 全量上游移植（`src/extra_extractors.py`）：lux 剩余全部提取器（Eporner/XVideos/StreamTape/PH/UDN/Zing MP3/pixivision/半次元/极客时间/虎扑/糖豆/秒拍/新片场/喜马拉雅/音悦台 + B站/AcFun/微博/小红书/腾讯/爱奇艺/优酷/芒果/西瓜/斗鱼视频/虎牙视频/知乎/网易视频/网易云 MV 的二级原生兜底）与 DLR 剩余全部直播平台（YY/千度热播/猫耳FM/网易Look/酷狗/花椒/流星/畅聊/映客/音播/嗨秀/乐嗨/VV星球/漂漂/花猫/六间房/淘宝/京东/连接直播/来秀/Blued/百度直播/Bigo/PandaTV/WinkTV/FlexTV/PopkonTV/LiveMe/FACEIT + B站/斗鱼/微博/AcFun/网易CC/知乎/小红书/快手/咪咕/SOOP 本土站），覆盖注册表 160 站 / 海外 91 站；纯直播站点默认原生优先，B站/斗鱼/微博/AcFun 直播保持 yt-dlp 优先并加原生兜底。JS 签名全部改为纯 Python 标准库：海秀排序查询串+MD5、淘宝 mtop MD5、LiveMe MD5 链、来秀请求头 MD5、Look weapi 双 AES-128-CBC + RSA；Look AES 已与 Node crypto 标准向量对照通过。另补齐 Tab 页/标签页的直播主机识别与 `tb.cn`/`3.cn`/知乎 people 直播判定。咪咕直播的 ddCalcu 依赖上游在线 WASM 计算器，不做虚假复刻，取不到时由 yt-dlp 兜底。
@@ -100,7 +102,7 @@ Cache Video Capture v4.4.0 (Portable) — Bilingual User Guide
 - YouTube/X 没保存：确认外部网络可用；YouTube 可能要求登录或更换节点；X 推文需公开且包含视频，部分推文需登录。
 - 海外站点解析失败：软件会先用 yt-dlp 完整提取器（多清晰度 DASH/字幕/播放列表），失败后再走移植的海外原生兜底（YouTube、X、Facebook、Instagram、TikTok、Vimeo、Reddit、Twitch、Rumble、SOOP、CHZZK、Showroom、TwitCasting、17LIVE、LangLive、Picarto、Shopee Live 等）；两步都失败时日志会显示原始 yt-dlp 错误与兜底错误。先在 Edge/Chrome 登录对应站点并确保外部网络可用；大部分海外/国内站点均已纳入原生与兜底适配（含需登录 Cookie 的成人站与 JS 签名平台）；登录/验证码/地区限制需先在浏览器完成登录并保持外部网络可用。
 - 百度好看/百度系没保存：新版好看视频页面对视频信息做了加密，原生适配器会如实回退 yt-dlp；此时需要在浏览器中实际点击播放，由通用媒体嗅探或 yt-dlp 抓取。
-- 链接下载提示「原生适配未命中，改用 yt-dlp…」：说明该站点走原生方案（抖音/快手/好看）但这次没取到（如页面改版、需要登录），软件会自动继续走 yt-dlp，无需手动处理；想完全走 yt-dlp 链路可在设置页关闭「站点专用提取器（v4.4.0）」开关。
+- 链接下载提示「原生适配未命中，改用 yt-dlp…」：说明该站点走原生方案（抖音/快手/好看）但这次没取到（如页面改版、需要登录），软件会自动继续走 yt-dlp，无需手动处理；想完全走 yt-dlp 链路可在设置页关闭「站点专用提取器（v4.4.1）」开关。
 - 抖音/浏览器打不开、黑屏或断网：打开「检查与日志」点「恢复正常网络」，或停止后重新开启自动保存。
 - 付费/DRM/加密直播：不支持保存。
 - 证书清理：在 certmgr.msc →「受信任的根证书颁发机构」中只删除本软件的 mitmproxy 证书。

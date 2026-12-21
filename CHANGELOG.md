@@ -1,5 +1,43 @@
 # Changelog
 
+## v4.4.1 真机运行加固（2026-12-21 追加）
+
+> Windows 主桌面 Hiddify 2.0.5 真实联网运行、隔离 worker/链接下载多轮实测发现并修复；测试 539 → 548 条全通过。
+
+- **TLS 根证书补充**：Windows 便携 runtime 默认证书库缺少部分公共根证书（实测 ok.ru 报 `CERTIFICATE_VERIFY_FAILED`）；`site_extractors`、`browser_worker`、`douyin_share`、`douyin_web`、`capture_addon` 的 HTTPS 上下文统一在系统证书基础上追加 certifi 公共根证书。
+- **防止系统代理绕过直连策略**：Windows 上 yt-dlp/urllib 会读取注册表系统代理（Hiddify `127.0.0.1:12334`），导致国内站点/B站直连策略被系统代理接管甚至 TLS 超时；`build_ytdlp_args`、`browser_worker` 的 yt-dlp CLI 与 B站 fast path 在无上游代理时显式传 `--proxy ""`（API 用 `proxy=""`），强制直连；有上游代理的海外站点仍显式传代理。
+- **OK.ru 原生解析**：匿名 `videoPlayerMetadata` API 返回登录页时，自动解析页面 flashvars 里 HTML 转义后的 `metadata` JSON (`movie/videos`)；修复后真实 OK.ru 视频解析成功（yt-dlp OdnoklassnikiIE 仍作兜底）。
+- **图集多条目下载**：pixivision 等返回多条 `entries` 的图集/合集，`browser_worker` 逐项保存全部条目并汇报进度；链接下载把多条流作为多 URL 传给 yt-dlp（自定义模板也强制带 `%(id)s`），不再只保存首图；实测 pixivision 保存 11/12 张（单条失败如实提示“部分完成”，单测第 5 张可正常下载）。
+- **桌面抓流大文件**：`capture_addon` 单文件上限由 500MB 提升至 4GB（旧上限误杀 35 分钟 4K 视频并报 `file too large`）；目标文件被播放器占用（PermissionError）时自动改用 `_2` 等新文件名，不再整次保存失败。
+- **验证**：新增 `tests/test_v441_runtime_fixes.py` 9 条；全量 **548 passed**，`pyflakes`/`compileall` 零告警；实测斗鱼/YY/六间房/虎牙直播、虎扑、抖音、pixivision、Vimeo、OK.ru，Hiddify 开关代理下链接下载与 worker 任务均成功。
+
+## v4.4.1（2026-12-21）
+
+> 对比基准：v4.4.0（commit `5c73628`）。全盘复查 v4.4.0 新增/改动链路后修复的隐患与体验问题；站点数保持 160（海外 91）；测试 523 → 539 条全通过。
+
+### 中文
+
+- **HTTP 压缩响应**：`site_extractors._Http` 增加 gzip/deflate 解压与 `Accept-Encoding: gzip, deflate`，兼容服务端未协商也返回 gzip 的页面（修复斗鱼等页面解析为乱码）；`browser_worker._http_get_text/_bili_http_json`、`douyin_share._http_get_text`、`douyin_web._Session.request` 同步支持解压；`capture_addon` 与直链媒体请求显式 `Accept-Encoding: identity`；`_Http` 对传入请求头做大小写不敏感覆盖。
+- **斗鱼直播**：实现新版 `getEncryption` + `getH5PlayV1` WebEncrypt V1 纯 Python 签名（多轮 MD5 auth、`enc_data`、`is_special` 处理），保留旧 `getH5Play` 与页面兜底；真实联网验证开播房间返回 FLV 并检查首包。
+- **花椒直播**：支持 `/user/<uid>` 主播主页路线（`getUserFeeds` → `substream`），移动端请求头、离线/未登录提示；保留 `/l/<id>`。
+- **京东直播**：修复 urllib 丢弃 `#` fragment 导致 `#/12345?origin=0` 无法识别的问题，兼容无 `?origin`，加固 `content` 非列表。
+- **快手直播**：过滤非 `http(s)` 流地址避免坏数据阻断页面兜底；安全遍历 `multiResolutionHlsPlayUrls/multiResolutionPlayUrls/playUrls`；合并默认 `did` Cookie。
+- **直播分类**：`_page_live_candidate` 复用 `is_live_url`，修复咪咕 `/channel/`、`/match/`、`?liveid=` 等漏判；酷狗普通歌曲页不再当直播；SOOP 注册路径支持 `/bj/1`。
+- **代理一致性**：`_url_should_use_upstream` 使用 `is_overseas_url`，新国内站直连、海外站走代理；新增代理传递测试。
+- **其它修复**：芒果TV/通用海外兜底的状态判断 `and` → `or`；知乎 `/video/<id>`；微博直播/微博 TV 非字典防护；FlexTV 汇总全部 `sources`；PopkonTV 回退使用 `mcPartnerCode`；淘宝直播清晰度排序与 `_m_h5_tk_enc` 刷新；`is_overseas_url` 覆盖全部国内注册站点；HLS 探测转发 `Origin`；异常信息保留具体原因；兜底提示改为通用「站点原生兜底」；`_repair_file`/yt-dlp 完成阈值按图片 1KB、音频 8KB、视频 30KB 区分，修复小体积图集/音频被误丢弃。
+- **验证**：`tests/test_v441_audit_fixes.py` 16 条 + 全量 **539 passed**，`pyflakes`/`compileall` 零告警；真实联网验证斗鱼直播、YY、六间房、虎扑视频、pixivision 图集；海外/登录站继续夹具验证。`APP_VERSION = "4.4.1"`。
+
+### English
+
+**v4.4.1 (2026-12-21)** — audit of v4.4.0's new/changed paths; site count remains 160 (91 overseas); tests 523 → 539 passed.
+
+- **Compressed HTTP responses**: gzip/deflate decoding in `site_extractors._Http`, `browser_worker` HLS/DASH/Bilibili JSON, `douyin_share`, and `douyin_web`; media requests use `Accept-Encoding: identity`; case-insensitive request header override. Fixes gzip-only sites returning garbled HTML (e.g. Douyu).
+- **Douyu live**: pure-Python WebEncrypt V1 (`getEncryption` → multi-round MD5 auth → `getH5PlayV1`) with legacy/page fallback; verified live FLV stream on a real room.
+- **Huajiao live**: `/user/<uid>` anchor homepage support with `getUserFeeds → substream`; JD Live fragment-preserving parsing; Kuaishou URL validation + safe multi-resolution traversal; FlexTV all sources; PopkonTV partner-code fallback; Taobao quality sorting and cookie refresh; Zhihu `/video/<id>`; Weibo non-dict guards.
+- **Live detection & proxy**: `_page_live_candidate` reuses `is_live_url` (fixes Migu `/channel/`, `/match/`, `?liveid=`), Kugou song pages no longer live, SOOP `/bj/1`; `_url_should_use_upstream` uses `is_overseas_url` so newly ported domestic sites stay direct and overseas sites use the proxy.
+- **Download UX**: extension-aware minimum sizes (images 1KB, audio 8KB, video 30KB) fix small gallery/audio files being rejected; concise exception reasons and generic fallback wording; HLS probe forwards `Origin`.
+- **Verification**: `tests/test_v441_audit_fixes.py` (16 tests) + full suite **539 passed**, pyflakes/compileall clean; live smoke passed Douyu live, YY, 6Room, Hupu and pixivision. `APP_VERSION = "4.4.1"`.
+
 ## v4.4.0（2026-12-21）
 
 > 对比基准：v4.3.0（commit `3531671`）。**核心改动：取消 v4.3.0 的移植边界，把 lux 剩余全部提取器与 DouyinLiveRecorder 剩余全部直播平台移植进 `src/extra_extractors.py`，JS 签名全部改为纯 Python 标准库实现**；注册站点 118 → 160（海外 77 → 91，新增 14 海外 + 28 国内 = 42 站）；回归测试 506 → 523 条全通过。
