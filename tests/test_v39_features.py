@@ -731,6 +731,38 @@ def test_save_config_concurrent_threads_no_collision(tmp_path):
     assert [n for n in os.listdir(os.path.dirname(core.FEATURE_FLAGS_FILE)) if n.endswith(".tmp")] == []
 
 
+def test_replace_retry_recovers_from_windows_permission_error(monkeypatch, tmp_path):
+    src = tmp_path / "a.tmp"
+    dst = tmp_path / "b.json"
+    src.write_text("payload", encoding="utf-8")
+    real_replace = os.replace
+    calls = []
+
+    def flaky_replace(a, b):
+        calls.append((a, b))
+        if len(calls) <= 3:
+            raise PermissionError(13, "sharing violation")
+        return real_replace(a, b)
+
+    monkeypatch.setattr(core.os, "replace", flaky_replace)
+    monkeypatch.setattr(core.time, "sleep", lambda _s: None)
+    core._replace_retry(str(src), str(dst))
+    assert dst.read_text(encoding="utf-8") == "payload"
+    assert len(calls) == 4
+
+    def always_denied(a, b):
+        calls.append((a, b))
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(core.os, "replace", always_denied)
+    try:
+        core._replace_retry(str(dst), str(src), attempts=3)
+        assert False, "expected PermissionError"
+    except PermissionError:
+        pass
+    assert len(calls) == 7
+
+
 def test_save_config_tmp_name_is_unique():
     names = {core._atomic_tmp_name("x.json") for _ in range(50)}
     assert len(names) == 50

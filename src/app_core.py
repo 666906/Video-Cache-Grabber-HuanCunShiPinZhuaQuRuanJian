@@ -51,7 +51,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "4.2.0"
+APP_VERSION = "4.3.0"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -306,7 +306,7 @@ DEFAULT_FEATURE_FLAGS = {
     "safe_live_conservative": True,  # 安全模式直播：备选流最多试 1 个
     "safe_no_upgrade": True,         # 安全模式插件侧：切到更高清晰度时不重复下载/替换
     "hls_ad_filter": True,           # HLS(m3u8) 广告分片过滤（按 #EXT-X-CUE-OUT/IN 与广告 URL 关键词剔除）
-    "native_site_adapters": True,    # v4.2.0：上游完整提取器 + 原生移植（抖音/抖音直播/快手/好看/虎牙直播），失败自动回退 yt-dlp
+    "native_site_adapters": True,    # v4.3.0：国内/海外逐站最强提取器 + 海外 lux/DTDA/DLR 原生兜底，失败自动回退通用解析
 }
 FEATURE_FLAG_ORDER = list(DEFAULT_FEATURE_FLAGS.keys())
 
@@ -740,10 +740,30 @@ def _atomic_tmp_name(path):
     return "%s.%d.%d.%d.tmp" % (path, os.getpid(), threading.get_ident(), next(_TMP_SEQ))
 
 
+_CONFIG_SAVE_LOCK = threading.Lock()
+
+
+def _replace_retry(src, dst, attempts=15, delay=0.02):
+    """Windows 下并发 os.replace 可能短暂 PermissionError（共享冲突/杀毒扫描），退避重试。"""
+    last = None
+    for i in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as e:
+            last = e
+            if i < attempts - 1:
+                try:
+                    time.sleep(min(delay * (i + 1), 0.25))
+                except Exception:
+                    pass
+    if last is not None:
+        raise last
+
+
 def save_config(cfg, path=None):
-    """原子写入配置（只保存已知字段）。"""
+    """原子写入配置（只保存已知字段）。同进程线程间串行写入，Windows 共享冲突自动重试。"""
     path = path or CONFIG
-    os.makedirs(os.path.dirname(path) or DATA_DIR, exist_ok=True)
     data = {k: cfg.get(k, DEFAULT_CONFIG[k]) for k in DEFAULT_CONFIG}
     data["feature_flags"] = normalize_feature_flags(data.get("feature_flags"))
     data["capture_mode"] = _norm_capture_mode(data.get("capture_mode"))
@@ -758,31 +778,33 @@ def save_config(cfg, path=None):
     data["filename_template"] = normalize_filename_template(data.get("filename_template"))
     data["link_playlist_items"] = str(data.get("link_playlist_items") or "").strip()
     data["ad_filter_keywords"] = str(data.get("ad_filter_keywords") or "").strip()
-    tmp = _atomic_tmp_name(path)
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
-    except Exception:
+    with _CONFIG_SAVE_LOCK:
+        os.makedirs(os.path.dirname(path) or DATA_DIR, exist_ok=True)
+        tmp = _atomic_tmp_name(path)
         try:
-            if os.path.exists(tmp):
-                os.remove(tmp)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            _replace_retry(tmp, path)
         except Exception:
-            pass
-        raise
-    # 同步写功能开关文件：worker / 插件热加载用（原子替换；失败不影响配置保存）
-    try:
-        os.makedirs(os.path.dirname(FEATURE_FLAGS_FILE) or ".", exist_ok=True)
-        ff_tmp = _atomic_tmp_name(FEATURE_FLAGS_FILE)
-        with open(ff_tmp, "w", encoding="utf-8") as f:
-            json.dump({"feature_flags": data["feature_flags"]}, f, ensure_ascii=False)
-        os.replace(ff_tmp, FEATURE_FLAGS_FILE)
-    except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+            raise
+        # 同步写功能开关文件：worker / 插件热加载用（原子替换；失败不影响配置保存）
         try:
-            if "ff_tmp" in locals() and os.path.exists(ff_tmp):
-                os.remove(ff_tmp)
+            os.makedirs(os.path.dirname(FEATURE_FLAGS_FILE) or ".", exist_ok=True)
+            ff_tmp = _atomic_tmp_name(FEATURE_FLAGS_FILE)
+            with open(ff_tmp, "w", encoding="utf-8") as f:
+                json.dump({"feature_flags": data["feature_flags"]}, f, ensure_ascii=False)
+            _replace_retry(ff_tmp, FEATURE_FLAGS_FILE)
         except Exception:
-            pass
+            try:
+                if "ff_tmp" in locals() and os.path.exists(ff_tmp):
+                    os.remove(ff_tmp)
+            except Exception:
+                pass
 
 
 def validate_config(cfg, require_douyin=False):
@@ -3285,6 +3307,9 @@ def _runtime_missing(cfg=None):
         miss.append("runtime\\engine\\browser_worker.py")
     if not os.path.isfile(WORKER_GUARD):
         miss.append("runtime\\engine\\worker_guard.py")
+    for _req in ("site_registry.py", "site_extractors.py", "overseas_extractors.py", "tiktok_sign.py"):
+        if not os.path.isfile(os.path.join(ENGINE, _req)):
+            miss.append("runtime\\engine\\" + _req)
     if not os.path.isfile(FFMPEG):
         miss.append("runtime\\ffmpeg\\ffmpeg.exe")
     if not os.path.isdir(os.path.join(SITE_PACKAGES, "mitmproxy")):
@@ -5770,9 +5795,10 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
         if link_proxy:
             on_line(_i18n.pickf(lg, "检测到可用网络代理，国外站点将通过它下载：{p}", "Network proxy detected; overseas sites will download through it: {p}", p=link_proxy))
     base_args = build_ytdlp_args(url, cfg, out_dir, proxy=link_proxy, cookie_jar=cookie_jar)
-    # v4.2.0：只有 yt-dlp 未覆盖/更弱的站点（抖音、快手、好看）才走原生适配器；
-    # B站/腾讯/AcFun/微博/小红书/西瓜/YouTube/TikTok 等直接交给 yt-dlp 上游完整提取器
-    # （多清晰度 DASH、字幕、分P/合集、站点签名参数都由上游持续维护），不再被简化原生版降级。
+    # v4.3.0：只有 yt-dlp 未覆盖/更弱的站点（抖音、快手、好看、Threads/OK/Kwai/Triller 等）
+    # 才原生优先；B站/腾讯/AcFun/微博/小红书/西瓜/YouTube/TikTok 等继续由 yt-dlp 上游完整提取器
+    # 优先（多清晰度 DASH、字幕、分P/合集、站点签名参数由上游持续维护），失败后再走 v4.3.0 的
+    # 海外站点原生兜底计划（__overseas_fallback__），绝不降级正常可下载的链接。
     native_args = None
     _sid_video = ""
     try:
@@ -5794,7 +5820,7 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
             if _nx_stream and _nx_stream.get("url"):
                 on_line(_i18n.pickf(lg, "站点原生适配：{s}", "Native site adapter: {s}",
                                     s=_site_extractors.summarize(_nx)))
-                _nargs = build_ytdlp_args(_nx_stream["url"], cfg, out_dir, proxy=link_proxy)
+                _nargs = build_ytdlp_args(_nx_stream["url"], cfg, out_dir, proxy=link_proxy, cookie_jar=cookie_jar)
                 _hdr_args = _site_extractors.ytdlp_header_args(_nx_stream)
                 if _hdr_args:
                     _nargs = list(_nargs[:-1]) + list(_hdr_args) + [_nargs[-1]]
@@ -5805,14 +5831,70 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                                     "Native adapter missed ({e}); using yt-dlp…", e=str(_nx.get("error") or "")[:80]))
         except Exception:
             native_args = None
+    # v4.3.0：海外站点（yt-dlp 主引擎）在 yt-dlp 全部尝试都失败后，自动再跑一遍本软件的原生
+    # 兜底适配（lux / DTDA / DLR 移植 + 通用页面兜底），保留 yt-dlp 的完整能力优先权。
+    _overseas_fallback = False
+    if (_site_extractors is not None and native_args is None
+            and not bool(cfg.get("link_playlist", False))
+            and feature_on(cfg, "native_site_adapters")):
+        try:
+            if (_sid_video and _site_extractors.uses_fallback(_sid_video, "video")
+                    and not _site_extractors.is_live_url(url, _sid_video)):
+                _overseas_fallback = True
+            elif not _sid_video and _site_extractors.is_overseas_url(url):
+                _overseas_fallback = True
+        except Exception:
+            _overseas_fallback = False
     _plans = [p for p in (native_args, base_args) if p is not None]
+    if _overseas_fallback:
+        _plans.append("__overseas_fallback__")
     env = _worker_env("")
-    attempts = [[]] + _youtube_link_fallback_arg_sets(url)
     pct_re = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
     rc = None
+    _last_err = ""
     for _plan_i, _plan_base in enumerate(_plans):
-        _plan_native = bool(native_args is not None and _plan_i == 0 and len(_plans) > 1)
-        _plan_fallback = bool(native_args is not None and _plan_i > 0)
+        _plan_overseas_fallback = False
+        if _plan_base == "__overseas_fallback__":
+            _cleanup_partial_files(out_dir, before_files)
+            if cancel_event.is_set() or shutdown_requested():
+                return False, _i18n.pick(lg, "已取消", "Cancelled"), ""
+            on_line(_i18n.pick(lg, "yt-dlp 未成功，尝试海外站点原生兜底适配…",
+                               "yt-dlp failed; trying native overseas fallback…"))
+            try:
+                _fb_cookie = _link_cookie_header(url)
+            except Exception:
+                _fb_cookie = ""
+            try:
+                _fb = _site_extractors.extract_fallback(
+                    url, site_id=_sid_video, cookie=_fb_cookie, timeout=10.0, proxy=link_proxy)
+            except Exception:
+                _fb = None
+            _fb_stream = (_site_extractors.best_stream(_fb)
+                          if isinstance(_fb, dict) and _fb.get("ok") else None)
+            if _fb_stream and _fb_stream.get("url"):
+                on_line(_i18n.pickf(lg, "站点原生兜底适配：{s}", "Native fallback adapter: {s}",
+                                    s=_site_extractors.summarize(_fb)))
+                _fb_args = build_ytdlp_args(_fb_stream["url"], cfg, out_dir, proxy=link_proxy, cookie_jar=cookie_jar)
+                _fb_hdrs = _site_extractors.ytdlp_header_args(_fb_stream)
+                if _fb_hdrs:
+                    _fb_args = list(_fb_args[:-1]) + list(_fb_hdrs) + [_fb_args[-1]]
+                _plan_base = _fb_args
+                _plan_overseas_fallback = True
+                try:
+                    before_files = set(os.listdir(out_dir))
+                except Exception:
+                    pass
+            else:
+                _why = (_site_extractors.summarize(_fb) if isinstance(_fb, dict)
+                        else _i18n.pick(lg, "原生兜底未命中", "Native fallback missed"))
+                on_line(_i18n.pickf(lg, "原生兜底未命中（{s}），返回 yt-dlp 原始错误",
+                                    "Native fallback missed ({s}); returning the original yt-dlp error",
+                                    s=str(_why)[:100]))
+                return False, ((_last_err + "\n" + _why).strip() if _last_err else _why), ""
+        _plan_native = bool(native_args is not None and _plan_i == 0
+                            and len(_plans) > 1 and not _plan_overseas_fallback)
+        _plan_fallback = bool(native_args is not None and _plan_i > 0
+                              and not _plan_overseas_fallback)
         if _plan_fallback:
             on_line(_i18n.pick(lg, "原生适配直链下载失败，回退 yt-dlp 通用解析…",
                                "Native stream download failed; falling back to generic yt-dlp…"))
@@ -5821,6 +5903,7 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
             except Exception:
                 pass
         base_args = _plan_base
+        attempts = [[]] if _plan_overseas_fallback else ([[]] + _youtube_link_fallback_arg_sets(url))
         _switch_plan = False
         for attempt_i, extra_args in enumerate(attempts):
             if cancel_event.is_set() or shutdown_requested():
@@ -5844,7 +5927,15 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                     _cleanup_partial_files(out_dir, before_files)
                     _switch_plan = True
                     break
-                return False, _i18n.pickf(lg, "无法启动下载器：{e}", "Could not start downloader: {e}", e=e), ""
+                _spawn_err = _i18n.pickf(lg, "无法启动下载器：{e}", "Could not start downloader: {e}", e=e)
+                if _overseas_fallback and not _plan_overseas_fallback and not _plan_fallback:
+                    _cleanup_partial_files(out_dir, before_files)
+                    _last_err = _spawn_err
+                    _switch_plan = True
+                    break
+                if _plan_overseas_fallback and _last_err:
+                    return False, (_last_err + "\n" + _spawn_err).strip(), ""
+                return False, _spawn_err, ""
             filepath = ""
             filepaths = []
             tail = []
@@ -5908,6 +5999,18 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                     _cleanup_partial_files(out_dir, before_files)
                     _switch_plan = True
                     break
+                if not done_files:
+                    _cleanup_partial_files(out_dir, before_files)
+                    _no_file_err = _i18n.pick(
+                        lg, "下载器正常退出但没有生成视频文件（可能链接不是视频或站点未返回可下载格式）",
+                        "Downloader exited normally but produced no video file (the link may not be a video or the site returned no downloadable format)")
+                    if _overseas_fallback and not _plan_overseas_fallback and not _plan_fallback:
+                        _last_err = _no_file_err
+                        _switch_plan = True
+                        break
+                    if _plan_overseas_fallback and _last_err:
+                        return False, (_last_err + "\n" + _no_file_err).strip(), ""
+                    return False, _no_file_err, ""
                 if done_files:
                     try:
                         on_progress(100.0)
@@ -5924,8 +6027,7 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                         return True, _i18n.pickf(lg, "下载完成（合集共 {n} 个文件）", "Download complete ({n} files in playlist)", n=len(done_files)), done_files[0]
                     return True, _i18n.pick(lg, "下载完成", "Download complete"), done_files[0]
                 _cleanup_partial_files(out_dir, before_files)
-                return False, _i18n.pick(lg, "下载器正常退出但没有生成视频文件（可能链接不是视频或站点未返回可下载格式）",
-                                         "Downloader exited normally but produced no video file (the link may not be a video or the site returned no downloadable format)"), ""
+                return False, _i18n.pick(lg, "下载失败", "Download failed"), ""
             if done_files:
                 # 合集批量下载：部分条目失败时保留已成功下载的文件并如实报告（不因个别失败丢掉整批成果）
                 try:
@@ -5951,6 +6053,12 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                 break
             err = "\n".join(tail[-8:]) if tail else _i18n.pickf(lg, "yt-dlp 退出码 {rc}", "yt-dlp exit code {rc}", rc=rc)
             _cleanup_partial_files(out_dir, before_files)
+            if _overseas_fallback and not _plan_overseas_fallback and not _plan_fallback:
+                _last_err = err
+                _switch_plan = True
+                break
+            if _plan_overseas_fallback and _last_err:
+                return False, ((_last_err + "\n" + err).strip()), ""
             return False, err, ""
         if _switch_plan:
             continue
@@ -5964,12 +6072,15 @@ def _check_runtime_imports(lang=None):
     if not os.path.isfile(PYTHON):
         return False, _i18n.pick(lg, "缺少 runtime\\python.exe", "Missing runtime\\python.exe")
     try:
-        p = _run_capture([PYTHON, "-c", "import mitmproxy.tools.main, yt_dlp, psutil; print('OK')"],
+        _code = ("import sys; sys.path.insert(0, %s); "
+                 "import mitmproxy.tools.main, yt_dlp, psutil, site_extractors, overseas_extractors, tiktok_sign; "
+                 "print('OK')") % json.dumps(ENGINE)
+        p = _run_capture([PYTHON, "-c", _code],
                          timeout=20, text=True, encoding="utf-8", errors="replace", env=_worker_env(""))
         out = (p.stdout or "").strip()
         if p.returncode == 0 and "OK" in out:
-            return True, _i18n.pick(lg, "便携 runtime 正常（mitmproxy / yt-dlp / psutil 可用）",
-                                    "Portable runtime OK (mitmproxy / yt-dlp / psutil available)")
+            return True, _i18n.pick(lg, "便携 runtime 正常（mitmproxy / yt-dlp / psutil / 海外站点适配模块可用）",
+                                    "Portable runtime OK (mitmproxy / yt-dlp / psutil / overseas adapters available)")
         err = ((p.stderr or "") + " " + out).strip().replace("\n", " ")[:180]
         return False, err or _i18n.pickf(lg, "Python 退出码 {rc}", "Python exit code {rc}", rc=p.returncode)
     except Exception as e:
@@ -6032,13 +6143,16 @@ def run_diagnostics(cfg, lang=None):
         os.path.isfile(ADDON) and os.path.isfile(WORKER_MITM),
         ADDON if os.path.isfile(ADDON)
         else P("缺少 runtime\\engine\\capture_addon.py", "Missing runtime\\engine\\capture_addon.py"))
+    _extra_engine = ("site_registry.py", "site_extractors.py", "overseas_extractors.py", "tiktok_sign.py")
+    _extra_missing = [x for x in _extra_engine if not os.path.isfile(os.path.join(ENGINE, x))]
     add(P("网页视频组件", "Web video component"),
-        os.path.isfile(BROWSER_ADDON) and os.path.isfile(WORKER_BROWSER),
+        os.path.isfile(BROWSER_ADDON) and os.path.isfile(WORKER_BROWSER) and not _extra_missing,
         (BROWSER_ADDON if os.path.isfile(BROWSER_ADDON)
          else P("缺少 runtime\\engine\\browser_addon.py", "Missing runtime\\engine\\browser_addon.py"))
-        if (os.path.isfile(BROWSER_ADDON) and os.path.isfile(WORKER_BROWSER))
-        else P("缺少 runtime\\engine\\browser_addon.py 或 browser_worker.py",
-               "Missing runtime\\engine\\browser_addon.py or browser_worker.py"))
+        if (os.path.isfile(BROWSER_ADDON) and os.path.isfile(WORKER_BROWSER) and not _extra_missing)
+        else PF("缺少 runtime\\engine\\browser_addon.py、browser_worker.py 或海外适配模块（{x}）",
+                "Missing runtime\\engine\\browser_addon.py, browser_worker.py or overseas adapters ({x})",
+                x=", ".join(_extra_missing or ["browser_addon.py/browser_worker.py"])))
     add(P("ffmpeg 合并工具", "ffmpeg merger"), os.path.isfile(FFMPEG),
         FFMPEG if os.path.isfile(FFMPEG)
         else P("缺少 runtime\\ffmpeg\\ffmpeg.exe（B站高清合并/HLS/YouTube 需要）",

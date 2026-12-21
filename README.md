@@ -9,12 +9,30 @@
 > This project is for personal, educational and non-commercial use only. **Any commercial use is strictly prohibited** without prior written permission, including resale, paid distribution, paid services, advertising or monetization, commercial deployment, and integration into commercial products.
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
-![Version](https://img.shields.io/badge/version-v4.2.0-green)
+![Version](https://img.shields.io/badge/version-v4.3.0-green)
 ![License](https://img.shields.io/badge/license-Non--Commercial-red)
 
 ---
 
 ## 中文
+
+### v4.3.0 更新摘要（对比 v4.2.0：海外站点适配全面补齐 —— 77 个海外注册站点原生兜底 + 17 个海外视频专属解析器 + 11 个海外直播处理器 + TikTok 签名移植 + 新增 9 站）
+
+**主引擎不降级，新增二级原生兜底：** yt-dlp 仍是所有海外注册站点的第一提取引擎（完整 DASH、字幕、播放列表、站点签名），只有 yt-dlp 失败后才调用 `extract_fallback()` 走移植的原生解析或通用页面兜底；Threads、OK.ru、Kwai、Triller 以及 LangLive、Shopee Live 这些 yt-dlp 没有提取器的站点改原生优先。抖音 / 快手 / 好看 / 虎牙直播的原生主链路保持不变。
+
+| 上游来源 | 移植/改造内容 | 落地模块 |
+|---|---|---|
+| **lux**（MIT） | 14 个海外视频提取器：YouTube、X/Twitter、Facebook、Instagram、TikTok、Vimeo、Reddit、Pinterest、Tumblr、VK、Odysee、BitChute、Rumble、Threads（含 VK `vkvideo.ru` 归一化、Pinterest/Reddit 多码率去重、Tumblr 多源兜底） | `src/overseas_extractors.py` |
+| **Douyin_TikTok_Download_API**（Apache-2.0） | TikTok Web 签名模块（X-Dynosaur / X-Gnarly / X-Bogus，纯 Python 标准库，已与上游原版逐字节比对一致）；视频详情 `/api/item/detail/`（`webapp.app-context.wid` 取会话 device_id，经签名请求）；直播 `/api-live/user/room/` + `/webcast/room/info/`；页面 `SIGI_STATE`/`UNIVERSAL_DATA` 与 `playAddr/downloadAddr/bitrateInfo` 回退 | `src/tiktok_sign.py`、`src/overseas_extractors.py` |
+| **DouyinLiveRecorder**（MIT） | 11 个海外直播处理器：YouTube（`ytInitialPlayerResponse.hlsManifestUrl`）、Twitch（GQL PlaybackAccessToken + usher m3u8 多档）、TikTok 直播（DTDA 签名接口 + 页面兜底）、SOOP（`api.sooplive.com/v2/stream/info`）、CHZZK（v3 `live-detail` + `livePlaybackJson`）、Showroom、TwitCasting、17LIVE、LangLive、Picarto、Shopee Live | `src/overseas_extractors.py` |
+| **通用页面兜底** | 其余全部海外注册站（无专属解析器时）从 JSON-LD `VideoObject` / `og:video` / `<video>` / `.m3u8` / `.mp4` 提取可播放流；国内未知站不走海外兜底 | `src/overseas_extractors.py::_ex_generic_page` |
+| **yt-dlp**（Unlicense） | 仍是首选主引擎（2026.12.12，内置 1755 个提取器）；任意 yt-dlp 支持但未列入注册表的 URL 仍可直接走链接下载 | 便携 runtime `yt_dlp` |
+
+- **站点注册表 109 → 118 站，海外 71 → 77 站**：新增 Threads、SOOP Live、CHZZK、Showroom、TwitCasting、17LIVE、LangLive、Picarto、Shopee Live（域名匹配、Cookie 域/登录 Cookie/Origin/Referer 与媒体域适配行齐全）；TikTok 路径扩展到 `/@user/live`、`embed/v2|v3`。
+- **三处集成**：链接下载在所有 yt-dlp 计划（含 YouTube 人机验证参数组重试）失败后追加 `__overseas_fallback__` 计划，原生流地址再交给 yt-dlp 带头下载，失败时合并原始错误与兜底错误；自动保存页面任务在 yt-dlp 失败后对海外站点/未知海外 URL 同样走 `extract_fallback()`；海外直播保持 yt-dlp 优先、失败后调用原生直播提取器（原生直播集合：抖音、虎牙、LangLive、Shopee Live）。
+- **细节修复（自测发现）**：`_Http.get_json` 实际返回三元组（status、final_url、json），新增 `_get_json/_post_json` 兼容辅助并修正全部调用；VK `vkvideo.ru` 误拼 `m.vk.com/https://...`；Kwai/Triller 标题被短站点名抢占；通用兜底把 `VideoObject.name` 当清晰度标签；`_height_of` 对 `1280x720` 误取 1280；JSON 脏整数导致整站解析崩溃（统一 `_to_int`）；直播主机校验缺失会把 `example.com` 当 Twitch/SOOP/CHZZK/TikTok 直播；SOOP 人工 URL 误判；诊断文案中文误用非格式化 i18n 函数；诊断/启动缺失检查增加 `site_registry.py`、`site_extractors.py`、`overseas_extractors.py`、`tiktok_sign.py`，runtime 导入检查一并验证。
+- **Windows 并发保存修复**：Windows 实测发现 6 线程同时 `save_config()` 时 `os.replace` 偶发 `PermissionError(13, 拒绝访问)`；新增 `_CONFIG_SAVE_LOCK` 串行化写盘与 `_replace_retry`（15 次退避重试，覆盖配置与功能开关文件），并新增失败重试回归测试；Windows 全量测试与 Linux 一致通过。
+- **测试**：新增 `tests/test_v43_overseas.py` 29 条 + 重试回归 1 条（注册表/引擎表/17 视频 + 11 直播 + 通用兜底/链接与 worker 集成/签名/本地 HTTP/运行时检查/Cookie jar 传递与清理），全量 **506 passed**，`pyflakes` 零告警。开发机出口无法直连海外站点（curl 返回 503/空响应/超时），海外解析器与直播均以固定夹具验证并标注 `fixture`；`tiktok_sign.py` 与上游 DTDA 原版同输入逐字节一致；未移植 lux 的成人站与 DLR 需登录/JS 签名的平台（WinkTV、PopkonTV、FlexTV、Liveme 等）。详单见 [CHANGELOG.md](CHANGELOG.md) 顶部 v4.3.0 条目。
 
 ### v4.2.0 更新摘要（对比 v4.1.0：撤掉简化版，逐站改用上游完整提取器 + 真移植抖音/直播/快手/好看/虎牙直播 + Cookie 注入 + 13 处修复）
 
@@ -134,7 +152,7 @@
 - **清晰度升级**：播放中切换到更高清晰度时自动用高清新版替换低清版本；可在设置中关闭替换并保留旧版。
 - **切换视频跟踪**：站内跳转、推荐流、合集、分 P、剧集切换时分别保存，旧视频的分片不会混入新视频。
 - **直播流录制**：默认不限时录制到直播结束；也可设为限时录制（1–180 分钟）或不录制直播。
-- **多站点适配**：按分类列出 109 个网站，每个网站单独适配 Cookie 域、登录态 Cookie 优先级、Origin / Referer 与媒体 CDN 域；其中 12 个重点站点另有 v4.2.0 站点专用提取器（引擎选型见上表：B站/腾讯/AcFun/微博/小红书/西瓜/YouTube/TikTok 走 yt-dlp 完整提取器；抖音视频与直播/快手/好看/虎牙直播走移植上游的原生方案；未命中自动回退 yt-dlp）；未列出的普通网站只要播放标准媒体流也可通过通用嗅探保存。
+- **多站点适配**：按分类列出 118 个网站（海外 77 个），每个网站单独适配 Cookie 域、登录态 Cookie 优先级、Origin / Referer 与媒体 CDN 域；v4.3.0 海外站点以 yt-dlp 完整提取器为主、失败后自动走移植自 lux / Douyin_TikTok_Download_API / DouyinLiveRecorder 的原生兜底（17 个海外视频专属解析器 + 11 个海外直播处理器 + 全部海外站通用页面兜底；Threads/OK.ru/Kwai/Triller 与 LangLive/Shopee Live 原生优先）；国内抖音视频与直播/快手/好看/虎牙直播走原生移植，B站/腾讯/AcFun/微博/小红书/西瓜/YouTube/TikTok 等走 yt-dlp 完整提取器；未列出的普通网站只要播放标准媒体流也可通过通用嗅探或 yt-dlp 链接下载保存。
 - **退出清理**：默认关闭窗口时停止后台自动保存、结束本软件子进程并释放本软件端口，恢复普通联网；只清理本软件自己的进程和端口，不修改系统代理，也不影响其他代理软件。
 - **中英文界面**：设置页可在简体中文与 English 之间即时切换。
 - **下载稳定性**：断点续传、429/5xx 退避重试、超时子进程树清理、视频完整性校验、YouTube 人机验证自动切换解析通道重试；普通模式分片并发 8 路、大文件多连接 Range 分片、直播备选流降档重试。
@@ -146,8 +164,8 @@
 | --- | ---: | --- |
 | 国内视频平台 | 22 | 哔哩哔哩、西瓜视频、腾讯视频、爱奇艺、优酷、芒果TV、AcFun、央视网等 |
 | 国内短视频与社区 | 12 | 抖音、快手、微博、小红书、知乎视频、今日头条视频等 |
-| 国外综合视频 | 26 | YouTube、X、Vimeo、Dailymotion、Twitch、Rumble、Kick、Tubi 等 |
-| 国外短视频与社交 | 12 | TikTok、Instagram、Facebook、Reddit、VK、Pinterest 等 |
+| 国外综合视频 | 34 | YouTube、X、Vimeo、Dailymotion、Twitch、Rumble、Kick、Tubi、SOOP、CHZZK、Showroom、TwitCasting、17LIVE、LangLive、Picarto、Shopee Live 等 |
+| 国外短视频与社交 | 13 | TikTok、Instagram、Facebook、Reddit、VK、Pinterest、Threads 等 |
 | 新闻与媒体视频 | 26 | BBC、CNN、NBC News、Reuters、Sky News、DW、半岛电视台、TED、ESPN 等 |
 | 电视、课程与更多 | 11 | Arte、ARD Mediathek、ZDF、France.tv、RTVE、SVT Play、NRK TV、Udemy 等 |
 
@@ -197,19 +215,18 @@
 
 ### 致谢与借鉴的开源项目
 
-本软件的部分思路与参数设计参考了以下开源项目，代码均为自行重写实现，在此致谢（若其中有项目采用 GPL 等许可证，相关内容仅作思路借鉴并在代码注释中标明出处）：
+本软件主引擎为 yt-dlp，并按各上游许可证直接移植/改造了以下开源项目的代码与方案（版权归原作者所有，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 与 `licenses/`）：
 
-| 项目 | 许可证 | 借鉴内容 |
+| 项目 | 许可证 | 使用内容 |
 | --- | --- | --- |
-| putyy/res-downloader | Apache-2.0 | 多线程分片下载（FileDownloader）→ 直链多连接 Range 分片 `_download_direct_parallel` |
-| xifangczy/cat-catch | GPL-3.0 | 媒体流嗅探与多线程分片下载思路 → 分片并发、功能开关列表 |
-| ihmily/DouyinLiveRecorder | GPL-3.0 | 直播清晰度降档回退 → `_live_alternate_urls` 直播备选流重试 |
-| nilaoda/N_m3u8DL-RE | MIT | HLS/DASH 多线程分片 → `--concurrent-fragments` |
-| Douyin_TikTok_Download_API | MIT | 请求头清理 / 消毒思路 → 安全模式 `_sanitize_headers` |
-| yt-dlp | Unlicense | 下载引擎（元数据/封面、分片并发、限速） |
-| BBDown | MIT | B站清晰度/通道切换思路、音轨/字幕语言选择 |
-| iawia002/lux | MIT | 命名模板占位符、时间段下载（`--download-sections`）、播放列表条目范围思路 → 命名模板 / 分段下载 / 合集批量下载 |
-| N_m3u8DL-RE | MIT | HLS 广告分片剔除（CUE-OUT/CUE-IN、关键词匹配）与直播分段录制思路 → `_filter_m3u8_ads` / 分段录制 / 开播监控 |
+| yt-dlp | Unlicense | 运行时主提取/下载引擎（便携 runtime 内的 `yt_dlp` 包，2026.12.12）：B站/腾讯/AcFun/微博/小红书/西瓜/YouTube/TikTok 等站的完整提取器及链接下载兜底 |
+| Douyin_TikTok_Download_API | Apache-2.0 | 直接移植 `douyin_sm3.py`、`douyin_abogus.py`、`douyin_websign.py`、`tiktok_sign.py`；基于其 `tokens.py`/`params.py`/`parser.py` 重写标准库版 `douyin_web.py`；抖音视频/直播接口与海外 TikTok 签名详情/直播接口 |
+| DouyinLiveRecorder | MIT | 虎牙直播 `profileRoom` multiLine 排序方案、抖音直播清晰度映射；v4.3.0 海外 11 个直播处理器（YouTube/Twitch/TikTok/SOOP/CHZZK/Showroom/TwitCasting/17LIVE/LangLive/Picarto/Shopee Live） |
+| lux | MIT | 快手、好看视频提取器；v4.3.0 海外 14 个视频解析器（YouTube/X/Facebook/Instagram/TikTok/Vimeo/Reddit/Pinterest/Tumblr/VK/Odysee/BitChute/Rumble/Threads） |
+| putyy/res-downloader | Apache-2.0 | 多线程分片下载思路 → 直链多连接 Range 分片 `_download_direct_parallel` |
+| xifangczy/cat-catch | GPL-3.0 | 媒体流嗅探与多线程分片下载思路（仅思路借鉴）→ 分片并发、功能开关列表 |
+| nilaoda/N_m3u8DL-RE | MIT | HLS/DASH 多线程分片思路 → `--concurrent-fragments` |
+| BBDown | MIT | B站清晰度/通道切换思路、音轨/字幕语言选择（仅思路借鉴） |
 
 ### 贡献与许可
 
@@ -225,6 +242,24 @@
 ---
 
 ## English
+
+### What's New in v4.3.0 (vs v4.2.0: full overseas-site adaptation — native fallbacks for all 77 overseas registry sites + 17 dedicated overseas video parsers + 11 overseas live handlers + TikTok signing port + 9 new sites)
+
+**The primary engine is never downgraded; a secondary native fallback is added.** yt-dlp remains the first extractor for every registered overseas site (full DASH, subtitles, playlists, site signatures); only when yt-dlp fails does `extract_fallback()` run the ported native parser or generic page fallback. Threads, OK.ru, Kwai, Triller, LangLive and Shopee Live — which yt-dlp has no extractor for — become native-first. The existing native-first paths for Douyin / Kuaishou / Haokan / Huya live are unchanged.
+
+| Upstream source | Ported / adapted work | Module |
+|---|---|---|
+| **lux** (MIT) | 14 overseas video parsers: YouTube, X/Twitter, Facebook, Instagram, TikTok, Vimeo, Reddit, Pinterest, Tumblr, VK, Odysee, BitChute, Rumble, Threads (incl. VK `vkvideo.ru` normalization, Pinterest/Reddit multi-quality dedupe, Tumblr multi-source fallback) | `src/overseas_extractors.py` |
+| **Douyin_TikTok_Download_API** (Apache-2.0) | TikTok web signing module (X-Dynosaur / X-Gnarly / X-Bogus, pure stdlib, byte-identical to upstream for identical inputs); video detail `/api/item/detail/` (session device_id from `webapp.app-context.wid` + signed request); live `/api-live/user/room/` + `/webcast/room/info/`; page `SIGI_STATE`/`UNIVERSAL_DATA` and `playAddr/downloadAddr/bitrateInfo` fallbacks | `src/tiktok_sign.py`, `src/overseas_extractors.py` |
+| **DouyinLiveRecorder** (MIT) | 11 overseas live handlers: YouTube (`ytInitialPlayerResponse.hlsManifestUrl`), Twitch (GQL PlaybackAccessToken + usher m3u8 variants), TikTok live (DTDA signed API + page fallback), SOOP (`api.sooplive.com/v2/stream/info`), CHZZK (v3 `live-detail` + `livePlaybackJson`), Showroom, TwitCasting, 17LIVE, LangLive, Picarto, Shopee Live | `src/overseas_extractors.py` |
+| **Generic page fallback** | Every other registered overseas site extracts playable streams from JSON-LD `VideoObject` / `og:video` / `<video>` / `.m3u8` / `.mp4`; unknown domestic sites do not use it | `src/overseas_extractors.py::_ex_generic_page` |
+| **yt-dlp** (Unlicense) | Still the primary engine (2026.12.12, 1755 extractors bundled); any URL supported by yt-dlp but not in the registry still works through link download | Portable runtime `yt_dlp` |
+
+- **Site registry 109 → 118 sites, overseas 71 → 77**: added Threads, SOOP Live, CHZZK, Showroom, TwitCasting, 17LIVE, LangLive, Picarto and Shopee Live (domain matching, cookie domains, auth-cookie priority, Origin/Referer and media CDN rows); TikTok paths extended to `/@user/live`, `embed/v2|v3`.
+- **Three integration points**: link downloads append an `__overseas_fallback__` plan after every yt-dlp attempt (including YouTube bot-check parameter retries), then download the native stream URL through yt-dlp with headers and merge original + fallback errors on failure; auto-save page jobs run `extract_fallback()` for overseas sites / unknown overseas URLs after yt-dlp fails; overseas live stays yt-dlp-first and calls the native live extractor on failure (native live set: Douyin, Huya, LangLive, Shopee Live).
+- **Fixes found in self-testing**: `_Http.get_json` actually returns a 3-tuple (status, final_url, json) — added `_get_json/_post_json` compatibility helpers and fixed all call sites; VK `vkvideo.ru` produced `m.vk.com/https://...`; Kwai/Triller titles were hijacked by a short site-name `<title>`; generic fallback treated `VideoObject.name` as a quality label; `_height_of` took max=1280 for `1280x720`; dirty JSON integers could crash a whole site parser (unified `_to_int`); missing host checks treated `example.com` as Twitch/SOOP/CHZZK/TikTok live; SOOP manual URLs were misclassified; Chinese diagnostics used a non-formatting i18n helper; startup/diagnostic missing checks and runtime import checks now include `site_registry.py`, `site_extractors.py`, `overseas_extractors.py` and `tiktok_sign.py`.
+- **Windows concurrent save fix**: Windows testing exposed intermittent `PermissionError(13)` from `os.replace` when six threads call `save_config()` together; added `_CONFIG_SAVE_LOCK` serialization and `_replace_retry` (15 backoff retries for config + feature flags) with a regression test — Windows and Linux suites now match.
+- **Tests**: 29 new tests in `tests/test_v43_overseas.py` + 1 retry regression test (registry/engine tables, 17 video + 11 live + generic fallback, link/worker integration, signing, local HTTP, runtime checks, cookie-jar handoff and cleanup); total **506 passed**, `pyflakes` clean. The build machine has no direct overseas connectivity (curl returns 503/empty/timeout), so overseas parsers and live handlers are fixture-verified and marked `fixture`; `tiktok_sign.py` matches upstream DTDA byte-for-byte on identical input. Not ported: lux adult sites and DLR platforms requiring login/JS signatures (WinkTV, PopkonTV, FlexTV, Liveme, etc.). Full details in [CHANGELOG.md](CHANGELOG.md).
 
 ### What's New in v4.2.0 (vs v4.1.0: simplified extractors removed, strongest upstream engine per site, real Douyin/live/Kuaishou/Haokan ports, Cookie injection, 13 fixes)
 
@@ -320,7 +355,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the full itemized list.
 - **Quality upgrade**: automatically replaces a lower-quality copy when a higher quality is detected; can be disabled to keep both versions.
 - **Video-switch tracking**: separate saves for in-site navigation, recommendations, collections, parts, and episodes without mixing segments.
 - **Live recording**: unlimited recording until the live ends by default; optional timed recording (1–180 minutes) or disable live recording.
-- **Site adapters**: 109 named sites grouped by category, each with dedicated cookie domains, auth-cookie priorities, Origin / Referer and media CDN domains; 12 key sites have v4.2.0 per-site extractors (engine map above: Bilibili/Tencent/AcFun/Weibo/Xiaohongshu/Xigua/YouTube/TikTok use full yt-dlp extractors; Douyin video & live/Kuaishou/Haokan/Huya live use ported upstream implementations, falling back to yt-dlp automatically); unlisted ordinary sites playing standard media streams can also be captured via generic sniffing.
+- **Site adapters**: 118 named sites (77 overseas) grouped by category, each with dedicated cookie domains, auth-cookie priorities, Origin / Referer and media CDN domains. v4.3.0 overseas sites keep yt-dlp full extractors first and fall back to native parsers ported from lux / Douyin_TikTok_Download_API / DouyinLiveRecorder (17 dedicated overseas video parsers + 11 overseas live handlers + generic page fallback for all overseas sites; Threads/OK.ru/Kwai/Triller and LangLive/Shopee Live are native-first). Douyin video & live/Kuaishou/Haokan/Huya live remain native-first; Bilibili/Tencent/AcFun/Weibo/Xiaohongshu/Xigua/YouTube/TikTok etc. use yt-dlp full extractors. Unlisted ordinary sites playing standard media streams can still be captured by generic sniffing or yt-dlp link download.
 - **Exit cleanup**: by default closing the window stops background auto-save, terminates this app's child processes and releases its ports, restoring normal networking. Only this app's own processes and ports are touched; the system proxy and other proxy tools are never modified.
 - **Bilingual UI**: switch between Simplified Chinese and English without restarting.
 - **Reliability**: resumable downloads, 429/5xx backoff retries, timeout process-tree cleanup, video integrity validation, automatic YouTube anti-bot channel fallback; 8-way fragment concurrency, multi-connection range download for large files and lower-quality live stream retries in Normal mode.
@@ -332,8 +367,8 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the full itemized list.
 | --- | ---: | --- |
 | China video platforms | 22 | Bilibili, Xigua, Tencent Video, iQIYI, Youku, Mango TV, AcFun, CCTV, and more |
 | China short video & social | 12 | Douyin, Kuaishou, Weibo, Xiaohongshu, Zhihu Video, Toutiao Video, and more |
-| Global video platforms | 26 | YouTube, X, Vimeo, Dailymotion, Twitch, Rumble, Kick, Tubi, and more |
-| Global short video & social | 12 | TikTok, Instagram, Facebook, Reddit, VK, Pinterest, and more |
+| Global video platforms | 34 | YouTube, X, Vimeo, Dailymotion, Twitch, Rumble, Kick, Tubi, SOOP, CHZZK, Showroom, TwitCasting, 17LIVE, LangLive, Picarto, Shopee Live, and more |
+| Global short video & social | 13 | TikTok, Instagram, Facebook, Reddit, VK, Pinterest, Threads, and more |
 | News & media video | 26 | BBC, CNN, NBC News, Reuters, Sky News, DW, Al Jazeera, TED, ESPN, and more |
 | TV, courses & more | 11 | Arte, ARD Mediathek, ZDF, France.tv, RTVE, SVT Play, NRK TV, Udemy, and more |
 
@@ -383,17 +418,18 @@ To prepare a source environment:
 
 ### Acknowledgements
 
-Some ideas and parameter choices were inspired by the following open-source projects; all code here is our own re-implementation and sources are credited in code comments:
+The primary engine is yt-dlp. Code and approaches from the following open-source projects are ported/adapted directly under their licenses (copyright remains with the original authors; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and `licenses/`):
 
-| Project | License | Idea borrowed |
+| Project | License | Use in this project |
 | --- | --- | --- |
-| putyy/res-downloader | Apache-2.0 | Multi-threaded chunked download (FileDownloader) → `_download_direct_parallel` range parts |
-| xifangczy/cat-catch | GPL-3.0 | Media sniffing and multi-threaded chunk download ideas → fragment concurrency, feature switch list |
-| ihmily/DouyinLiveRecorder | GPL-3.0 | Live quality fallback → `_live_alternate_urls` backup stream retries |
-| nilaoda/N_m3u8DL-RE | MIT | Multi-threaded HLS/DASH fragments → `--concurrent-fragments` |
-| Douyin_TikTok_Download_API | MIT | Header cleanup ideas → Safe mode `_sanitize_headers` |
-| yt-dlp | Unlicense | Download engine (metadata/thumbnail, fragment concurrency, rate limit) |
-| BBDown | MIT | Bilibili quality / channel switching ideas |
+| yt-dlp | Unlicense | Primary runtime extractor/download engine (bundled `yt_dlp` 2026.12.12): full extractors for Bilibili/Tencent/AcFun/Weibo/Xiaohongshu/Xigua/YouTube/TikTok and link-download fallback |
+| Douyin_TikTok_Download_API | Apache-2.0 | Direct ports: `douyin_sm3.py`, `douyin_abogus.py`, `douyin_websign.py`, `tiktok_sign.py`; stdlib rewrite of `douyin_web.py` based on its `tokens.py`/`params.py`/`parser.py`; Douyin video/live APIs and overseas TikTok signed detail/live APIs |
+| DouyinLiveRecorder | MIT | Huya `profileRoom` multiLine sorting, Douyin live quality mapping; v4.3.0 11 overseas live handlers (YouTube/Twitch/TikTok/SOOP/CHZZK/Showroom/TwitCasting/17LIVE/LangLive/Picarto/Shopee Live) |
+| lux | MIT | Kuaishou and Haokan extractors; v4.3.0 14 overseas video parsers (YouTube/X/Facebook/Instagram/TikTok/Vimeo/Reddit/Pinterest/Tumblr/VK/Odysee/BitChute/Rumble/Threads) |
+| putyy/res-downloader | Apache-2.0 | Multi-threaded chunked download idea → `_download_direct_parallel` range parts |
+| xifangczy/cat-catch | GPL-3.0 | Media sniffing and multi-threaded chunk download ideas only → fragment concurrency, feature switch list |
+| nilaoda/N_m3u8DL-RE | MIT | Multi-threaded HLS/DASH fragment idea → `--concurrent-fragments` |
+| BBDown | MIT | Bilibili quality/channel switching ideas, audio/subtitle language selection (ideas only) |
 
 ### Contributing and License
 

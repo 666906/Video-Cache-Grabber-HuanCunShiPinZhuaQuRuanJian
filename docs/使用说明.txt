@@ -1,5 +1,5 @@
-缓存视频抓取软件 v4.2.0（便携版）使用说明
-Cache Video Capture v4.2.0 (Portable) — Bilingual User Guide
+缓存视频抓取软件 v4.3.0（便携版）使用说明
+Cache Video Capture v4.3.0 (Portable) — Bilingual User Guide
 ============================================================
 
 【作者水印 / Author Watermark】作者：Glum Ghost (666906) · GitHub：https://github.com/666906（欢迎关注 / Follow） · 邮箱：1909572420@qq.com
@@ -30,13 +30,13 @@ Cache Video Capture v4.2.0 (Portable) — Bilingual User Guide
 - 切换视频：站内跳转、推荐流、合集/分 P/剧集切换分别保存，旧分片不会混入新视频，同一视频不重复保存。
 - 直播：支持 HLS / DASH / FLV 直播流及 YouTube、Twitch、Kick、斗鱼、虎牙等直播页。默认不限时录到直播结束；可设限时 1–180 分钟或不录制。断流或约 2 分钟无新数据自动保存；输出 MP4，失败则保留可播放的 .ts。付费 DRM、加密直播、验证码/登录限制不支持。
 - 链接下载：抖音分享链接保存无水印原片；其他站点用内置 yt-dlp + ffmpeg 合并 H.264/AAC。
-- 共 109 个网站分类适配（完整名单见下）；未列出的普通网站只要播放标准媒体流也会自动嗅探。部分站点需先在浏览器登录；海外站点需先连接电脑上的外部网络（软件不修改系统代理）。不绕过 DRM、付费内容、登录或验证码。
+- 共 118 个网站分类适配（海外 77 个）（完整名单见下）；未列出的普通网站只要播放标准媒体流也会自动嗅探。部分站点需先在浏览器登录；海外站点需先连接电脑上的外部网络（软件不修改系统代理）。不绕过 DRM、付费内容、登录或验证码。
 
-【支持网站分类（共 109 个）】
+【支持网站分类（共 118 个）】
 · 国内视频平台（22）：哔哩哔哩、西瓜视频、腾讯视频、爱奇艺、优酷、芒果TV、AcFun、虎牙视频、斗鱼视频、央视网、央视频、搜狐视频、乐视视频、PPTV聚力、咪咕视频、凤凰视频、新浪视频、网易视频、1905电影网、百度好看视频、百度视频、百度百科视频
 · 国内短视频与社区（12）：抖音、快手、微博、小红书、知乎视频、今日头条视频、梨视频、美拍、微视、皮皮虾、豆瓣电影视频、澎湃新闻视频
-· 国外综合视频（26）：YouTube、X、Vimeo、Dailymotion、Twitch、Rumble、Odysee、BitChute、Newgrounds、Archive.org、Coub、Vevo、Niconico、ABEMA、TVer、Naver TV、Kick、iQIYI International、WeTV、Tubi、Pluto TV、Streamable、Imgur、9GAG、Vidyard、Patreon
-· 国外短视频与社交（12）：TikTok、Instagram、Facebook、Reddit、VK、OK.ru、Pinterest、Tumblr、Snapchat、Likee、Triller、Kwai
+· 国外综合视频（34）：YouTube、X、Vimeo、Dailymotion、Twitch、Rumble、Odysee、BitChute、Newgrounds、Archive.org、Coub、Vevo、Niconico、ABEMA、TVer、Naver TV、Kick、iQIYI International、WeTV、Tubi、Pluto TV、Streamable、Imgur、9GAG、Vidyard、Patreon、SOOP、CHZZK、Showroom、TwitCasting、17LIVE、LangLive、Picarto、Shopee Live
+· 国外短视频与社交（13）：TikTok、Instagram、Facebook、Reddit、VK、OK.ru、Pinterest、Tumblr、Snapchat、Likee、Triller、Kwai、Threads
 · 新闻与媒体视频（26）：BBC、CNN、NBC News、ABC News、CBS News、Fox News、Sky News、Reuters、The Guardian、The New York Times、The Washington Post、德国之声 DW、半岛电视台、France 24、Bloomberg、ESPN、TED、IMDb、NBA、CGTN、腾讯新闻视频、环球网视频、齐鲁网视频、中国日报 China Daily、人民视频、新华网视频
 · 电视、课程与更多（11）：Arte、ARD Mediathek、ZDF、France.tv、RTVE、SVT Play、NRK TV、DR TV、Udemy、CBS、MTV
 
@@ -70,8 +70,9 @@ Cache Video Capture v4.2.0 (Portable) — Bilingual User Guide
 - 安全模式不因切清晰度重复下载：安全模式下把同一视频切到更高清晰度时不再额外下载/替换已保存版本。
 - 开关生效方式：点「保存设置」后立即写入开关文件；正在进行的任务沿用开始时的设置，之后新建的任务按新开关执行，无需重启软件，也不会打断正在进行的下载或录制。反复开关不会产生重复任务或损坏配置。
 - HLS 广告分片过滤（v4.0.0 新增，默认开）：录制/下载 HLS 时剔除 CUE-OUT～CUE-IN 广告段分片与命中广告关键词的分片，过滤失败自动回退原始地址重试，不影响正常保存。
-- 站点专用提取器（v4.2.0 新增语义，默认开）：按站点选择最强提取方案，只读取站点公开页面/接口本来就发送给普通播放器的媒体地址，不破解 DRM、不绕过付费墙/登录/验证码；未命中或原生直链下载失败会自动回退 yt-dlp 通用解析，原本能下的链接不会变差。
-  · 走 yt-dlp 上游完整提取器（v4.2.0 撤掉了 v4.1 会降级的简化版）：哔哩哔哩（WBI、DASH 1080P+/4K、多 P、番剧、字幕，保留本软件 backupUrl 高速 CDN 补丁）、腾讯视频（cKey 多档 HLS/MP4 + 字幕）、AcFun（多清晰度 m3u8 + 番剧）、微博、小红书、西瓜视频、YouTube（多客户端/JS 挑战/字幕/直播）、TikTok（web/app API 多清晰度）；虎牙视频也走 yt-dlp。
+- 站点专用提取器（v4.3.0，默认开）：按站点选择最强提取方案，只读取站点公开页面/接口本来就发送给普通播放器的媒体地址，不破解 DRM、不绕过付费墙/登录/验证码；未命中或原生直链下载失败会自动回退 yt-dlp 通用解析，原本能下的链接不会变差。
+  · 走 yt-dlp 上游完整提取器（v4.3.0 中全部海外注册站也保持 yt-dlp 第一优先）：哔哩哔哩（WBI、DASH 1080P+/4K、多 P、番剧、字幕，保留本软件 backupUrl 高速 CDN 补丁）、腾讯视频（cKey 多档 HLS/MP4 + 字幕）、AcFun（多清晰度 m3u8 + 番剧）、微博、小红书、西瓜视频、YouTube（多客户端/JS 挑战/字幕/直播）、TikTok（web/app API 多清晰度）、Twitch、Vimeo、Dailymotion、Reddit 等海外站点；虎牙视频也走 yt-dlp。
+  · 海外站点二级原生兜底（v4.3.0 移植）：yt-dlp 失败后自动调用海外适配层（移植自 lux / Douyin_TikTok_Download_API / DouyinLiveRecorder 的页面/接口解析）：17 个海外视频专属解析器（YouTube、X/Twitter、Facebook、Instagram、TikTok、Vimeo、Reddit、Pinterest、Tumblr、VK、Odysee、BitChute、Rumble、Threads、OK.ru、Kwai、Triller）+ 11 个海外直播处理器（YouTube、Twitch、TikTok、SOOP、CHZZK、Showroom、TwitCasting、17LIVE、LangLive、Picarto、Shopee Live）+ 全部海外注册站的通用页面兜底（JSON-LD VideoObject / og:video / video 标签 / m3u8 / mp4）；Threads、OK.ru、Kwai、Triller 以及 LangLive、Shopee Live 改原生优先。TikTok 签名模块 X-Dynosaur / X-Gnarly / X-Bogus 已与上游逐字节校验一致；海外直播保持 yt-dlp 优先、失败后再原生兜底。
   · 抖音视频（移植 Douyin_TikTok_Download_API）：浏览器 Cookie 带 UIFID 时走官方 web 详情接口（ABogus + x-secsdk-web-signature 签名，多码率无水印）；没有 UIFID 时不发无谓请求，直接用分享页 _ROUTER_DATA 解析（无水印原片多码率，实测原画 1080）；接口失败自动回退分享页。
   · 抖音直播（移植 Douyin_TikTok_Download_API + DouyinLiveRecorder）：web-enter 接口（ttwid + s_v_web_id + 假 msToken + ABogus，无需登录/UIFID，实测 12 路 HLS + 14 路 FLV）解析 SDK origin/uhd/hd/md/sd/ld 原画流；主播未开播直接判定；接口 403/异常才回退页面内嵌 stream_url 解析。
   · 虎牙直播（DouyinLiveRecorder 思路）：mp.huya.com profileRoom 接口取已签名 hls/flv multiLine，按 webPriorityRate 排序；某 CDN 节点失败时自动降档到下一备选流。
@@ -96,8 +97,9 @@ Cache Video Capture v4.2.0 (Portable) — Bilingual User Guide
 - 抖音没保存：自动重启模式会重开已打开的抖音，未打开时你打开抖音后会自动接管；手动重启模式下打开抖音后需点首页「重新打开所选客户端」；修改端口后要按上述方式重开抖音。
 - 提示登录/人机验证或「无法下载验证码内容」：站点返回的是验证码/风控页，不是视频文件；先在浏览器完成验证或登录，降低并发，或切换可用的外部网络出口（软件不改代理配置）。
 - YouTube/X 没保存：确认外部网络可用；YouTube 可能要求登录或更换节点；X 推文需公开且包含视频，部分推文需登录。
+- 海外站点解析失败：软件会先用 yt-dlp 完整提取器（多清晰度 DASH/字幕/播放列表），失败后再走移植的海外原生兜底（YouTube、X、Facebook、Instagram、TikTok、Vimeo、Reddit、Twitch、Rumble、SOOP、CHZZK、Showroom、TwitCasting、17LIVE、LangLive、Picarto、Shopee Live 等）；两步都失败时日志会显示原始 yt-dlp 错误与兜底错误。先在 Edge/Chrome 登录对应站点并确保外部网络可用；部分站点（成人站、需登录/JS 签名的个别直播平台）不在移植范围内。
 - 百度好看/百度系没保存：新版好看视频页面对视频信息做了加密，原生适配器会如实回退 yt-dlp；此时需要在浏览器中实际点击播放，由通用媒体嗅探或 yt-dlp 抓取。
-- 链接下载提示「原生适配未命中，改用 yt-dlp…」：说明该站点走原生方案（抖音/快手/好看）但这次没取到（如页面改版、需要登录），软件会自动继续走 yt-dlp，无需手动处理；想完全走 yt-dlp 链路可在设置页关闭「站点专用提取器（v4.2.0）」开关。
+- 链接下载提示「原生适配未命中，改用 yt-dlp…」：说明该站点走原生方案（抖音/快手/好看）但这次没取到（如页面改版、需要登录），软件会自动继续走 yt-dlp，无需手动处理；想完全走 yt-dlp 链路可在设置页关闭「站点专用提取器（v4.3.0）」开关。
 - 抖音/浏览器打不开、黑屏或断网：打开「检查与日志」点「恢复正常网络」，或停止后重新开启自动保存。
 - 付费/DRM/加密直播：不支持保存。
 - 证书清理：在 certmgr.msc →「受信任的根证书颁发机构」中只删除本软件的 mitmproxy 证书。
@@ -128,9 +130,9 @@ English Guide
 - Switching videos: jumps, recommendations, collections, parts and episodes are saved separately; in-flight segments never mix into the new video and duplicates are avoided.
 - Live streams: HLS / DASH / FLV streams and supported live pages (YouTube, Twitch, Kick, Douyu, Huya, etc.). Default records until the live ends; or set a 1–180 minute limit / disable live recording. Stops on stream end, disconnect, or about 2 minutes without new data; saves MP4, falling back to playable .ts if remuxing fails. Paid DRM, encrypted live streams, captcha/login walls are unsupported.
 - Link download: Douyin share links save the watermark-free original; other sites use built-in yt-dlp + ffmpeg to merge H.264/AAC.
-- 109 sites are categorized and adapted (full list below); unlisted sites playing standard media streams are also captured by generic sniffing. Some sites require signing in to the browser; overseas sites need an available external network connection on this PC (the app never edits system proxy settings). DRM, paid content, logins and captchas are never bypassed.
+- 118 sites (77 overseas) are categorized and adapted (full list below); unlisted sites playing standard media streams are also captured by generic sniffing. Some sites require signing in to the browser; overseas sites need an available external network connection on this PC (the app never edits system proxy settings). DRM, paid content, logins and captchas are never bypassed.
 
-[Supported Sites by Category (109 total)]
+[Supported Sites by Category (118 total)]
 - China video platforms (22): Bilibili, Xigua Video, Tencent Video, iQIYI, Youku, Mango TV, AcFun, Huya Video, Douyu Video, CCTV, Yangshipin, Sohu Video, LeTV, PPTV, Migu Video, Phoenix Video, Sina Video, NetEase Video, 1905 Movie Network, Baidu Haokan, Baidu Video, Baidu Baike Video
 - China short video & social (12): Douyin, Kuaishou, Weibo, Xiaohongshu, Zhihu Video, Toutiao Video, Pear Video, Meipai, Weishi, Pipixia, Douban Videos, The Paper Video
 - Global video platforms (26): YouTube, X, Vimeo, Dailymotion, Twitch, Rumble, Odysee, BitChute, Newgrounds, Archive.org, Coub, Vevo, Niconico, ABEMA, TVer, Naver TV, Kick, iQIYI International, WeTV, Tubi, Pluto TV, Streamable, Imgur, 9GAG, Vidyard, Patreon

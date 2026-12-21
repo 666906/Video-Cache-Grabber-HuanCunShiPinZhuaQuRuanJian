@@ -134,8 +134,8 @@ def test_engine_selection_map_and_native_lists():
     for sid, eng in expected_video.items():
         assert sx.engine_for(sid, "video") == eng, sid
         assert sx.uses_native(sid, "video") is (eng == "native"), sid
-    assert sx.native_video_ids() == ["douyin", "haokan", "kuaishou"]
-    assert sx.native_live_ids() == ["douyin", "huya"]
+    assert set(sx.native_video_ids()) == {"douyin", "haokan", "kuaishou", "kwai", "ok", "threads", "triller"}
+    assert set(sx.native_live_ids()) == {"douyin", "huya", "langlive", "shopee_live"}
     assert sx.engine_for("douyin", "live") == "native" and sx.engine_for("huya", "live") == "native"
     assert sx.engine_for("bilibili", "live") == ""
     for sid in expected_video:
@@ -153,7 +153,7 @@ def test_engine_selection_map_and_native_lists():
     assert sites["bilibili"].get("native", {}).get("verified") == "live"
     assert sites["huya"].get("native", {}).get("live") is True
     assert sr.has_native_extractor("acfun") is True and sr.has_native_extractor("iqiyi") is False
-    assert core.APP_VERSION == "4.2.0"
+    assert core.APP_VERSION == "4.3.0"
 
 
 def test_ytdlp_sites_never_run_native_extractor(monkeypatch):

@@ -1192,8 +1192,11 @@ def _registry_ref_from_url(url, host, path):
     try:
         clean = _norm_page_url(url)
         digest = hashlib.sha1(clean.encode("utf-8", "replace")).hexdigest()[:16]
-        return {"key": "%s:%s" % (site["id"], digest), "url": clean, "site": site["zh"],
-                "enqueue": site.get("mode") == "page", "id": digest, "title": _get_title_for(clean)}
+        ref = {"key": "%s:%s" % (site["id"], digest), "url": clean, "site": site["zh"],
+               "enqueue": site.get("mode") == "page", "id": digest, "title": _get_title_for(clean)}
+        if "/live" in (path or "").lower():
+            ref["live_hint"] = True
+        return ref
     except Exception:
         return None
 

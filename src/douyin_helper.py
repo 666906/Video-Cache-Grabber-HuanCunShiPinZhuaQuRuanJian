@@ -2087,9 +2087,9 @@ class MainWindow(QMainWindow):
              T("下载 HLS(m3u8) 视频前先剔除广告分片（#EXT-X-CUE-OUT…IN 广告段与广告 URL 关键词），过滤后下载失败会自动回退原始地址。",
                "Strip ad segments from HLS (m3u8) playlists before downloading (CUE-OUT…IN ad breaks and ad-URL keywords); falls back to the original URL if the filtered playlist fails.")),
             ("native_site_adapters",
-             T("站点专用提取器（v4.2.0）", "Per-site extractors (v4.2.0)"),
-             T("按站点选择最强提取方案：B站/腾讯视频/AcFun/微博/小红书/西瓜/YouTube/TikTok 走 yt-dlp 上游完整提取器（多清晰度 DASH、字幕、分P/合集、站点签名），抖音/抖音直播/快手/好看/虎牙直播走原生移植方案（ABogus 签名、无水印、原画直播流）；未命中或下载失败自动回退通用解析。",
-               "Use the strongest extractor per site: Bilibili/Tencent/AcFun/Weibo/Xiaohongshu/Xigua/YouTube/TikTok use yt-dlp's full upstream extractors (multi-quality DASH, subtitles, parts/playlists, site signatures); Douyin/Douyin live/Kuaishou/Haokan/Huya live use native ports (ABogus signing, watermark-free, original-quality live streams). Misses or failures fall back to generic extraction.")),
+             T("站点专用提取器（v4.3.0）", "Per-site extractors (v4.3.0)"),
+             T("按站点选择最强提取方案：B站/腾讯视频/AcFun/微博/小红书/西瓜/YouTube/TikTok 等继续由 yt-dlp 上游完整提取器优先（多清晰度 DASH、字幕、分P/合集、站点签名）；海外 77 个注册站点在 yt-dlp 失败后自动走移植自 lux / Douyin_TikTok_Download_API / DouyinLiveRecorder 的原生兜底（YouTube、X、Facebook、Instagram、TikTok 签名接口、Vimeo、Reddit、Twitch、Rumble、Showroom、TwitCasting、17LIVE、LangLive、Picarto、Shopee Live 等）；Threads/OK.ru/Kwai/Triller 及抖音/快手/好看/虎牙直播由原生方案直接接管；未命中或下载失败自动回退通用解析。",
+               "Use the strongest extractor per site: Bilibili/Tencent/AcFun/Weibo/Xiaohongshu/Xigua/YouTube/TikTok and more keep yt-dlp's full upstream extractors first (multi-quality DASH, subtitles, parts/playlists, site signatures). For all 77 registered overseas sites, a native fallback ported from lux / Douyin_TikTok_Download_API / DouyinLiveRecorder runs automatically when yt-dlp fails (YouTube, X, Facebook, Instagram, TikTok signed API, Vimeo, Reddit, Twitch, Rumble, Showroom, TwitCasting, 17LIVE, LangLive, Picarto, Shopee Live and more). Threads/OK.ru/Kwai/Triller plus Douyin/Kuaishou/Haokan/Huya live are native-first; misses and failures fall back to generic extraction.")),
         ]
         _rr = 2
         for _fk, _flabel, _fdesc in _flag_rows:

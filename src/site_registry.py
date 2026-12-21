@@ -165,6 +165,27 @@ CATEGORIES = [
              "domains": ["9gag.com"], "path": r"/gag/"},
             {"id": "vidyard", "zh": "Vidyard", "en": "Vidyard", "mode": "page",
              "domains": ["vidyard.com"], "path": r"/(?:watch|embed)/"},
+            {"id": "soop", "zh": "SOOP Live", "en": "SOOP Live", "mode": "page",
+             "domains": ["sooplive.co.kr", "sooplive.com", "afreecatv.com"],
+             "path": r"^/(?:station/[^/]+|PLAYER/[^/]+|[^/]+/\d{2,}|[A-Za-z0-9_]+/?)$"},
+            {"id": "chzzk", "zh": "CHZZK", "en": "CHZZK", "mode": "page",
+             "domains": ["chzzk.naver.com"], "path": r"/(?:live|video)/[A-Za-z0-9]+"},
+            {"id": "twitcasting", "zh": "TwitCasting", "en": "TwitCasting", "mode": "page",
+             "domains": ["twitcasting.tv"], "path": r"^/[A-Za-z0-9_]{2,}(?:/movie/\d+)?/?$"},
+            {"id": "showroom", "zh": "SHOWROOM", "en": "SHOWROOM", "mode": "page",
+             "domains": ["showroom-live.com"], "path": r"^/(?:r/[A-Za-z0-9_]+|room/profile)"},
+            {"id": "17live", "zh": "17LIVE", "en": "17LIVE", "mode": "page",
+             "domains": ["17.live"], "path": r"^/[A-Za-z0-9_]+/?$"},
+            {"id": "langlive", "zh": "LangLive", "en": "LangLive", "mode": "page",
+             "domains": ["lang.live"], "path": r"^/[A-Za-z0-9_]+/?$"},
+            {"id": "picarto", "zh": "Picarto", "en": "Picarto", "mode": "page",
+             "domains": ["picarto.tv"], "path": r"^/[A-Za-z0-9_]{2,}/?$"},
+            {"id": "shopee_live", "zh": "Shopee Live", "en": "Shopee Live", "mode": "page",
+             "domains": ["live.shopee.sg", "live.shopee.com.my", "live.shopee.co.th",
+                         "live.shopee.ph", "live.shopee.vn", "live.shopee.tw",
+                         "live.shopee.co.id", "shopee.sg", "shopee.com.my", "shopee.co.th",
+                         "shopee.ph", "shopee.vn", "shopee.tw", "shopee.co.id"],
+             "path": r"/(?:share|product|live|session|uid)"},
             {"id": "patreon", "zh": "Patreon", "en": "Patreon", "mode": "page",
              "domains": ["patreon.com"], "path": r"/(?:[^/]+/)?posts/(?:[\w-]+-)?\d+"},
         ],
@@ -176,7 +197,9 @@ CATEGORIES = [
         "sites": [
             {"id": "tiktok", "zh": "TikTok", "en": "TikTok", "mode": "page",
              "domains": ["tiktok.com"],
-             "path": r"/(?:@[^/]+/video/\d+|v/\d+|t/[A-Za-z0-9]+)"},
+             "path": r"/(?:@[^/]+/(?:video/\d+|live)|v/\d+|t/[A-Za-z0-9]+|embed/(?:v2|v3)/\d+)"},
+            {"id": "threads", "zh": "Threads", "en": "Threads", "mode": "page",
+             "domains": ["threads.net", "threads.com"], "path": r"/@[^/]+/post/[A-Za-z0-9_-]+"},
             {"id": "instagram", "zh": "Instagram", "en": "Instagram", "mode": "page",
              "domains": ["instagram.com"], "path": r"/(?:p|reel|reels|tv)/[A-Za-z0-9_-]+"},
             {"id": "facebook", "zh": "Facebook", "en": "Facebook", "mode": "page",
@@ -292,6 +315,25 @@ CATEGORIES = [
         ],
     },
 ]
+
+# 海外站点集合：global_* / tv_course 全部，以及 news_media 中剔除国内媒体
+_DOMESTIC_NEWS_IDS = {"cgtn", "qqnews", "huanqiu", "iqilu", "chinadaily",
+                      "people_video", "xinhua_video"}
+OVERSEAS_SITE_IDS = frozenset(
+    site["id"]
+    for cat in CATEGORIES
+    if cat.get("id") in ("global_video", "global_short", "tv_course")
+    for site in cat.get("sites", [])
+) | frozenset(
+    site["id"]
+    for cat in CATEGORIES if cat.get("id") == "news_media"
+    for site in cat.get("sites", []) if site.get("id") not in _DOMESTIC_NEWS_IDS
+)
+
+
+def is_overseas_site(site_id):
+    return str(site_id or "") in OVERSEAS_SITE_IDS
+
 
 # 长域名优先，避免 haokan.baidu.com 被短域名抢先匹配
 _MATCH_ORDER = sorted(
@@ -585,6 +627,35 @@ _ADAPTER_TABLE = {
     "naver": (["naver.com", "naver.net", "pstatic.net"], ["NID_AUT", "NID_SES", "NID_JKL", "NID_WRT"],
               "https://tv.naver.com", "https://tv.naver.com/",
               ["naver.com", "naver.net", "pstatic.net"]),
+    "soop": (["sooplive.com", "afreecatv.com"],
+             ["PHPSESSID", "PDBOXTOKEN", "RDB"],
+             "https://play.sooplive.co.kr", "https://play.sooplive.co.kr/",
+             ["sooplive.co.kr", "sooplive.com", "afreecatv.com"]),
+    "chzzk": (["naver.com", "naver.net", "pstatic.net"],
+              ["NID_AUT", "NID_SES", "NID_JKL", "NID_WRT"],
+              "https://chzzk.naver.com", "https://chzzk.naver.com/",
+              ["chzzk.naver.com", "naver.com", "naver.net"]),
+    "twitcasting": (["twitcasting.tv", "twitcmap.jp"], ["cs_session", "tc_common"],
+                    "https://twitcasting.tv", "https://twitcasting.tv/",
+                    ["twitcasting.tv", "twitcmap.jp"]),
+    "showroom": (["showroom-live.com", "showroom.jp"], ["session_id", "SHOWROOM_SSL"],
+                 "https://www.showroom-live.com", "https://www.showroom-live.com/",
+                 ["showroom-live.com", "showroom.jp"]),
+    "17live": (["17app.co", "17.live"], ["accessToken"],
+               "https://17.live", "https://17.live/",
+               ["17app.co", "17.live"]),
+    "langlive": (["langlive.com", "lang.live"], ["session_id"],
+                 "https://www.lang.live", "https://www.lang.live/",
+                 ["lang.live", "langlive.com"]),
+    "picarto": (["picarto.tv"], ["session_token", "picarto"],
+                "https://picarto.tv", "https://picarto.tv/",
+                ["picarto.tv"]),
+    "shopee_live": (["shopee.sg", "shopee.com.my", "shopee.co.th", "shopee.ph", "shopee.vn",
+                     "shopee.tw", "shopee.co.id", "susercontent.com"],
+                    ["SPC_CDS", "SPC_U", "SPC_F", "SPC_T_ID"],
+                    "https://live.shopee.sg", "https://live.shopee.sg/",
+                    ["shopee.sg", "shopee.com.my", "shopee.co.th", "shopee.ph", "shopee.vn",
+                     "shopee.tw", "shopee.co.id", "susercontent.com"]),
     "kick": (["kickcdn.com"], ["kick_session", "XSRF-TOKEN"],
              "https://kick.com", "https://kick.com/",
              ["kick.com", "kickcdn.com"]),
@@ -624,6 +695,10 @@ _ADAPTER_TABLE = {
                 "uid_tt", "sid_guard", "passport_csrf_token"],
                "https://www.tiktok.com", "https://www.tiktok.com/",
                ["tiktokcdn.com", "tiktokv.com", "byteoversea.com", "ibytedtos.com", "muscdn.com"]),
+    "threads": (["cdninstagram.com", "fbcdn.net", "instagram.com", "meta.com"],
+                ["sessionid", "csrftoken", "ds_user_id", "mid", "ig_did"],
+                "https://www.threads.net", "https://www.threads.net/",
+                ["cdninstagram.com", "fbcdn.net", "threads.net"]),
     "instagram": (["cdninstagram.com", "fbcdn.net", "facebook.com", "meta.com"],
                   ["sessionid", "csrftoken", "ds_user_id", "mid", "ig_did", "ig_nrcb", "rur"],
                   "https://www.instagram.com", "https://www.instagram.com/",

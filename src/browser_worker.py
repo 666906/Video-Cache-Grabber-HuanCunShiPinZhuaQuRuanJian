@@ -2484,7 +2484,12 @@ def _probe_dash_live(url, hdr, proxy=""):
 
 
 _LIVE_CHANNEL_HOSTS = ("twitch.tv", "kick.com", "douyu.com", "huya.com",
-                       "afreecatv.com", "showroom-live.com", "openrec.tv")
+                       "afreecatv.com", "sooplive.co.kr", "sooplive.com",
+                       "chzzk.naver.com", "showroom-live.com", "openrec.tv",
+                       "twitcasting.tv", "17.live", "lang.live", "picarto.tv",
+                       "live.shopee.sg", "live.shopee.com.my", "live.shopee.co.th",
+                       "live.shopee.ph", "live.shopee.vn", "live.shopee.tw",
+                       "live.shopee.co.id")
 
 
 def _page_has_live_hint(key):
@@ -2745,7 +2750,12 @@ def _native_live_info(job):
             sid = site_extractors.detect_site(url)
         if not sid or not site_extractors.has_live_extractor(sid):
             return None
-        if not site_extractors.is_live_url(url, sid):
+        _lh = bool(job.get("live_hint") or _page_has_live_hint(job.get("key") or ""))
+        try:
+            _is_live = site_extractors.is_live_url(url, sid, live_hint=_lh)
+        except TypeError:
+            _is_live = site_extractors.is_live_url(url, sid)
+        if not _is_live:
             return None
         hdr = job.get("headers") or {}
         if _sanitize_active():
@@ -2839,12 +2849,36 @@ def _classify_live_job(job):
         return None
     if kind == "page" and _page_live_candidate(job):
         info = None
+        _sid_live = job.get("site_id") or ""
+        if not _sid_live and site_extractors is not None:
+            try:
+                _sid_live = site_extractors.detect_site(url)
+            except Exception:
+                _sid_live = ""
+        _native_primary = False
         try:
-            info = _native_live_info(job)
+            _native_primary = bool(site_extractors is not None and _sid_live
+                                   and site_extractors.uses_native(_sid_live, "live"))
         except Exception:
-            info = None
+            _native_primary = False
+        # 国内原生直播（抖音/虎牙）仍原生优先；海外直播（YouTube/Twitch/TikTok/SOOP/CHZZK）
+        # 保持 yt-dlp 上游优先，失败后再用移植的原生直播适配兜底（v4.3.0）。
+        if _native_primary:
+            try:
+                info = _native_live_info(job)
+            except Exception:
+                info = None
         if not info:
-            info = _ytdlp_live_info(job)
+            try:
+                info = _ytdlp_live_info(job)
+            except Exception:
+                info = None
+        if not info and not _native_primary and site_extractors is not None:
+            try:
+                if _sid_live and site_extractors.has_fallback_extractor(_sid_live, "live"):
+                    info = _native_live_info(job)
+            except Exception:
+                info = None
         if info:
             out = {"type": "page", "live_kind": "page"}
             out.update(info)
@@ -4043,8 +4077,9 @@ def _run_page_job(job):
         except Exception as e:
             _event("browser-progress", key=job.get("key"), site=site, title=(title or url)[:60],
                    msg="原生解析异常，改用 yt-dlp：" + repr(e)[:80])
-    # v4.2.0：只有 yt-dlp 未覆盖/更弱的站点（抖音、快手、好看）才走原生适配器；
-    # B站/腾讯/AcFun/微博/小红书/西瓜/YouTube/TikTok 等直接走 yt-dlp 完整提取器（避免降级）。
+    # v4.3.0：只有 yt-dlp 未覆盖/更弱的站点（抖音/快手/好看，以及海外 Threads/OK.ru/Kwai/Triller）
+    # 才原生优先；B站/腾讯/AcFun/微博/小红书/西瓜/YouTube/TikTok 等直接走 yt-dlp 完整提取器（避免降级），
+    # 海外 yt-dlp 失败后再由下方 extract_fallback() 走移植的二级原生兜底。
     if site_extractors is not None and _flag("native_site_adapters") and not _is_bili_page_url(url):
         _nx_sid = job.get("site_id") or ""
         try:
@@ -4112,7 +4147,64 @@ def _run_page_job(job):
                          progress_key=job.get("key"), site_id=_final_sid)
     if fp and _repair_file(fp):
         return fp, ""
-    return None, err or "下载失败"
+    _orig_err = err or "下载失败"
+    # v4.3.0：海外站点主引擎 yt-dlp 失败/未命中后，尝试 lux/DTDA/DLR 移植的原生兜底或通用页面兜底
+    if site_extractors is not None and _flag("native_site_adapters") and not _is_bili_page_url(url):
+        _fb_eligible = False
+        try:
+            if _final_sid:
+                _fb_eligible = bool(site_extractors.uses_fallback(_final_sid, "video")
+                                    and not site_extractors.is_live_url(url, _final_sid))
+            else:
+                _fb_eligible = bool(site_extractors.is_overseas_url(url))
+        except Exception:
+            _fb_eligible = False
+        if _fb_eligible:
+            try:
+                _fb_cookie = ""
+                try:
+                    _fb_cookie = _cookie_header_for_url(url, page_url=url, site_id=_final_sid, site=site)
+                except Exception:
+                    _fb_cookie = ""
+                _fb_proxy = ""
+                try:
+                    _fb_proxy = _proxy_for_request(url)
+                except Exception:
+                    _fb_proxy = ""
+                _fb = site_extractors.extract_fallback(url, site_id=_final_sid, cookie=_fb_cookie,
+                                                       timeout=10.0, proxy=_fb_proxy)
+                _fb_st = site_extractors.best_stream(_fb) if isinstance(_fb, dict) and _fb.get("ok") else None
+                if _fb_st and _fb_st.get("url"):
+                    _fb_title = str(_fb.get("title") or title or "")
+                    _fb_id = str(_fb.get("id") or "")
+                    _fb_author = str(_fb.get("author") or "")
+                    _event("browser-progress", key=job.get("key"), site=site or _final_sid,
+                           title=(title or _fb_title or url)[:60],
+                           msg=site_extractors.summarize(_fb)[:90])
+                    _fb_default = "_".join([x for x in (_fb_title, _fb_id) if x])[:100] or "视频"
+                    _fb_base = _render_save_name(
+                        {"title": _fb_title, "id": _fb_id, "site": site or _final_sid,
+                         "uploader": _fb_author, "date": time.strftime("%Y%m%d")},
+                        "", _fb_default)
+                    _bp, _berr = _run_ytdlp(
+                        _fb_st["url"], title_hint=_fb_title or title, site=site,
+                        referer=_fb_st.get("referer") or hdr.get("referer") or "",
+                        user_agent=_fb_st.get("user_agent") or hdr.get("user_agent") or "",
+                        extra_kind="page", progress_key=job.get("key"), site_id=_final_sid,
+                        out_base=_fb_base or "", stream_headers=site_extractors.ytdlp_header_args(_fb_st))
+                    if _bp and _repair_file(_bp):
+                        return _bp, ""
+                    _log({"t": _now_t(), "event": "native-fallback-download-miss",
+                          "site": _final_sid, "key": job.get("key") or "",
+                          "err": str(_berr or "")[:120]})
+                    return None, (_orig_err + "\n" + (_berr or "原生兜底直链下载失败")).strip()
+                if isinstance(_fb, dict) and _fb.get("error"):
+                    _log({"t": _now_t(), "event": "native-fallback-miss", "site": _final_sid,
+                          "key": job.get("key") or "", "err": str(_fb.get("error"))[:120]})
+            except Exception as e:
+                _log({"t": _now_t(), "event": "native-fallback-error", "site": _final_sid,
+                      "key": job.get("key") or "", "err": repr(e)[:120]})
+    return None, _orig_err
 
 
 def _direct_existing_duplicate(job):

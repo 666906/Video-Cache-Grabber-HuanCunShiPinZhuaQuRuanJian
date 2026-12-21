@@ -1,5 +1,82 @@
 # Changelog
 
+## v4.3.0（2026-12-21）
+
+> 对比基准：v4.2.0（commit `fc1c34d`）。**核心改动：把上游开源项目（lux、Douyin_TikTok_Download_API、DouyinLiveRecorder、yt-dlp）里的海外站点适配真正移植进 `video-cache-grabber`**——注册站点 109 → 118（海外 71 → 77），新增 17 个海外视频专属解析器 + 11 个海外直播处理器 + 全部海外站通用页面兜底；yt-dlp 继续作为所有海外站的第一提取引擎，原生移植层作为 yt-dlp 失败后的二级兜底（对 yt-dlp 没有提取器的 Threads / OK.ru / Kwai / Triller / LangLive / Shopee Live 改原生优先），不降级正常下载链路。新增 `src/overseas_extractors.py`、`src/tiktok_sign.py`、`tests/test_v43_overseas.py`；回归测试 476 → 506 条全通过。
+
+### 中文
+
+#### 改动一：海外站点逐站适配与引擎选型
+
+| 海外站点 | 第一引擎 | 原生兜底/主引擎来源 | 能力 |
+|---|---|---|---|
+| YouTube | yt-dlp | lux + DLR（视频/直播） | 多客户端/JS/DASH/字幕/播放列表由 yt-dlp 负责；失败后 InnerTube/页面 `ytInitialPlayerResponse` 渐进式/`hlsManifestUrl` 兜底 |
+| X / Twitter | yt-dlp | lux | 公开推文视频配置接口（公开 Bearer）多码率变体去重兜底 |
+| Facebook | yt-dlp | lux | 页面/移动站 `hd_src`/`sd_src`、`playable_url`、JSON 流兜底 |
+| Instagram | yt-dlp | lux | GraphQL/页面 `video_url`、embed 页兜底 |
+| TikTok | yt-dlp | DTDA（签名接口）+ lux | `tiktok_sign.py` X-Dynosaur/X-Gnarly/X-Bogus 签名详情接口（`/api/item/detail/`）+ 直播接口（`/api-live/user/room/`、`/webcast/room/info/`）+ 页面 `SIGI_STATE/UNIVERSAL_DATA` 回退；支持 `vm/vt` 短链、`/@user/live`、`embed/v2|v3` |
+| Vimeo | yt-dlp | lux | 配置 JSON 多 progressive/HLS 兜底 |
+| Reddit | yt-dlp | lux | `.json` 帖子的 `reddit_video`/`fallback_url`/DASH 兜底 |
+| Pinterest | yt-dlp | lux | 页面 `videos` 多码率去重兜底 |
+| Tumblr | yt-dlp | lux | `video_url`/`alt_sizes` 多源兜底 |
+| VK | yt-dlp | lux | 页面 `url240..url1080`、`vkvideo.ru` 归一化兜底 |
+| Odysee | yt-dlp | lux | 页面 `claim`/`stream` 与直链兜底 |
+| BitChute | yt-dlp | lux | 页面 `sources`/m3u8 兜底 |
+| Rumble | yt-dlp | lux | 页面 `video`/embed 多清晰度兜底 |
+| Threads | **原生优先** | lux | 页面/embed 视频流解析（yt-dlp 无提取器） |
+| OK.ru | **原生优先** | 自研改编 | `videoPlayerMetadata`/`metadataOpts` 多码率解析（yt-dlp 无提取器） |
+| Kwai | **原生优先** | lux 思路 | 短链、页面状态/正则解析（yt-dlp 无提取器） |
+| Triller | **原生优先** | 自研改编 | 页面状态/JSON-LD/og 兜底（yt-dlp 无提取器） |
+| 其余 60 个海外注册站点 | yt-dlp | 通用页面兜底 | JSON-LD `VideoObject` / `og:video` / `<video>` / `.m3u8` / `.mp4`，仅海外 URL 启用 |
+| 任意 yt-dlp 支持但未入注册表的 URL | yt-dlp | — | 链接下载直接走 yt-dlp，不受注册表限制 |
+
+- **新增 9 个注册站点**：Threads、SOOP Live、CHZZK、Showroom、TwitCasting、17LIVE、LangLive、Picarto、Shopee Live；`site_registry.py` 补齐域名匹配、路径规则、Cookie 域/登录 Cookie/Origin/Referer 与媒体域适配行；`OVERSEAS_SITE_IDS` 扩至 77 个，`count_sites()` = 118。
+- **11 个海外直播处理器（移植 DLR 思路，标准库实现）**：YouTube（`ytInitialPlayerResponse.hlsManifestUrl`）、Twitch（GQL PlaybackAccessToken + ChannelShell + usher m3u8 多档）、TikTok 直播（DTDA 签名接口 + 页面兜底，支持数字房间号与 `@user/live`）、SOOP（`api.sooplive.com/v2/stream/info` + `global-media` master.m3u8）、CHZZK（v3 `live-detail` + `livePlaybackJson`）、Showroom、TwitCasting、17LIVE、LangLive、Picarto、Shopee Live。
+- **引擎 API（`site_extractors.py`）**：新增 `fallback_engine_for`、`uses_fallback`、`fallback_video_ids`、`fallback_live_ids`、`has_fallback_extractor`、`is_overseas_url`、`extract_fallback`；`extract()` 对 `engine=yt-dlp` 站点仍返回 `ok=False, engine="yt-dlp"` 且零原生请求；`extract_fallback()` 也可执行原生主引擎站点（Threads/OK/Kwai/Triller）的专属解析器；`is_live_url(url, site_id="", live_hint=False)` 覆盖全部海外直播路径并校验主机；`summarize()` 增加「原生兜底命中/未命中」文案。
+
+#### 改动二：集成链路
+
+- **链接下载（`app_core._run_link_download_impl`）**：在全部 yt-dlp 计划（含 YouTube 人机验证参数组重试）之后追加 `"__overseas_fallback__"` 哨兵计划；先跑完 yt-dlp，失败时调用 `extract_fallback()` 取流地址，再复用 `build_ytdlp_args(stream_url, ..., cookie_jar=cookie_jar)` + `ytdlp_header_args` 下载；失败时合并返回 yt-dlp 原始错误与兜底错误；取消/清理/临时 Cookie 删除沿用原流程；功能开关 `native_site_adapters` 关闭时不进入兜底。国内原生主链路的 yt-dlp 参数也复用同一 Cookie jar。
+- **自动保存页面任务（`browser_worker._run_page_job`）**：yt-dlp 页面任务失败后，对 `uses_fallback(sid,"video")` 的海外站点或未知海外 URL 调 `extract_fallback()`，再 `_run_ytdlp(stream_url, stream_headers=...)` 下载；开关关闭不触发。
+- **直播判定（`browser_worker._classify_live_job`）**：国内原生直播（抖音/虎牙）仍原生优先；海外直播保持 yt-dlp 优先、失败后再调 `_native_live_info()`；`_native_live_info` 支持 `is_live_url(..., live_hint=...)`；`_LIVE_CHANNEL_HOSTS` 加入 SOOP/CHZZK/TwitCasting/17.live/lang.live/Picarto/Shopee Live 等主机。
+- **浏览器插件（`browser_addon._registry_ref_from_url`）**：注册表站点 path 含 `/live` 时返回 `live_hint=True`，TikTok `/@user/live` 与 CHZZK `/live/` 能被识别。
+- **启动校验与诊断（`app_core.py`）**：`_runtime_missing()` 必查 `runtime\engine\site_registry.py`、`site_extractors.py`、`overseas_extractors.py`、`tiktok_sign.py`；`_check_runtime_imports()` 在便携 runtime 内导入上述模块验证可运行；诊断项「网页视频组件」也校验这四个新模块，防止只复制部分文件导致运行时报错。
+- **版本与文案**：`APP_VERSION = "4.3.0"`；设置页开关文案改为「站点专用提取器（v4.3.0）/ Per-site extractors (v4.3.0)」，说明覆盖海外 77 站与兜底来源。
+
+#### 修复（v4.3.0 自测发现并修复）
+
+1. `site_extractors._Http.get_json()` 实际返回三元组 `(status, final_url, json)`，新直播处理器初稿按二元组解包会 `ValueError`；新增 `_get_json/_post_json` 兼容辅助并修正全部调用。
+2. `extract_fallback()` 最初对原生主引擎站点（Threads/OK/Kwai/Triller）返回「没有原生兜底解析器」；已支持并验证。
+3. VK `vkvideo.ru` URL 归一化 bug（拼出 `m.vk.com/https://vkvideo.ru/...`）已修，保留路径/query；VK 预览 URL 过滤验证通过。
+4. Kwai/Triller 标题被 `<title>` 的短站点名抢占，忽略页面状态/JSON-LD 的真实标题；已修。
+5. 通用兜底不再把 `VideoObject.name` 当清晰度标签，改为从 URL 解析高度。
+6. `_height_of()` 对 `1280x720` 误取 `max=1280`，改为 `min=720`。
+7. JSON 中脏整数转换统一加 `_to_int()`，防止整站解析崩溃；`_mk_stream` 的 `size` 同步容错。
+8. `is_live_url` 对 twitch/soop/chzzk/tiktok 初稿未校验主机，`example.com` 也会被当直播；已收紧主机判定并修复 `site_id=soop` 的人工 URL 误判。
+9. `app_core` 诊断里中文 i18n 格式调用误用 `P`（`_i18n.pick`）传 `x=`，第一次修复时再次误用，已统一改用 `PF`（`_i18n.pickf`）并试运行核对。
+10. 清理 `pyflakes` 告警：移除 `_ig_from_media` 未用 `vid`、测试未用导入等，最终 `pyflakes` 零输出。
+11. 诊断/启动校验最初未包含新增的两个引擎文件，补齐 `_runtime_missing`、`_check_runtime_imports` 与「网页视频组件」诊断项后，再补 3 条测试锁定。
+12. **Windows 并发保存配置偶发拒绝访问**：Windows 真实 Python 跑全量测试时，6 线程同时 `save_config()` 触发 `os.replace` 的 `PermissionError(13)`（其余 504 条通过）；新增模块级 `_CONFIG_SAVE_LOCK` 串行化配置与功能开关写入，并用 `_replace_retry` 对 `PermissionError` 做 15 次指数退避重试（单次最长 0.25s）；新增 `test_replace_retry_recovers_from_windows_permission_error` 后 Windows/Linux 全量 506 条通过。
+
+#### 测试与静态检查
+
+- 新增 `tests/test_v43_overseas.py` 29 条 + `test_replace_retry_recovers_from_windows_permission_error` 1 条（Windows `PermissionError` 退避重试）：118 站点/77 海外元数据与引擎表；插件识别与 `live_hint`；主引擎 `extract()` 仍不调用海外原生；未知海外 URL 通用兜底/国内未知站拒绝；YouTube fallback + live；X、Facebook、Instagram、TikTok 签名接口 + 页面/短链兜底；Vimeo、Reddit、Pinterest、Tumblr、VK（含 `vkvideo.ru`）、Odysee、BitChute、Rumble、Threads、OK.ru、Kwai、Triller；全部无专属解析器的海外注册站通用兜底；TikTok 签名模块输出形状与 `unseal/build`；真实本地 HTTP 验证 `_get_json`；Twitch/TikTok（含数字 room）/SOOP/CHZZK/Showroom/TwitCasting/17LIVE/LangLive/Picarto/Shopee Live；链接下载海外兜底及 YouTube bot-check 后兜底；worker 页面兜底与直播 yt-dlp→native 顺序；`_runtime_missing` 新模块检查与 `run_diagnostics` 依赖；YouTube `live_hint` 原生探测；链接/兜底下载 Cookie jar 传递、存在性校验与用后删除。
+- 全量 `python3 -m pytest -q`：**506 passed**；`python3 -m pyflakes src tests` 零输出；`python3 -m compileall -q src tests` 通过。
+- 真实海外网络在开发机不可达（curl youtube/x/tiktok/vimeo/reddit/rumble/odysee/dailymotion 均 503，twitch 空响应，bitchute 超时），海外解析器与直播用固定夹具验证并标记 `fixture`；`src/tiktok_sign.py` 已与上游 DTDA 原版同输入逐字节比对（query string 与 X-Dynosaur/X-Gnarly 均一致）；`_get_json` 用本地 `HTTPServer` 实测。
+- 未纳入范围：lux 的成人站（eporner/pornhub/xvideos）与 streamtape 未移植；DLR 需登录/JS 签名的部分平台（WinkTV、PopkonTV、FlexTV、Liveme 等）未移植；yt-dlp 未单独建站点注册表的其余数千个 extractor 仍可通过链接下载直接走 yt-dlp，但不在 118 站 UI 列表。
+
+### English
+
+**v4.3.0 (2026-12-21)** — baseline v4.2.0 (`fc1c34d`). Ports overseas-site adaptation from lux, Douyin_TikTok_Download_API (DTDA), DouyinLiveRecorder (DLR) and yt-dlp into `video-cache-grabber`: registry 109 → 118 sites (overseas 71 → 77), 17 dedicated overseas video parsers, 11 overseas live handlers and a generic page fallback for every overseas registry site. yt-dlp stays the first extractor for all registered overseas sites; the native layer runs only after yt-dlp fails (Threads / OK.ru / Kwai / Triller / LangLive / Shopee Live are native-first because yt-dlp has no extractor for them).
+
+- **New modules**: `src/overseas_extractors.py` (video/live/generic parsers + `ADAPTER_INFO`), `src/tiktok_sign.py` (vendored DTDA X-Dynosaur/X-Gnarly/X-Bogus signer, stdlib only, byte-identical to upstream on identical inputs), `tests/test_v43_overseas.py`.
+- **Registry**: added Threads, SOOP Live, CHZZK, Showroom, TwitCasting, 17LIVE, LangLive, Picarto, Shopee Live with full cookie/header/Origin/Referer/CDN adaptation rows; TikTok paths extended to `/@user/live` and `embed/v2|v3`; `count_sites()` = 118, `len(OVERSEAS_SITE_IDS)` = 77.
+- **Engine APIs** (`site_extractors.py`): `fallback_engine_for`, `uses_fallback`, `fallback_video_ids`, `fallback_live_ids`, `has_fallback_extractor`, `is_overseas_url`, `extract_fallback`; `extract()` still returns `ok=False, engine="yt-dlp"` with zero native requests for yt-dlp sites; `extract_fallback()` also runs dedicated parsers for native-primary sites; `is_live_url(url, site_id="", live_hint=False)` covers overseas live paths with host validation; `summarize()` reports native fallback hit/miss.
+- **Integration**: link downloads append `"__overseas_fallback__"` after all yt-dlp plans (including YouTube bot-check retries) and hand the native stream URL to yt-dlp with `cookie_jar` + headers, merging original and fallback errors; worker `_run_page_job` falls back for overseas sites/unknown overseas URLs; `_classify_live_job` keeps yt-dlp-first for overseas live and calls `_native_live_info()` on failure; `live_hint` flows from `browser_addon` and `_LIVE_CHANNEL_HOSTS` covers the new live hosts; `_runtime_missing`, `_check_runtime_imports` and the Web video diagnostic now verify the new engine modules; `APP_VERSION = "4.3.0"`; GUI switch label/description updated.
+- **Fixes found during self-testing**: 3-tuple `_Http.get_json()` unpacking in live handlers (added `_get_json/_post_json`); `extract_fallback()` rejecting native-primary sites; VK `vkvideo.ru` URL normalization; Kwai/Triller title hijacked by short `<title>`; generic fallback using `VideoObject.name` as quality; `_height_of` taking max for `1280x720`; dirty JSON integers crashing a site parser (`_to_int`); missing host checks in `is_live_url` and SOOP manual-URL misclassification; non-formatting i18n helper (`P` instead of `PF`) in diagnostics; pyflakes cleanup; startup/diagnostic checks for the new modules.
+- **Windows concurrent save fix**: Windows testing exposed intermittent `PermissionError(13)` from `os.replace` when six threads call `save_config()` together (the other 504 tests passed); added `_CONFIG_SAVE_LOCK` serialization plus `_replace_retry` (15 exponential backoff retries up to 0.25 s, covering config and feature-flags files) and the `test_replace_retry_recovers_from_windows_permission_error` regression test; Windows and Linux suites now both pass 506 tests.
+- **Tests**: **506 passed** (`pytest -q`), `pyflakes src tests` clean, `compileall` clean. Overseas network was unreachable from the build VM (503/empty/timeout), so overseas parsers/live handlers are fixture-verified (`verified: "fixture"`); `tiktok_sign.py` compared byte-for-byte against upstream DTDA; `_get_json` verified with a local HTTPServer. Not ported: lux adult sites and DLR platforms requiring login/JS signatures (WinkTV, PopkonTV, FlexTV, Liveme, etc.); yt-dlp extractors outside the 118-site registry remain usable via link download.
+
 ## v4.2.0（2026-12-21）
 
 > 对比基准：v4.1.0（commit `ada3826`）。**核心改动：撤掉 v4.1.0 手写的 12 站「简化版」提取器，改为逐站对比开源上游后选最适配的引擎直接拿来改造**——yt-dlp 已完整覆盖的 8 个站点（B站 / 腾讯视频 / AcFun / 微博 / 小红书 / 西瓜 / YouTube / TikTok）直接走上游完整提取器，不再被简化版抢先降级；yt-dlp 没有覆盖或更弱的站点（抖音视频 / 抖音直播 / 快手 / 好看 / 虎牙直播）移植上游真实实现（Douyin_TikTok_Download_API 的 ABogus + x-secsdk-web-signature、lux 的快手/好看方案、DouyinLiveRecorder 的虎牙 profileRoom + 抖音直播清晰度映射）。同时给 yt-dlp 注入浏览器 Cookie（按站关联域过滤的临时 jar），修复 v4.1 适配逻辑与自测发现的 13 处缺陷（另有 1 项清理）。回归测试 478 → 476 条（移除已失效的 53 条 v4.1 简化版夹具测试，新增 51 条 v4.2 上游引擎/移植/集成测试；全量 100% 通过）。

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""逐站 Cookie/请求头适配回归测试：覆盖全部 109 个注册站点、Cookie 属性、域/路径/过期筛选。"""
+"""逐站 Cookie/请求头适配回归测试：覆盖全部注册站点（v4.3.0 起 118 个）、Cookie 属性、域/路径/过期筛选。"""
 import json
 import os
 import threading
@@ -72,7 +72,7 @@ def _reset_site_cookie_state():
 
 def test_all_109_sites_have_explicit_cookie_adapter():
     sites = sr.all_sites()
-    assert len(sites) == 109
+    assert len(sites) == 118
     for site in sites:
         sid = site["id"]
         assert sid in sr._ADAPTER_TABLE, sid
@@ -673,7 +673,7 @@ def test_shared_parent_direct_media_uses_referer_site_not_media_host():
     assert job["headers"]["origin"] == "https://weishi.qq.com"
 
 def test_all_109_sites_addon_captures_site_cookie_and_worker_delivers_to_media():
-    """全量 109 站：按各站 Origin 下发带 Domain/Path/Secure 的 Set-Cookie -> 插件采集 -> 入队强制落盘
+    """全量 118 站：按各站 Origin 下发带 Domain/Path/Secure 的 Set-Cookie -> 插件采集 -> 入队强制落盘
     -> worker 对该站全部媒体 CDN 域携带该 Cookie，且不泄露给第三方域。"""
     now = int(time.time())
     assert os.path.abspath(ba.COOKIES) == os.path.abspath(bw.COOKIES)

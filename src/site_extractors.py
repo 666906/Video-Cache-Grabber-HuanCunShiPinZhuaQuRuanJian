@@ -7,10 +7,11 @@
 #  Email       : 1909572420@qq.com
 #  Watermark   : 本文件保留作者署名与 GitHub 关注信息，请勿删除
 # ============================================================
-"""逐站提取适配调度（v4.2.0：上游引擎选型 + 真移植）。
+"""逐站提取适配调度（v4.3.0：上游引擎选型 + 国内移植 + 海外 lux/DTDA/DLR 原生兜底）。
 
 v4.1.0 手写的 12 站「简化版」提取器会让 yt-dlp 原本能拿到的多清晰度 DASH / 字幕 / 分P
-降级成单条 720P，已全部撤掉。v4.2.0 改为「逐站对比上游源码，选最适配的那一个，直接拿来改」：
+降级成单条 720P，已全部撤掉。v4.2.0 改为「逐站对比上游源码，选最适配的那一个，直接拿来改」；
+v4.3.0 再为全部海外注册站补上 yt-dlp 失败后的二级原生兜底（lux / DTDA / DLR，见 module 尾部合并逻辑）：
 
   ┌────────────┬──────────────────┬──────────────────────────────────────────────┐
   │ 站点        │ 最终引擎          │ 上游方案（对比后选定）                          │
@@ -57,6 +58,11 @@ try:
     import site_registry as _sr
 except Exception:  # pragma: no cover - 单独运行本模块时降级
     _sr = None
+
+try:
+    import overseas_extractors as _overseas
+except Exception:  # pragma: no cover - 裁剪包/单测缺模块时不影响国内适配
+    _overseas = None
 
 _DESKTOP_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
@@ -139,8 +145,32 @@ NATIVE_ADAPTER_INFO = {
     },
 }
 
+if _overseas is not None:
+    # v4.3.0：海外站点元数据（yt-dlp 主引擎 + 原生兜底 / Threads/OK/Kwai/Triller 原生主引擎）
+    for _sid, _meta in getattr(_overseas, "ADAPTER_INFO", {}).items():
+        NATIVE_ADAPTER_INFO[_sid] = dict(_meta)
+
+# 所有注册表里的海外站点都补一份元数据：即使没有专属原生解析器，也有通用页面兜底
+if _sr is not None:
+    for _cat in getattr(_sr, "CATEGORIES", []):
+        for _site in _cat.get("sites", []):
+            _sid = str(_site.get("id") or "")
+            if _sid in getattr(_sr, "OVERSEAS_SITE_IDS", set()) and _sid not in NATIVE_ADAPTER_INFO:
+                NATIVE_ADAPTER_INFO[_sid] = {
+                    "zh": str(_site.get("zh") or _sid), "en": str(_site.get("en") or _sid),
+                    "kind": "video", "verified": "fixture",
+                    "engine": "yt-dlp", "fallback_engine": "native",
+                    "source": "yt-dlp 上游提取器（主）+ 本软件通用海外页面兜底（副）",
+                    "desc": "主链路走 yt-dlp 完整提取器（多清晰度/字幕/播放列表）；失败时按 JSON-LD VideoObject、og:video、video 标签与媒体直链做通用兜底",
+                }
+
 _OVERSEAS = {"youtube", "tiktok", "x", "instagram", "facebook", "twitch", "vimeo", "dailymotion",
-             "reddit", "pinterest", "snapchat", "likee", "kwai"}
+             "reddit", "pinterest", "snapchat", "likee", "kwai", "overseas", "web"}
+if _sr is not None:
+    try:
+        _OVERSEAS |= set(getattr(_sr, "OVERSEAS_SITE_IDS", set()))
+    except Exception:
+        pass
 
 _QUALITY_HEIGHT = {
     "8k": 4320, "4k": 2160, "2k": 1440, "1080p+": 1080, "1080p": 1080, "1080": 1080,
@@ -916,6 +946,10 @@ _LIVE_HANDLERS = {
     "douyin": _live_douyin,
 }
 
+if _overseas is not None:
+    _VIDEO_HANDLERS.update(getattr(_overseas, "VIDEO_HANDLERS", {}))
+    _LIVE_HANDLERS.update(getattr(_overseas, "LIVE_HANDLERS", {}))
+
 
 def _norm_site_id(site_id):
     sid = str(site_id or "").strip()
@@ -959,6 +993,99 @@ def native_video_ids():
 
 def native_live_ids():
     return sorted(sid for sid in NATIVE_ADAPTER_INFO if engine_for(sid, "live") == "native")
+
+
+def fallback_engine_for(site_id="", kind="video"):
+    """该站点主引擎失败后是否有二级原生兜底（v4.3.0 海外站点）。"""
+    sid = _norm_site_id(site_id)
+    if not sid:
+        return ""
+    info = NATIVE_ADAPTER_INFO.get(sid) or {}
+    if str(kind) == "live":
+        return "native" if info.get("live_fallback") else ""
+    return str(info.get("fallback_engine") or "")
+
+
+def uses_fallback(site_id="", kind="video"):
+    """主引擎不是 native，但另有 native 二级兜底。"""
+    return (engine_for(site_id, kind) != "native"
+            and fallback_engine_for(site_id, kind) == "native")
+
+
+def fallback_video_ids():
+    return sorted(sid for sid in NATIVE_ADAPTER_INFO if uses_fallback(sid, "video"))
+
+
+def fallback_live_ids():
+    return sorted(sid for sid in NATIVE_ADAPTER_INFO if uses_fallback(sid, "live"))
+
+
+def has_fallback_extractor(site_id="", kind="video"):
+    """是否存在可执行的原生兜底提取器（含海外站点通用页面兜底）。"""
+    sid = _norm_site_id(site_id)
+    if not sid:
+        return False
+    if str(kind) == "live":
+        return bool(uses_fallback(sid, "live") and sid in _LIVE_HANDLERS)
+    if uses_fallback(sid, "video"):
+        if sid in _VIDEO_HANDLERS:
+            return True
+        if _sr is not None and _sr.is_overseas_site(sid):
+            return True
+    return False
+
+
+_DOMESTIC_URL_SUFFIXES = (
+    "bilibili.com", "b23.tv", "bilivideo.com", "bilivideo.cn", "hdslb.com",
+    "douyin.com", "iesdouyin.com", "douyinvod.com", "douyincdn.com",
+    "baidu.com", "bdstatic.com", "qq.com", "gtimg.com", "iqiyi.com", "iqiyipic.com",
+    "youku.com", "mgtv.com", "weibo.com", "weibocdn.com", "xiaohongshu.com", "xhscdn.com",
+    "kuaishou.com", "yximgs.com", "gifshow.com", "ixigua.com", "bytedance.com", "pstatp.com",
+    "acfun.cn", "zhihu.com", "163.com", "sohu.com", "cctv.com", "79.com", "douyu.com",
+    "huya.com", "miguvideo.com", "mgtv.com", "cntv.cn", "people.cn", "xinhuanet.com",
+    "chinadaily.com.cn", "thepaper.cn", "pearvideo.com", "meipai.com", "pipix.com",
+    "toutiao.com", "douban.com", "ifeng.com", "letv.com", "pptv.com", "1905.com",
+)
+
+
+def is_overseas_url(url):
+    """用于是否启用「海外站点通用兜底」：本地/内网/国内站点返回 False，其余海外域名返回 True。"""
+    try:
+        p = urllib.parse.urlsplit(str(url or ""))
+        host = (p.hostname or "").lower().rstrip(".")
+    except Exception:
+        return False
+    if not host or host in ("localhost", "::1") or host.startswith("127."):
+        return False
+    try:
+        import ipaddress
+        ip = ipaddress.ip_address(host)
+        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
+                or ip.is_reserved or ip.is_unspecified):
+            return False
+    except ValueError:
+        if "." not in host:
+            return False
+        if host.endswith((".local", ".lan", ".internal", ".localhost", ".home.arpa")):
+            return False
+    sid = detect_site(url)
+    if sid:
+        if _sr is not None and hasattr(_sr, "is_overseas_site"):
+            return bool(_sr.is_overseas_site(sid))
+        return sid in _OVERSEAS
+    if host.endswith(".cn") or any(host == d or host.endswith("." + d) for d in _DOMESTIC_URL_SUFFIXES):
+        return False
+    if _sr is not None:
+        try:
+            for _cat in getattr(_sr, "CATEGORIES", []):
+                if _cat.get("id") in ("cn_video", "cn_short"):
+                    for _site in _cat.get("sites", []):
+                        for _d in _site.get("domains", []):
+                            if host == _d or host.endswith("." + _d):
+                                return False
+        except Exception:
+            pass
+    return True
 
 
 def has_extractor(site_id=""):
@@ -1012,8 +1139,9 @@ def detect_site(url):
     return ""
 
 
-def is_live_url(url, site_id=""):
-    """判断是否明确是直播链接（直播页/直播房间）。"""
+def is_live_url(url, site_id="", live_hint=False):
+    """判断是否明确是直播链接（直播页/直播房间）。live_hint=True 时对 YouTube/TikTok
+    等需要网络确认的页面也允许进入原生直播探测（失败会回退 yt-dlp）。"""
     sid = _norm_site_id(site_id) or detect_site(url)
     if sid not in _LIVE_HANDLERS:
         return False
@@ -1027,6 +1155,49 @@ def is_live_url(url, site_id=""):
         return host == "live.douyin.com" or host.endswith(".live.douyin.com") or "/live" in path
     if sid == "huya":
         return bool(re.search(r"/(?:room/)?\d{2,12}/?$", path)) or "/live" in path
+    if sid == "youtube":
+        return ("/live/" in path or "/live" == path.rstrip("/")
+                or bool(live_hint) and ("/watch" in path or "/shorts/" in path))
+    if sid == "twitch":
+        if not (host == "twitch.tv" or host.endswith(".twitch.tv")):
+            return False
+        seg = path.strip("/").split("/")[0] if path.strip("/") else ""
+        reserved = {"directory", "downloads", "pricing", "turbo", "login", "signup",
+                    "settings", "search", "prime", "wallet", "inventory", "friends",
+                    "messages", "subscriptions", "team", "jobs", "brand", "creators",
+                    "legal", "privacy", "terms", "store", "blog", "support", "videos",
+                    "clips", "vod", "podcast", "video"}
+        return bool(re.fullmatch(r"[a-z0-9_]{3,30}", seg or "")) and seg not in reserved
+    if sid == "tiktok":
+        if not (host == "tiktok.com" or host.endswith(".tiktok.com")):
+            return False
+        return "/live" in path or bool(live_hint and ("/video/" in path or "/@/" in path or path.startswith("/@")))
+    if sid == "soop":
+        if not any(host == d or host.endswith("." + d) for d in
+                   ("sooplive.co.kr", "sooplive.com", "afreecatv.com")):
+            return False
+        if "/video/" in path or "/vod/" in path or "/clip/" in path:
+            return False
+        return bool(path.strip("/")) or bool(live_hint)
+    if sid == "chzzk":
+        return host.endswith("chzzk.naver.com") and path.startswith("/live/")
+    if sid == "twitcasting":
+        return (host == "twitcasting.tv" or host.endswith(".twitcasting.tv")) and \
+            bool(re.fullmatch(r"/[A-Za-z0-9_]{2,}/?", path)) and "/movie/" not in path
+    if sid == "showroom":
+        return (host == "showroom-live.com" or host.endswith(".showroom-live.com")) and (
+            path.startswith("/r/") or "/room/profile" in path)
+    if sid == "17live":
+        return host == "17.live" or host.endswith(".17.live")
+    if sid == "langlive":
+        return host == "lang.live" or host.endswith(".lang.live")
+    if sid == "picarto":
+        return ((host == "picarto.tv" or host.endswith(".picarto.tv"))
+                and "/video/" not in path and bool(path.strip("/")))
+    if sid == "shopee_live":
+        if "shopee." not in host:
+            return False
+        return any(k in path for k in ("/share", "/live", "/session", "/product")) or "/uid" in path
     return False
 
 
@@ -1071,6 +1242,62 @@ def extract(url, site_id="", headers=None, cookie="", log=None, timeout=10.0, pr
         return res
     except Exception as e:
         return _fail(sid or _norm_site_id(site_id), "原生适配异常：" + type(e).__name__)
+
+
+def extract_fallback(url, site_id="", headers=None, cookie="", log=None, timeout=10.0, proxy=""):
+    """v4.3.0：海外站点主引擎（yt-dlp）失败后的原生兜底提取。
+
+    对注册表里的海外站点，有专属原生解析器就调用专属解析；没有专属解析器的走通用页面
+    兜底（JSON-LD / og:video / video / 媒体直链）。永远返回 dict（ok=False 不抛异常）。
+    """
+    sid = ""
+    try:
+        url = str(url or "").strip()
+        sid = _norm_site_id(site_id) or detect_site(url)
+        if not url:
+            return _fail(sid, "不支持的链接")
+        if is_live_url(url, sid):
+            if sid and has_fallback_extractor(sid, "live"):
+                res = extract_live(url, site_id=sid, headers=headers, cookie=cookie,
+                                   log=log, timeout=timeout, proxy=proxy)
+                if isinstance(res, dict) and res.get("ok"):
+                    res["fallback"] = True
+                return res
+            return _fail(sid, "该直播链接没有原生直播兜底")
+        use_site = sid
+        if sid and (has_fallback_extractor(sid, "video") or uses_native(sid, "video")):
+            handler = _VIDEO_HANDLERS.get(sid)
+            if handler is None:
+                if (_overseas is None or uses_native(sid, "video") or not _sr
+                        or not _sr.is_overseas_site(sid)):
+                    return _fail(sid, "该站点没有原生兜底解析器")
+                handler = getattr(_overseas, "_ex_generic_page", None)
+            if handler is None:
+                return _fail(sid, "该站点没有原生兜底解析器")
+            ctx = _make_ctx(sid, cookie, headers, proxy, timeout, log)
+        elif not sid and is_overseas_url(url):
+            if _overseas is None:
+                return _fail("overseas", "缺少海外站点兜底模块")
+            handler = getattr(_overseas, "_ex_generic_page", None)
+            if handler is None:
+                return _fail("overseas", "缺少通用海外页面兜底")
+            use_site = "overseas"
+            ctx = _make_ctx(use_site, cookie, headers, proxy, timeout, log)
+        else:
+            return _fail(sid, "该站点没有原生兜底解析器")
+        if handler is getattr(_overseas, "_ex_generic_page", None):
+            res = handler(url, ctx, site=use_site or "overseas")
+        else:
+            res = handler(url, ctx)
+        if not isinstance(res, dict):
+            return _fail(use_site or sid, "原生兜底返回异常")
+        res.setdefault("site", use_site or sid)
+        if res.get("ok"):
+            res["fallback"] = True
+            res.setdefault("engine", "native")
+        return res
+    except Exception as e:
+        return _fail(sid or _norm_site_id(site_id), "原生兜底异常：" + type(e).__name__)
 
 
 def extract_live(url, site_id="", headers=None, cookie="", log=None, timeout=10.0, proxy=""):
@@ -1141,14 +1368,17 @@ def summarize(result):
     """给日志/界面用的一行中文摘要（不包含带签名的完整 URL，避免令牌落日志）。"""
     if not isinstance(result, dict):
         return ""
+    is_fb = bool(result.get("fallback"))
+    prefix = "原生兜底" if is_fb else "原生适配"
     if not result.get("ok"):
-        return "原生适配未命中：%s" % (result.get("error") or "")
+        return "%s未命中：%s" % (prefix, result.get("error") or "")
     if result.get("live"):
-        return "原生适配命中直播：%s（HLS %d 路 / FLV %d 路）" % (
-            result.get("title") or result.get("id") or "", len(result.get("hls") or []), len(result.get("flv") or []))
+        return "%s命中直播：%s（HLS %d 路 / FLV %d 路）" % (
+            prefix, result.get("title") or result.get("id") or "",
+            len(result.get("hls") or []), len(result.get("flv") or []))
     s = best_stream(result)
     if not s:
-        return "原生适配未返回可用流"
-    return "原生适配命中：%s（%s%s）" % (
-        result.get("title") or "", s.get("quality") or "默认画质",
+        return prefix + "未返回可用流"
+    return "%s命中：%s（%s%s）" % (
+        prefix, result.get("title") or "", s.get("quality") or "默认画质",
         (" · " + result.get("author")) if result.get("author") else "")
