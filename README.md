@@ -9,26 +9,20 @@
 > This project is for personal, educational and non-commercial use only. **Any commercial use is strictly prohibited** without prior written permission, including resale, paid distribution, paid services, advertising or monetization, commercial deployment, and integration into commercial products.
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
-![Version](https://img.shields.io/badge/version-v3.7.9-green)
+![Version](https://img.shields.io/badge/version-v3.8.0-green)
 ![License](https://img.shields.io/badge/license-Non--Commercial-red)
 
 ---
 
 ## 中文
 
-### v3.7.9 更新摘要（对比上一版 v3.7.8）
+### v3.8.0 更新摘要（对比上一版 v3.7.9）
 
-**修复的 Bug**
-- 修复退出 / 恢复普通联网时又把浏览器重新拉起弹窗的问题：恢复浏览器只处理确实走本软件代理的进程，未打开的浏览器绝不主动启动。
-- 修复「打开后浏览器完全没网」：端口被自动切换、浏览器仍挂在旧死代理端口时也能正确识别并恢复；后台守卫按进程真实代理端口 + 端口归属判断，不再只认当前端口。
-- 修复系统代理被误清、误关外部代理：只清理确定属于本软件的本地代理项，绝不触碰 Hiddify 等外部代理，也不再因无关的死端口关闭系统代理。
-- 修复开启自动保存时 B 站客户端被无谓关闭重开：改为日志监听直接接管，不再杀掉重开。
-- 修复退出时「关闭抖音」参数遮蔽同名函数导致的报错：参数改名 `close_douyin_on_exit`，退出关抖音恢复正常。
-- 修复 Edge / Chrome 无窗口后台进程（`--crashpad-handler` 等）被误判为浏览器已打开。
-
-**新增**
-- 新增「关闭软件时自动关闭抖音」设置项（默认开启）：退出本软件直接关掉抖音，而不是以普通模式重新打开；取消勾选则退出时恢复普通联网。
-- 新增 `tests/test_v379_fixes.py` 回归测试；全量 264 项 pytest、compileall、pyflakes 全部通过。
+**新增与改进（借鉴开源同类项目）**
+- **yt-dlp 分片并发**：网页 HLS/DASH 分片普通模式 4 路并发下载，安全模式保持 1 路顺序请求（覆盖链接下载、网页视频 / 直链 HLS、B站快速通道）。
+- **直链大文件多连接 Range 分片下载**：普通模式下 ≥8MB 且服务端支持 `Accept-Ranges: bytes` 的直链自动 2–4 片并行下载（每片独立重试 + 断点续传），不支持时自动回退单连接；安全模式仍为单连接。
+- **直播备选流降档重试**：页面直播首选清晰度流失败时，自动按其它清晰度 / 协议降档重试（最多 3 个备选流）。
+- 新增 `tests/test_v380_borrowings.py` 回归测试；全量 271 项 pytest、compileall、pyflakes 全部通过。
 
 完整逐项清单见 [`CHANGELOG.md`](CHANGELOG.md)。
 
@@ -123,19 +117,13 @@
 
 ## English
 
-### What's New in v3.7.9 (compared with v3.7.8)
+### What's New in v3.8.0 (compared with v3.7.9)
 
-**Bug Fixes**
-- Fixed browsers being relaunched / popped up again when exiting and restoring normal networking: only browsers actually proxied by this app are handled; a closed browser is never launched.
-- Fixed "browser has no network after opening": a browser stuck on a stale dead proxy port after a port change is now correctly recognized and restored; the background guard checks each process's real proxy port plus port ownership instead of trusting only the current port.
-- Fixed the system proxy being wrongly cleared and external proxies being disabled: only local proxy entries owned by this app are cleaned; external proxies such as Hiddify are never touched, and an unrelated dead port no longer disables the system proxy.
-- Fixed the Bilibili client being needlessly closed and reopened when starting auto-save: the watcher now takes over directly.
-- Fixed a parameter-shadowing bug that broke "close Douyin on exit" (`close_douyin` param collided with the same-named function); renamed to `close_douyin_on_exit`.
-- Fixed windowless Edge / Chrome background processes (e.g. `--crashpad-handler`) being mistaken for an open browser.
-
-**New**
-- New "Close Douyin automatically when the app exits" setting (on by default): exiting closes Douyin entirely instead of reopening it in normal mode; unchecking restores normal networking on exit.
-- New `tests/test_v379_fixes.py` regression tests; all 264 pytest tests, compileall and pyflakes pass.
+**Improvements (borrowed from open-source peers)**
+- **Concurrent yt-dlp fragments**: web HLS/DASH downloads use 4 concurrent fragment requests in Normal mode (Safe mode keeps 1 sequential request), covering link downloads, web video / direct HLS and the Bilibili fast path.
+- **Multi-connection Range download for large direct files**: in Normal mode, files >= 8MB served with `Accept-Ranges: bytes` are downloaded in 2–4 parallel Range parts (each retried and resumed independently), falling back to a single connection when Range is not honoured; Safe mode stays single-stream.
+- **Live-stream fallback to alternate qualities**: if the preferred live stream from a live page fails, the recorder retries up to 3 alternate qualities / protocols.
+- Added `tests/test_v380_borrowings.py`; all 271 pytest tests, compileall and pyflakes pass.
 
 See [`CHANGELOG.md`](CHANGELOG.md) for the full itemized list.
 

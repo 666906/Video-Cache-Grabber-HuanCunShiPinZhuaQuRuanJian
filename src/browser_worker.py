@@ -663,6 +663,131 @@ class _DownloadFatal(RuntimeError):
     """不可重试的下载错误（超过大小上限、续传位置不一致、返回数据超过声明长度等）。"""
 
 
+# ----------------------------------------------------------------------
+# 直链多连接 Range 分片下载
+#   思路参考 putyy/res-downloader 的 FileDownloader（Apache-2.0，重写实现）：
+#   HEAD/首个响应确认 Accept-Ranges: bytes 后按大小切成 2~4 片并行 Range 下载，
+#   每片单独重试并从断点续传，全部完成后按序拼接再交给原有完整性校验。
+#   仅在普通模式 + 文件 >= 8MB + 服务端声明支持 Range 时启用；任何异常自动回退单连接。
+# ----------------------------------------------------------------------
+_PARALLEL_MIN_BYTES = 8 * 1024 * 1024
+_PARALLEL_MAX_THREADS = 4
+
+
+class _ParallelUnavailable(RuntimeError):
+    """并行分片不可用（服务端不支持/忽略 Range 等），回退单连接下载。"""
+
+
+def _parallel_parts_for(total):
+    """按文件大小决定分片数（每片不小于 1MB，片数随大小收敛，最多 4 片）。"""
+    if total >= 64 * 1024 * 1024:
+        return _PARALLEL_MAX_THREADS
+    if total >= 24 * 1024 * 1024:
+        return 3
+    if total >= _PARALLEL_MIN_BYTES:
+        return 2
+    return 1
+
+
+def _download_direct_parallel(url, dest, base_h, total, timeout=45, page_url="", site_id="", site=""):
+    """把直链按 Range 分片并行下载到 <dest>.part.N，全部完成后拼接到 <dest>.part。
+    成功返回 total；服务端不支持 Range 时抛 _ParallelUnavailable（上层回退单连接）。"""
+    tmp = dest + ".part"
+    n = _parallel_parts_for(total)
+    if n <= 1:
+        raise _ParallelUnavailable("file smaller than parallel threshold")
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+    except Exception:
+        raise _ParallelUnavailable("concurrent.futures unavailable")
+    try:
+        media_addr = _proxy_for_media_url(url)
+    except Exception:
+        media_addr = ""
+    part_paths = ["%s.p%d" % (tmp, i) for i in range(n)]
+
+    def _cleanup_parts():
+        for pth in part_paths:
+            try:
+                if os.path.exists(pth):
+                    os.remove(pth)
+            except Exception:
+                pass
+
+    def _fetch_part(i, start, end):
+        path = part_paths[i]
+        want = end - start + 1
+        try:
+            have = os.path.getsize(path) if os.path.isfile(path) else 0
+        except Exception:
+            have = 0
+        if have > want:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+            have = 0
+        max_attempts = 4 if _SAFE_MODE else 8
+        attempts = 0
+        while have < want:
+            attempts += 1
+            if attempts > max_attempts:
+                raise RuntimeError("分片 %d 下载失败（%d / %d 字节）" % (i, have, want))
+            h = dict(base_h)
+            h["Range"] = "bytes=%d-%d" % (start + have, end)
+            req = urllib.request.Request(url, headers=h)
+            openers = [
+                urllib.request.ProxyHandler({"http": media_addr, "https": media_addr} if media_addr else {}),
+                _SafeRedirectHandler(lambda newurl, _pu=page_url, _sid=site_id, _site=site:
+                                     _cookie_header_for_url(newurl, page_url=_pu, site_id=_sid, site=_site)),
+            ]
+            try:
+                with urllib.request.build_opener(*openers).open(req, timeout=timeout) as r:
+                    st = getattr(r, "status", 200)
+                    if st != 206:
+                        raise _ParallelUnavailable("server ignored Range (HTTP %s)" % st)
+                    cr = r.headers.get("Content-Range") or ""
+                    m = re.search(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", cr)
+                    if not m or int(m.group(1)) != start + have:
+                        raise _ParallelUnavailable("unexpected Content-Range: %s" % cr[:60])
+                    if m.group(3) != "*" and int(m.group(3)) != total:
+                        raise _ParallelUnavailable("file size changed during parallel download")
+                    mode = "ab" if have > 0 else "wb"
+                    with open(path, mode) as f:
+                        while have < want:
+                            chunk = r.read(min(1024 * 128, want - have))
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            have += len(chunk)
+            except _ParallelUnavailable:
+                raise
+            except Exception:
+                # 网络抖动/断流：已写入的分片字节保留，退避后从断点继续该分片
+                time.sleep(min(2.0, 0.25 * attempts) + random.uniform(0.02, 0.12))
+        return path
+
+    try:
+        parts = []
+        for i in range(n):
+            start = total * i // n
+            end = total * (i + 1) // n - 1
+            parts.append((i, start, end))
+        with ThreadPoolExecutor(max_workers=n) as ex:
+            futs = [ex.submit(_fetch_part, i, s, e) for i, s, e in parts]
+            for f in futs:
+                f.result()
+        with open(tmp, "wb") as out:
+            for pth in part_paths:
+                with open(pth, "rb") as fh:
+                    shutil.copyfileobj(fh, out, 1024 * 256)
+        if os.path.getsize(tmp) != total:
+            raise RuntimeError("并行下载拼接后大小不一致（%d / %d）" % (os.path.getsize(tmp), total))
+        return total
+    finally:
+        _cleanup_parts()
+
+
 def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 3,
                      site="", site_id="", page_url=""):
     """直链下载：支持 206 Range 断点续传、连接中断自动重试、退避限速。
@@ -757,6 +882,19 @@ def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 
                         raise RuntimeError("下载服务器返回异常状态 %s" % status)
                     if total is not None and total > max_bytes:
                         raise _DownloadFatal("文件超过 %s 上限" % _fmt_bytes(max_bytes))
+                    # 普通模式 + 首包完整响应 + 服务端支持 Range + 文件够大 → 走多连接分片下载
+                    if (status == 200 and size == 0 and total and not _SAFE_MODE
+                            and total >= _PARALLEL_MIN_BYTES
+                            and "bytes" in str(r.headers.get("Accept-Ranges") or "").lower()):
+                        try:
+                            _download_direct_parallel(url, dest, base_h, total, timeout=timeout,
+                                                       page_url=page_url, site_id=site_id, site=site)
+                            size = total
+                            finished = True
+                            break
+                        except _ParallelUnavailable:
+                            # 服务端实际不支持 Range：继续用当前这条未读的响应做单连接下载
+                            pass
                     mode = "ab" if (status == 206 and size > 0) else "wb"
                     if mode == "wb":
                         size = 0
@@ -1157,6 +1295,7 @@ def _run_bili_ytdlp(url, title_hint="", site="", referer="", user_agent="", ext_
         "--windows-filenames", "--socket-timeout", "30",
         "--retries", "2" if _SAFE_MODE else "4",
         "--fragment-retries", "4" if _SAFE_MODE else "12",
+        "--concurrent-fragments", "1" if _SAFE_MODE else "4",
         "-P", out_dir, "-o", "%(title).80B_%(id)s.%(ext)s",
         "--merge-output-format", "mp4", "--print", "after_move:FILE:%(filepath)s",
     ]
@@ -1442,10 +1581,12 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
     selector = _format_selector(fmt, bool(ffmpeg), hls=(extra_kind == "hls"))
     retries = "2" if _SAFE_MODE else "4"
     frag_retries = "4" if _SAFE_MODE else "12"
+    # 分片并发：借鉴 N_m3u8DL-RE / 猫抓的多线程分片下载思路；安全模式保持 1 路顺序请求
+    frag_parallel = "1" if _SAFE_MODE else "4"
     base_args = _ytdlp_cmd(ytdlp, url, {}) + [
         "--no-playlist", "--newline", "--no-colors", "--no-warnings", "--encoding", "utf-8",
         "--windows-filenames", "--socket-timeout", "30", "--retries", retries,
-        "--fragment-retries", frag_retries,
+        "--fragment-retries", frag_retries, "--concurrent-fragments", frag_parallel,
         "-P", out_dir, "-o", "%(title).80B_%(id)s.%(ext)s",
         "-f", selector, "--merge-output-format", "mp4",
         "--print", "after_move:FILE:%(filepath)s",
@@ -1684,6 +1825,53 @@ def _page_live_candidate(job):
     return False
 
 
+def _live_alternate_urls(info, primary_urls):
+    """从 yt-dlp 的 formats 里收集备选直播流（其它清晰度/协议），供首选流失败时降档重试。
+    思路参考 DouyinLiveRecorder：当前清晰度探测失败时自动降一档继续尝试。"""
+    try:
+        fmts = info.get("formats") if isinstance(info, dict) else None
+        if not isinstance(fmts, list) or not fmts:
+            return []
+        primary = tuple(str(u) for u in (primary_urls or []) if u)
+        seen = {primary}
+        audio_url = ""
+        for f in fmts:
+            if not isinstance(f, dict):
+                continue
+            ac = str(f.get("acodec") or "").lower()
+            vc = str(f.get("vcodec") or "").lower()
+            if ac not in ("none", "") and vc == "none":
+                u = str(f.get("manifest_url") or f.get("url") or "")
+                if u:
+                    audio_url = u
+                    break
+        alts = []
+        for f in fmts:
+            if not isinstance(f, dict):
+                continue
+            if len(alts) >= 3:
+                break
+            vc = str(f.get("vcodec") or "").lower()
+            ac = str(f.get("acodec") or "").lower()
+            if vc in ("none", "", "images"):
+                continue
+            u = str(f.get("manifest_url") or f.get("url") or "")
+            if not u:
+                continue
+            if ac in ("none", "") and audio_url and audio_url != u:
+                pair = [u, audio_url]
+            else:
+                pair = [u]
+            t = tuple(pair)
+            if t in seen:
+                continue
+            seen.add(t)
+            alts.append(pair)
+        return alts
+    except Exception:
+        return []
+
+
 def _ytdlp_live_info(job):
     """用 yt-dlp 元数据判断页面是否正在直播；直播时取出视频/音频清单 URL 供 ffmpeg 录制。"""
     url = job.get("url") or ""
@@ -1822,6 +2010,7 @@ def _ytdlp_live_info(job):
             merged["cookie"] = fmt_cookie
         return {"urls": urls, "headers": merged,
                 "stream_cookie_explicit": bool(fmt_cookie),
+                "alternates": _live_alternate_urls(info, urls),
                 "title": str(info.get("title") or job.get("title") or "")[:160]}
     except Exception:
         return None
@@ -2222,6 +2411,26 @@ def _process_live_job(job, live_info):
             ok, ferr, timed_out = _record_live_ts(urls, temp_ts, hdr, LIVE_MAX_SECONDS, proxy=proxy)
         else:
             ok, ferr, timed_out = _record_live_ts(urls, temp_ts, hdr, LIVE_MAX_SECONDS)
+        # 首选流失败（非超时、非无数据）时，按备选清晰度/协议依次降档重试（借鉴 DouyinLiveRecorder 的清晰度回退）
+        if not ok and not timed_out and "没有新数据" not in (ferr or ""):
+            for alt in (info.get("alternates") or [])[:3]:
+                alt_urls = [str(u) for u in (alt or []) if u]
+                if not alt_urls or alt_urls == [str(u) for u in urls]:
+                    continue
+                try:
+                    alt_proxy = _proxy_for_media_url(alt_urls[0])
+                except Exception:
+                    alt_proxy = proxy
+                if alt_proxy:
+                    ok, ferr2, timed_out = _record_live_ts(alt_urls, temp_ts, hdr, LIVE_MAX_SECONDS, proxy=alt_proxy)
+                else:
+                    ok, ferr2, timed_out = _record_live_ts(alt_urls, temp_ts, hdr, LIVE_MAX_SECONDS)
+                if ok:
+                    ferr = ferr2
+                    break
+                ferr = ferr2 or ferr
+                if timed_out or "没有新数据" in (ferr or ""):
+                    break
         if not ok:
             if ferr and "没有新数据" in ferr:
                 err = "直播流已结束或未收到媒体数据"

@@ -44,7 +44,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "3.7.9"
+APP_VERSION = "3.8.0"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -4637,9 +4637,13 @@ def build_ytdlp_args(url, cfg, out_dir, proxy=""):
     safe_mode = _norm_capture_mode(cfg.get("capture_mode", "normal")) == "safe"
     retries = "2" if safe_mode else "4"
     frag_retries = "4" if safe_mode else "12"
+    # 分片并发数：借鉴 N_m3u8DL-RE（默认 10 线程）/猫抓（6 线程）的多线程分片思路；
+    # 安全模式保持 1（逐片顺序请求，最保守），普通模式 4 路并发加速 HLS/DASH。
+    frag_parallel = "1" if safe_mode else "4"
     args = [PYTHON, "-m", "yt_dlp", "--no-playlist", "--newline", "--progress", "--no-colors", "--no-warnings",
             "--encoding", "utf-8", "--windows-filenames", "--socket-timeout", "30",
             "--retries", retries, "--fragment-retries", frag_retries,
+            "--concurrent-fragments", frag_parallel,
             "-P", out_dir, "-o", "%(title).80B_%(id)s.%(ext)s",
             "-f", selector, "--print", "after_move:FILE:%(filepath)s"]
     if safe_mode:

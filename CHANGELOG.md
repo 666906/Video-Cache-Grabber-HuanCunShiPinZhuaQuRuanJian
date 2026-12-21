@@ -1,5 +1,29 @@
 # Changelog
 
+## v3.8.0（2026-12-21）
+
+> 对比基准：GitHub 上一版 **v3.7.9**（commit `56f7b7c`）/ Baseline: previous GitHub **v3.7.9** (commit `56f7b7c`).
+
+### 中文
+
+#### 新增与改进（借鉴开源同类项目）
+
+- **yt-dlp 分片并发下载**：网页 HLS/DASH 任务在普通模式下默认 4 路并发下载分片（`--concurrent-fragments 4`），安全模式保持 1 路顺序请求。覆盖链接下载（`build_ytdlp_args`）、网页视频 / 直链 HLS（`_run_ytdlp`）、B站快速通道（`_run_bili_ytdlp`）。思路参考 N_m3u8DL-RE / 猫抓（cat-catch）的多线程分片下载。
+- **直链大文件多连接 Range 分片下载**：普通模式下，直链响应声明 `Accept-Ranges: bytes` 且文件 ≥ 8MB 时，自动拆成 2–4 片并行 Range 下载（每片独立重试 + 断点续传），全部完成后按序拼接再做原有完整性校验与原子改名；服务端忽略 Range / 返回异常时自动回退原有单连接下载；安全模式保持单连接。新增 `_download_direct_parallel`（`browser_worker.py`），参考 putyy/res-downloader 的 FileDownloader 思路重写（Apache-2.0）。
+- **直播备选流降档重试**：yt-dlp 解析页面直播（YouTube / Twitch / Kick 等）时，额外从 `formats` 收集其它清晰度/协议的备选流；首选流录制失败（非超时、非无数据）时依次降档重试最多 3 个备选流。参考 DouyinLiveRecorder 的清晰度回退思路。
+- 使用说明（中英）同步更新：补 v3.7.9「关闭软件时自动关闭抖音」说明并新增「下载加速」条目；文档标题更新为 v3.8.0。
+- 新增 `tests/test_v380_borrowings.py`（7 项回归）；全量 **271 项** pytest、`compileall`、`pyflakes` 全部通过。
+
+### English
+
+#### Improvements (borrowed from open-source peers)
+
+- **Concurrent yt-dlp fragments**: in Normal mode, web HLS/DASH downloads now use 4 concurrent fragment requests (`--concurrent-fragments 4`); Safe mode keeps a single sequential request. Applies to link downloads (`build_ytdlp_args`), web video / direct HLS (`_run_ytdlp`) and the Bilibili fast path (`_run_bili_ytdlp`). Inspired by the multi-threaded fragment downloading of N_m3u8DL-RE and cat-catch.
+- **Multi-connection Range download for large direct files**: in Normal mode, when the response advertises `Accept-Ranges: bytes` and the file is >= 8MB, it is split into 2–4 parallel Range parts (each retried independently and resumed from its own offset), then concatenated in order before the existing integrity check and atomic rename. If the server ignores Range or returns an unexpected response, it falls back to the original single-connection download. Safe mode stays single-connection. New `_download_direct_parallel` in `browser_worker.py`, rewritten after the FileDownloader design of putyy/res-downloader (Apache-2.0).
+- **Live-stream fallback to alternate qualities**: when yt-dlp reports a live page (YouTube / Twitch / Kick, etc.), alternate video/audio formats are collected from `formats`; if the preferred stream fails (not a timeout and not "no new data"), the recorder retries up to 3 alternates in order. Inspired by DouyinLiveRecorder's quality fallback.
+- Synced the Chinese / English user guides: added the v3.7.9 "Close Douyin automatically when the app exits" note and a new "Download acceleration" item; the guide titles now read v3.8.0.
+- Added `tests/test_v380_borrowings.py` (7 regression tests); all **271** pytest tests plus `compileall` and `pyflakes` pass.
+
 ## v3.7.9（2026-12-21）
 
 > 对比基准：GitHub 上一版 **v3.7.8**（commit `6fd80b8`）/ Baseline: previous GitHub **v3.7.8** (commit `6fd80b8`).
