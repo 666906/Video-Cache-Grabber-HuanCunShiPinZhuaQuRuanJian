@@ -1,5 +1,29 @@
 # Changelog
 
+## v3.9.1（2026-12-21）
+
+> 对比基准：v3.9.0（commit `711976a`）。无新增功能，仅修复 12 轮回归压测（含 3 套探针脚本、随机分块断流续传、并发保存、线程异常为错误、200 次热加载泄漏检查）中查出的 7 处缺陷；回归测试 296 → 323。
+
+### 中文
+
+- 修复 `save_config` 与 `feature_flags.json` 写入使用固定 `.tmp` 名，同进程多线程并发保存时互相撞名（`FileNotFoundError`）的问题：新增 `_atomic_tmp_name`（pid + 线程 + 序号）唯一临时名，写失败时清理临时文件。
+- 修复 `normalize_feature_flags` 把空值 / 空白字符串（`None`、`""`、`" "`）判为「关闭」，与 `browser_worker` / `browser_addon` 的 `_flags_bool`（默认开）不一致的问题：现在统一视为「未填写」→ 保持默认开。
+- 修复 `_download_direct_parallel` 失败（`_ParallelUnavailable`）回退单连接时残留半截 `.part` 文件的问题：所有失败路径先清理，并补测试确认无残留、回退成功。
+- 修复安全模式临时 `cookies.txt` 在直播任务探测 / 录制进行中被误删的问题：直播忙（`_LIVE_ACTIVE` / `_LIVE_CLASSIFY_PENDING` / `_LIVE_PROCS`）时跳过，等下一个普通任务再清。
+- 修复直播 `alternates` 为字符串 / 数字等异常类型时被逐字符当 URL 重试的问题：仅接受 list / tuple 中的字符串元素，且单元素去空白。
+- 修复直播已正常结束（「没有新数据」）后仍多余重试备选流的问题：同超时、缺 ffmpeg 一样直接结束，不做多余请求。
+- 修复切换备选流前未清理首选流失败留下的半截临时 TS（可能混入最终录像）、备选流抛异常时错误原因未更新的问题。
+
+### English
+
+- Fixed concurrent `save_config` / `feature_flags.json` writes colliding on a fixed `.tmp` name (unique `_atomic_tmp_name`, cleanup on failure).
+- Fixed empty / whitespace feature-flag values coerced to `False` by `normalize_feature_flags` (now treated as unset → default on, matching worker/add-on).
+- Fixed leftover sparse `.part` files when parallel-range download falls back.
+- Fixed ephemeral `cookies.txt` being deleted while a live probe/recording is active in safe mode.
+- Fixed malformed `alternates` values being retried character by character.
+- Fixed alternates retried after a live stream had already ended ("no new data").
+- Fixed stale partial temp TS kept before switching alternates and error reason not refreshed on alternate exception.
+
 ## v3.9.0（2026-12-21）
 
 > 对比基准：本仓库上一版 **v3.7.8**（commit `5500ae1`）；同时并入 v3.8.0 的分片并发 / 多连接 Range / 直播备选流改动。 / Baseline: previous **v3.7.8** (commit `5500ae1`), also folding in the v3.8.0 parallel-download work.

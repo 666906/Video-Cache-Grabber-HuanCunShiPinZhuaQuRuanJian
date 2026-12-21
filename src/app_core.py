@@ -21,6 +21,7 @@ import base64
 import ctypes
 import ctypes.wintypes as _wt
 import ipaddress
+import itertools
 import json
 import os
 import re
@@ -44,7 +45,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "3.9.0"
+APP_VERSION = "3.9.1"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -311,8 +312,14 @@ def normalize_feature_flags(raw):
     out = dict(DEFAULT_FEATURE_FLAGS)
     if isinstance(raw, dict):
         for k in out:
-            if k in raw:
-                out[k] = _coerce_bool(raw.get(k), True)
+            if k not in raw:
+                continue
+            v = raw.get(k)
+            # 空值 / 空白字符串视为“未填写”→ 保持默认开（与 worker / 插件侧 _flags_bool 保持一致）
+            if v is None or (isinstance(v, str) and not v.strip()):
+                out[k] = True
+            else:
+                out[k] = _coerce_bool(v, True)
     return out
 
 
@@ -425,6 +432,14 @@ def load_config(path=None):
     return cfg
 
 
+_TMP_SEQ = itertools.count(1)
+
+
+def _atomic_tmp_name(path):
+    """每次写盘唯一的临时文件名（pid + 线程 + 递增序号）：同一进程多线程同时保存配置也不会互相撞名。"""
+    return "%s.%d.%d.%d.tmp" % (path, os.getpid(), threading.get_ident(), next(_TMP_SEQ))
+
+
 def save_config(cfg, path=None):
     """原子写入配置（只保存已知字段）。"""
     path = path or CONFIG
@@ -434,19 +449,31 @@ def save_config(cfg, path=None):
     data["capture_mode"] = _norm_capture_mode(data.get("capture_mode"))
     data["link_format"] = _norm_link_format(data.get("link_format"))
     data["language"] = _norm_language(data.get("language"))
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    tmp = _atomic_tmp_name(path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        raise
     # 同步写功能开关文件：worker / 插件热加载用（原子替换；失败不影响配置保存）
     try:
         os.makedirs(os.path.dirname(FEATURE_FLAGS_FILE) or ".", exist_ok=True)
-        ff_tmp = "%s.%d.tmp" % (FEATURE_FLAGS_FILE, os.getpid())
+        ff_tmp = _atomic_tmp_name(FEATURE_FLAGS_FILE)
         with open(ff_tmp, "w", encoding="utf-8") as f:
             json.dump({"feature_flags": data["feature_flags"]}, f, ensure_ascii=False)
         os.replace(ff_tmp, FEATURE_FLAGS_FILE)
     except Exception:
-        pass
+        try:
+            if "ff_tmp" in locals() and os.path.exists(ff_tmp):
+                os.remove(ff_tmp)
+        except Exception:
+            pass
 
 
 def validate_config(cfg, require_douyin=False):

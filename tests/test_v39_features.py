@@ -13,6 +13,7 @@
 """
 import json
 import os
+import tempfile
 import time
 import urllib.error
 
@@ -697,3 +698,538 @@ def test_repeated_toggling_is_stable_and_never_leaves_residue(tmp_path, monkeypa
         f.write("{broken json")
     bw._FF_MTIME["v"] = "stale"
     assert bw._flag("parallel_range") is True
+
+
+# ======================================================================
+# 10. 多轮压测修复回归
+# ======================================================================
+def test_save_config_concurrent_threads_no_collision(tmp_path):
+    import threading as _th
+    cfg_path = str(tmp_path / "config.json")
+    errs = []
+
+    def worker(i):
+        for j in range(20):
+            cfg = dict(core.DEFAULT_CONFIG)
+            cfg["feature_flags"] = {k: ((i + j) % 2 == 0) for k in core.DEFAULT_FEATURE_FLAGS}
+            try:
+                core.save_config(cfg, cfg_path)
+            except Exception as e:  # pragma: no cover - 回归失败时会走到这里
+                errs.append(repr(e))
+                return
+
+    ts = [_th.Thread(target=worker, args=(i,)) for i in range(6)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert errs == []
+    # 配置与开关文件都必须是完整合法 JSON，且不留临时文件
+    json.loads(open(cfg_path, encoding="utf-8").read())
+    json.loads(open(core.FEATURE_FLAGS_FILE, encoding="utf-8").read())
+    assert [n for n in os.listdir(str(tmp_path)) if n.endswith(".tmp")] == []
+    assert [n for n in os.listdir(os.path.dirname(core.FEATURE_FLAGS_FILE)) if n.endswith(".tmp")] == []
+
+
+def test_save_config_tmp_name_is_unique():
+    names = {core._atomic_tmp_name("x.json") for _ in range(50)}
+    assert len(names) == 50
+
+
+@pytest.mark.parametrize("bad_alternates", ["https://cdn.example/alt.m3u8", 12345, {"a": "b"}, None,
+                                            [None, 123, "https://cdn.example/ok.m3u8"]])
+def test_live_alternates_non_list_or_mixed_entries_are_safe(monkeypatch, tmp_path, bad_alternates):
+    calls = []
+
+    def fake_record(urls, temp_ts, hdr, max_sec, proxy=""):
+        calls.append(list(urls))
+        return False, "ffmpeg exited", False
+
+    monkeypatch.setattr(bw, "LIVE_MAX_SECONDS", -1)
+    monkeypatch.setattr(bw, "_ffmpeg_path", lambda: "ffmpeg")
+    monkeypatch.setattr(bw, "_proxy_for_media_url", lambda u: "")
+    monkeypatch.setattr(bw, "_cookie_header_for_url", lambda *a, **k: "")
+    monkeypatch.setattr(bw, "_site_adapter_for", lambda **k: None)
+    monkeypatch.setattr(bw, "_record_live_ts", fake_record)
+    job = {"key": "kbad", "kind": "hls", "url": "https://cdn.example/main.m3u8", "site": "s",
+           "title": "t", "headers": {"referer": "https://live.example/x"}}
+    info = {"urls": ["https://cdn.example/main.m3u8"], "headers": {}, "alternates": bad_alternates}
+    res = bw._process_live_job(job, info)
+    assert res["status"] == "failed"
+    # 主用流 1 次 + 若列表里有合法备选则再试 1 次；绝不能被拆成单个字符重试
+    flat = [u for call in calls for u in call]
+    assert all(u in ("https://cdn.example/main.m3u8", "https://cdn.example/ok.m3u8") for u in flat)
+    assert len(calls) <= 2
+
+
+def test_safe_cleanup_cookie_jar_skips_while_live_job_active(monkeypatch, tmp_path):
+    jar = str(tmp_path / "cookies.txt")
+    monkeypatch.setattr(bw, "COOKIE_JAR", jar)
+    monkeypatch.setattr(bw, "_SAFE_MODE", True)
+    with open(jar, "w", encoding="utf-8") as f:
+        f.write("# Netscape")
+    with bw._LIVE_LOCK:
+        bw._LIVE_ACTIVE.add("live-key")
+    try:
+        bw._safe_cleanup_cookie_jar()                 # 直播在跑：先不删
+        assert os.path.isfile(jar)
+    finally:
+        with bw._LIVE_LOCK:
+            bw._LIVE_ACTIVE.discard("live-key")
+    bw._safe_cleanup_cookie_jar()                     # 直播结束：下一个任务结束时清理
+    assert not os.path.exists(jar)
+
+
+def test_safe_cleanup_cookie_jar_skips_while_live_classify_pending(monkeypatch, tmp_path):
+    jar = str(tmp_path / "cookies2.txt")
+    monkeypatch.setattr(bw, "COOKIE_JAR", jar)
+    monkeypatch.setattr(bw, "_SAFE_MODE", True)
+    with open(jar, "w", encoding="utf-8") as f:
+        f.write("# Netscape")
+    with bw._LIVE_LOCK:
+        bw._LIVE_CLASSIFY_PENDING.add("pending-key")
+    try:
+        bw._safe_cleanup_cookie_jar()
+        assert os.path.isfile(jar)
+    finally:
+        with bw._LIVE_LOCK:
+            bw._LIVE_CLASSIFY_PENDING.discard("pending-key")
+    bw._safe_cleanup_cookie_jar()
+    assert not os.path.exists(jar)
+
+
+# ======================================================================
+# 11. yt-dlp 参数链路（worker 侧 _run_ytdlp / _run_bili_ytdlp）与直播消毒回退
+# ======================================================================
+def _capture_ytdlp_args(monkeypatch, tmp_path, safe):
+    captured = {}
+    outfile = tmp_path / "v.mp4"
+    outfile.write_bytes(_valid_mp4(40000))
+    monkeypatch.setattr(bw, "_SAFE_MODE", safe)
+    monkeypatch.setattr(bw, "_is_bili_page_url", lambda u: False)
+    monkeypatch.setattr(bw, "_ytdlp_path", lambda: "/fake/yt-dlp")
+    monkeypatch.setattr(bw, "_ffmpeg_path", lambda: "")
+    monkeypatch.setattr(bw, "_write_cookie_jar", lambda: "")
+    monkeypatch.setattr(bw, "_youtube_fallback_arg_sets", lambda u: [])
+    monkeypatch.setattr(bw, "_proxy_for_request", lambda u: "")
+    monkeypatch.setattr(bw, "_proxy_for_media_url", lambda u: "")
+    monkeypatch.setattr(bw, "_site_adapter_for", lambda **k: None)
+
+    def fake_once(args, out_dir, site="", title_hint="", progress_key=""):
+        captured["args"] = list(args)
+        return 0, str(outfile), False, []
+
+    monkeypatch.setattr(bw, "_run_ytdlp_once", fake_once)
+    fp, err = bw._run_ytdlp("https://example.com/v", title_hint="t", site="s", referer="https://example.com/",
+                            user_agent="UA/1", extra_kind="page")
+    assert err == "" and fp == str(outfile)
+    return captured["args"]
+
+
+def _arg_val(args, flag):
+    return args[args.index(flag) + 1] if flag in args else None
+
+
+def test_run_ytdlp_normal_parallel_and_metadata(monkeypatch, tmp_path):
+    args = _capture_ytdlp_args(monkeypatch, tmp_path, safe=False)
+    assert _arg_val(args, "--concurrent-fragments") == "8"
+    assert "--write-info-json" in args and "--write-thumbnail" in args
+    assert "--limit-rate" not in args
+
+
+def test_run_ytdlp_safe_single_rate_limited_no_metadata(monkeypatch, tmp_path):
+    args = _capture_ytdlp_args(monkeypatch, tmp_path, safe=True)
+    assert _arg_val(args, "--concurrent-fragments") == "1"
+    assert _arg_val(args, "--limit-rate") == "1M"
+    assert _arg_val(args, "--sleep-requests") == "0.5"
+    assert "--write-info-json" not in args and "--write-thumbnail" not in args
+
+
+def test_run_ytdlp_flags_off(monkeypatch, tmp_path):
+    monkeypatch.setattr(bw, "_SAFE_MODE", False)
+    _write_flag_file({"concurrent_fragments": False, "metadata_sidecar": False})
+    args = _capture_ytdlp_args(monkeypatch, tmp_path, safe=False)
+    assert _arg_val(args, "--concurrent-fragments") == "1"
+    assert "--write-info-json" not in args and "--write-thumbnail" not in args
+    # 安全模式关闭 safe_limit_rate
+    _write_flag_file({"safe_limit_rate": False})
+    args2 = _capture_ytdlp_args(monkeypatch, tmp_path, safe=True)
+    assert "--limit-rate" not in args2
+    assert _arg_val(args2, "--concurrent-fragments") == "1"
+
+
+class _FakePopen:
+    def __init__(self, args, lines):
+        self.args = list(args)
+        self.stdout = iter(lines)
+        self.pid = 999999
+        self.returncode = 0
+
+    def wait(self):
+        return 0
+
+    def poll(self):
+        return 0
+
+
+def _capture_bili_args(monkeypatch, tmp_path, safe):
+    import types
+    import sys as _sys
+    outdir = tmp_path / "out"
+    outdir.mkdir()
+    target = outdir / "t.mp4"
+    target.write_bytes(_valid_mp4(40000))
+    captured = {}
+
+    class FakeYDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def extract_info(self, url, download=False):
+            return {"requested_formats": [{"format_id": "30280"}, {"format_id": "30080"}],
+                    "title": "t", "id": "BV1xx"}
+
+    monkeypatch.setattr(bw, "_SAFE_MODE", safe)
+    monkeypatch.setattr(bw, "OUT", str(outdir))
+    monkeypatch.setattr(bw, "_ytdlp_path", lambda: "/fake/yt-dlp")
+    monkeypatch.setattr(bw, "_install_bili_backup_patch", lambda: True)
+    monkeypatch.setitem(_sys.modules, "yt_dlp", types.SimpleNamespace(YoutubeDL=FakeYDL))
+    monkeypatch.setattr(bw, "_ffmpeg_path", lambda: "")
+    monkeypatch.setattr(bw, "_write_cookie_jar", lambda: "")
+
+    def fake_popen(args, **kw):
+        captured["args"] = list(args)
+        return _FakePopen(args, ["FILE:" + str(target)])
+
+    monkeypatch.setattr(bw.subprocess, "Popen", fake_popen)
+    fp, err = bw._run_bili_ytdlp("https://www.bilibili.com/video/BV1xx411c7mD", title_hint="t", site="B站",
+                                 referer="https://www.bilibili.com/", user_agent="UA")
+    assert err == "" and fp == str(target)
+    return captured["args"]
+
+
+def test_run_bili_ytdlp_normal_args(monkeypatch, tmp_path):
+    args = _capture_bili_args(monkeypatch, tmp_path, safe=False)
+    assert _arg_val(args, "--concurrent-fragments") == "8"
+    assert "--write-info-json" in args and "--write-thumbnail" in args
+    assert "--limit-rate" not in args
+    assert "--load-info-json" in args
+
+
+def test_run_bili_ytdlp_safe_args(monkeypatch, tmp_path):
+    args = _capture_bili_args(monkeypatch, tmp_path, safe=True)
+    assert _arg_val(args, "--concurrent-fragments") == "1"
+    assert _arg_val(args, "--limit-rate") == "1M"
+    assert _arg_val(args, "--sleep-requests") == "0.5"
+    assert "--write-info-json" not in args and "--write-thumbnail" not in args
+
+
+def test_run_bili_ytdlp_safe_sanitizes_headers(monkeypatch, tmp_path):
+    import types
+    import sys as _sys
+    outdir = tmp_path / "out2"
+    outdir.mkdir()
+    target = outdir / "t.mp4"
+    target.write_bytes(_valid_mp4(40000))
+    seen = {}
+
+    class FakeYDL:
+        def __init__(self, opts):
+            seen["opts"] = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def extract_info(self, url, download=False):
+            return {"requested_formats": [{"format_id": "30280"}], "title": "t", "id": "BV1xx"}
+
+    monkeypatch.setattr(bw, "_SAFE_MODE", True)
+    monkeypatch.setattr(bw, "OUT", str(outdir))
+    monkeypatch.setattr(bw, "_ytdlp_path", lambda: "/fake/yt-dlp")
+    monkeypatch.setattr(bw, "_install_bili_backup_patch", lambda: True)
+    monkeypatch.setitem(_sys.modules, "yt_dlp", types.SimpleNamespace(YoutubeDL=FakeYDL))
+    monkeypatch.setattr(bw, "_ffmpeg_path", lambda: "")
+    monkeypatch.setattr(bw, "_write_cookie_jar", lambda: "")
+    cap = {}
+
+    def fake_popen(args, **kw):
+        cap["args"] = list(args)
+        return _FakePopen(args, ["FILE:" + str(target)])
+
+    monkeypatch.setattr(bw.subprocess, "Popen", fake_popen)
+    fp, err = bw._run_bili_ytdlp("https://www.bilibili.com/video/BV1xx411c7mD", title_hint="t", site="B站",
+                                 referer="https://www.bilibili.com/x\r\nX-Bad: 1", user_agent="UA\r\nEvil: 1")
+    assert fp == str(target) and err == ""
+    assert "\r" not in seen["opts"]["referer"] and "\n" not in seen["opts"]["referer"]
+    assert seen["opts"]["http_headers"]["Referer"] == seen["opts"]["referer"]
+    assert "\n" not in seen["opts"]["http_headers"]["User-Agent"]
+
+
+def test_live_safe_mode_sanitizes_then_falls_back_to_raw_headers(monkeypatch, tmp_path):
+    seen = []
+
+    def fake_record(urls, temp_ts, hdr, max_sec, proxy=""):
+        seen.append({str(k).lower(): v for k, v in (hdr or {}).items()})
+        return False, "ffmpeg exited with code 1", False
+
+    monkeypatch.setattr(bw, "_SAFE_MODE", True)
+    monkeypatch.setattr(bw, "LIVE_MAX_SECONDS", -1)
+    monkeypatch.setattr(bw, "_ffmpeg_path", lambda: "ffmpeg")
+    monkeypatch.setattr(bw, "_proxy_for_media_url", lambda u: "")
+    monkeypatch.setattr(bw, "_cookie_header_for_url", lambda *a, **k: "")
+    monkeypatch.setattr(bw, "_site_adapter_for", lambda **k: None)
+    monkeypatch.setattr(bw, "_record_live_ts", fake_record)
+    job = {"key": "ks", "kind": "hls", "url": "https://cdn.example/main.m3u8", "site": "s", "title": "t",
+           "headers": {"referer": "https://live.example/p", "origin": "https://raw.example",
+                       "x-requested-with": "XMLHttpRequest"}}
+    info = {"urls": ["https://cdn.example/main.m3u8"], "headers": {}}
+    res = bw._process_live_job(job, info)
+    assert res["status"] == "failed"
+    assert len(seen) == 2
+    assert "origin" not in seen[0] and "x-requested-with" not in seen[0]   # 第一次：消毒后的头
+    assert seen[0].get("referer") == "https://live.example/p"
+    assert seen[1].get("origin") == "https://raw.example"                   # 失败后：原始头回退一次
+
+
+def test_live_safe_mode_no_raw_fallback_when_stream_ended(monkeypatch, tmp_path):
+    seen = []
+
+    def fake_record(urls, temp_ts, hdr, max_sec, proxy=""):
+        seen.append(dict(hdr or {}))
+        return False, "直播已结束：没有新数据", False
+
+    monkeypatch.setattr(bw, "_SAFE_MODE", True)
+    monkeypatch.setattr(bw, "LIVE_MAX_SECONDS", -1)
+    monkeypatch.setattr(bw, "_ffmpeg_path", lambda: "ffmpeg")
+    monkeypatch.setattr(bw, "_proxy_for_media_url", lambda u: "")
+    monkeypatch.setattr(bw, "_cookie_header_for_url", lambda *a, **k: "")
+    monkeypatch.setattr(bw, "_site_adapter_for", lambda **k: None)
+    monkeypatch.setattr(bw, "_record_live_ts", fake_record)
+    job = {"key": "ke", "kind": "hls", "url": "https://cdn.example/main.m3u8", "site": "s", "title": "t",
+           "headers": {"referer": "https://live.example/p", "origin": "https://raw.example"}}
+    res = bw._process_live_job(job, {"urls": ["https://cdn.example/main.m3u8"], "headers": {}})
+    assert res["status"] == "failed"
+    assert len(seen) == 1                    # 直播正常结束不触发原始头重试，不做多余请求
+
+
+# ======================================================================
+# 12. 第 5 轮压测修复回归
+# ======================================================================
+def test_normalize_feature_flags_blank_values_default_on_like_worker():
+    out = core.normalize_feature_flags({"parallel_range": "", "safe_limit_rate": "   ",
+                                        "safe_task_delay": None, "metadata_sidecar": "否",
+                                        "live_alternates": "开启"})
+    assert out["parallel_range"] is True
+    assert out["safe_limit_rate"] is True
+    assert out["safe_task_delay"] is True
+    assert out["metadata_sidecar"] is False
+    assert out["live_alternates"] is True
+    # 与 worker / 插件侧规整结果一致
+    assert bw._flags_bool("") is True and bw._flags_bool("  ") is True and bw._flags_bool(None) is True
+    assert ba._flags_bool("") is True and ba._flags_bool(None) is True
+
+
+def test_download_direct_parallel_failure_leaves_no_part_file(monkeypatch, tmp_path):
+    total = 9 * 1024 * 1024
+    data = _valid_mp4(total)
+
+    def responder(req, hdrs):
+        if "range" in hdrs:
+            raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)
+        return _FakeResp(200, {"Content-Length": str(total), "Accept-Ranges": "bytes"}, data)
+
+    opener = _FakeOpener(responder)
+    monkeypatch.setattr(bw.urllib.request, "build_opener", lambda *a, **k: opener)
+    monkeypatch.setattr(bw, "_proxy_for_media_url", lambda u: "")
+    monkeypatch.setattr(bw, "_cookie_header_for_url", lambda *a, **k: "")
+    dest = str(tmp_path / "pfail.mp4")
+    with pytest.raises(bw._ParallelUnavailable):
+        bw._download_direct_parallel("https://cdn.example/pfail.mp4", dest, {"Referer": "https://s/"}, total)
+    assert not os.path.exists(dest + ".part")
+    assert not os.path.exists(dest)
+    # 经由 _download_direct 时：分片失败 → 清理 .part → 回退单连接仍能完整下载
+    monkeypatch.setattr(bw, "_SAFE_MODE", False)
+    size = bw._download_direct("https://cdn.example/pfail.mp4", dest, headers={"referer": "https://s/"})
+    assert size == total and open(dest, "rb").read() == data
+    assert not os.path.exists(dest + ".part")
+
+
+# ======================================================================
+# 13. 第 7 轮探针固化的守卫测试（GUI 清单一致性 / 限速真实节流 / 直播元数据消毒）
+# ======================================================================
+def test_gui_flag_rows_match_default_feature_flags():
+    """静态检查：设置页 _flag_rows 的键必须与 DEFAULT_FEATURE_FLAGS 完全一致（不依赖 PyQt，可在无界面环境跑）。"""
+    import re as _re
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "douyin_helper.py")
+    src = open(path, encoding="utf-8").read()
+    m = _re.search(r"_flag_rows = \[(.*?)\n        \]", src, _re.S)
+    assert m, "_flag_rows not found in douyin_helper.py"
+    keys = _re.findall(r'\("([a-z_]+)",', m.group(1))
+    assert keys == list(core.DEFAULT_FEATURE_FLAGS.keys())
+    assert '"feature_flags": ({k: bool(c.isChecked())' in src
+    assert "for _c in self._flag_checks.values():" in src
+
+
+def test_safe_mode_direct_download_throttle_sleeps(monkeypatch, tmp_path):
+    size = 200 * 1024
+    data = _valid_mp4(size)
+    slept = []
+
+    def responder(req, hdrs):
+        return _FakeResp(200, {"Content-Length": str(size)}, data)
+
+    opener = _FakeOpener(responder)
+    monkeypatch.setattr(bw, "_SAFE_MODE", True)
+    monkeypatch.setattr(bw, "SAFE_DOWNLOAD_RATE_BPS", 100 * 1024)   # 200KB → 约 2 秒
+    monkeypatch.setattr(bw.time, "sleep", lambda s: slept.append(s))
+    monkeypatch.setattr(bw.urllib.request, "build_opener", lambda *a, **k: opener)
+    monkeypatch.setattr(bw, "_proxy_for_media_url", lambda u: "")
+    monkeypatch.setattr(bw, "_cookie_header_for_url", lambda *a, **k: "")
+    dest = str(tmp_path / "thr.mp4")
+    sz = bw._download_direct("https://cdn.example/t.mp4", dest, headers={"referer": "https://s/"})
+    assert sz == size
+    assert len(slept) >= 1 and 0.5 < sum(slept) <= 4.0
+    # 关闭 safe_limit_rate → 不再节流
+    slept.clear()
+    _write_flag_file({"safe_limit_rate": False})
+    bw._begin_task_flags()
+    sz2 = bw._download_direct("https://cdn.example/t.mp4", str(tmp_path / "thr2.mp4"), headers={"referer": "https://s/"})
+    bw._end_task_flags()
+    assert sz2 == size and slept == []
+
+
+def test_ytdlp_live_info_sanitizes_headers_in_safe_mode(monkeypatch):
+    captured = {}
+
+    class R:
+        returncode = 0
+        stdout = json.dumps({"is_live": False}).encode()
+        stderr = b""
+
+    def fake_run(args, **kw):
+        captured["args"] = list(args)
+        return R()
+
+    monkeypatch.setattr(bw, "_SAFE_MODE", True)
+    monkeypatch.setattr(bw, "_ytdlp_path", lambda: "/fake/yt-dlp")
+    monkeypatch.setattr(bw, "_ffmpeg_path", lambda: "")
+    monkeypatch.setattr(bw, "_write_cookie_jar", lambda: "")
+    monkeypatch.setattr(bw, "_proxy_for_request", lambda u: "")
+    monkeypatch.setattr(bw, "_youtube_fallback_arg_sets", lambda u: [])
+    monkeypatch.setattr(bw.subprocess, "run", fake_run)
+    job = {"url": "https://www.youtube.com/watch?v=abcdefghijk", "title": "x", "key": "k",
+           "headers": {"user_agent": "UA\r\nEvil: 1", "origin": "https://bad.example",
+                       "referer": "https://www.youtube.com/watch?v=abcdefghijk\r\nX-Requested-With: 1"}}
+    bw._ytdlp_live_info(job)
+    args = captured["args"]
+    ua = args[args.index("--user-agent") + 1]
+    ref = args[args.index("--referer") + 1]
+    assert "\r" not in ua and "\n" not in ua and "\r" not in ref and "\n" not in ref
+    assert ua.startswith("UA") and ref.startswith("https://www.youtube.com/watch?v=abcdefghijk")
+
+
+# ======================================================================
+# 14. 第 9/10 轮加固回归
+# ======================================================================
+def test_bool_coercion_consistent_across_modules():
+    vals = [True, False, 1, 0, 2, 0.0, 1.5, "", " ", " 0 ", "0", "1", "true", "false", "TRUE", "OFF", "on",
+            "是", "否", "开启", "关闭", " weird ", "０", None, [], [1], {}, {"a": 1}, b"0"]
+    for v in vals:
+        c = core.normalize_feature_flags({"parallel_range": v})["parallel_range"]
+        w = bw._flags_bool(v)
+        a = ba._flags_bool(v)
+        assert c is w is a, (v, c, w, a)
+
+
+def test_hot_reload_200_saves_no_leak_and_no_residue(tmp_path, monkeypatch):
+    monkeypatch.setattr(bw, "FEATURE_FLAGS_FILE", core.FEATURE_FLAGS_FILE)
+    monkeypatch.setattr(ba, "FEATURE_FLAGS_FILE", core.FEATURE_FLAGS_FILE)
+    p = str(tmp_path / "cfg.json")
+    for i in range(200):
+        cfg = dict(core.DEFAULT_CONFIG)
+        cfg["feature_flags"] = {"parallel_range": (i % 2 == 0)}
+        core.save_config(cfg, p)
+        assert bw._flag("parallel_range") is (i % 2 == 0)
+        assert ba._flag("parallel_range") is (i % 2 == 0)
+    assert [n for n in os.listdir(str(tmp_path)) if n.endswith(".tmp")] == []
+    assert [n for n in os.listdir(os.path.dirname(core.FEATURE_FLAGS_FILE)) if n.endswith(".tmp")] == []
+
+
+def test_live_ended_does_not_retry_alternates(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_record(urls, temp_ts, hdr, max_sec, proxy=""):
+        calls.append(list(urls))
+        return False, "直播已结束：没有新数据", False
+
+    monkeypatch.setattr(bw, "LIVE_MAX_SECONDS", -1)
+    monkeypatch.setattr(bw, "_ffmpeg_path", lambda: "ffmpeg")
+    monkeypatch.setattr(bw, "_proxy_for_media_url", lambda u: "")
+    monkeypatch.setattr(bw, "_cookie_header_for_url", lambda *a, **k: "")
+    monkeypatch.setattr(bw, "_site_adapter_for", lambda **k: None)
+    monkeypatch.setattr(bw, "_record_live_ts", fake_record)
+    job = {"key": "kend", "kind": "hls", "url": "https://cdn.example/main.m3u8", "site": "s",
+           "title": "t", "headers": {"referer": "https://live.example/x"}}
+    info = {"urls": ["https://cdn.example/main.m3u8"], "headers": {},
+            "alternates": ["https://cdn.example/low1.m3u8", "https://cdn.example/low2.m3u8"]}
+    res = bw._process_live_job(job, info)
+    assert res["status"] == "failed"
+    assert len(calls) == 1                      # 直播已结束 → 不重试备选流，不做多余请求
+
+
+def test_live_alternates_clean_partial_temp_before_switch(monkeypatch, tmp_path):
+    seen = {"temp_exists_at_alt_start": None}
+
+    def fake_record(urls, temp_ts, hdr, max_sec, proxy=""):
+        if len(seen_calls) == 0:
+            with open(temp_ts, "wb") as f:       # 主用流失败但留下半截临时文件
+                f.write(b"junk")
+            seen_calls.append(urls)
+            return False, "ffmpeg exited with code 1", False
+        seen["temp_exists_at_alt_start"] = os.path.exists(temp_ts)
+        seen_calls.append(urls)
+        with open(temp_ts, "wb") as f:
+            f.write(b"\x00" * (40 * 1024))
+        return True, "", False
+
+    seen_calls = []
+
+    def fake_finalize(temp_ts, safe, tag):
+        fp = str(tmp_path / "live.mp4")
+        with open(fp, "wb") as f:
+            f.write(b"\x00" * (40 * 1024))
+        return fp
+
+    monkeypatch.setattr(bw, "LIVE_MAX_SECONDS", -1)
+    monkeypatch.setattr(bw, "_ffmpeg_path", lambda: "ffmpeg")
+    monkeypatch.setattr(bw, "_proxy_for_media_url", lambda u: "")
+    monkeypatch.setattr(bw, "_cookie_header_for_url", lambda *a, **k: "")
+    monkeypatch.setattr(bw, "_site_adapter_for", lambda **k: None)
+    monkeypatch.setattr(bw, "_record_live_ts", fake_record)
+    monkeypatch.setattr(bw, "_finalize_live_ts", fake_finalize)
+    job = {"key": "kcln", "kind": "hls", "url": "https://cdn.example/main.m3u8", "site": "s",
+           "title": "t", "headers": {"referer": "https://live.example/x"}}
+    info = {"urls": ["https://cdn.example/main.m3u8"], "headers": {},
+            "alternates": ["https://cdn.example/low1.m3u8"]}
+    res = bw._process_live_job(job, info)
+    assert res["status"] == "saved"
+    assert len(seen_calls) == 2
+    assert seen["temp_exists_at_alt_start"] is False   # 切换备选流前旧的半截 TS 已清掉
+
+
+def test_feature_flags_file_paths_are_consistent():
+    assert core.FEATURE_FLAGS_FILE == os.path.join(core.CAPTURE_ROOT, "feature_flags.json")
+    assert bw.FEATURE_FLAGS_FILE == os.path.join(bw.ROOT, "feature_flags.json")
+    assert ba.FEATURE_FLAGS_FILE == os.path.join(ba.ROOT, "feature_flags.json")
+    env = core._worker_env(tempfile.gettempdir(), upstream="", cfg=dict(core.DEFAULT_CONFIG))
+    assert os.path.abspath(env["DY_CAPTURE_ROOT"]) == os.path.abspath(core.CAPTURE_ROOT)
+    assert set(json.loads(env["DY_FEATURE_FLAGS"])) == set(core.DEFAULT_FEATURE_FLAGS)

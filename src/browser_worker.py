@@ -963,11 +963,20 @@ def _download_direct_parallel(url, dest, base_h, total, timeout=45, page_url="",
     if len(parts) < 2:
         raise _ParallelUnavailable("not enough parts")
     tmp = dest + ".part"
+
+    def _drop_tmp():
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+
     try:
         os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
         with open(tmp, "wb") as f:
             f.truncate(total)
     except Exception as e:
+        _drop_tmp()
         raise _ParallelUnavailable("preallocate failed: %r" % (e,))
 
     errs = []
@@ -1034,11 +1043,14 @@ def _download_direct_parallel(url, dest, base_h, total, timeout=45, page_url="",
     for t in threads:
         t.join()
     if errs:
+        _drop_tmp()  # 分片失败不留半成品 .part（调用方会回退单连接重新写）
         raise _ParallelUnavailable("; ".join(errs[:2]))
     final_size = os.path.getsize(tmp) if os.path.exists(tmp) else 0
     if final_size != total:
+        _drop_tmp()
         raise _ParallelUnavailable("size mismatch %d/%d" % (final_size, total))
     if os.path.splitext(dest)[1].lower() in (".mp4", ".m4v", ".mov") and not _mp4_structure_ok(tmp):
+        _drop_tmp()
         raise _ParallelUnavailable("bad mp4 structure after parallel download")
     os.replace(tmp, dest)
     return final_size
@@ -2722,13 +2734,25 @@ def _process_live_job(job, live_info):
                 ok, ferr, timed_out = _record_live_ts(urls, temp_ts, _rhdr, LIVE_MAX_SECONDS, proxy=proxy)
             else:
                 ok, ferr, timed_out = _record_live_ts(urls, temp_ts, _rhdr, LIVE_MAX_SECONDS)
-        # 直播备选流降档重试：首选流失败（非超时、非"无新数据"）时按其它清晰度/协议依次重试
-        if not ok and _flag("live_alternates") and not timed_out and "缺少 ffmpeg" not in (ferr or "") \
-                and info.get("type") != "page":
-            _alts = [str(u) for u in (info.get("alternates") or []) if u][:3]
+        # 直播备选流降档重试：首选流“真的失败”（非超时、非“没有新数据”即已正常结束、非缺 ffmpeg）时，
+        # 按其它清晰度/协议依次重试；直播已结束/超时不重试，避免多余请求。
+        if (not ok and _flag("live_alternates") and not timed_out and "缺少 ffmpeg" not in (ferr or "")
+                and "没有新数据" not in (ferr or "") and info.get("type") != "page"):
+            _alts_raw = info.get("alternates")
+            if isinstance(_alts_raw, (list, tuple)):
+                _alts = [u.strip() for u in _alts_raw if isinstance(u, str) and u.strip()][:3]
+            else:
+                _alts = []  # 异常类型（字符串/数字等）不按字符逐个重试
             if _SAFE_MODE and _flag("safe_live_conservative"):
                 # 安全模式：最多只降档试 1 个备选流
                 _alts = _alts[:1]
+            if _alts:
+                # 首选流失败可能留下半截临时 TS：换备选流前先清掉，避免旧残片混进最终录像
+                try:
+                    if temp_ts and os.path.exists(temp_ts):
+                        os.remove(temp_ts)
+                except Exception:
+                    pass
             for _alt_u in _alts:
                 _alt_hdr = dict(hdr)
                 try:
@@ -2741,8 +2765,10 @@ def _process_live_job(job, live_info):
                         ok, ferr, timed_out = _record_live_ts([_alt_u], temp_ts, _alt_hdr, LIVE_MAX_SECONDS, proxy=_alt_pxy)
                     else:
                         ok, ferr, timed_out = _record_live_ts([_alt_u], temp_ts, _alt_hdr, LIVE_MAX_SECONDS)
-                except Exception:
+                except Exception as e:
                     ok = False
+                    timed_out = False
+                    ferr = _humanize_error(repr(e))
                 if ok:
                     break
                 try:
@@ -2821,10 +2847,19 @@ def _safe_after_task_sleep():
 
 
 def _safe_cleanup_cookie_jar():
-    """安全模式：任务结束后立即删除临时 cookies.txt（safe_cookie_ephemeral 开关），不把凭据留在磁盘。"""
+    """安全模式：任务结束后立即删除临时 cookies.txt（safe_cookie_ephemeral 开关），不把凭据留在磁盘。
+    仍有直播任务在探测/录制时先不删：录制的 yt-dlp 元数据探测可能正在用这份 cookie，等直播结束后的下一个任务再清。"""
     try:
-        if _SAFE_MODE and _flag("safe_cookie_ephemeral") and os.path.isfile(COOKIE_JAR):
-            os.remove(COOKIE_JAR)
+        if not (_SAFE_MODE and _flag("safe_cookie_ephemeral") and os.path.isfile(COOKIE_JAR)):
+            return
+        with _LIVE_LOCK:
+            live_busy = bool(_LIVE_ACTIVE or _LIVE_CLASSIFY_PENDING)
+        if live_busy:
+            return
+        with _LIVE_PROCS_LOCK:
+            if _LIVE_PROCS:
+                return
+        os.remove(COOKIE_JAR)
     except Exception:
         pass
 

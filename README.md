@@ -9,12 +9,23 @@
 > This project is for personal, educational and non-commercial use only. **Any commercial use is strictly prohibited** without prior written permission, including resale, paid distribution, paid services, advertising or monetization, commercial deployment, and integration into commercial products.
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
-![Version](https://img.shields.io/badge/version-v3.9.0-green)
+![Version](https://img.shields.io/badge/version-v3.9.1-green)
 ![License](https://img.shields.io/badge/license-Non--Commercial-red)
 
 ---
 
 ## 中文
+
+### v3.9.1 更新摘要（对比 v3.9.0：12 轮回归压测 + 7 处缺陷修复，无新增功能）
+
+- 修复同时/并发保存配置时临时文件撞名（`save_config` 与 `feature_flags.json` 写入均改用唯一临时名，失败时清理临时文件）。
+- 修复功能开关空白值（`""`/`" "`/空值）被 `normalize_feature_flags` 判为「关闭」、与下载进程/浏览器插件判定「默认开」不一致的问题。
+- 修复多连接 Range 分片失败回退时残留半截 `.part` 文件的问题（所有失败路径均清理）。
+- 修复安全模式下直播任务探测/录制进行中临时 `cookies.txt` 被误删的问题（直播忙时延后到下一个任务再清）。
+- 修复直播备选流列表为异常类型时被按字符逐个重试、以及非字符串元素被强转的问题（仅接受 list/tuple 中的字符串）。
+- 修复直播已正常结束（「没有新数据」）后仍多余重试备选流的问题。
+- 修复切换备选流前未清理首选流留下的半截临时 TS、备选流抛异常时错误原因未更新的问题。
+- 回归测试由 296 条增至 323 条（新增 27 条）。详单见 [CHANGELOG.md](CHANGELOG.md) 顶部 v3.9.1 条目。
 
 ### v3.9.0 更新摘要（对比上一版 v3.7.8；并入 v3.8.0 的分片并发 / 多连接 Range / 直播备选流改动）
 
@@ -139,6 +150,17 @@
 ---
 
 ## English
+
+### What's New in v3.9.1 (vs v3.9.0: 12 regression rounds, 7 defect fixes, no new features)
+
+- Fixed temp-file name collisions when saving config concurrently (unique temp names for both `save_config` and `feature_flags.json`, cleaned up on failure).
+- Fixed whitespace/empty feature-flag values being coerced to `False` in `normalize_feature_flags`, inconsistent with the worker/add-on default-on handling.
+- Fixed leftover sparse `.part` files when parallel-range download falls back (all failure paths now clean up).
+- Fixed the ephemeral `cookies.txt` being deleted while a live probe/recording is still running in safe mode.
+- Fixed alternate-stream lists of unexpected type being retried character by character.
+- Fixed alternates being retried after a live stream had already ended ("no new data").
+- Fixed stale partial temp TS kept before switching alternates, and error reason not refreshed when an alternate raised.
+- Regression tests: 296 → 323. Full list in [CHANGELOG.md](CHANGELOG.md) top entry.
 
 ### What's New in v3.9.0 (compared with v3.7.8; also includes the v3.8.0 parallel-download work)
 
