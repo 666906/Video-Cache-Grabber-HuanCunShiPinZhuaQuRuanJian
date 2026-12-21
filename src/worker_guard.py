@@ -251,7 +251,6 @@ def main():
             return False
 
     base = os.path.basename(args.douyin_exe or "douyin.exe").lower()
-    proxy_re = re.compile(re.escape("--proxy-server=") + r"(?:https?://)?(?:127\.0\.0\.1|localhost|\[::1\]):%d" % args.port, re.I)
     data_low = args.data_dir.lower()
 
     def ping():
@@ -306,11 +305,23 @@ def main():
                 pass
         time.sleep(0.3)
 
+    def _port_ours_or_dead(port):
+        """判断一个本地代理端口是否属于本软件：当前端口、我们的 worker 在监听、或已无人监听（残留死代理）。"""
+        if port <= 0:
+            return False
+        if port == args.port:
+            return True
+        owner = _listener_pid_on(port)
+        if owner <= 0:
+            return True  # 端口没人监听 → 我们退出后的死代理残留
+        return _is_our_mitm_process(owner, args.data_dir)
+
     def restore_douyin():
         procs = procs_by_name(base) if base else []
         if not procs:
             return False
-        proxied = [p for p in procs if "--type=" not in cmdline(p) and proxy_re.search(cmdline(p))]
+        proxied = [p for p in procs if "--type=" not in cmdline(p)
+                   and _port_ours_or_dead(proxy_port_from_cmdline(cmdline(p)))]
         if not proxied:
             return False
         log(f"发现 {len(proxied)} 个自动保存模式抖音主进程、共 {len(procs)} 个抖音进程，正在结束…")
@@ -337,7 +348,8 @@ def main():
             procs = procs_by_name(proc_name)
             if not procs:
                 continue
-            proxied = [p for p in procs if "--type=" not in cmdline(p) and proxy_re.search(cmdline(p))]
+            proxied = [p for p in procs if "--type=" not in cmdline(p)
+                       and _port_ours_or_dead(proxy_port_from_cmdline(cmdline(p)))]
             if not proxied:
                 continue
             did = True

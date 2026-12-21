@@ -44,7 +44,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "3.7.8"
+APP_VERSION = "3.7.9"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -299,6 +299,7 @@ DEFAULT_CONFIG = {
     "browser_chrome": True,
     "browser_auto_reopen": True,   # True=开启自动保存时自动重开所选浏览器（默认）；False=只在点「重新打开所选浏览器」时执行
     "client_auto_reopen": True,    # True=开启自动保存时自动重开已打开的抖音/哔哩哔哩客户端（默认，不主动弹出未打开的）；False=只在点「重新打开所选客户端」时重开
+    "close_douyin_on_exit": True,  # True=关闭软件（退出）时自动关闭抖音，而不是以普通模式重新打开；False=恢复为普通模式重启抖音
 }
 
 
@@ -1133,57 +1134,58 @@ def detect_upstream_proxy(port=None):
 
 
 def clean_system_proxy(port=None, log=None):
-    """只清理【指向本软件 / 已失效】的本地系统代理残留；绝不碰 Hiddify 等正在运行的外部代理。
-    支持 http=...;https=... 这种多协议项写法：只移除失效/本软件的本地项，保留其它非本地代理项。
+    """只清理【指向本软件】的本地系统代理残留；绝不碰 Hiddify 等外部代理（无论正在运行还是暂时没监听）。
+    支持 http=...;https=... 这种多协议项写法：只移除本软件自己的本地项，保留其它代理项。
     返回 (changed, notes)。
     """
     changed = False
     notes = []
+    try:
+        port = int(port or 0)
+    except Exception:
+        port = 0
     try:
         en, srv = read_system_proxy()
         entries = _proxy_entries_full(srv)
         local_entries = [e for e in entries if e["local"]]
         if not local_entries:
             return changed, notes
-        # 只要有任何本地项正由外部进程监听（如 Hiddify），整串保持不动
+        # 只清理“确定是本软件”的本地项：
+        #   - 正在监听且监听者就是我们的 mitm worker（live + ours）；
+        #   - 端口等于本软件当前端口且已没人监听（我们退出后的死端口残留）。
+        # 其它任何本地项（Hiddify 等在运行或暂时没监听的端口）一律保留，避免误清用户自己的代理。
+        to_remove = []
         for e in local_entries:
             live = port_listening(e["port"], PROXY_HOST)
             ours = live and _port_owned_by_our_mitm(e["port"])
-            if live and not ours:
-                return changed, notes
-        remaining = [e for e in entries if not e["local"]]
-        live_ours = []
-        dead = []
-        for e in local_entries:
-            live = port_listening(e["port"], PROXY_HOST)
-            ours = live and _port_owned_by_our_mitm(e["port"])
-            if live and ours:
-                live_ours.append(e["port"])
-            else:
-                dead.append(e["port"])
+            dead_ours = (not live) and port > 0 and int(e["port"]) == port
+            if ours or dead_ours:
+                to_remove.append(e)
+        if not to_remove:
+            return changed, notes
+        removed_ports = sorted({int(e["port"]) for e in to_remove})
+        remaining = [e for e in entries if e not in to_remove]
         if remaining:
             new_srv = ";".join(e["raw"] for e in remaining)
             if new_srv.strip() != srv.strip():
                 _reg_set("ProxyServer", new_srv, winreg.REG_SZ)
                 changed = True
-                removed = "、".join(str(x) for x in (live_ours + dead))
-                notes.append(f"已移除本软件或失效的本地代理项（端口 {removed}），保留其它代理设置")
+                notes.append("已移除本软件自己的本地代理项（端口 %s），保留其它代理设置" %
+                             "、".join(str(x) for x in removed_ports))
         else:
             if en == 1:
                 _reg_set("ProxyEnable", 0, winreg.REG_DWORD)
                 changed = True
-                if live_ours:
-                    notes.append(f"系统代理指向本软件服务端口 {live_ours[0]}，已关闭（浏览器只使用进程参数，不改系统代理）")
-                elif dead:
-                    notes.append(f"系统代理指向已失效的本地端口 {dead[0]}，已关闭")
+                notes.append("系统代理指向本软件服务端口 %s，已关闭（浏览器只使用进程参数，不改系统代理）" %
+                             "、".join(str(x) for x in removed_ports))
             orig = original_proxy_server()
             if srv.strip() != orig:
                 _reg_set("ProxyServer", orig, winreg.REG_SZ)
                 changed = True
                 if orig:
-                    notes.append(f"系统代理地址残留 {srv} 已还原为 {orig}")
+                    notes.append("系统代理地址残留 %s 已还原为 %s" % (srv, orig))
                 else:
-                    notes.append(f"失效的本地代理地址残留 {srv} 已清空")
+                    notes.append("系统代理地址残留 %s 已清空" % srv)
         if changed:
             try:
                 ctypes.windll.wininet.InternetSetOptionW(0, 39, 0, 0)
@@ -1191,7 +1193,7 @@ def clean_system_proxy(port=None, log=None):
             except Exception:
                 pass
     except Exception as e:
-        notes.append(f"清理系统代理时出错：{e}")
+        notes.append("清理系统代理时出错：%s" % e)
     return changed, notes
 
 
@@ -1976,6 +1978,20 @@ def restart_douyin(cfg, with_proxy, log=None, launch_if_missing=True):
     return True, f"抖音已以{mode}启动"
 
 
+def close_douyin(cfg, log=None):
+    """结束全部抖音进程（关闭软件退出时用：直接关闭，不再以普通模式重新打开）。返回 (ok, message)。"""
+    log = log or (lambda s: None)
+    procs = get_douyin_procs(cfg)
+    if not procs:
+        return True, "抖音当前未运行"
+    log(f"正在关闭抖音（{len(procs)} 个进程）…")
+    _kill_pids([p.pid for p in procs], timeout=6.0)
+    if not _wait_no_douyin(cfg, 6.0):
+        return False, "抖音没有完全关闭，请手动关闭抖音。"
+    log("抖音已关闭")
+    return True, "抖音已关闭"
+
+
 def get_bili_procs(cfg=None):
     """返回当前所有哔哩哔哩客户端进程（含 Electron 子进程）。"""
     if psutil is None:
@@ -2128,10 +2144,10 @@ def get_browser_main_procs(key):
 def browser_is_open(key):
     """浏览器当前是否有用户窗口在运行。
     自动重启模式用它判断“已经打开才重开”：Edge 启动增强等无窗口后台进程
-    （--no-startup-window / --headless）不算打开，避免未打开浏览器却被主动弹出窗口。"""
+    （--no-startup-window / --headless / --crashpad-handler）不算打开，避免未打开浏览器却被主动弹出窗口。"""
     for p in get_browser_main_procs(key):
         low = _cmdline_of(p).lower()
-        if "--no-startup-window" in low or "--headless" in low:
+        if any(f in low for f in ("--no-startup-window", "--headless", "--crashpad-handler")):
             continue
         return True
     return False
@@ -2147,6 +2163,32 @@ def browser_proxied_on_port(key, port):
             except Exception:
                 pass
     return False
+
+
+def browser_proxy_port(key):
+    """返回浏览器主进程命令行里 --proxy-server 指向本机的端口；没有返回 None。"""
+    for p in get_browser_main_procs(key):
+        m = _BROWSER_PROXY_RE.search(_cmdline_of(p))
+        if m:
+            try:
+                return int(m.group(1))
+            except Exception:
+                return None
+    return None
+
+
+def browser_proxied_ours(key, port):
+    """浏览器是否走本软件的本地代理：当前端口，或本软件已失效/已占用的本地端口。
+    用于恢复普通联网时不再只认当前端口——端口被自动切换后，浏览器可能仍挂在旧端口上。"""
+    p = browser_proxy_port(key)
+    if p is None:
+        return False
+    if p == int(port):
+        return True
+    # 端口已没人监听 → 一定是残留的死代理；仍被本软件 worker 监听 → 也是我们的
+    if port_listening(p, PROXY_HOST):
+        return bool(_our_mitm_pid_on_port(p))
+    return True
 
 
 def selected_browsers(cfg):
@@ -2280,12 +2322,12 @@ def restore_browsers_plain(cfg, log=None, keys=None):
     port = int(cfg.get("port", 8080))
     restored, errors = [], []
     for key in (keys or ("edge", "chrome")):
-        if not browser_proxied_on_port(key, port):
+        if not browser_proxied_ours(key, port):
             continue
         exe = detect_browser_exe(key)
         if not exe:
             continue
-        ok, msg = restart_browser(cfg, key, False, log, exe=exe)
+        ok, msg = restart_browser(cfg, key, False, log, exe=exe, launch_if_missing=False)
         if ok:
             restored.append(BROWSER_NAMES[key])
         else:
@@ -2864,11 +2906,11 @@ def _launch_mitm_worker(cfg, up_url, log=None):
     return True, "", p
 
 
-def start_capture(cfg, log=None, restart_bili_on_start=True):
+def start_capture(cfg, log=None):
     """开启自动视频保存（抖音 + 哔哩哔哩客户端 + 所选 Edge/Chrome）。返回 (ok, message)。绝不写系统代理。
-    客户端自动重启模式：只重启开启时已经打开的客户端；未打开的绝不主动弹出（抖音由守卫在你打开后接管）。
+    客户端自动重启模式：只重启开启时已经打开的抖音；未打开的绝不主动弹出（抖音由守卫在你打开后接管）。
+    哔哩哔哩客户端不需要代理，开启时也不会关闭/重开它，由日志监听直接接管已打开的客户端。
     客户端手动重启模式：不自动重启客户端，只在用户点「重新打开所选客户端」时重开。
-    restart_bili_on_start=False 用于运行中修改设置重启后台服务时，不重复重开本来就不需要代理的哔哩哔哩客户端。
     """
     log = log or (lambda s: None)
     if shutdown_requested():
@@ -3184,22 +3226,16 @@ def start_capture(cfg, log=None, restart_bili_on_start=True):
         log("未检测到抖音程序，跳过抖音自动保存（网页视频/B站客户端保存不受影响）")
 
     # 9) 启动视频保存任务（网页视频 + 哔哩哔哩客户端日志监听）
-    # 哔哩哔哩客户端不需要代理；自动重启模式仅当它已经打开时重开一次（在日志监听启动前，避免读取旧会话）。
+    # 哔哩哔哩客户端不需要代理，开启时也【不】关闭/重开它：日志监听在 worker 启动后才读取新增日志，
+    # 已打开的客户端会被直接接管，避免用户正在看的时候被强制关掉。
     bili_restart_errs = []
-    if has_bili and restart_bili_on_start:
+    if has_bili:
         try:
             bili_open_now = bool(get_bili_procs(cfg))
         except Exception:
             bili_open_now = False
         if bili_open_now:
-            if client_auto_reopen:
-                log("检测到哔哩哔哩客户端已经打开，正在按客户端自动重启设置关闭并重开…")
-                ok_br, msg_br = restart_bili_client(cfg, log)
-                if not ok_br:
-                    log("⚠ " + msg_br)
-                    bili_restart_errs.append(msg_br)
-            else:
-                log("检测到哔哩哔哩客户端已经打开；手动重启模式：不会自动重开，需要时请点首页「重新打开所选客户端」")
+            log("检测到哔哩哔哩客户端已经打开，日志监听会直接接管（不会关闭或重开客户端）")
         else:
             log("哔哩哔哩客户端当前未打开；不会主动弹出，打开后日志监听会自动保存视频")
     browser_names = []
@@ -3612,10 +3648,11 @@ def stop_mitm_only(cfg, log=None):
         pass
 
 
-def stop_capture(cfg, log=None, restart_douyin_plain=True, restore_browsers=True):
+def stop_capture(cfg, log=None, restart_douyin_plain=True, restore_browsers=True, close_douyin_on_exit=False):
     """关闭自动视频保存并把抖音与浏览器恢复普通联网。返回 (ok, message)。
     restart_douyin_plain / restore_browsers 设为 False 时只停后台服务，不关闭或重启用户已打开的应用
     （用于运行中应用设置：端口不变时可无缝复用，不会突然弹出新窗口）。
+    close_douyin_on_exit=True 时（关闭软件退出）直接关闭抖音，不再以普通模式重新打开。
     """
     log = log or (lambda s: None)
     clear_upstream_fallback()
@@ -3642,7 +3679,12 @@ def stop_capture(cfg, log=None, restart_douyin_plain=True, restore_browsers=True
     for n in notes:
         log(n)
     errs = []
-    if restart_douyin_plain and get_douyin_proxied_procs(cfg):
+    dy_proxied = get_douyin_proxied_procs(cfg)
+    if close_douyin_on_exit:
+        ok, msg = close_douyin(cfg, log)
+        if not ok:
+            errs.append("关闭抖音失败：" + msg)
+    elif restart_douyin_plain and dy_proxied:
         exe = cfg.get("douyin_exe") or ""
         if not os.path.isfile(exe):
             found = ensure_douyin_exe(cfg)
@@ -3703,7 +3745,7 @@ def restart_capture_for_settings(old_cfg, new_cfg, log=None):
         stop_capture(dict(old_cfg), log, restart_douyin_plain=False, restore_browsers=False)
     except Exception as e:
         log(f"停止旧保存服务时出错：{e}")
-    ok, msg = start_capture(new_cfg, log, restart_bili_on_start=False)
+    ok, msg = start_capture(new_cfg, log)
     # 被用户取消勾选/关闭网页视频的浏览器要恢复普通联网；仍勾选且端口未变的保持连接、不重启窗口。
     try:
         new_sel = {b["key"] for b in selected_browsers(new_cfg)} if new_cfg.get("browser_capture", True) else set()

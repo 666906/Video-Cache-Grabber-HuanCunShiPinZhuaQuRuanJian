@@ -522,7 +522,7 @@ def test_restart_capture_for_settings_never_restarts_user_apps(tmp_path, monkeyp
     assert calls[0][0] == "stop"
     assert calls[0][2] is False and calls[0][3] is False
     assert calls[1][0] == "start" and calls[1][1]["save_dir"] == "new_save_dir"
-    assert calls[1][2].get("restart_bili_on_start") is False
+    assert calls[1][2] == {}
 
 
 def test_restart_capture_for_settings_restores_only_deselected_browsers(tmp_path, monkeypatch):

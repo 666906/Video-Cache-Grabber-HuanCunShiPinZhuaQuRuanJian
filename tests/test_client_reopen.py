@@ -152,7 +152,7 @@ def test_restart_selected_clients_both_and_respects_bili_capture(tmp_path, monke
     assert calls == [("douyin", True, True)]
 
 
-def test_start_capture_auto_mode_restarts_open_bili_before_worker(tmp_path, monkeypatch):
+def test_start_capture_auto_mode_does_not_restart_open_bili(tmp_path, monkeypatch):
     b = tmp_path / "bilibili.exe"
     b.write_bytes(b"")
     cfg = _cfg(tmp_path, bili_exe=str(b), bili_capture=True, client_auto_reopen=True)
@@ -169,9 +169,10 @@ def test_start_capture_auto_mode_restarts_open_bili_before_worker(tmp_path, monk
     logs = []
     ok, msg = core.start_capture(cfg, logs.append)
     assert ok is True
-    assert events == ["restart_bili", "start_worker", "ensure_bili"]
+    assert "restart_bili" not in events
+    assert "start_worker" in events and "ensure_bili" in events
     assert "哔哩哔哩客户端" in msg
-    assert any("检测到哔哩哔哩客户端已经打开" in x for x in logs)
+    assert any("日志监听会直接接管" in x for x in logs)
 
 
 def test_start_capture_auto_mode_does_not_launch_closed_bili(tmp_path, monkeypatch):
@@ -209,22 +210,24 @@ def test_start_capture_manual_mode_does_not_restart_open_bili(tmp_path, monkeypa
     ok, _msg = core.start_capture(cfg, logs.append)
     assert ok is True
     assert called == []
-    assert any("手动重启模式：不会自动重开" in x for x in logs)
+    assert any("日志监听会直接接管" in x for x in logs)
 
 
-def test_start_capture_bili_auto_restart_failure_is_reported(tmp_path, monkeypatch):
+def test_start_capture_bili_watcher_failure_not_reported_as_restart(tmp_path, monkeypatch):
     b = tmp_path / "bilibili.exe"
     b.write_bytes(b"")
     cfg = _cfg(tmp_path, bili_exe=str(b), bili_capture=True, client_auto_reopen=True)
     _snapshot_stub(monkeypatch, cfg, bili_running=True)
     logs = []
+    restarted = []
     monkeypatch.setattr(core, "get_bili_procs", lambda c=None: [object()])
     monkeypatch.setattr(core, "restart_bili_client",
-                        lambda c, log=None, exe=None: (False, "哔哩哔哩客户端没有成功启动，请手动打开一次确认程序可用。"))
+                        lambda c, log=None, exe=None: restarted.append(1) or (True, "ok"))
     monkeypatch.setattr(core, "start_browser_worker", lambda c, up, log=None: (True, ""))
-    monkeypatch.setattr(core, "ensure_bili_watcher", lambda c, up, log=None: (True, ""))
+    monkeypatch.setattr(core, "ensure_bili_watcher",
+                        lambda c, up, log=None: (False, "哔哩哔哩日志监听没有启动"))
 
     ok, msg = core.start_capture(cfg, logs.append)
-    assert ok is True
-    assert "哔哩哔哩客户端自动重启没有成功" in msg
-    assert any("哔哩哔哩客户端没有成功启动" in x for x in logs)
+    # 已打开的哔哩哔哩客户端不再被关闭/重开；日志监听失败时也不把它当成“自动重启失败”
+    assert restarted == []
+    assert any("日志监听会直接接管" in x for x in logs)

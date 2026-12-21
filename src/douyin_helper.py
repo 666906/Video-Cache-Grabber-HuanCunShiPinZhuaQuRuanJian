@@ -1942,10 +1942,12 @@ class MainWindow(QMainWindow):
         self.chk_watchdog = QCheckBox(T("启用自动恢复（推荐）", "Enable auto-recovery (recommended)"))
         self.chk_clip = QCheckBox(T("识别剪贴板中的抖音链接并自动下载", "Detect Douyin links in the clipboard and download automatically"))
         self.chk_restore = QCheckBox(T("退出软件时停止自动保存并恢复普通联网", "Stop auto-save and restore normal networking when exiting"))
+        self.chk_close_douyin = QCheckBox(T("关闭软件时自动关闭抖音", "Close Douyin automatically when the app exits"))
         self.chk_replace_old.setChecked(bool(self.cfg.get("replace_old_on_upgrade", True)))
         self.chk_watchdog.setChecked(bool(self.cfg.get("use_watchdog", True)))
         self.chk_clip.setChecked(bool(self.cfg.get("clipboard_watch", True)))
         self.chk_restore.setChecked(bool(self.cfg.get("restore_on_exit", True)))
+        self.chk_close_douyin.setChecked(bool(self.cfg.get("close_douyin_on_exit", True)))
         opts = [
             (self.chk_replace_old, T("开启（推荐）：同一网页视频切到更高清晰度后，用高清新版替换旧低清文件，目录只留一份；"
                                      "关闭：保留旧视频（文件名带「_旧版」），高清新版另存一份。切换后保存设置生效，只影响之后的升级。",
@@ -1957,6 +1959,8 @@ class MainWindow(QMainWindow):
                               "After copying a Douyin share link, switch to Link download and start downloading; turn this off if you prefer manual downloads.")),
             (self.chk_restore, T("推荐开启：关掉本软件即干净停止；不勾选则关闭界面后，自动保存仍在后台继续。",
                                  "Recommended: stopping cleanly when the app closes. If unchecked, auto-save continues in the background after the window closes.")),
+            (self.chk_close_douyin, T("推荐开启：退出本软件时直接把抖音关掉，而不是以普通模式重新打开；不勾选则退出时把已接管的抖音恢复为普通联网。",
+                                     "Recommended: close Douyin entirely when the app exits instead of reopening it in normal mode. If off, a captured Douyin is restored to normal networking instead.")),
         ]
         r = 5
         for chk, desc in opts:
@@ -2192,6 +2196,7 @@ class MainWindow(QMainWindow):
             "use_watchdog": bool(self.chk_watchdog.isChecked()),
             "clipboard_watch": bool(self.chk_clip.isChecked()),
             "restore_on_exit": bool(self.chk_restore.isChecked()),
+            "close_douyin_on_exit": bool(self.chk_close_douyin.isChecked()),
             "link_format": "h264" if self.cmb_fmt.currentIndex() == 0 else "best",
             "capture_mode": "safe" if self.cmb_mode.currentIndex() == 1 else "normal",
             "replace_old_on_upgrade": bool(self.chk_replace_old.isChecked()),
@@ -2354,6 +2359,8 @@ class MainWindow(QMainWindow):
         self.chk_watchdog.setChecked(d["use_watchdog"])
         self.chk_clip.setChecked(d["clipboard_watch"])
         self.chk_restore.setChecked(d["restore_on_exit"])
+        if hasattr(self, "chk_close_douyin"):
+            self.chk_close_douyin.setChecked(bool(d.get("close_douyin_on_exit", True)))
         if hasattr(self, "chk_replace_old"):
             self.chk_replace_old.setChecked(bool(d.get("replace_old_on_upgrade", True)))
         if hasattr(self, "cmb_language"):
@@ -2664,7 +2671,7 @@ class MainWindow(QMainWindow):
                 try:
                     self.hide()
                     QApplication.processEvents()
-                    ok, msg = core.stop_capture(self.cfg)
+                    ok, msg = core.stop_capture(self.cfg, close_douyin_on_exit=bool(self.cfg.get("close_douyin_on_exit", True)))
                     if not ok and msg:
                         exit_errors.append(str(msg))
                 except Exception as e:

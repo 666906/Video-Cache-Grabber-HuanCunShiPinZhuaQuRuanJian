@@ -1,5 +1,41 @@
 # Changelog
 
+## v3.7.9（2026-12-21）
+
+> 对比基准：GitHub 上一版 **v3.7.8**（commit `6fd80b8`）/ Baseline: previous GitHub **v3.7.8** (commit `6fd80b8`).
+
+### 中文
+
+#### 修复的 Bug
+
+- **修复退出恢复普通联网时又把浏览器重新拉起 / 弹出**：恢复浏览器普通联网不再使用「缺了就启动」的逻辑，只处理确实走本软件代理的浏览器进程；未打开的浏览器绝不会被主动启动或弹出窗口。
+- **修复「打开后浏览器完全没网」**：新增浏览器代理端口识别（`browser_proxy_port` / `browser_proxied_ours`）。当端口被自动切换、浏览器仍挂在旧死代理端口上时，也能正确识别为本软件的残留代理并恢复普通联网；后台守卫的 `restore_douyin` / `restore_browsers` 不再只认当前端口，改为按每个进程命令行里真实的 `--proxy-server` 端口 + 端口归属（本软件 worker 在监听 / 已无人监听 / 外部程序在监听）判断。
+- **修复系统代理被误清、误关外部代理**：`clean_system_proxy` 改为保守策略，只清理**确定属于本软件**的本地代理项（本软件 worker 正在监听该端口，或端口等于本软件当前端口且已无人监听）；**绝不触碰 Hiddify 等外部代理**（无论它正在运行还是暂时没监听），也不再因为某个本地死端口就把系统 `ProxyEnable` 关掉。
+- **修复开启自动保存时 B 站客户端被无谓关闭重开**：`start_capture` 不再因日志监听启动而杀掉并重开已打开的哔哩哔哩客户端，改为日志监听直接接管（B 站客户端不需要代理，始终不该被关闭）。
+- **修复退出时「关闭抖音」逻辑无法触发的参数遮蔽 bug**：`stop_capture` 的布尔参数原来叫 `close_douyin`，与模块级同名函数冲突，导致退出时 `close_douyin(cfg, log)` 被当成布尔值调用而报错。参数改名为 `close_douyin_on_exit`，退出关抖音逻辑恢复正常。
+- **修复 Edge / Chrome 无窗口后台进程误判**：`browser_is_open` 额外忽略 `--crashpad-handler` 等无窗口后台进程，避免启动增强 / 崩溃处理器被当成「浏览器已打开」而误触发重开。
+
+#### 改进与新增功能
+
+- **新增「关闭软件时自动关闭抖音」设置项（默认开启）**：勾选时退出本软件直接把抖音关掉，而不是以普通模式重新打开；取消勾选则退出时把已接管的抖音恢复为普通联网。设置页含中英文说明，旧配置自动取默认值开启。
+- **补充自动化回归测试**：新增 `tests/test_v379_fixes.py`（9 项），覆盖退出关抖音不重启、默认仍恢复抖音、浏览器死代理 / 外部代理 / 当前端口识别、系统代理只清自己的端口；全量 **264 项** pytest、`compileall`、`pyflakes` 全部通过。
+
+### English
+
+#### Bug Fixes
+
+- **Fixed browsers being relaunched / popped up again when exiting and restoring normal networking**: restoring browsers to normal networking no longer launches a browser that is missing; it only handles browsers that are actually proxied by this app, so a closed browser is never launched.
+- **Fixed "browser has no network after opening"**: added browser proxy-port detection (`browser_proxy_port` / `browser_proxied_ours`). When the port changes and the browser is still stuck on a stale dead proxy port, it is now correctly recognized as this app's leftover proxy and restored; the background guard's `restore_douyin` / `restore_browsers` no longer trust only the current port but check each process's real `--proxy-server` port plus port ownership (our worker listening / nobody listening / an external program listening).
+- **Fixed system proxy being wrongly cleared and external proxies being disabled**: `clean_system_proxy` is now conservative and only removes local proxy entries that definitely belong to this app (our worker is listening, or the port equals our current port and nothing is listening). It **never touches external proxies such as Hiddify** (running or temporarily silent) and no longer disables `ProxyEnable` just because of an unrelated dead local port.
+- **Fixed the Bilibili client being needlessly closed and reopened when starting auto-save**: `start_capture` no longer kills and reopens an already-open Bilibili client for log monitoring; the watcher takes it over directly (Bilibili never needs a proxy and should never be closed).
+- **Fixed a parameter-shadowing bug that made "close Douyin on exit" unreachable**: `stop_capture`'s boolean parameter was named `close_douyin`, colliding with the module-level function of the same name, so `close_douyin(cfg, log)` raised `TypeError` on exit. The parameter is renamed to `close_douyin_on_exit`, restoring the exit-close behavior.
+- **Fixed false "browser is open" detection from windowless Edge / Chrome background processes**: `browser_is_open` now also ignores `--crashpad-handler` and similar windowless processes, so startup boost / crash handlers are no longer mistaken for an open browser.
+
+#### Improvements & New Features
+
+- **New "Close Douyin automatically when the app exits" setting (on by default)**: when checked, exiting the app closes Douyin entirely instead of reopening it in normal mode; when unchecked, a captured Douyin is restored to normal networking on exit. The settings page includes Chinese / English descriptions, and existing configs default to on.
+- **Added automated regression tests**: new `tests/test_v379_fixes.py` (9 tests) covering exit-close vs. default restore, stale/external/current browser proxy detection, and conservative system-proxy cleanup; all **264** pytest tests plus `compileall` and `pyflakes` pass.
+
 ## v3.7.8（2026-12-21）
 
 > 对比基准：GitHub 上一版 **v3.7.7**（commit `ac2e371`）/ Baseline: previous GitHub **v3.7.7** (commit `ac2e371`).
