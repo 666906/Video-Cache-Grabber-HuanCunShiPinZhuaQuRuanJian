@@ -1,5 +1,5 @@
-缓存视频抓取软件 v3.7.6（便携版）使用说明
-Cache Video Capture v3.7.6 (Portable) — Bilingual User Guide
+缓存视频抓取软件 v3.7.7（便携版）使用说明
+Cache Video Capture v3.7.7 (Portable) — Bilingual User Guide
 ============================================================
 
 【作者水印 / Author Watermark】作者：Glum Ghost (666906) · GitHub：https://github.com/666906（欢迎关注 / Follow） · 邮箱：1909572420@qq.com
@@ -11,8 +11,8 @@ Cache Video Capture v3.7.6 (Portable) — Bilingual User Guide
 【快速开始】
 1. 将整个便携文件夹（不要只复制 exe）放到桌面、D 盘或文档等可写目录，双击「缓存视频抓取软件.exe」。
 2. 在「设置」确认保存位置和界面语言（简体中文 / English），点击「保存设置」。
-3. 回到「自动保存」页，点击「开启自动保存」。
-4. 在抖音客户端、哔哩哔哩客户端或 Edge / Chrome 中正常播放视频；完成后列表会出现文件，双击即可播放。
+3. 回到「自动保存」页，点击「开启自动保存」。客户端默认「自动重启」：开启时已经打开的抖音/哔哩哔哩客户端会自动关闭并重开，未打开的绝不会主动弹出（抖音等你之后自己打开时由后台自动接管）。如果希望在开启时完全不自动重开客户端，请在首页把「客户端重启方式」改为「手动重启」，之后点「重新打开所选客户端」才重开。网页视频的「浏览器重启方式」在「网页视频」页单独设置，默认同样是「自动重启」。
+4. 在抖音客户端、哔哩哔哩客户端或已接入的 Edge / Chrome 中正常播放视频；完成后列表会出现文件，双击即可播放。
 5. 也可在「链接下载」粘贴视频链接直接下载。
 
 【界面】
@@ -24,7 +24,7 @@ Cache Video Capture v3.7.6 (Portable) — Bilingual User Guide
 
 【支持来源与行为】
 - 抖音客户端：播放时自动保存无水印原片，不录屏、不保存带水印下载版。
-- 哔哩哔哩客户端：自动保存原画 MP4（通常 1080P H.264 + AAC），无需代理、不用重启客户端；建议先开启软件再打开视频。
+- 哔哩哔哩客户端：自动保存原画 MP4（通常 1080P H.264 + AAC），无需代理、不加代理；自动重启模式会在开启自动保存时重开已经打开的客户端，手动重启模式只在你点「重新打开所选客户端」时重开，日志监听照常保存；建议先开启软件再打开视频。
 - Edge / Chrome：识别网页视频、Cookie、播放器接口与媒体流；支持 B站分 P、DASH（.mpd）。
 - 清晰度切换：默认用高清新版替换旧低清；设置关闭「清晰度升级时自动替换旧视频」后，旧文件改名为「原名_旧版」保留。
 - 切换视频：站内跳转、推荐流、合集/分 P/剧集切换分别保存，旧分片不会混入新视频，同一视频不重复保存。
@@ -41,21 +41,24 @@ Cache Video Capture v3.7.6 (Portable) — Bilingual User Guide
 · 电视、课程与更多（11）：Arte、ARD Mediathek、ZDF、France.tv、RTVE、SVT Play、NRK TV、DR TV、Udemy、CBS、MTV
 
 【首次开启与网络】
-- 首次开启会短暂重启所选浏览器（保留配置、登录和标签页），提前保存未提交的网页。哔哩哔哩客户端不会被关闭或加代理。
+- 客户端重启方式在首页「自动保存」页选择，默认「自动重启」：开启自动保存时，已经打开的抖音/哔哩哔哩客户端会自动关闭并重开一次（抖音切到保存模式，哔哩哔哩保持普通联网）。自动重启只处理开启时已经打开的客户端，绝不会主动弹出未打开的抖音/哔哩哔哩；抖音未打开时会等你之后手动打开，再由后台守卫自动接管。选「手动重启」后：开启自动保存不会自动重启或接管客户端，需要时点首页「重新打开所选客户端」。
+- 浏览器重启方式在「网页视频」页单独选择，默认「自动重启」：点击「开启自动保存」时会自动关闭并重开所选 Edge/Chrome 以应用保存模式。选「手动重启」后：开启自动保存不会弹出/重启浏览器，只有你点「重新打开所选浏览器」才执行。两种方式都会保留配置、登录和标签页，提前保存未提交的网页。哔哩哔哩客户端由首页的「客户端重启方式」控制，且始终不加代理。
 - 首次会为当前用户安装本地 HTTPS 安全证书（Windows 弹窗时程序自动点“是”）；清理时只删除本软件的 mitmproxy 证书。
 - 不修改 Windows 系统代理，不写开机自启或系统服务；外部代理软件的配置会原样保留。自动保存运行中可自动适配外部网络变化。
-- 不勾选的浏览器不会被操作；可在「网页视频」页勾选或取消 Edge、Chrome、哔哩哔哩客户端。
+- 不勾选的浏览器不会被操作；自动重启模式仅重开勾选的浏览器，手动重启模式只在你点「重新打开所选浏览器」时操作。可在「网页视频」页勾选或取消 Edge、Chrome、哔哩哔哩客户端。
 
 【设置、日志与数据】
 - 设置项：界面语言、视频/链接保存位置、抖音/B站程序路径、服务端口（占用时自动换空闲端口）、视频画质（H.264+AAC 优先 / 最佳）、抓取模式（普通 / 安全）、直播流录制（不限时 / 限时 1–180 分钟 / 不录制）、清晰度升级自动替换、自动恢复、剪贴板识别、退出时停止并恢复普通联网。
-- 运行中修改设置会按需自动重启保存任务；点击「保存设置」后生效。
+- 退出清理：默认勾选「退出软件时停止自动保存并恢复普通联网」；关闭窗口时会结束后台守卫、视频保存 worker、网页视频/B站任务（含 yt-dlp/ffmpeg 子进程）并释放本软件监听的端口（含旧端口残留）。若取消勾选，则按设置保留自动保存在后台继续，不会自动清理。
+- 运行中修改设置只重启后台保存任务；客户端和浏览器按各自的重启方式处理（端口变化时，自动重启模式会自动重开已打开的抖音/浏览器，手动重启模式需点「重新打开所选客户端」或「重新打开所选浏览器」；哔哩哔哩不依赖代理，不会重复重开）。点击「保存设置」后生效。
 - 「检查与日志」：开始检查、恢复正常网络、复制结果、打开数据目录、刷新和查看实时日志。
 - 数据目录：%LOCALAPPDATA%\DouyinVideoHelper（配置、日志、证书、Cookie、任务状态）。
 - 默认保存位置：桌面\缓存视频导出\自动保存、桌面\缓存视频导出\链接下载；旧版本已设置的位置会继续沿用。
 - 便携文件夹本身不写配置，可整体复制到另一台 Windows 10/11 电脑；浏览器 Cookie/配置不会随文件夹带走。
 
 【常见问题】
-- 网页视频或 B站客户端没保存：确认「网页视频」页已勾选对应浏览器/客户端并已开启自动保存；先开启软件，再打开视频并实际播放；查看保存记录里的失败原因。
+- 网页视频或 B站客户端没保存：确认「网页视频」页已勾选对应浏览器/客户端并已开启自动保存；手动重启模式下浏览器要点「重新打开所选浏览器」，客户端要点首页「重新打开所选客户端」（自动重启模式下会自动重开已打开的）；先开启软件，再打开视频并实际播放；查看保存记录里的失败原因。
+- 抖音没保存：自动重启模式会重开已打开的抖音，未打开时你打开抖音后会自动接管；手动重启模式下打开抖音后需点首页「重新打开所选客户端」；修改端口后要按上述方式重开抖音。
 - 提示登录/人机验证或「无法下载验证码内容」：站点返回的是验证码/风控页，不是视频文件；先在浏览器完成验证或登录，降低并发，或切换可用的外部网络出口（软件不改代理配置）。
 - YouTube/X 没保存：确认外部网络可用；YouTube 可能要求登录或更换节点；X 推文需公开且包含视频，部分推文需登录。
 - 百度好看/百度系没保存：需要在浏览器中实际点击播放，由通用媒体嗅探抓取。
@@ -70,7 +73,7 @@ English Guide
 [Quick Start]
 1. Copy the whole portable folder (not just the exe) to a writable folder such as Desktop, D: or Documents, then double-click "缓存视频抓取软件.exe".
 2. Open Settings, confirm the save folders and interface language (简体中文 / English), and click "Save settings".
-3. Go to Auto-save and click "Start auto-save".
+3. Go to Auto-save and click "Start auto-save". Client reopen mode defaults to "Auto": already-running Douyin / Bilibili desktop apps are closed and reopened once; closed apps are never launched automatically (if Douyin is closed, it is captured automatically when you open it later). Use "Reopen selected clients" on the Auto-save tab, or switch to "Manual" there to disable automatic client reopen. Browser reopen mode is separate on the Web video tab (also "Auto" by default).
 4. Play videos normally in Douyin, the Bilibili desktop app, or Edge / Chrome. Completed files appear in the list; double-click a row to play it.
 5. You can also paste a video link in Link download.
 
@@ -83,7 +86,7 @@ English Guide
 
 [Supported Sources]
 - Douyin desktop app: saves the original watermark-free video during playback; no screen recording or watermarked copy.
-- Bilibili desktop app: saves original-quality MP4 (usually 1080p H.264 + AAC) without a proxy or restarting the client; start the app first, then play the video.
+- Bilibili desktop app: saves original-quality MP4 (usually 1080p H.264 + AAC) without a proxy (never proxied). Auto reopen mode reopens it at start if already running; Manual mode reopens only via "Reopen selected clients"; log watching keeps saving videos.
 - Edge / Chrome: detects web videos, cookies, player APIs and media streams; supports Bilibili parts and DASH (.mpd).
 - Quality switching: a higher-quality copy replaces the old lower-quality file by default. Turn off "Replace old video automatically when quality is upgraded" to keep the old copy renamed with "_旧版".
 - Switching videos: jumps, recommendations, collections, parts and episodes are saved separately; in-flight segments never mix into the new video and duplicates are avoided.
@@ -100,21 +103,24 @@ English Guide
 - TV, courses & more (11): Arte, ARD Mediathek, ZDF, France.tv, RTVE, SVT Play, NRK TV, DR TV, Udemy, CBS, MTV
 
 [First Start & Network]
-- The first start briefly restarts the selected browsers (profiles, sign-ins and tabs are preserved). Save unsaved web pages first. The Bilibili desktop app is never closed or proxied.
+- Client reopen mode is chosen on the Auto-save tab, default "Auto": already-running Douyin / Bilibili desktop apps are closed and reopened once when auto-save starts (Douyin in capture mode; Bilibili on normal networking). Auto reopen never launches closed Douyin/Bilibili apps; a closed Douyin is captured automatically after you open it. "Manual" never reopens or takes over clients; use "Reopen selected clients" when needed.
+- Browser reopen mode is chosen separately on the Web video tab, default "Auto": the selected Edge/Chrome are reopened once when auto-save starts (profiles, sign-ins and tabs are preserved; save unsaved web pages first). "Manual" only reopens via "Reopen selected browsers". The Bilibili desktop app follows the Auto-save tab's client mode and is never proxied.
 - A local HTTPS certificate is installed into the current user's trusted root store on first start (the app accepts the Windows prompt automatically). Cleanup removes only this app's mitmproxy certificate.
 - The app never edits the Windows system proxy and never adds startup entries or Windows services; existing external proxy settings are preserved. It adapts automatically to network changes while running.
 - Unticked browsers are not touched; toggle Edge, Chrome and the Bilibili desktop app on the Web video tab.
 
 [Settings, Logs & Data]
 - Options: interface language, video/link save folders, Douyin/Bilibili app paths, service port (a free port is chosen automatically if occupied), video quality (H.264+AAC first / best), capture mode (Normal / Safe), live recording (Unlimited / Timed 1–180 minutes / Disabled), replace on quality upgrade, auto-recover, clipboard detection, stop and restore normal networking on exit.
-- Changes restart the save worker as needed and apply after clicking "Save settings".
+- Exit cleanup: with "Stop auto-save and restore normal networking when exiting" checked (default), closing the window stops background guards, the capture worker, web/Bilibili tasks (including yt-dlp/ffmpeg child processes) and releases every port owned by the app (including stale old-port workers). If unchecked, auto-save intentionally keeps running in the background.
+- Changes restart the save worker as needed; clients and browsers follow their own Auto/Manual reopen modes (auto-recover still works in Manual mode).
 - Checks & Log: run checks, recover network, copy results, open data folder, refresh and view the live log.
 - Data folder: %LOCALAPPDATA%\DouyinVideoHelper (config, logs, certificate, cookies, task state).
 - Default save folders: Desktop\缓存视频导出\自动保存 and Desktop\缓存视频导出\链接下载; previously configured locations are kept.
 - The portable folder stores no config and can be moved to another Windows 10/11 PC; browser cookies/config are not copied with it.
 
 [Troubleshooting]
-- Web video or Bilibili not saved: confirm the browser/client is ticked on Web video and auto-save is running; start the app first, open the video and actually play it; check the save record for the failure reason.
+- Web video or Bilibili not saved: confirm the browser/client is ticked on Web video and auto-save is running; in Manual mode use "Reopen selected browsers" or "Reopen selected clients" on the Auto-save tab; start the app first, open the video and actually play it; check the save record for the failure reason.
+- Douyin not saved: Auto mode reopens a running Douyin and takes over a newly opened one; Manual mode needs "Reopen selected clients" on the Auto-save tab after opening Douyin.
 - Login/captcha or "cannot download captcha content": the site returned a verification challenge page instead of video; complete verification/sign in in the browser first, reduce concurrency, or switch to a working external network exit (the app never edits proxy settings).
 - YouTube/X not saved: check external connectivity; YouTube may require sign-in or another node; X posts must be public with a video (some require sign-in).
 - Baidu Haokan / Baidu sites: start actual playback in the browser so generic media sniffing can capture the stream.

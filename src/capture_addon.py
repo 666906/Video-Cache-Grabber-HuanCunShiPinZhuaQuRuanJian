@@ -97,7 +97,11 @@ def _claim_seen(key, aid=None):
     with _lock:
         if key in _seen_fid:
             prev_aid = _seen_aid.get(key) or aid or ""
-            if prev_aid and _saved_file_ok(_saved.get(prev_aid) or ""):
+            if not prev_aid:
+                # Stream/probe still in flight (aid not resolved yet): keep deduplicating.
+                # A failed probe or download explicitly calls _forget_seen()/discards the key.
+                return False
+            if _saved_file_ok(_saved.get(prev_aid) or ""):
                 return False
             _seen_fid.discard(key)
             _seen_aid.pop(key, None)
@@ -253,7 +257,12 @@ def _probe_mp4_duration_ms(url, req_headers=None):
     try:
         with _open(url, "bytes=0-1023", 20, req_headers) as r:
             cr = r.headers.get("Content-Range") or ""
-            total = int(cr.split("/")[-1]) if "/" in cr else int(r.headers.get("Content-Length") or 0)
+            size_s = cr.split("/")[-1].strip() if "/" in cr else ""
+            if size_s.isdigit():
+                total = int(size_s)
+            else:
+                cl_s = str(r.headers.get("Content-Length") or "").strip()
+                total = int(cl_s) if cl_s.isdigit() else 0
             # 有的服务器忽略 Range 返回整片：必须限长，不能把整个视频读进内存
             head = r.read(1024)
     except Exception:
@@ -503,9 +512,14 @@ class Capture:
             is_video_host = ("douyinvod" in host or "/video/tos/" in low_path
                              or "bytecdn" in host or "smtcdns" in host)
             is_json = "json" in ct
+            # 只信任抖音/字节官方接口返回的推荐流 JSON：插件同时挂在浏览器抓取代理上，
+            # 绝不能因为其它网站的 JSON 里碰巧出现 aweme_list/play_addr_h264 就写入目录，
+            # 否则可能被注入伪造条目，污染时长匹配并下载到错误/恶意地址。
+            is_douyin_feed_host = any(host == d or host.endswith("." + d)
+                                      for d in ("douyin.com", "iesdouyin.com", "amemv.com", "snssdk.com"))
 
             # 1) 视频流：只在需要时读取 JSON；绝不访问视频响应的 content（避免缓冲大文件）
-            if is_json:
+            if is_json and is_douyin_feed_host:
                 try:
                     body = resp.content or b""
                 except Exception:

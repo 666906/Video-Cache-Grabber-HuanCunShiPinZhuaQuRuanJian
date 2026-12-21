@@ -44,7 +44,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "3.7.6"
+APP_VERSION = "3.7.7"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -52,6 +52,120 @@ APP_WATERMARK = "Author: Glum Ghost (666906) · GitHub: https://github.com/66690
 
 PROXY_HOST = "127.0.0.1"
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+_SHUTDOWN_LOCK = threading.RLock()
+_SHUTDOWN_STATE = {"requested": False}
+_REAL_POPEN = subprocess.Popen
+_TRACKED_LOCK = threading.RLock()
+_TRACKED_PROCS = {}  # pid -> (Popen, kind)  kind: background / download / transient（不含用户客户端）
+
+
+def begin_shutdown():
+    """界面退出清理开始前调用：此后禁止再启动新的后台/下载子进程，避免关闭瞬间又拉起新进程残留。"""
+    with _SHUTDOWN_LOCK:
+        _SHUTDOWN_STATE["requested"] = True
+
+
+def reset_shutdown():
+    with _SHUTDOWN_LOCK:
+        _SHUTDOWN_STATE["requested"] = False
+
+
+def shutdown_requested():
+    return bool(_SHUTDOWN_STATE["requested"])
+
+
+def _prune_tracked_locked():
+    for pid, (p, _kind) in list(_TRACKED_PROCS.items()):
+        try:
+            if p.poll() is not None:
+                _TRACKED_PROCS.pop(pid, None)
+        except Exception:
+            _TRACKED_PROCS.pop(pid, None)
+
+
+def _spawn_process(args, track=None, allow_shutdown=False, kind=None, **kwargs):
+    """受退出保护的 subprocess.Popen：退出开始后拒绝新后台进程，并登记本软件子进程便于退出时兜底清理。
+    allow_shutdown=True 仅用于把用户已打开/被杀掉的客户端重新以普通联网模式恢复，不用于后台 worker。
+    kind=None 表示用户客户端（抖音/浏览器/B站），不登记，避免清理时误杀用户应用。
+    """
+    with _SHUTDOWN_LOCK:
+        if _SHUTDOWN_STATE["requested"] and not allow_shutdown:
+            raise RuntimeError("软件正在退出，已取消启动新进程")
+        proc = subprocess.Popen(args, **kwargs)
+        if track is not None:
+            try:
+                track["proc"] = proc
+            except Exception:
+                pass
+        if kind and isinstance(proc, _REAL_POPEN):
+            with _TRACKED_LOCK:
+                _prune_tracked_locked()
+                _TRACKED_PROCS[proc.pid] = (proc, kind)
+        return proc
+
+
+def cleanup_tracked_processes(kinds=None, log=None):
+    """结束后台仍存活的已登记子进程（含其子进程树），绝不碰用户客户端和外部程序。
+    kinds 为 None 时清理全部；返回结束后仍存活的 PID 列表。"""
+    log = log or (lambda s: None)
+    want = None if kinds is None else set(kinds)
+    with _TRACKED_LOCK:
+        _prune_tracked_locked()
+        items = [(pid, p, k) for pid, (p, k) in _TRACKED_PROCS.items()
+                 if want is None or k in want]
+    for _pid, proc, _kind in items:
+        try:
+            alive = proc.poll() is None
+        except Exception:
+            alive = False
+        if alive:
+            try:
+                terminate_process_tree(proc, timeout=2.5)
+            except Exception:
+                pass
+    alive_pids = []
+    with _TRACKED_LOCK:
+        _prune_tracked_locked()
+        for pid, proc, _kind in items:
+            try:
+                if proc.poll() is None:
+                    alive_pids.append(int(pid))
+            except Exception:
+                pass
+    if alive_pids:
+        log("仍有已登记子进程未退出：" + "、".join(str(x) for x in alive_pids))
+    return alive_pids
+
+
+def _run_capture(args, timeout=None, text=False, encoding=None, errors=None, env=None,
+                 allow_shutdown=False, **kwargs):
+    """替代 subprocess.run(capture_output=True)：子进程纳入退出追踪，退出/超时时连同子进程树一起结束。"""
+    kwargs.setdefault("creationflags", CREATE_NO_WINDOW)
+    proc = _spawn_process(args, kind="transient", allow_shutdown=allow_shutdown,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          stdin=subprocess.DEVNULL, text=text, encoding=encoding, errors=errors,
+                          env=env, **kwargs)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            terminate_process_tree(proc, timeout=2.0)
+        except Exception:
+            pass
+        try:
+            out, err = proc.communicate(timeout=1.0)
+        except Exception:
+            out, err = ("", "") if text else (b"", b"")
+        raise subprocess.TimeoutExpired(args, timeout, output=out, stderr=err)
+    except BaseException:
+        try:
+            terminate_process_tree(proc, timeout=2.0)
+        except Exception:
+            pass
+        raise
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
+
+
 REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 _LOCAL_PROXY_RE = re.compile(r"--proxy-server=https?://(?:127\.0\.0\.1|localhost):(\d+)", re.I)
 _BROWSER_PROXY_RE = re.compile(r"--proxy-server=(?:https?://)?(?:127\.0\.0\.1|localhost):(\d+)", re.I)
@@ -183,6 +297,8 @@ DEFAULT_CONFIG = {
     "browser_capture": True,
     "browser_edge": True,
     "browser_chrome": True,
+    "browser_auto_reopen": True,   # True=开启自动保存时自动重开所选浏览器（默认）；False=只在点「重新打开所选浏览器」时执行
+    "client_auto_reopen": True,    # True=开启自动保存时自动重开已打开的抖音/哔哩哔哩客户端（默认，不主动弹出未打开的）；False=只在点「重新打开所选客户端」时重开
 }
 
 
@@ -520,9 +636,8 @@ def _scan_shortcuts():
         " } } }"
     )
     try:
-        p = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command", script],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=8, creationflags=CREATE_NO_WINDOW)
+        p = _run_capture([ps, "-NoProfile", "-NonInteractive", "-Command", script],
+                         timeout=8, text=True, encoding="utf-8", errors="replace")
         hits = []
         for ln in (p.stdout or "").splitlines():
             if ln.startswith("LNK:"):
@@ -1173,13 +1288,104 @@ def count_estab(port):
     return n
 
 
+def _pid_listening_on(port):
+    """返回正在监听指定本地端口的进程 PID（拿不到返回 0）。"""
+    if psutil is None:
+        return 0
+    try:
+        for c in psutil.net_connections(kind="tcp"):
+            try:
+                if (c.status == psutil.CONN_LISTEN and c.laddr
+                        and int(c.laddr.port) == int(port) and c.pid):
+                    return int(c.pid)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return 0
+
+
+def _our_mitm_pid_on_port(port):
+    """若监听该端口的是当前数据目录下本软件的 mitmproxy worker，返回其 PID；否则返回 0。
+    必须同时匹配 DATA_DIR（worker 命令行带 confdir），避免 --allow-multi 多开时误杀另一份实例的 worker。
+    """
+    if psutil is None:
+        return 0
+    pid = _pid_listening_on(port)
+    if not pid:
+        return 0
+    try:
+        cmd = " ".join(psutil.Process(pid).cmdline() or []).lower().replace("/", "\\")
+    except Exception:
+        cmd = ""
+    data_norm = DATA_DIR.lower().replace("/", "\\")
+    if data_norm and data_norm not in cmd:
+        return 0
+    if "worker_mitm.py" in cmd or ("mitmdump" in cmd and "capture_addon" in cmd):
+        return pid
+    return 0
+
+
+def _kill_mitm_listener_on_port(port, timeout=3.5):
+    """仅结束占用该端口的本软件 worker，绝不碰其他程序的监听端口。"""
+    pid = _our_mitm_pid_on_port(port)
+    if pid:
+        _kill_pids([pid], timeout=timeout)
+        return True
+    return False
+
+
+def _stale_mitm_pids(snap, keep_port):
+    """复用当前端口服务时，找出属于本软件但监听在其它端口的残留 worker。"""
+    items = snap.get("mitm_worker_ports") or []
+    if not items:
+        return []
+    listener = _pid_listening_on(keep_port)
+    keep_pid = listener if listener and any(int(x.get("pid") or 0) == listener for x in items) else 0
+    stale = []
+    for it in items:
+        try:
+            pid = int(it.get("pid") or 0)
+            wport = int(it.get("port") or 0)
+        except Exception:
+            continue
+        if not pid:
+            continue
+        if wport <= 0:
+            # 解析不到端口的 worker 不贸然清理，避免误杀当前正在复用的服务
+            continue
+        if wport == int(keep_port) and (pid == keep_pid or not keep_pid):
+            if not keep_pid:
+                keep_pid = pid
+            continue
+        stale.append(pid)
+    return stale
+
+
+def _douyin_capture_state(cfg):
+    """返回抖音当前状态（主进程数、代理数、是否已挂在当前端口）。"""
+    try:
+        s = snapshot(cfg)
+        port = int(cfg.get("port", 8080))
+        ports = [int(x) for x in (s.get("douyin_proxy_ports") or [])]
+        return {
+            "all": int(s.get("douyin_all") or 0),
+            "main": int(s.get("douyin_main") or 0),
+            "proxied": int(s.get("douyin_proxied") or 0),
+            "proxied_on_port": port in ports,
+        }
+    except Exception:
+        return {"all": 0, "main": 0, "proxied": 0, "proxied_on_port": False}
+
+
 def snapshot(cfg):
     """一次扫描得到进程/端口/浏览器状态。"""
     port = int(cfg.get("port", 8080))
     exe_base = os.path.basename(cfg.get("douyin_exe") or "douyin.exe").lower()
-    data_low = DATA_DIR.lower()
+    data_low = DATA_DIR.lower().replace("/", "\\")
     out = {
-        "mitm_pids": [], "watchdog_pids": [], "browser_worker_pids": [],
+        "mitm_pids": [], "mitm_worker_ports": [],
+        "watchdog_pids": [], "douyin_watcher_pids": [], "browser_worker_pids": [],
         "douyin_all": 0, "douyin_main": 0, "douyin_proxied": 0, "douyin_proxy_ports": [],
         "bili_all": 0, "bili_main": 0,
         "browser_proc_counts": {"edge": 0, "chrome": 0},
@@ -1188,24 +1394,41 @@ def snapshot(cfg):
         "browser_ports": {"edge": [], "chrome": []},
     }
     proc_to_key = {v: k for k, v in BROWSER_PROC.items()}
-    if psutil is not None:
-        for p in psutil.process_iter(["pid", "name", "cmdline"]):
+    try:
+        proc_iter = psutil.process_iter(["pid", "name", "cmdline"])
+    except Exception:
+        proc_iter = []
+    for p in proc_iter:
             try:
                 info = p.info
                 name = (info.get("name") or "").lower()
                 cmd = " ".join(info.get("cmdline") or [])
                 low = cmd.lower()
+                low_norm = low.replace("/", "\\")
             except Exception:
                 continue
             if name in ("cmd.exe", "conhost.exe"):
                 continue
-            if "worker_mitm.py" in low or ("mitmdump" in low and "capture_addon" in low):
+            if ("worker_mitm.py" in low or ("mitmdump" in low and "capture_addon" in low)) and data_low in low_norm:
                 out["mitm_pids"].append(info["pid"])
+                # 记下每个 worker 实际监听的端口，复用旧服务时可清理端口不符的残留 worker
+                mport = 0
+                mm = re.search(r"--listen-port(?:=|\s+)(\d+)", low)
+                if mm:
+                    try:
+                        mport = int(mm.group(1))
+                    except Exception:
+                        mport = 0
+                out["mitm_worker_ports"].append({"pid": info["pid"], "port": mport})
                 continue
-            if "worker_guard.py" in low and data_low in low:
-                out["watchdog_pids"].append(info["pid"])
+            if "worker_guard.py" in low and data_low in low_norm:
+                # 仅负责“手动打开抖音后自动接管”的守卫不算自动恢复，界面与配置显示要区分开
+                if "--no-recover-service" in low:
+                    out["douyin_watcher_pids"].append(info["pid"])
+                else:
+                    out["watchdog_pids"].append(info["pid"])
                 continue
-            if "browser_worker.py" in low and data_low in low:
+            if "browser_worker.py" in low and data_low in low_norm:
                 out["browser_worker_pids"].append(info["pid"])
                 continue
             if name == exe_base:
@@ -1240,7 +1463,19 @@ def snapshot(cfg):
     listening = port_listening(port)
     pinfo = _classify_system_proxy(port)
     risk = bool(pinfo.get("risky"))
-    running = bool(out["mitm_pids"]) and listening
+    # 只有“当前端口确实由本软件 worker 监听”才算运行中：
+    # 其它端口的残留 worker + 当前端口被外部程序占用时，不能误判成正在运行。
+    worker_pids_on_port = [int(it.get("pid") or 0) for it in out["mitm_worker_ports"]
+                           if int(it.get("port") or 0) == port and int(it.get("pid") or 0)]
+    listener_pid = _pid_listening_on(port) if listening else 0
+    if not listening:
+        running = False
+    elif worker_pids_on_port:
+        running = (not listener_pid) or (listener_pid in worker_pids_on_port)
+    elif listener_pid:
+        running = _our_mitm_pid_on_port(port) == listener_pid
+    else:
+        running = False
     browser_proxied_total = sum(out["browser_proxied_counts"].values())
     if running:
         state = "on"
@@ -1248,7 +1483,12 @@ def snapshot(cfg):
         state = "abnormal"
     else:
         state = "off"
-    installed = detect_browsers()
+    try:
+        installed = detect_browsers()
+    except Exception:
+        installed = {}
+    if not isinstance(installed, dict):
+        installed = {}
     browsers_ui = {}
     for key, name in BROWSER_NAMES.items():
         prox_ports = out["browser_ports"][key]
@@ -1260,7 +1500,12 @@ def snapshot(cfg):
             "proxied_on_port": int(port) in prox_ports,
             "proxy_ports": prox_ports,
         }
-    bili_info = get_bili_runtime(cfg)
+    try:
+        bili_info = get_bili_runtime(cfg)
+    except Exception:
+        bili_info = {}
+    if not isinstance(bili_info, dict):
+        bili_info = {}
     bili_info["running"] = out["bili_main"] > 0
     bili_info["watching"] = bool(bili_info.get("watching") and out["browser_worker_pids"])
     upstream = _upstream_from_info(pinfo)
@@ -1268,6 +1513,7 @@ def snapshot(cfg):
         "state": state, "running": running, "listening": listening, "port": port,
         "conns": count_estab(port) if listening else 0,
         "watchdog": bool(out["watchdog_pids"]),
+        "douyin_watcher": bool(out["douyin_watcher_pids"]),
         "browser_worker": bool(out["browser_worker_pids"]),
         "proxy_enable": 1 if pinfo.get("enabled") else 0, "proxy_server": pinfo.get("server") or "",
         "proxy_risky": risk,
@@ -1426,7 +1672,7 @@ def refresh_capture_upstream(cfg, log=None):
         return True, ""
     log("检测到网络代理状态变化，正在自动切换保存服务的网络路径…")
     # 先停掉自动恢复与下载 worker，避免切换期间被误判为服务异常；浏览器和抖音保持运行
-    for key, to in (("watchdog_pids", 3.0), ("browser_worker_pids", 3.0)):
+    for key, to in (("watchdog_pids", 3.0), ("douyin_watcher_pids", 3.0), ("browser_worker_pids", 3.0)):
         pids = snap.get(key) or []
         if pids:
             _kill_pids(pids, timeout=to)
@@ -1435,6 +1681,9 @@ def refresh_capture_upstream(cfg, log=None):
         _kill_pids(snap["mitm_pids"], timeout=4.5)
     t0 = time.time()
     while port_listening(port) and time.time() - t0 < 4.5:
+        if _kill_mitm_listener_on_port(port, timeout=2.0):
+            time.sleep(0.25)
+            continue
         time.sleep(0.2)
     if port_listening(port):
         # 旧服务已经停掉、新服务还没起来：继续让浏览器/抖音指向这个端口会把网络弄断，必须先恢复直连
@@ -1571,15 +1820,14 @@ def _kill_pids(pids, timeout=5.0):
     time.sleep(0.15)
 
 
-def kill_aux(include_watchdog=True, include_browser_worker=False):
+def kill_aux(include_watchdog=True, include_browser_worker=False, cfg=None):
     if psutil is None:
         return
-    try:
-        snap = snapshot(load_config())
-    except Exception:
-        return
+    snap = _snapshot_for_cleanup(cfg or load_config())
     if include_watchdog and snap.get("watchdog_pids"):
         _kill_pids(snap["watchdog_pids"], timeout=3.0)
+    if include_watchdog and snap.get("douyin_watcher_pids"):
+        _kill_pids(snap["douyin_watcher_pids"], timeout=3.0)
     if include_browser_worker and snap.get("browser_worker_pids"):
         _kill_pids(snap["browser_worker_pids"], timeout=3.0)
 
@@ -1587,10 +1835,7 @@ def kill_aux(include_watchdog=True, include_browser_worker=False):
 def kill_browser_worker():
     if psutil is None:
         return
-    try:
-        snap = snapshot(load_config())
-    except Exception:
-        return
+    snap = _snapshot_for_cleanup(load_config())
     if snap.get("browser_worker_pids"):
         _kill_pids(snap["browser_worker_pids"], timeout=4.0)
 
@@ -1598,10 +1843,7 @@ def kill_browser_worker():
 def kill_mitm():
     if psutil is None:
         return
-    try:
-        snap = snapshot(load_config())
-    except Exception:
-        return
+    snap = _snapshot_for_cleanup(load_config())
     if snap.get("mitm_pids"):
         _kill_pids(snap["mitm_pids"], timeout=4.0)
 
@@ -1661,17 +1903,21 @@ def _wait_no_douyin(cfg, timeout=8.0):
     return not get_douyin_procs(cfg)
 
 
-def restart_douyin(cfg, with_proxy, log=None):
-    """结束全部抖音进程，再以普通 / 自动保存模式启动。"""
+def restart_douyin(cfg, with_proxy, log=None, launch_if_missing=True):
+    """结束全部抖音进程，再以普通 / 自动保存模式启动。
+    launch_if_missing=False 时只重启已经在运行的抖音（自动重启模式不主动弹出未打开的抖音）。"""
     log = log or (lambda s: None)
     exe = cfg.get("douyin_exe") or ""
     if not os.path.isfile(exe):
         return False, f"找不到抖音程序：{exe}"
     procs = get_douyin_procs(cfg)
+    if not procs and not launch_if_missing:
+        return True, "抖音当前未运行，未自动启动"
     if procs:
         log(f"正在关闭抖音（{len(procs)} 个进程）…")
         _kill_pids([p.pid for p in procs], timeout=6.0)
-        _wait_no_douyin(cfg, 6.0)
+        if not _wait_no_douyin(cfg, 6.0):
+            return False, "抖音没有完全关闭，请手动关闭抖音后重试。"
     time.sleep(0.8)
     port = int(cfg.get("port", 8080))
     args = [f"--proxy-server=http://{PROXY_HOST}:{port}"] if with_proxy else []
@@ -1680,20 +1926,35 @@ def restart_douyin(cfg, with_proxy, log=None):
     except Exception:
         pass
 
+    _allow_shutdown = not with_proxy
     def launch(redirect):
         if redirect:
             with open(DOUYIN_LAUNCH_LOG, "ab") as f:
-                subprocess.Popen([exe] + args, stdout=f, stderr=subprocess.STDOUT,
-                                 stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW,
-                                 close_fds=True)
+                _spawn_process([exe] + args, allow_shutdown=_allow_shutdown, stdout=f, stderr=subprocess.STDOUT,
+                               stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW,
+                               close_fds=True)
         else:
-            subprocess.Popen([exe] + args, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             creationflags=CREATE_NO_WINDOW, close_fds=True)
+            _spawn_process([exe] + args, allow_shutdown=_allow_shutdown, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=CREATE_NO_WINDOW, close_fds=True)
+
+    def launch_plain_as_fallback():
+        # 退出清理已开始：代理模式不允许再启动，但已关闭的抖音要用普通模式重新打开，避免停在关闭状态
+        _spawn_process([exe], allow_shutdown=True, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=CREATE_NO_WINDOW, close_fds=True)
 
     try:
         launch(True)
     except Exception as e:
+        if with_proxy and shutdown_requested():
+            try:
+                launch_plain_as_fallback()
+            except Exception as e3:
+                return False, f"启动抖音失败：{e3}"
+            time.sleep(1.0)
+            log("软件正在退出：已把抖音恢复为普通模式启动")
+            return False, "软件正在退出，抖音已恢复普通模式启动"
         log(f"启动抖音失败：{e}，重试直接启动…")
         try:
             launch(False)
@@ -1711,6 +1972,67 @@ def restart_douyin(cfg, with_proxy, log=None):
     mode = "自动保存模式" if with_proxy else "普通模式"
     log(f"抖音已以{mode}启动")
     return True, f"抖音已以{mode}启动"
+
+
+def get_bili_procs(cfg=None):
+    """返回当前所有哔哩哔哩客户端进程（含 Electron 子进程）。"""
+    if psutil is None:
+        return []
+    res = []
+    for p in psutil.process_iter(["pid", "name"]):
+        try:
+            if (p.info.get("name") or "").lower() in BILI_PROC_NAMES:
+                res.append(p)
+        except Exception:
+            pass
+    return res
+
+
+def _wait_no_bili(timeout=8.0):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if not get_bili_procs():
+            return True
+        time.sleep(0.2)
+    return not get_bili_procs()
+
+
+def restart_bili_client(cfg, log=None, exe=None):
+    """关闭并重新打开哔哩哔哩电脑客户端（保持普通联网；保存靠日志监听，不需要代理）。"""
+    log = log or (lambda s: None)
+    exe = exe or cfg.get("bili_exe") or ""
+    if not _is_bili_exe(exe):
+        exe = ensure_bili_exe(cfg) or exe
+    if not _is_bili_exe(exe):
+        return False, f"找不到哔哩哔哩客户端：{exe or '未识别'}"
+    procs = get_bili_procs(cfg)
+    if procs:
+        log(f"正在关闭哔哩哔哩客户端（{len(procs)} 个进程）…")
+        _kill_pids([p.pid for p in procs], timeout=6.0)
+        if not _wait_no_bili(6.0):
+            return False, "哔哩哔哩客户端没有完全关闭，请手动关闭后重试。"
+    time.sleep(0.8)
+    log("正在重新打开哔哩哔哩客户端（保持普通联网，继续监听日志）…")
+    try:
+        _spawn_process([exe], allow_shutdown=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW,
+                       close_fds=True, cwd=os.path.dirname(exe) or None)
+    except Exception as e:
+        return False, f"启动哔哩哔哩客户端失败：{e}"
+    t0 = time.time()
+    ok = False
+    while time.time() - t0 < 12.0:
+        time.sleep(0.35)
+        try:
+            if snapshot(cfg).get("bili_main", 0) > 0:
+                ok = True
+                break
+        except Exception:
+            continue
+    if ok:
+        log("哔哩哔哩客户端已重新启动（保持普通联网，日志监听会继续保存视频）")
+        return True, "哔哩哔哩客户端已重新启动（普通模式）"
+    return False, "哔哩哔哩客户端没有成功启动，请手动打开一次确认程序可用。"
 
 
 # ======================================================================
@@ -1838,8 +2160,7 @@ def _close_browser(key, log=None):
     mains = get_browser_main_procs(key)
     if mains:
         try:
-            subprocess.run(["taskkill", "/PID", str(mains[0].pid), "/T"],
-                           capture_output=True, timeout=6, creationflags=CREATE_NO_WINDOW)
+            _run_capture(["taskkill", "/PID", str(mains[0].pid), "/T"], timeout=6, allow_shutdown=True)
         except Exception:
             pass
     t0 = time.time()
@@ -1895,16 +2216,26 @@ def restart_browser(cfg, key, with_proxy, log=None, exe=None):
             # 再等一轮
             time.sleep(0.8)
     port = int(cfg.get("port", 8080))
+    restore_args = ["--restore-last-session", "--no-first-run", "--no-default-browser-check"]
     args = [exe]
     if with_proxy:
         args += [f"--proxy-server=http://{PROXY_HOST}:{port}", "--disable-quic"]
-    args += ["--restore-last-session", "--no-first-run", "--no-default-browser-check"]
+    args += restore_args
     mode = f"视频保存服务（端口 {port}）" if with_proxy else "普通模式"
     log(f"正在以{mode}启动 {name}…")
     try:
-        subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW, close_fds=True)
+        _spawn_process(args, allow_shutdown=not with_proxy, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW, close_fds=True)
     except Exception as e:
+        if with_proxy and shutdown_requested():
+            try:
+                _spawn_process([exe] + restore_args, allow_shutdown=True,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW, close_fds=True)
+            except Exception as e2:
+                return False, f"启动 {name} 失败：{e2}"
+            log(f"软件正在退出：已把 {name} 恢复为普通模式启动")
+            return False, f"软件正在退出，{name} 已恢复普通模式启动"
         return False, f"启动 {name} 失败：{e}"
     ok = False
     t0 = time.time()
@@ -1925,12 +2256,12 @@ def restart_browser(cfg, key, with_proxy, log=None, exe=None):
     return False, f"{name} 启动超时或没有带上视频保存参数（{mode}）"
 
 
-def restore_browsers_plain(cfg, log=None):
+def restore_browsers_plain(cfg, log=None, keys=None):
     """把仍指向本软件服务端口的浏览器恢复为普通模式（用默认配置重启，保留标签页）。"""
     log = log or (lambda s: None)
     port = int(cfg.get("port", 8080))
     restored, errors = [], []
-    for key in ("edge", "chrome"):
+    for key in (keys or ("edge", "chrome")):
         if not browser_proxied_on_port(key, port):
             continue
         exe = detect_browser_exe(key)
@@ -1953,6 +2284,28 @@ def restart_selected_browsers(cfg, with_proxy=True, log=None):
         res.append((b["name"], ok, msg))
         if not ok:
             errs.append(msg)
+    return res, errs
+
+
+def restart_selected_clients(cfg, log=None):
+    """手动重启已识别的抖音/哔哩哔哩客户端（明确由用户点击按钮触发，可打开未运行的客户端）。
+    抖音以自动保存模式启动；哔哩哔哩客户端保持普通联网并重新打开。返回 (results, errors)。"""
+    log = log or (lambda s: None)
+    res, errs = [], []
+    if _is_douyin_exe(cfg.get("douyin_exe") or ""):
+        ok, msg = restart_douyin(cfg, True, log)
+        res.append(("抖音", ok, msg))
+        if not ok:
+            errs.append(msg)
+    if cfg.get("bili_capture", True):
+        bexe = cfg.get("bili_exe") or ""
+        if not _is_bili_exe(bexe):
+            bexe = ensure_bili_exe(cfg) or bexe
+        if _is_bili_exe(bexe):
+            ok, msg = restart_bili_client(cfg, log, exe=bexe)
+            res.append(("哔哩哔哩客户端", ok, msg))
+            if not ok:
+                errs.append(msg)
     return res, errs
 
 
@@ -2068,14 +2421,20 @@ def _install_ca(cer_path, timeout=15.0):
     if not os.path.isfile(certutil):
         return False, "找不到 certutil.exe"
     try:
-        p = subprocess.Popen([certutil, "-user", "-addstore", "Root", cer_path],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
+        p = _spawn_process([certutil, "-user", "-addstore", "Root", cer_path], kind="transient",
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
     except Exception as e:
         return False, f"无法启动 certutil：{e}"
     clicked = set()
     t0 = time.time()
     while time.time() - t0 < timeout:
+        if shutdown_requested():
+            try:
+                p.kill()
+            except Exception:
+                pass
+            return False, "软件正在退出，已取消安装安全证书"
         _click_cert_dialogs(p.pid, clicked)
         rc = p.poll()
         if rc is not None:
@@ -2114,7 +2473,8 @@ def ensure_ca_trusted(log=None, timeout=8.0):
 # ======================================================================
 # 自动恢复（便携 runtime 里的 worker_guard.py）
 # ======================================================================
-def start_watchdog(cfg, log=None):
+def start_watchdog(cfg, log=None, watch_douyin=False, recover_service=True, start_ts=None):
+    """启动后台守卫：自动恢复服务可按配置开关；watch_douyin 时等待用户自己打开抖音再一次性切到代理模式。"""
     log = log or (lambda s: None)
     if not os.path.isfile(WORKER_GUARD):
         log(f"缺少自动恢复组件：{WORKER_GUARD}")
@@ -2123,37 +2483,55 @@ def start_watchdog(cfg, log=None):
     mitm_pid = 0
     if psutil is not None:
         try:
-            for c in psutil.net_connections(kind="tcp"):
-                if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port and c.pid:
-                    mitm_pid = int(c.pid)
-                    break
+            # 只传本软件确认过的 worker PID，绝不把恰好占用同端口的外部程序 PID 当保存服务
+            mitm_pid = _our_mitm_pid_on_port(port)
         except Exception:
-            pass
+            mitm_pid = 0
     installed = detect_browsers()
     args = [PYTHONW, "-u", WORKER_GUARD, "--port", str(port), "--host", PROXY_HOST,
             "--douyin-exe", cfg.get("douyin_exe") or "", "--data-dir", DATA_DIR,
             "--conf-dir", MITM_CONF, "--mitm-pid", str(mitm_pid),
             "--browser-edge", installed.get("edge") or "",
             "--browser-chrome", installed.get("chrome") or ""]
+    if not recover_service:
+        args.append("--no-recover-service")
+    if watch_douyin:
+        args += ["--watch-douyin", "--start-ts", str(float(start_ts if start_ts is not None else time.time()))]
     try:
         os.makedirs(LOGS_DIR, exist_ok=True)
         with open(GUARD_LOG, "ab") as f:
-            subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=f, stderr=f,
-                             creationflags=CREATE_NO_WINDOW, close_fds=True,
-                             env=_worker_env(cfg.get("save_dir") or "", cfg=cfg))
-        log("自动恢复已启动（视频保存服务意外退出时自动恢复抖音与浏览器联网）")
+            _spawn_process(args, kind="background", stdin=subprocess.DEVNULL, stdout=f, stderr=f,
+                           creationflags=CREATE_NO_WINDOW, close_fds=True,
+                           env=_worker_env(cfg.get("save_dir") or "", cfg=cfg))
+        if recover_service and watch_douyin:
+            log("自动恢复已启动（服务意外退出时恢复联网；你自己打开抖音时自动切换为自动保存模式）")
+        elif recover_service:
+            log("自动恢复已启动（视频保存服务意外退出时自动恢复抖音与浏览器联网）")
+        elif watch_douyin:
+            log("抖音自动接管监视已启动（不会主动弹出抖音，只有你自己打开抖音时才自动切换为自动保存模式）")
         return True
     except Exception as e:
         log(f"自动恢复启动失败：{e}")
         return False
 
 
-def _ensure_aux(cfg, log=None):
+def _ensure_aux(cfg, log=None, start_ts=None):
     log = log or (lambda s: None)
     kill_aux(True, include_browser_worker=False)
     time.sleep(0.25)
-    if cfg.get("use_watchdog", True):
-        start_watchdog(cfg, log)
+    has_douyin = _is_douyin_exe(cfg.get("douyin_exe") or "")
+    client_auto_reopen = bool(cfg.get("client_auto_reopen", True))
+    recover_service = bool(cfg.get("use_watchdog", True))
+    # 自动重启模式：不主动弹抖音，但启动后你自己打开抖音时，守卫自动切到 --proxy-server 模式；
+    # 手动重启模式：不自动接管抖音，必须点「重新打开所选客户端」才重开（自动恢复服务仍按设置运行）。
+    watch_douyin = bool(has_douyin and client_auto_reopen)
+    if not (recover_service or watch_douyin):
+        return True
+    ok = start_watchdog(cfg, log, watch_douyin=watch_douyin, recover_service=recover_service,
+                        start_ts=start_ts)
+    if not ok:
+        log("⚠ 后台自动接管/恢复组件没有启动，请查看日志或重新开启自动保存")
+    return bool(ok)
 
 
 def _worker_env(out_dir, upstream="", cfg=None):
@@ -2225,8 +2603,8 @@ def start_browser_worker(cfg, upstream=None, log=None):
     except Exception as e:
         return False, f"无法打开浏览器下载日志：{e}"
     try:
-        p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=f, stderr=f,
-                             cwd=APP_DIR, env=env, creationflags=CREATE_NO_WINDOW, close_fds=True)
+        p = _spawn_process(args, kind="background", stdin=subprocess.DEVNULL, stdout=f, stderr=f,
+                           cwd=APP_DIR, env=env, creationflags=CREATE_NO_WINDOW, close_fds=True)
     except Exception as e:
         f.close()
         return False, f"启动视频保存任务失败：{e}"
@@ -2296,10 +2674,9 @@ def test_proxy_https(port, timeout=15):
     """经本地代理访问 https://www.baidu.com，返回 (ok, 说明)。"""
     for attempt in range(2):
         try:
-            p = subprocess.run([_curl_bin(), "-s", "--ssl-no-revoke", "-x", f"http://{PROXY_HOST}:{int(port)}",
-                                "-o", "NUL", "-w", "%{http_code}", "--max-time", str(timeout),
-                                "https://www.baidu.com"], capture_output=True, text=True,
-                               timeout=timeout + 5, creationflags=CREATE_NO_WINDOW)
+            p = _run_capture([_curl_bin(), "-s", "--ssl-no-revoke", "-x", f"http://{PROXY_HOST}:{int(port)}",
+                              "-o", "NUL", "-w", "%{http_code}", "--max-time", str(timeout),
+                              "https://www.baidu.com"], timeout=timeout + 5, text=True)
             code = (p.stdout or "").strip()
             if code == "200":
                 return True, "HTTPS 自检通过 (200)"
@@ -2313,10 +2690,9 @@ def test_proxy_https(port, timeout=15):
 
 def test_direct_net(timeout=10):
     try:
-        p = subprocess.run([_curl_bin(), "-s", "--ssl-no-revoke", "--noproxy", "*", "-o", "NUL",
-                            "-w", "%{http_code}", "--max-time", str(timeout), "https://www.baidu.com"],
-                           capture_output=True, text=True, timeout=timeout + 5,
-                           creationflags=CREATE_NO_WINDOW)
+        p = _run_capture([_curl_bin(), "-s", "--ssl-no-revoke", "--noproxy", "*", "-o", "NUL",
+                          "-w", "%{http_code}", "--max-time", str(timeout), "https://www.baidu.com"],
+                         timeout=timeout + 5, text=True)
         code = (p.stdout or "").strip()
         return code == "200", code or "空"
     except Exception as e:
@@ -2333,8 +2709,7 @@ def curl_http_code(url, proxy="", timeout=12):
         else:
             args += ["--noproxy", "*"]
         args.append(url)
-        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout + 5,
-                           creationflags=CREATE_NO_WINDOW)
+        p = _run_capture(args, timeout=timeout + 5, text=True)
         return (p.stdout or "").strip(), ""
     except Exception as e:
         return "", str(e)
@@ -2382,6 +2757,8 @@ def _runtime_missing(cfg=None):
         miss.append("runtime\\engine\\browser_addon.py")
     if not os.path.isfile(WORKER_BROWSER):
         miss.append("runtime\\engine\\browser_worker.py")
+    if not os.path.isfile(WORKER_GUARD):
+        miss.append("runtime\\engine\\worker_guard.py")
     if not os.path.isfile(FFMPEG):
         miss.append("runtime\\ffmpeg\\ffmpeg.exe")
     if not os.path.isdir(os.path.join(SITE_PACKAGES, "mitmproxy")):
@@ -2419,8 +2796,8 @@ def _launch_mitm_worker(cfg, up_url, log=None):
     if up_url:
         cmd += ["--mode", f"upstream:{up_url}"]
     try:
-        p = subprocess.Popen(
-            cmd, stdout=fo, stderr=fe, stdin=subprocess.DEVNULL, cwd=APP_DIR, env=env,
+        p = _spawn_process(
+            cmd, kind="background", stdout=fo, stderr=fe, stdin=subprocess.DEVNULL, cwd=APP_DIR, env=env,
             creationflags=CREATE_NO_WINDOW, close_fds=True)
     except Exception as e:
         fo.close(); fe.close()
@@ -2435,6 +2812,15 @@ def _launch_mitm_worker(cfg, up_url, log=None):
         if p.poll() is not None:
             break
         if port_listening(port):
+            owner = _pid_listening_on(port)
+            if owner:
+                # 必须确认监听者就是刚启动的 worker，不能把别的程序抢占端口误当启动成功
+                wp = int(getattr(p, "pid", 0) or 0)
+                if wp and (owner == wp or _our_mitm_pid_on_port(port) == wp):
+                    ok_listen = True
+                    break
+                continue
+            # 拿不到 PID 时（极少数权限环境）退回“端口在监听且进程仍存活”
             ok_listen = True
             break
     if not ok_listen:
@@ -2460,9 +2846,19 @@ def _launch_mitm_worker(cfg, up_url, log=None):
     return True, "", p
 
 
-def start_capture(cfg, log=None):
-    """开启自动视频保存（抖音 + 哔哩哔哩客户端 + 所选 Edge/Chrome）。返回 (ok, message)。绝不写系统代理。"""
+def start_capture(cfg, log=None, restart_bili_on_start=True):
+    """开启自动视频保存（抖音 + 哔哩哔哩客户端 + 所选 Edge/Chrome）。返回 (ok, message)。绝不写系统代理。
+    客户端自动重启模式：只重启开启时已经打开的客户端；未打开的绝不主动弹出（抖音由守卫在你打开后接管）。
+    客户端手动重启模式：不自动重启客户端，只在用户点「重新打开所选客户端」时重开。
+    restart_bili_on_start=False 用于运行中修改设置重启后台服务时，不重复重开本来就不需要代理的哔哩哔哩客户端。
+    """
     log = log or (lambda s: None)
+    if shutdown_requested():
+        return False, "软件正在退出，已取消开启自动保存"
+    capture_started_at = time.time()
+    if psutil is None:
+        return False, ("程序组件 psutil 加载失败，无法可靠识别进程与端口；请使用完整便携版运行，"
+                       "或重新安装本软件。")
     if not _is_douyin_exe(cfg.get("douyin_exe") or ""):
         found = ensure_douyin_exe(cfg)
         if found:
@@ -2476,6 +2872,8 @@ def start_capture(cfg, log=None):
     installed = detect_browsers()
     bkeys = [b["key"] for b in selected_browsers(cfg)]
     browser_setting_on = bool(cfg.get("browser_capture", True))
+    browser_auto_reopen = bool(cfg.get("browser_auto_reopen", True))
+    client_auto_reopen = bool(cfg.get("client_auto_reopen", True))
     if not has_douyin and not has_bili and not bkeys:
         if not browser_setting_on:
             return False, "未找到抖音或哔哩哔哩客户端，且「网页视频」已关闭：请到「设置」识别客户端，或在「网页视频」勾选开启。"
@@ -2496,6 +2894,10 @@ def start_capture(cfg, log=None):
     # 1) 已有视频保存服务在运行 → 复用（确保证书受信任、抖音/浏览器连的是当前端口、自动恢复与保存任务在位）
     if snap["running"]:
         log("检测到视频保存服务已在运行，复用现有服务")
+        stale_pids = _stale_mitm_pids(snap, port)
+        if stale_pids:
+            log("清理监听在其它端口的残留视频保存服务进程…")
+            _kill_pids(stale_pids, timeout=4.0)
         changed, notes = clean_system_proxy(port)
         for n in notes:
             log(n)
@@ -2514,10 +2916,26 @@ def start_capture(cfg, log=None):
         if not ok_cert:
             return False, cmsg
         if has_douyin:
-            if not douyin_proxied_on_port(cfg):
-                ok, msg = restart_douyin(cfg, True, log)
-                if not ok:
-                    return False, msg
+            cur_dy = _douyin_capture_state(cfg)
+            if cur_dy["proxied_on_port"]:
+                log("抖音已在自动保存模式运行")
+            elif cur_dy["all"] > 0:
+                if client_auto_reopen:
+                    log("检测到抖音已打开，正在按客户端自动重启设置重开抖音…")
+                    ok_d, msg_d = restart_douyin(cfg, True, log, launch_if_missing=False)
+                    if ok_d:
+                        log("抖音已随自动保存自动重启并接入保存模式")
+                    else:
+                        log("⚠ " + msg_d)
+                elif cur_dy["proxied"] > 0:
+                    log("检测到抖音仍挂在旧端口/其它端口上；手动重启模式：不会自动重开抖音，请点首页「重新打开所选客户端」重连")
+                else:
+                    log("检测到抖音已打开（普通模式）；手动重启模式：不会自动重开抖音，请点首页「重新打开所选客户端」接入保存")
+            else:
+                if client_auto_reopen:
+                    log("抖音当前未打开；不会主动弹出抖音，你自己打开抖音时会自动切换为自动保存模式")
+                else:
+                    log("抖音当前未打开；手动重启模式：不会自动弹出或接管抖音，打开后请点首页「重新打开所选客户端」接入保存")
         else:
             log("未检测到抖音程序，跳过抖音自动保存（网页视频/B站客户端保存不受影响）")
         upstream = worker_upstream_now(port)
@@ -2542,29 +2960,54 @@ def start_capture(cfg, log=None):
                 if browser_proxied_on_port(key, port):
                     names.append(BROWSER_NAMES[key])
                     continue
-                ok_b, msg_b = restart_browser(cfg, key, True, log, exe=installed.get(key))
-                if ok_b:
-                    names.append(BROWSER_NAMES[key])
-                else:
-                    log("⚠ " + msg_b)
-                    browser_errs.append(msg_b)
+                if browser_auto_reopen:
+                    ok_b, msg_b = restart_browser(cfg, key, True, log, exe=installed.get(key))
+                    if ok_b:
+                        names.append(BROWSER_NAMES[key])
+                    else:
+                        log("⚠ " + msg_b)
+                        browser_errs.append(msg_b)
             if names:
                 log("网页视频保存已在运行：" + "、".join(names))
-        # 复用已有服务时也必须确认服务目标真的能工作，不能只凭端口监听就误报成功
-        if browser_setting_on and bkeys and (not names or not worker_ok) and not has_douyin and not ok_bili:
-            _cleanup_proxy(cfg, log)
-            return False, ("网页视频保存没有成功启动：" + ("；".join(browser_errs[:2]) or "未知原因") +
-                           "，已清理干净，系统未改动。")
+            elif bkeys:
+                if browser_auto_reopen:
+                    log("浏览器自动重启没有成功；请点「网页视频」页的「重新打开所选浏览器」重试")
+                else:
+                    log("手动重启模式：浏览器不会自动打开或重启；需要保存网页视频时，请点「网页视频」页的「重新打开所选浏览器」")
+        browser_target_ok = bool(browser_setting_on and bkeys and worker_ok and
+                                 (names or not browser_auto_reopen))
         if not worker_ok and not has_douyin:
             _cleanup_proxy(cfg, log)
             return False, ("视频保存任务没有成功启动：" + ("；".join(browser_errs[:2]) or "未知原因") +
                            "，已清理干净，系统未改动。")
-        if not has_douyin and not names and not ok_bili:
+        if not has_douyin and not browser_target_ok and not ok_bili:
             _cleanup_proxy(cfg, log)
             return False, ("视频保存任务没有成功启动：" + ("；".join(browser_errs[:2]) or "未知原因") +
                            "，已清理干净，系统未改动。")
-        _ensure_aux(cfg, log)
-        return True, refresh_msg or "自动保存已在运行"
+        aux_ok = _ensure_aux(cfg, log, start_ts=capture_started_at)
+        base_msg = refresh_msg or "自动保存已在运行"
+        if has_douyin:
+            cur_dy = _douyin_capture_state(cfg)
+            if not cur_dy["proxied_on_port"]:
+                if cur_dy["all"] > 0:
+                    if client_auto_reopen:
+                        base_msg += "；抖音自动重启没有成功，请点首页「重新打开所选客户端」重试"
+                    else:
+                        base_msg += "；手动重启模式：抖音当前已打开但未接入保存，请点首页「重新打开所选客户端」"
+                else:
+                    if client_auto_reopen:
+                        base_msg += "；打开抖音时会自动启用保存"
+                    else:
+                        base_msg += "；手动重启模式：打开抖音后请点首页「重新打开所选客户端」接入保存"
+        if browser_setting_on and bkeys and not names:
+            if browser_auto_reopen:
+                base_msg += "；浏览器自动重启失败，请点「网页视频」里的「重新打开所选浏览器」重试"
+            else:
+                base_msg += ("；手动重启模式：浏览器不会自动打开，需要保存网页视频时，请点「网页视频」里的"
+                             "「重新打开所选浏览器」")
+        if not aux_ok and (has_douyin or cfg.get("use_watchdog", True)):
+            base_msg += "；后台自动接管/恢复组件未启动，请查看日志"
+        return True, base_msg
 
     # 2) 清理残留的视频保存服务 / 自动恢复 / 网页视频保存任务
     if snap["mitm_pids"]:
@@ -2572,6 +3015,9 @@ def start_capture(cfg, log=None):
         _kill_pids(snap["mitm_pids"], timeout=4.0)
         t0 = time.time()
         while port_listening(port) and time.time() - t0 < 4.0:
+            if _kill_mitm_listener_on_port(port, timeout=2.0):
+                time.sleep(0.25)
+                continue
             time.sleep(0.2)
     kill_aux(True, include_browser_worker=True)
     _clear_bili_hb()
@@ -2672,16 +3118,52 @@ def start_capture(cfg, log=None):
     if not used_direct_fallback:
         clear_upstream_fallback()
 
-    # 8) 重启抖音（只给抖音加 --proxy-server）；没有抖音时只做网页视频保存
+    # 8) 客户端重启：自动模式只重开开启时已打开的抖音/哔哩哔哩，未打开的绝不主动弹出；手动模式不自动重开
     if has_douyin:
-        ok, msg = restart_douyin(cfg, True, log)
-        if not ok:
-            _cleanup_proxy(cfg, log)
-            return False, msg
+        cur_dy = _douyin_capture_state(cfg)
+        if cur_dy["proxied_on_port"]:
+            log("抖音已在自动保存模式运行")
+        elif cur_dy["all"] > 0:
+            if client_auto_reopen:
+                log("检测到抖音已经打开（普通模式或旧端口），正在按客户端自动重启设置关闭并重开抖音…")
+                ok_d, msg_d = restart_douyin(cfg, True, log, launch_if_missing=False)
+                if ok_d and douyin_proxied_on_port(cfg):
+                    log("抖音已自动重启并进入自动保存模式")
+                else:
+                    if not ok_d:
+                        log("⚠ " + msg_d)
+                    log("抖音自动重启没有成功；请关闭抖音后重新打开，或点首页「重新打开所选客户端」重试")
+            elif cur_dy["proxied"] > 0:
+                log("检测到抖音仍挂在旧端口/其它端口上；手动重启模式：不会自动重开抖音，请点首页「重新打开所选客户端」重连")
+            else:
+                log("检测到抖音已经打开（普通模式）；手动重启模式：不会自动重开抖音，请点首页「重新打开所选客户端」接入保存")
+        else:
+            if client_auto_reopen:
+                log("抖音当前未打开；软件不会主动弹出抖音，你自己打开抖音时会自动切换为自动保存模式")
+            else:
+                log("抖音当前未打开；手动重启模式：不会自动弹出或接管抖音，打开后请点首页「重新打开所选客户端」接入保存")
     else:
         log("未检测到抖音程序，跳过抖音自动保存（网页视频/B站客户端保存不受影响）")
 
-    # 9) 启动视频保存任务（网页视频 + 哔哩哔哩客户端日志监听）+ 重启所选浏览器（只给浏览器加 --proxy-server）
+    # 9) 启动视频保存任务（网页视频 + 哔哩哔哩客户端日志监听）
+    # 哔哩哔哩客户端不需要代理；自动重启模式仅当它已经打开时重开一次（在日志监听启动前，避免读取旧会话）。
+    bili_restart_errs = []
+    if has_bili and restart_bili_on_start:
+        try:
+            bili_open_now = bool(get_bili_procs(cfg))
+        except Exception:
+            bili_open_now = False
+        if bili_open_now:
+            if client_auto_reopen:
+                log("检测到哔哩哔哩客户端已经打开，正在按客户端自动重启设置关闭并重开…")
+                ok_br, msg_br = restart_bili_client(cfg, log)
+                if not ok_br:
+                    log("⚠ " + msg_br)
+                    bili_restart_errs.append(msg_br)
+            else:
+                log("检测到哔哩哔哩客户端已经打开；手动重启模式：不会自动重开，需要时请点首页「重新打开所选客户端」")
+        else:
+            log("哔哩哔哩客户端当前未打开；不会主动弹出，打开后日志监听会自动保存视频")
     browser_names = []
     browser_errs = []
     worker_ok = True
@@ -2695,14 +3177,24 @@ def start_capture(cfg, log=None):
         if not bkeys:
             log("未勾选或未安装可用的 Edge/Chrome，网页视频保存本次未启用")
         for key in bkeys:
-            ok_b, msg_b = restart_browser(cfg, key, True, log, exe=installed.get(key))
-            if ok_b:
+            if browser_proxied_on_port(key, port):
                 browser_names.append(BROWSER_NAMES[key])
-            else:
-                log("⚠ " + msg_b)
-                browser_errs.append(msg_b)
+                continue
+            if browser_auto_reopen:
+                ok_b, msg_b = restart_browser(cfg, key, True, log, exe=installed.get(key))
+                if ok_b:
+                    browser_names.append(BROWSER_NAMES[key])
+                else:
+                    log("⚠ " + msg_b)
+                    browser_errs.append(msg_b)
         if browser_names:
-            log("网页视频保存已启用：" + "、".join(browser_names) + "（已保留原登录状态和标签页）")
+            note = "（已保留原登录状态和标签页）" if browser_auto_reopen else ""
+            log("网页视频保存已连接：" + "、".join(browser_names) + note)
+        elif bkeys:
+            if browser_auto_reopen:
+                log("浏览器自动重启没有成功；请点「网页视频」页的「重新打开所选浏览器」重试")
+            else:
+                log("手动重启模式：浏览器不会自动打开或重启；需要保存网页视频时，请点「网页视频」页的「重新打开所选浏览器」")
     else:
         log("网页视频保存已在设置中关闭" + ("，仅启用客户端自动保存" if (has_douyin or has_bili) else ""))
 
@@ -2715,26 +3207,25 @@ def start_capture(cfg, log=None):
             log("⚠ " + bmsg)
             browser_errs.append(bmsg)
 
-    if browser_setting_on and bkeys and (not browser_names or not worker_ok) and not has_douyin and not bili_ok:
-        _cleanup_proxy(cfg, log)
-        return False, ("网页视频保存没有成功启动：" + ("；".join(browser_errs[:2]) or "未知原因") +
-                       "，已清理干净，系统未改动。")
+    browser_target_ok = bool(browser_setting_on and bkeys and worker_ok and
+                             (browser_names or not browser_auto_reopen))
     if not worker_ok and not has_douyin:
-        # 浏览器 / B站在没有下载 worker 时即使代理或日志监听起来了也存不下视频，不能误报成功
+        # 浏览器 / B站在没有下载 worker 时即使日志监听起来了也存不下视频，不能误报成功
         _cleanup_proxy(cfg, log)
         return False, ("视频保存任务没有成功启动：" + ("；".join(browser_errs[:2]) or "未知原因") +
                        "，已清理干净，系统未改动。")
-    if not has_douyin and not browser_names and not bili_ok:
+    if not has_douyin and not browser_target_ok and not bili_ok:
         _cleanup_proxy(cfg, log)
         return False, ("视频保存任务没有成功启动：" + ("；".join(browser_errs[:2]) or "未知原因") +
                        "，已清理干净，系统未改动。")
 
-    # 10) 自动恢复
-    _ensure_aux(cfg, log)
+    # 10) 后台守卫：自动重启模式下手动打开抖音时自动切到代理模式；手动重启模式不自动接管；按配置决定是否同时做服务崩溃恢复
+    aux_ok = _ensure_aux(cfg, log, start_ts=capture_started_at)
 
-    # 11) 等几秒看是否连上代理（哔哩哔哩客户端不走代理，仅抖音/浏览器需要）
+    # 11) 仅在已有目标实际连上代理时短暂等待连接（抖音等待用户自己打开时不空等）
     conns = 0
-    if has_douyin or browser_names:
+    douyin_ready = bool(has_douyin and douyin_proxied_on_port(cfg))
+    if douyin_ready or browser_names:
         for _ in range(8):
             time.sleep(0.7)
             conns = count_estab(port)
@@ -2744,9 +3235,14 @@ def start_capture(cfg, log=None):
             log(f"已有 {conns} 条连接连上视频保存服务")
         else:
             log("等待抖音/浏览器连上视频保存服务…")
+    elif has_douyin:
+        if client_auto_reopen:
+            log("抖音尚未处于自动保存模式，不等待连接；你自己打开抖音后会自动接管")
+        else:
+            log("抖音尚未处于自动保存模式，不等待连接；手动重启模式：请点首页「重新打开所选客户端」")
 
     targets = []
-    if has_douyin:
+    if douyin_ready:
         targets.append("抖音")
     if has_bili and bili_ok:
         targets.append("哔哩哔哩客户端")
@@ -2757,9 +3253,247 @@ def start_capture(cfg, log=None):
             final += "（浏览器部分未启用）"
     else:
         final = "自动保存已开启"
+    if has_douyin and not douyin_ready:
+        cur_dy = _douyin_capture_state(cfg)
+        if cur_dy["all"] > 0:
+            if client_auto_reopen:
+                final += "；抖音自动重启没有成功，请关闭抖音后重新打开，或点首页「重新打开所选客户端」重试"
+            else:
+                final += "；手动重启模式：抖音当前已打开但未接入保存，请点首页「重新打开所选客户端」"
+        else:
+            if client_auto_reopen:
+                final += "；抖音会自动等待：你自己打开抖音后自动启用保存（不会主动弹出抖音）"
+            else:
+                final += "；手动重启模式：抖音未打开；打开后请点首页「重新打开所选客户端」接入保存"
+    if bili_restart_errs:
+        final += "；哔哩哔哩客户端自动重启没有成功，请点首页「重新打开所选客户端」重试"
+    if browser_setting_on and bkeys and not browser_names:
+        if browser_auto_reopen:
+            final += "；浏览器自动重启失败，请点「网页视频」里的「重新打开所选浏览器」重试"
+        else:
+            final += ("；手动重启模式：浏览器不会自动打开，需要保存网页视频时，请点「网页视频」里的"
+                      "「重新打开所选浏览器」")
+    if not aux_ok and (has_douyin or cfg.get("use_watchdog", True)):
+        final += "；后台自动接管/恢复组件未启动，请查看日志"
     if up_url:
         final += "；外网站点会自动经外部网络代理访问"
     return True, final
+
+
+def _own_background_pids(snap):
+    """汇总快照里属于本软件的后台进程 PID（含仅监视抖音的守卫与旧端口残留 worker）。"""
+    pids = []
+    for key in ("watchdog_pids", "douyin_watcher_pids", "mitm_pids", "browser_worker_pids"):
+        for pid in (snap or {}).get(key) or []:
+            try:
+                pid = int(pid)
+            except Exception:
+                continue
+            if pid > 0 and pid not in pids:
+                pids.append(pid)
+    return pids
+
+
+def background_shutdown_needed(snap):
+    """退出界面时是否需要清理后台：含只有抖音监视守卫在跑、端口或进程被本软件占用等情况。"""
+    s = snap or {}
+    return bool(s.get("running") or s.get("mitm_pids") or s.get("watchdog_pids")
+                or s.get("douyin_watcher_pids") or s.get("browser_worker_pids")
+                or s.get("douyin_proxied") or s.get("browser_proxied") or s.get("proxy_risky"))
+
+
+def _own_listener_ports(ports):
+    busy = []
+    for p in sorted(set(ports)):
+        try:
+            if port_listening(p) and _our_mitm_pid_on_port(p):
+                busy.append(int(p))
+        except Exception:
+            continue
+    return busy
+
+
+def _scan_own_background_snapshot():
+    """不依赖浏览器/客户端检测的轻量后台进程扫描：snapshot() 异常时退出清理仍能定位本软件后台。
+    只匹配命令行带当前 DATA_DIR 的本软件 worker/守卫/网页视频脚本。"""
+    out = {"mitm_pids": [], "mitm_worker_ports": [],
+           "watchdog_pids": [], "douyin_watcher_pids": [], "browser_worker_pids": []}
+    if psutil is None:
+        return out
+    data_norm = DATA_DIR.lower().replace("/", "\\")
+    try:
+        iterator = psutil.process_iter(["pid", "name", "cmdline"])
+    except Exception:
+        return out
+    for p in iterator:
+        try:
+            info = p.info
+            pid = int(info.get("pid") or 0)
+            name = (info.get("name") or "").lower()
+            if not pid or name in ("cmd.exe", "conhost.exe"):
+                continue
+            low = " ".join(info.get("cmdline") or []).lower().replace("/", "\\")
+        except Exception:
+            continue
+        if not data_norm or data_norm not in low:
+            continue
+        if "worker_mitm.py" in low or ("mitmdump" in low and "capture_addon" in low):
+            out["mitm_pids"].append(pid)
+            mport = 0
+            mm = re.search(r"--listen-port(?:=|\s+)(\d+)", low)
+            if mm:
+                try:
+                    mport = int(mm.group(1))
+                except Exception:
+                    mport = 0
+            out["mitm_worker_ports"].append({"pid": pid, "port": mport})
+        elif "worker_guard.py" in low:
+            if "--no-recover-service" in low:
+                out["douyin_watcher_pids"].append(pid)
+            else:
+                out["watchdog_pids"].append(pid)
+        elif "browser_worker.py" in low:
+            out["browser_worker_pids"].append(pid)
+    return out
+
+
+def _snapshot_for_cleanup(cfg):
+    """优先用完整 snapshot；其抛异常（如客户端检测故障）时退回轻量后台扫描，确保退出清理不静默失效。"""
+    try:
+        snap = snapshot(cfg)
+        if isinstance(snap, dict):
+            return snap
+    except Exception:
+        pass
+    return _scan_own_background_snapshot()
+
+
+def _listening_ports_for_pids(pids):
+    """收集指定 PID 正在 TCP 监听的端口（用于补齐命令行未能解析出端口的旧 worker）。"""
+    found = set()
+    if psutil is None or not pids:
+        return found
+    try:
+        pid_set = {int(x) for x in pids}
+    except Exception:
+        return found
+    try:
+        conns = psutil.net_connections(kind="tcp")
+    except Exception:
+        return found
+    for c in conns:
+        try:
+            if (c.status == psutil.CONN_LISTEN and getattr(c, "pid", None) in pid_set
+                    and c.laddr and getattr(c.laddr, "port", None)):
+                found.add(int(c.laddr.port))
+        except Exception:
+            continue
+    return found
+
+
+def cleanup_background_processes(cfg, log=None):
+    """兜底收尾：结束后台守卫、视频保存 worker、网页视频/哔哩哔哩 worker（含 yt-dlp/ffmpeg 子进程）
+    并释放本软件监听的端口（包括旧端口残留 worker）。只处理属于本软件 DATA_DIR 的后台脚本与
+    本软件自己的端口监听者，绝不结束其他程序。返回 (remaining_pids, busy_own_ports)。
+    退出流程（shutdown_requested=True）还会清理全部已登记子进程（下载/证书/curl 等短进程）；
+    正常停止自动保存时只清 background 类，绝不打断正在进行的链接下载。
+    """
+    log = log or (lambda s: None)
+    ports = set()
+    try:
+        ports.add(int((cfg or {}).get("port", 8080)))
+    except Exception:
+        ports.add(8080)
+    tracked_kinds = None if shutdown_requested() else ("background",)
+    tracked_alive = cleanup_tracked_processes(kinds=tracked_kinds, log=log)
+
+    def _collect(snap_obj):
+        s = snap_obj or {}
+        for it in s.get("mitm_worker_ports") or []:
+            try:
+                p2 = int(it.get("port") or 0)
+                if p2 > 0:
+                    ports.add(p2)
+            except Exception:
+                pass
+        plist = _own_background_pids(s)
+        for pid in plist:
+            if pid not in pids:
+                pids.append(pid)
+        try:
+            ports.update(_listening_ports_for_pids(plist))
+        except Exception:
+            pass
+
+    snap = _snapshot_for_cleanup(cfg)
+    pids = []
+    _collect(snap)
+    for pid in tracked_alive or []:
+        try:
+            pid = int(pid)
+        except Exception:
+            continue
+        if pid > 0 and pid not in pids:
+            pids.append(pid)
+    busy = _own_listener_ports(ports)
+    if not pids and not busy:
+        try:
+            _clear_bili_hb()
+        except Exception:
+            pass
+        return [], []
+    log("正在强制清理剩余后台进程与端口…")
+    for pass_no in range(2):
+        if pids:
+            _kill_pids(pids, timeout=4.0 if pass_no == 0 else 2.5)
+        for p2 in list(ports):
+            try:
+                if port_listening(p2) and _our_mitm_pid_on_port(p2):
+                    _kill_mitm_listener_on_port(p2, timeout=2.5)
+            except Exception:
+                pass
+        time.sleep(0.15)
+        ta = cleanup_tracked_processes(kinds=tracked_kinds, log=log)
+        snap2 = _snapshot_for_cleanup(cfg)
+        pids = []
+        _collect(snap2)
+        for pid in ta or []:
+            try:
+                pid = int(pid)
+            except Exception:
+                continue
+            if pid > 0 and pid not in pids:
+                pids.append(pid)
+        busy = _own_listener_ports(ports)
+        if not pids and not busy:
+            try:
+                _clear_bili_hb()
+            except Exception:
+                pass
+            return [], []
+    # 给 Windows 进程退出/释放 socket 留一点最后缓冲时间，再复核一次
+    t0 = time.time()
+    while time.time() - t0 < 1.5:
+        time.sleep(0.15)
+        ta = cleanup_tracked_processes(kinds=tracked_kinds, log=log)
+        snapf = _snapshot_for_cleanup(cfg)
+        pids = []
+        _collect(snapf)
+        for pid in ta or []:
+            try:
+                pid = int(pid)
+            except Exception:
+                continue
+            if pid > 0 and pid not in pids:
+                pids.append(pid)
+        busy = _own_listener_ports(ports)
+        if not pids and not busy:
+            break
+    try:
+        _clear_bili_hb()
+    except Exception:
+        pass
+    return pids, busy
 
 
 def _cleanup_proxy(cfg, log=None):
@@ -2767,8 +3501,8 @@ def _cleanup_proxy(cfg, log=None):
     log = log or (lambda s: None)
     clear_upstream_fallback()
     try:
-        kill_aux(True, include_browser_worker=True)
-        snap = snapshot(cfg)
+        kill_aux(True, include_browser_worker=True, cfg=cfg)
+        snap = _snapshot_for_cleanup(cfg)
         if snap.get("mitm_pids"):
             _kill_pids(snap["mitm_pids"], timeout=4.0)
         if snap.get("browser_worker_pids"):
@@ -2777,9 +3511,18 @@ def _cleanup_proxy(cfg, log=None):
     except Exception:
         pass
     try:
+        cleanup_background_processes(cfg, log)
+    except Exception:
+        pass
+    try:
         port = int(cfg.get("port", 8080))
     except Exception:
         port = 8080
+    try:
+        if port_listening(port) and _our_mitm_pid_on_port(port):
+            _kill_mitm_listener_on_port(port, timeout=3.0)
+    except Exception:
+        pass
     try:
         clean_system_proxy(port, log=log)
     except Exception:
@@ -2801,18 +3544,25 @@ def _cleanup_proxy(cfg, log=None):
 
 def stop_mitm_only(cfg, log=None):
     log = log or (lambda s: None)
-    snap = snapshot(cfg)
+    snap = _snapshot_for_cleanup(cfg)
     if snap.get("mitm_pids"):
         log("正在停止视频保存服务…")
         _kill_pids(snap["mitm_pids"], timeout=4.0)
+    try:
+        _kill_mitm_listener_on_port(int(cfg.get("port", 8080)), timeout=3.0)
+    except Exception:
+        pass
 
 
-def stop_capture(cfg, log=None, restart_douyin_plain=True):
-    """关闭自动视频保存并把抖音与浏览器恢复普通联网。返回 (ok, message)。"""
+def stop_capture(cfg, log=None, restart_douyin_plain=True, restore_browsers=True):
+    """关闭自动视频保存并把抖音与浏览器恢复普通联网。返回 (ok, message)。
+    restart_douyin_plain / restore_browsers 设为 False 时只停后台服务，不关闭或重启用户已打开的应用
+    （用于运行中应用设置：端口不变时可无缝复用，不会突然弹出新窗口）。
+    """
     log = log or (lambda s: None)
     clear_upstream_fallback()
-    kill_aux(True, include_browser_worker=True)
-    snap = snapshot(cfg)
+    kill_aux(True, include_browser_worker=True, cfg=cfg)
+    snap = _snapshot_for_cleanup(cfg)
     if snap.get("mitm_pids"):
         log("正在停止视频保存服务…")
         _kill_pids(snap["mitm_pids"], timeout=4.5)
@@ -2826,6 +3576,9 @@ def stop_capture(cfg, log=None, restart_douyin_plain=True):
         port = 8080
     t0 = time.time()
     while port_listening(port) and time.time() - t0 < 4.0:
+        if _kill_mitm_listener_on_port(port, timeout=2.0):
+            time.sleep(0.25)
+            continue
         time.sleep(0.2)
     changed, notes = clean_system_proxy(port)
     for n in notes:
@@ -2841,20 +3594,81 @@ def stop_capture(cfg, log=None, restart_douyin_plain=True):
             ok, msg = restart_douyin(cfg, False, log)
             if not ok:
                 errs.append("恢复抖音失败：" + msg)
-    restored, berrs = restore_browsers_plain(cfg, log)
-    if berrs:
-        errs.extend(berrs)
+    restored, berrs = ([], [])
+    if restore_browsers:
+        restored, berrs = restore_browsers_plain(cfg, log)
+        if berrs:
+            errs.extend(berrs)
+    remaining, busy_ports = cleanup_background_processes(cfg, log)
+    cleanup_err = ""
+    if remaining or busy_ports:
+        bits = []
+        if remaining:
+            bits.append("进程 PID " + "、".join(str(x) for x in remaining))
+        if busy_ports:
+            bits.append("端口 " + "、".join(str(x) for x in busy_ports))
+        cleanup_err = "后台未完全退出（" + "；".join(bits) + "）"
+    if errs and cleanup_err:
+        return False, "视频保存已停止，但恢复时出错：" + "；".join(errs[:2]) + "；" + cleanup_err
     if errs:
         return False, "视频保存已停止，但恢复时出错：" + "；".join(errs[:2])
+    if cleanup_err:
+        return False, "自动保存已停止，但" + cleanup_err
     extra = ("，浏览器已恢复普通联网：" + "、".join(restored)) if restored else ""
     return True, "自动保存已关闭，已恢复正常联网" + extra
+
+
+def restart_capture_for_settings(old_cfg, new_cfg, log=None):
+    """运行中应用新设置：只重启后台保存服务与自动恢复组件，不主动关闭或重启客户端（设置重启本身触发）。
+    端口不变时，仍在运行的抖音/浏览器保持连接，新设置立即生效且不会弹出新窗口；
+    端口变化时按客户端/浏览器各自的自动或手动重启设置处理；哔哩哔哩不依赖代理，不重复重开。
+    """
+    log = log or (lambda s: None)
+    if shutdown_requested():
+        return False, "软件正在退出，已取消应用设置"
+    try:
+        old_port = int(old_cfg.get("port", 8080))
+    except Exception:
+        old_port = 8080
+    old_proxied = []
+    try:
+        old_proxied = [k for k in ("edge", "chrome") if browser_proxied_on_port(k, old_port)]
+    except Exception:
+        pass
+    old_sel = set()
+    try:
+        if old_cfg.get("browser_capture", True):
+            old_sel = {b["key"] for b in selected_browsers(old_cfg)}
+    except Exception:
+        pass
+    try:
+        stop_capture(dict(old_cfg), log, restart_douyin_plain=False, restore_browsers=False)
+    except Exception as e:
+        log(f"停止旧保存服务时出错：{e}")
+    ok, msg = start_capture(new_cfg, log, restart_bili_on_start=False)
+    # 被用户取消勾选/关闭网页视频的浏览器要恢复普通联网；仍勾选且端口未变的保持连接、不重启窗口。
+    try:
+        new_sel = {b["key"] for b in selected_browsers(new_cfg)} if new_cfg.get("browser_capture", True) else set()
+        need_plain = [k for k in old_proxied if k in old_sel and k not in new_sel]
+        if need_plain:
+            restore_browsers_plain(old_cfg, log, keys=need_plain)
+        try:
+            new_port = int(new_cfg.get("port", 8080))
+        except Exception:
+            new_port = old_port
+        if (new_port != old_port and any(k in new_sel for k in old_proxied)
+                and not bool(new_cfg.get("browser_auto_reopen", True))):
+            log("保存端口已变化：已打开的浏览器仍指向旧端口，请点「网页视频」页的「重新打开所选浏览器」重新连接")
+    except Exception:
+        pass
+    return ok, msg
 
 
 def emergency_restore(cfg, log=None):
     """恢复正常网络：杀视频保存/自动恢复/保存任务，清理异常系统代理，把抖音和浏览器恢复普通联网。"""
     log = log or (lambda s: None)
     clear_upstream_fallback()
-    kill_aux(True, include_browser_worker=True)
+    kill_aux(True, include_browser_worker=True, cfg=cfg)
     snap = snapshot(cfg)
     if snap.get("mitm_pids"):
         log("正在清理视频保存服务进程…")
@@ -2869,6 +3683,9 @@ def emergency_restore(cfg, log=None):
         port = 8080
     t0 = time.time()
     while port_listening(port) and time.time() - t0 < 3.0:
+        if _kill_mitm_listener_on_port(port, timeout=2.0):
+            time.sleep(0.25)
+            continue
         time.sleep(0.2)
     changed, notes = clean_system_proxy(port)
     for n in notes:
@@ -2891,6 +3708,14 @@ def emergency_restore(cfg, log=None):
     restored, berrs = restore_browsers_plain(cfg, log)
     if berrs:
         errs.extend(berrs)
+    remaining, busy_ports = cleanup_background_processes(cfg, log)
+    if remaining or busy_ports:
+        bits = []
+        if remaining:
+            bits.append("进程 PID " + "、".join(str(x) for x in remaining))
+        if busy_ports:
+            bits.append("端口 " + "、".join(str(x) for x in busy_ports))
+        errs.append("后台未完全退出（" + "；".join(bits) + "）")
     if errs:
         return False, "已停止视频保存服务，但恢复时出错：" + "；".join(errs[:2])
     ok, code = test_direct_net(8)
@@ -3170,6 +3995,7 @@ def translate_event(ev, lang=None):
 
 _UI_MSG_EN_EXACT = {
     "自动保存已开启": "Auto-save started",
+    "自动保存已开启：": "Auto-save started: ",
     "自动保存已在运行": "Auto-save is already running",
     "自动保存已关闭，已恢复正常联网": "Auto-save stopped and normal networking restored",
     "已检测到网络代理变化并自动切换完成，请刷新当前网页继续播放":
@@ -3258,6 +4084,37 @@ _UI_MSG_EN_SUBS = (
     ("，已清理干净，系统未改动。", "; everything was cleaned up and the system was not changed."),
     (",已清理干净，系统未改动。", "; everything was cleaned up and the system was not changed."),
     ("；外网站点会自动经外部网络代理访问", "; overseas sites will use the network proxy automatically"),
+    ("；抖音会自动等待：你自己打开抖音后自动启用保存（不会主动弹出抖音）",
+     "; Douyin is waiting: open Douyin yourself and auto-save will start automatically (this app will not launch Douyin)"),
+    ("；抖音自动重启没有成功，请关闭抖音后重新打开，或点首页「重新打开所选客户端」重试",
+     "; Douyin auto-reopen failed; close and reopen Douyin, or click \"Reopen selected clients\" on the Auto-save tab to retry"),
+    ("；抖音自动重启没有成功，请点首页「重新打开所选客户端」重试",
+     "; Douyin auto-reopen failed; click \"Reopen selected clients\" on the Auto-save tab to retry"),
+    ("；手动重启模式：抖音当前已打开但未接入保存，请点首页「重新打开所选客户端」",
+     "; manual reopen mode: Douyin is open but not connected; click \"Reopen selected clients\" on the Auto-save tab"),
+    ("；手动重启模式：打开抖音后请点首页「重新打开所选客户端」接入保存",
+     "; manual reopen mode: after opening Douyin, click \"Reopen selected clients\" on the Auto-save tab to connect"),
+    ("；手动重启模式：抖音未打开；打开后请点首页「重新打开所选客户端」接入保存",
+     "; manual reopen mode: Douyin is not running; open it and click \"Reopen selected clients\" on the Auto-save tab to connect"),
+    ("；哔哩哔哩客户端自动重启没有成功，请点首页「重新打开所选客户端」重试",
+     "; Bilibili app auto-reopen failed; click \"Reopen selected clients\" on the Auto-save tab to retry"),
+    ("；抖音当前已打开但未处于自动保存状态（普通模式或旧端口），关闭后重新打开会自动启用保存",
+     "; Douyin is open but not in capture mode (normal mode or old port); close and reopen it to enable auto-save"),
+    ("；检测到抖音当前不是自动保存状态（普通模式或旧端口），关闭后重新打开会自动启用保存",
+     "; Douyin is currently not in capture mode (normal mode or old port); close and reopen it to enable auto-save"),
+    ("；浏览器自动重启失败，请点「网页视频」里的「重新打开所选浏览器」重试",
+     "; browser auto-reopen failed; click \"Reopen selected browsers\" on the Web video tab to retry"),
+    ("；手动重启模式：浏览器不会自动打开，需要保存网页视频时，请点「网页视频」里的「重新打开所选浏览器」",
+     "; manual reopen mode: browsers are not opened automatically; to capture web video, click \"Reopen selected browsers\" on the Web video tab"),
+    ("手动重启模式：浏览器不会自动打开或重启；需要保存网页视频时，请点「网页视频」页的「重新打开所选浏览器」",
+     "Manual reopen mode: browsers are not opened or restarted automatically; to capture web video, click \"Reopen selected browsers\" on the Web video tab"),
+    ("浏览器自动重启没有成功；请点「网页视频」页的「重新打开所选浏览器」重试",
+     "Browser auto-reopen did not succeed; click \"Reopen selected browsers\" on the Web video tab to retry"),
+        ("；后台自动接管/恢复组件未启动，请查看日志",
+     "; background takeover/recovery component did not start; check the log"),
+    ("保存端口已变化：已打开的浏览器仍指向旧端口，请点「网页视频」页的「重新打开所选浏览器」重新连接",
+     "Save port changed: open browsers still point to the old port; click \"Reopen selected browsers\" on the Web video tab to reconnect"),
+    ("；打开抖音时会自动启用保存", "; auto-save turns on automatically when you open Douyin"),
     ("里播放的视频会自动保存", " are saved automatically"),
     ("（浏览器部分未启用）", " (browser capture not enabled)"),
     ("；直连网络测试 ", "; direct network test "),
@@ -3354,7 +4211,8 @@ def list_saved_videos(save_dir, limit=None):
                     st = de.stat()
                     stem = os.path.splitext(de.name)[0]
                     title = stem
-                    m = re.match(r"^(.*)_([0-9A-Za-z]{6,12})$", stem)
+                    # 去掉末尾的下载器 ID：短哈希/BV 号（6–12 位）或抖音等长数字作品 ID（13–25 位）
+                    m = re.match(r"^(.*)_([0-9A-Za-z]{6,12}|\d{13,25})$", stem)
                     if m and m.group(1).strip():
                         title = m.group(1).strip()
                     items.append({"name": de.name, "path": de.path, "size": st.st_size,
@@ -3527,17 +4385,20 @@ def _run_douyin_worker(url, out_dir, on_line, on_progress, cancel_event, proc_ho
     if not os.path.isfile(WORKER_DOWNLOAD):
         on_line(f"缺少抖音下载脚本：{WORKER_DOWNLOAD}")
         return False, False, "", ""
+    if cancel_event.is_set() or shutdown_requested():
+        return True, False, "已取消", ""
     try:
-        proc = subprocess.Popen(
+        proc = _spawn_process(
             [PYTHON, "-u", WORKER_DOWNLOAD, "--url", url, "--out-dir", out_dir],
+            track=proc_holder, kind="download",
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace", bufsize=1,
             env=_worker_env(""), creationflags=CREATE_NO_WINDOW)
     except Exception as e:
+        if cancel_event.is_set() or shutdown_requested():
+            return True, False, "已取消", ""
         on_line(f"无法启动抖音下载进程：{e}")
         return False, False, "", ""
-    if proc_holder is not None:
-        proc_holder["proc"] = proc
     filepath = ""
     not_handled = False
     err = ""
@@ -3564,7 +4425,7 @@ def _run_douyin_worker(url, out_dir, on_line, on_progress, cancel_event, proc_ho
             tail.append(line)
             if len(tail) > 30:
                 tail = tail[-30:]
-            if cancel_event.is_set():
+            if cancel_event.is_set() or shutdown_requested():
                 terminate_process_tree(proc, timeout=5.0)
                 break
         try:
@@ -3575,7 +4436,7 @@ def _run_douyin_worker(url, out_dir, on_line, on_progress, cancel_event, proc_ho
     finally:
         if proc_holder is not None:
             proc_holder.pop("proc", None)
-    if cancel_event.is_set():
+    if cancel_event.is_set() or shutdown_requested():
         return True, False, "已取消", ""
     if not_handled:
         return False, False, "", ""
@@ -3626,6 +4487,31 @@ def _url_should_use_upstream(url):
     if any(host == d or host.endswith("." + d) for d in _DIRECT_LINK_DOMAINS):
         return False
     return True
+
+
+def _is_youtube_link(url):
+    try:
+        h = (urllib.parse.urlparse(str(url or "")).hostname or "").lower().rstrip(".")
+    except Exception:
+        return False
+    return (h == "youtu.be" or h == "youtube.com" or h.endswith(".youtube.com")
+            or h == "youtube-nocookie.com" or h.endswith(".youtube-nocookie.com"))
+
+
+def _is_youtube_bot_error(text):
+    low = str(text or "").lower()
+    return ("sign in to confirm" in low or "not a bot" in low
+            or "confirm you're not a bot" in low or "confirm you are not a bot" in low)
+
+
+def _youtube_link_fallback_arg_sets(url):
+    """YouTube 出现“Sign in to confirm you're not a bot”时的自动重试参数组（与网页抓取 worker 保持一致）。"""
+    if not _is_youtube_link(url):
+        return []
+    return [
+        ["--extractor-args", "youtube:player_client=tv,web_safari,android_vr,ios"],
+        ["--extractor-args", "youtube:player_client=web_embedded,mweb,ios;player_skip=webpage"],
+    ]
 
 
 def build_ytdlp_args(url, cfg, out_dir, proxy=""):
@@ -3767,7 +4653,8 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
         before_files = set(os.listdir(out_dir))
     except Exception:
         before_files = set()
-    if cancel_event.is_set():
+    if cancel_event.is_set() or shutdown_requested():
+        _cleanup_partial_files(out_dir, before_files)
         return False, _i18n.pick(lg, "已取消", "Cancelled"), ""
     # 抖音链接优先走原生无水印解析：不依赖 yt-dlp，只有原生解析不可用/失败时才回退到 yt-dlp
     if is_douyin_video_url(url):
@@ -3795,78 +4682,94 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
             link_proxy = ""
         if link_proxy:
             on_line(_i18n.pickf(lg, "检测到可用网络代理，国外站点将通过它下载：{p}", "Network proxy detected; overseas sites will download through it: {p}", p=link_proxy))
-    args = build_ytdlp_args(url, cfg, out_dir, proxy=link_proxy)
+    base_args = build_ytdlp_args(url, cfg, out_dir, proxy=link_proxy)
     env = _worker_env("")
-    try:
-        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
-                                errors="replace", bufsize=1, env=env,
-                                creationflags=CREATE_NO_WINDOW)
-    except Exception as e:
-        return False, _i18n.pickf(lg, "无法启动下载器：{e}", "Could not start downloader: {e}", e=e), ""
-    if proc_holder is not None:
-        proc_holder["proc"] = proc
-    filepath = ""
-    tail = []
+    attempts = [[]] + _youtube_link_fallback_arg_sets(url)
     pct_re = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
     rc = None
-    try:
-        for line in proc.stdout:
-            line = line.rstrip("\r\n")
-            if not line:
-                continue
-            if line.startswith("FILE:"):
-                filepath = line[5:].strip()
-            m = pct_re.search(line)
-            if m:
+    for attempt_i, extra_args in enumerate(attempts):
+        if cancel_event.is_set() or shutdown_requested():
+            _cleanup_partial_files(out_dir, before_files)
+            return False, _i18n.pick(lg, "已取消", "Cancelled"), ""
+        if attempt_i > 0:
+            on_line(_i18n.pickf(lg, "YouTube 检测到人机验证，自动切换解析通道重试（第 %d 次）…",
+                                "YouTube bot check detected; retrying with fallback parser %d…", n=attempt_i))
+        # 重试参数必须插在 URL 之前
+        args = list(base_args[:-1]) + list(extra_args) + [base_args[-1]] if extra_args else list(base_args)
+        try:
+            proc = _spawn_process(args, track=proc_holder, kind="download", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+                                  errors="replace", bufsize=1, env=env,
+                                  creationflags=CREATE_NO_WINDOW)
+        except Exception as e:
+            if cancel_event.is_set() or shutdown_requested():
+                _cleanup_partial_files(out_dir, before_files)
+                return False, _i18n.pick(lg, "已取消", "Cancelled"), ""
+            return False, _i18n.pickf(lg, "无法启动下载器：{e}", "Could not start downloader: {e}", e=e), ""
+        filepath = ""
+        tail = []
+        rc = None
+        try:
+            for line in proc.stdout:
+                line = line.rstrip("\r\n")
+                if not line:
+                    continue
+                if line.startswith("FILE:"):
+                    filepath = line[5:].strip()
+                m = pct_re.search(line)
+                if m:
+                    try:
+                        on_progress(min(100.0, float(m.group(1))))
+                    except Exception:
+                        pass
+                tail.append(line)
+                if len(tail) > 60:
+                    tail = tail[-60:]
+                on_line(line)
+                if cancel_event.is_set() or shutdown_requested():
+                    terminate_process_tree(proc, timeout=5.0)
+                    break
+            try:
+                rc = proc.wait(timeout=10)
+            except Exception:
+                proc.kill()
+                rc = proc.wait()
+        finally:
+            if proc_holder is not None:
+                proc_holder.pop("proc", None)
+        if cancel_event.is_set() or shutdown_requested():
+            _cleanup_partial_files(out_dir, before_files)
+            return False, _i18n.pick(lg, "已取消", "Cancelled"), ""
+        if rc == 0:
+            if filepath and not os.path.isabs(filepath):
+                filepath = os.path.join(out_dir, filepath)
+            if not filepath or not os.path.isfile(filepath):
+                # 只认本次新产生的视频文件，绝不把下载目录里以前存在的旧视频冒充成本次结果
+                new_items = []
                 try:
-                    on_progress(min(100.0, float(m.group(1))))
+                    for it in list_saved_videos(out_dir):
+                        if it["name"] not in before_files:
+                            new_items.append(it)
+                except Exception:
+                    new_items = []
+                filepath = new_items[0]["path"] if new_items else ""
+            if filepath and os.path.isfile(filepath):
+                try:
+                    on_progress(100.0)
                 except Exception:
                     pass
-            tail.append(line)
-            if len(tail) > 60:
-                tail = tail[-60:]
-            on_line(line)
-            if cancel_event.is_set():
-                terminate_process_tree(proc, timeout=5.0)
-                break
-        try:
-            rc = proc.wait(timeout=10)
-        except Exception:
-            proc.kill()
-            rc = proc.wait()
-    finally:
-        if proc_holder is not None:
-            proc_holder.pop("proc", None)
-    if cancel_event.is_set():
+                return True, _i18n.pick(lg, "下载完成", "Download complete"), filepath
+            _cleanup_partial_files(out_dir, before_files)
+            return False, _i18n.pick(lg, "下载器正常退出但没有生成视频文件（可能链接不是视频或站点未返回可下载格式）",
+                                     "Downloader exited normally but produced no video file (the link may not be a video or the site returned no downloadable format)"), ""
+        recent_text = "\n".join(tail[-20:])
+        if attempt_i < len(attempts) - 1 and _is_youtube_bot_error(recent_text):
+            _cleanup_partial_files(out_dir, before_files)
+            continue
+        err = "\n".join(tail[-8:]) if tail else _i18n.pickf(lg, "yt-dlp 退出码 {rc}", "yt-dlp exit code {rc}", rc=rc)
         _cleanup_partial_files(out_dir, before_files)
-        return False, _i18n.pick(lg, "已取消", "Cancelled"), ""
-    if rc == 0:
-        if filepath and not os.path.isabs(filepath):
-            filepath = os.path.join(out_dir, filepath)
-        if not filepath or not os.path.isfile(filepath):
-            # 只认本次新产生的视频文件，绝不把下载目录里以前存在的旧视频冒充成本次结果
-            new_items = []
-            try:
-                for it in list_saved_videos(out_dir):
-                    if it["name"] not in before_files:
-                        new_items.append(it)
-            except Exception:
-                new_items = []
-            filepath = new_items[0]["path"] if new_items else ""
-        if filepath and os.path.isfile(filepath):
-            try:
-                on_progress(100.0)
-            except Exception:
-                pass
-            return True, _i18n.pick(lg, "下载完成", "Download complete"), filepath
-        _cleanup_partial_files(out_dir, before_files)
-        return False, _i18n.pick(lg, "下载器正常退出但没有生成视频文件（可能链接不是视频或站点未返回可下载格式）",
-                                 "Downloader exited normally but produced no video file (the link may not be a video or the site returned no downloadable format)"), ""
-    err = "\n".join(tail[-8:]) if tail else _i18n.pickf(lg, "yt-dlp 退出码 {rc}", "yt-dlp exit code {rc}", rc=rc)
-    _cleanup_partial_files(out_dir, before_files)
-    return False, err, ""
-
+        return False, err, ""
+    return False, _i18n.pick(lg, "下载失败", "Download failed"), ""
 
 # ======================================================================
 # 自检 / 诊断
@@ -3876,9 +4779,8 @@ def _check_runtime_imports(lang=None):
     if not os.path.isfile(PYTHON):
         return False, _i18n.pick(lg, "缺少 runtime\\python.exe", "Missing runtime\\python.exe")
     try:
-        p = subprocess.run([PYTHON, "-c", "import mitmproxy.tools.main, yt_dlp, psutil; print('OK')"],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=20, creationflags=CREATE_NO_WINDOW, env=_worker_env(""))
+        p = _run_capture([PYTHON, "-c", "import mitmproxy.tools.main, yt_dlp, psutil; print('OK')"],
+                         timeout=20, text=True, encoding="utf-8", errors="replace", env=_worker_env(""))
         out = (p.stdout or "").strip()
         if p.returncode == 0 and "OK" in out:
             return True, _i18n.pick(lg, "便携 runtime 正常（mitmproxy / yt-dlp / psutil 可用）",
@@ -3935,6 +4837,12 @@ def run_diagnostics(cfg, lang=None):
     add(P("便携程序目录", "Portable app folder"), os.path.isdir(RUNTIME), APP_DIR)
     ok_rt, rt_msg = _check_runtime_imports(lg)
     add(P("便携运行环境", "Portable runtime"), ok_rt, rt_msg)
+    add(P("进程识别组件", "Process detection component"), psutil is not None,
+        P("psutil 已加载（可识别抖音进程、端口占用并清理残留 worker）",
+          "psutil loaded (detects Douyin processes, port owners and clears stale workers)")
+        if psutil is not None else
+        P("psutil 加载失败：无法可靠识别进程/端口，请使用完整便携版或重新下载",
+          "psutil failed to load: cannot reliably detect processes/ports; use the complete portable build"))
     add(P("视频保存组件", "Desktop capture component"),
         os.path.isfile(ADDON) and os.path.isfile(WORKER_MITM),
         ADDON if os.path.isfile(ADDON)

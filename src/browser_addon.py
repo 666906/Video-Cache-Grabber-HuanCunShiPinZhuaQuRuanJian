@@ -22,6 +22,8 @@
   · 通用媒体嗅探：video/mp4、webm、flv、HLS(m3u8)（百度好看/百度系视频兜底）
   · YouTube googlevideo 流兜底：记录视频/音频直链，yt-dlp 失败时直接合并下载
 """
+import copy
+import email.utils
 import html as _html
 import hashlib
 import json
@@ -56,6 +58,7 @@ OUT = os.environ.get("DY_OUT_DIR") or os.path.join(_desktop_dir(), "缓存视频
 JOBS = os.path.join(ROOT, "browser_jobs.jsonl")
 COOKIES = os.path.join(ROOT, "browser_cookies.json")
 STREAMS = os.path.join(ROOT, "browser_streams.json")
+LIVE_HINTS = os.path.join(ROOT, "live_hints.json")
 AUTOLOG = os.path.join(ROOT, "auto_log.jsonl")
 
 try:
@@ -87,6 +90,7 @@ _LAST_YT_ID = {"id": "", "title": "", "ts": 0.0}
 _YT_PENDING = {}        # video_id -> {"timer": Timer, "first": ts}（收齐清晰度，新流到达时顺延）
 _YT_LAST_QUEUED = {}    # video_id -> {"rank","key","quality","ts"}（切清晰度后只升不降，高清晰度另入升级任务）
 _PAGE_SEEN = {}         # 页面任务 key -> ts（SPA 当前页识别用，避免每个请求都重复入队）
+_LAST_SITE_PAGE = {}    # site_id -> (page_url, ts)（媒体请求缺 Referer 时按站点回退）
 _PAGE_SEEN_TTL = 600.0
 _FAILED_KEYS = {}       # key -> ts（worker 上报过保存失败的页面，队列窗口过后允许重试）
 _FAILED_SCAN_TS = 0.0
@@ -168,13 +172,26 @@ except Exception:
 
 
 def _atomic_json(path, obj):
+    # 每个线程使用独立临时文件，避免并发保存同一个 JSON 时互相截断/替换半成品
+    tmp = "%s.%d.%d.tmp" % (path, os.getpid(), threading.get_ident())
     try:
-        tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(obj, f, ensure_ascii=False)
-        os.replace(tmp, path)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                # Windows 上 worker 可能正短暂打开目标 JSON；短暂重试避免直接丢掉本次 Cookie/队列状态
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
     except Exception:
-        pass
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
 
 
 def _save_cookies(force=False):
@@ -184,10 +201,13 @@ def _save_cookies(force=False):
         return
     _LAST_COOKIE_SAVE = now
     with _LOCK:
-        # 限制体积：最多保留 300 个域
+        # 限制体积：最多保留 300 个域；深拷贝快照，避免写盘时别的线程继续改嵌套字典
         items = sorted(((k, v) for k, v in _COOKIES.items() if isinstance(v, dict)),
-                       key=lambda kv: float(kv[1].get("ts") or 0), reverse=True)[:300]
-        snap = {k: v for k, v in items}
+                       key=lambda kv: _safe_float(kv[1].get("ts"), 0.0), reverse=True)[:300]
+        try:
+            snap = copy.deepcopy(dict(items))
+        except Exception:
+            snap = {k: v for k, v in items}
     _atomic_json(COOKIES, snap)
 
 
@@ -279,11 +299,17 @@ def _scan_failed_keys(now=None):
             _FAILED_SCAN_SIZE = 0  # 日志被清空/轮转
         if sz <= _FAILED_SCAN_SIZE:
             return
+        start = _FAILED_SCAN_SIZE
         with open(AUTOLOG, "rb") as f:
-            f.seek(_FAILED_SCAN_SIZE)
-            data = f.read(sz - _FAILED_SCAN_SIZE)
-        _FAILED_SCAN_SIZE = sz
-        for ln in data.decode("utf-8", "replace").splitlines():
+            f.seek(start)
+            data = f.read(sz - start)
+        # 只消费完整行：最后一行可能正在写入（没有换行符），不能把半行计入扫描偏移。
+        cut = data.rfind(b"\n")
+        if cut < 0:
+            return
+        consumed = data[:cut + 1]
+        _FAILED_SCAN_SIZE = start + len(consumed)
+        for ln in consumed.decode("utf-8", "replace").splitlines():
             try:
                 ev = json.loads(ln)
             except Exception:
@@ -387,6 +413,7 @@ def _enqueue_spa_page(flow, ref, via="spa"):
     """SPA 切换视频/分P 时按当前页面补入队；同一页面 10 分钟内只认一次，避免普通后台请求刷任务。"""
     if not ref or not ref.get("enqueue") or not ref.get("key"):
         return False
+    _note_site_page(ref.get("url") or flow.request.headers.get("referer") or "")
     key = ref["key"]
     if _page_seen_recent(key):
         return False
@@ -426,6 +453,31 @@ def _get_title_for(referer_url, media_url=""):
     return ""
 
 
+_COOKIE_PUBLIC_SUFFIXES = {
+    "com", "net", "org", "cn", "hk", "tw", "jp", "uk", "de", "fr", "es", "it", "ru", "kr",
+    "au", "ca", "in", "br", "sg", "se", "no", "dk", "fi", "nl", "pl", "ch", "at", "be", "tv",
+    "io", "me", "cc", "co", "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
+    "com.hk", "com.tw", "co.jp", "co.uk", "com.au", "com.kr", "com.sg", "co.in", "com.br",
+    "co.za", "co.kr", "co.nz", "com.mx", "com.ar", "com.tr", "com.vn", "co.id", "co.th",
+    "com.my", "com.ph", "com.pt", "com.ua", "com.pl", "com.eg", "com.sa", "com.ng", "com.pk",
+    "com.bd", "com.pe", "com.co", "com.uy", "com.ve", "com.ec", "com.py", "com.bo", "com.do",
+    "com.gt", "com.sv", "com.hn", "com.ni", "com.pa", "com.cr", "com.pr", "co.il", "co.ke",
+    "co.ug", "co.tz", "co.zw", "co.bw", "co.ao", "co.mz",
+    # 常见公共托管/CDN 私有后缀（PSL private section）：租户之间绝不能共享 Domain Cookie
+    "cloudfront.net", "akamaized.net", "fastly.net", "github.io", "gitlab.io", "pages.dev",
+    "workers.dev", "vercel.app", "netlify.app", "herokuapp.com", "appspot.com", "blogspot.com",
+    "azurewebsites.net", "onrender.com", "repl.co", "glitch.me", "wpengine.com",
+}
+
+
+def _safe_float(v, default=0.0):
+    """把 JSON 中可能损坏的时间戳安全转成 float，避免单条坏数据让整个 Cookie 流程抛异常。"""
+    try:
+        return float(v)
+    except Exception:
+        return default
+
+
 def _cookie_header_to_map(s):
     res = {}
     if not s:
@@ -442,9 +494,398 @@ def _cookie_header_to_map(s):
     return res
 
 
-def _update_cookies(flow):
+def _cookie_host_key(host):
+    return str(host or "").strip().lower().strip(".")
+
+
+def _cookie_domain_allowed(request_host, domain_attr):
+    """RFC 6265 基础校验：Domain 属性必须是当前请求域的父域，且不能是裸公共后缀。"""
+    h = _cookie_host_key(request_host)
+    d = _cookie_host_key(domain_attr).lstrip(".")
+    if not h or not d:
+        return False
+    if h == d:
+        return True
+    if not h.endswith("." + d):
+        return False
+    return ("." in d) and (d not in _COOKIE_PUBLIC_SUFFIXES)
+
+
+def _cookie_default_path(req_path):
     try:
-        host = (flow.request.host or "").lower()
+        path = urllib.parse.urlparse(str(req_path or "/")).path or "/"
+    except Exception:
+        path = "/"
+    if not path.startswith("/"):
+        return "/"
+    idx = path.rfind("/")
+    if idx <= 0:
+        return "/"
+    return path[:idx]
+
+
+def _cookie_record_matches(x, name, domain, path):
+    try:
+        return (str(x.get("name") or "") == name
+                and _cookie_host_key(x.get("domain")) == _cookie_host_key(domain)
+                and str(x.get("path") or "/") == path)
+    except Exception:
+        return False
+
+
+def _auth_cookie_names_for_host(host):
+    """站点适配表里登记的登录态 Cookie 名：裁剪 Cookie 存储时优先保留，避免把登录态挤掉。"""
+    if _site_registry is None:
+        return set()
+    try:
+        return set(str(x) for x in _site_registry.auth_cookies_for(host=host) or [])
+    except Exception:
+        return set()
+
+
+def _cookie_trim_entry(ent, host_key):
+    """裁剪单个 Cookie 条目：站点适配表里的登录态 Cookie 优先保留。"""
+    auth_names = _auth_cookie_names_for_host(host_key)
+    jar = ent.get("jar")
+    if isinstance(jar, list):
+        dicts = [x for x in jar if isinstance(x, dict)]
+        if len(dicts) > 600:
+            dicts = sorted(dicts, key=lambda x: (
+                1 if str(x.get("name") or "") in auth_names else 0,
+                _safe_float(x.get("ts"), 0.0)))[-600:]
+        ent["jar"] = dicts
+    m = ent.get("cookies")
+    if isinstance(m, dict) and len(m) > 200:
+        auth_items = [(k, v) for k, v in m.items() if k in auth_names]
+        other_items = [(k, v) for k, v in m.items() if k not in auth_names]
+        if len(auth_items) >= 200:
+            kept = auth_items[-200:]
+        else:
+            kept = auth_items + other_items[-(200 - len(auth_items)):]
+        ent["cookies"] = dict(kept)
+
+
+def _cookie_entry_belongs_to_domain(entry_host, domain):
+    eh = _cookie_host_key(entry_host)
+    dom = _cookie_host_key(domain)
+    return bool(eh and dom and (eh == dom or eh.endswith("." + dom)))
+
+
+def _apply_cookie_record(host_key, rec):
+    """把一条结构化 Cookie 合并进 _COOKIES（跨子域共享的 Domain Cookie 在整个存储中查找/更新/删除，
+    避免同一 Cookie 在不同子域留下互相打架的旧副本；同时维护旧版 cookies 字段兼容旧 worker）。"""
+    if not host_key or not isinstance(rec, dict):
+        return False
+    name = str(rec.get("name") or "")
+    if not name:
+        return False
+    now = float(rec.get("ts") or time.time())
+    domain = _cookie_host_key(rec.get("domain") or host_key)
+    path = str(rec.get("path") or "/")
+    with _LOCK:
+        if rec.get("delete"):
+            changed = False
+            for hk, ent in list(_COOKIES.items()):
+                if not isinstance(ent, dict):
+                    continue
+                ent_changed = False
+                jar = ent.get("jar")
+                m = ent.get("cookies")
+                if not isinstance(m, dict):
+                    m = {}
+                if isinstance(jar, list):
+                    new_jar = []
+                    for x in jar:
+                        if isinstance(x, dict) and _cookie_record_matches(x, name, domain, path):
+                            ent_changed = True
+                            changed = True
+                            continue
+                        if isinstance(x, dict):
+                            new_jar.append(x)
+                    jar = new_jar
+                    # 旧字段是粗粒度 name->value：仅当该条目属于此 Cookie 域，且没有同名结构化记录时才删除
+                    if (_cookie_entry_belongs_to_domain(hk, domain)
+                            and not any(str(x.get("name") or "") == name for x in jar)):
+                        if name in m:
+                            m.pop(name, None)
+                            ent_changed = True
+                            changed = True
+                elif _cookie_entry_belongs_to_domain(hk, domain):
+                    # 兼容旧版本只有 cookies 字段、没有 jar 的条目
+                    if name in m and _cookie_host_key(hk) in (domain, _cookie_host_key(domain)):
+                        m.pop(name, None)
+                        ent_changed = True
+                        changed = True
+                    elif name in m and _cookie_host_key(hk).endswith("." + domain):
+                        m.pop(name, None)
+                        ent_changed = True
+                        changed = True
+                if ent_changed:
+                    ent["jar"] = jar if isinstance(jar, list) else []
+                    ent["cookies"] = m
+                    ent["ts"] = now
+            return changed
+
+        value = str(rec.get("value") or "")
+        owner_key = None
+        owner_ent = None
+        owner_idx = None
+        owner_ts = -1.0
+        for hk, ent in list(_COOKIES.items()):
+            if not isinstance(ent, dict):
+                continue
+            jar = ent.get("jar")
+            if not isinstance(jar, list):
+                continue
+            for i, x in enumerate(jar):
+                if isinstance(x, dict) and _cookie_record_matches(x, name, domain, path):
+                    try:
+                        xts = float(x.get("ts") or 0)
+                    except Exception:
+                        xts = 0.0
+                    if xts > owner_ts:
+                        owner_ts, owner_key, owner_ent, owner_idx = xts, hk, ent, i
+
+        if owner_ent is not None:
+            rec2 = dict(rec)
+            rec2["name"] = name
+            rec2["value"] = value
+            rec2["domain"] = domain
+            rec2["path"] = path
+            rec2.setdefault("host_only", False)
+            rec2.setdefault("secure", False)
+            rec2.setdefault("httponly", False)
+            rec2.setdefault("expires", 0)
+            rec2["ts"] = now
+            jar = owner_ent.get("jar") or []
+            jar[owner_idx] = rec2
+            # 清理同一 Cookie 在其它子域条目里的重复旧副本
+            for hk, ent in list(_COOKIES.items()):
+                if not isinstance(ent, dict) or ent is owner_ent:
+                    continue
+                other_jar = ent.get("jar")
+                if not isinstance(other_jar, list):
+                    continue
+                kept = [x for x in other_jar
+                        if not (isinstance(x, dict) and _cookie_record_matches(x, name, domain, path))]
+                if len(kept) != len(other_jar):
+                    ent["jar"] = kept
+                    # 同一 Cookie 的权威结构化记录已迁到 owner，清理重复条目里的旧字段，避免过期值复活
+                    if not any(isinstance(x, dict) and str(x.get("name") or "") == name for x in kept):
+                        m_other = ent.get("cookies")
+                        if isinstance(m_other, dict):
+                            m_other.pop(name, None)
+                            ent["cookies"] = m_other
+                    ent["ts"] = max(_safe_float(ent.get("ts"), 0.0), now)
+            owner_ent["jar"] = jar
+            m = owner_ent.get("cookies")
+            if not isinstance(m, dict):
+                m = {}
+            m[name] = value
+            owner_ent["cookies"] = m
+            owner_ent["ts"] = now
+            _cookie_trim_entry(owner_ent, owner_key)
+            _COOKIES[owner_key] = owner_ent
+            # 同步所有属于该 Cookie 域的旧字段，保持旧 worker 兼容
+            for hk, ent in list(_COOKIES.items()):
+                if not isinstance(ent, dict) or ent is owner_ent:
+                    continue
+                if not _cookie_entry_belongs_to_domain(hk, domain):
+                    continue
+                if any(isinstance(x, dict) and str(x.get("name") or "") == name
+                       for x in (ent.get("jar") or [])):
+                    continue
+                m2 = ent.get("cookies")
+                if isinstance(m2, dict):
+                    m2[name] = value
+                    ent["cookies"] = m2
+            return True
+
+        ent = _COOKIES.get(host_key)
+        if not isinstance(ent, dict):
+            ent = {"cookies": {}, "jar": [], "ts": 0}
+        m = ent.get("cookies")
+        if not isinstance(m, dict):
+            m = {}
+        jar = ent.get("jar")
+        if not isinstance(jar, list):
+            jar = []
+        rec2 = dict(rec)
+        rec2["name"] = name
+        rec2["value"] = value
+        rec2["domain"] = domain
+        rec2["path"] = path
+        rec2.setdefault("host_only", False)
+        rec2.setdefault("secure", False)
+        rec2.setdefault("httponly", False)
+        rec2.setdefault("expires", 0)
+        rec2["ts"] = now
+        jar.append(rec2)
+        m[name] = value
+        ent = {"cookies": m, "jar": jar, "ts": now}
+        _cookie_trim_entry(ent, host_key)
+        _COOKIES[host_key] = ent
+    return True
+
+
+def _parse_set_cookie(raw, req_host, req_path, now=None):
+    """解析单条 Set-Cookie（保留 Domain/Path/Secure/HttpOnly/Max-Age/Expires），失败返回 None。"""
+    try:
+        raw = str(raw or "").strip()
+        if not raw:
+            return None
+        first = raw.split(";", 1)[0].strip()
+        if "=" not in first:
+            return None
+        name, value = first.split("=", 1)
+        name = name.strip()
+        value = value.strip()
+        if not name or len(name) > 120 or len(value) > 4096:
+            return None
+        req_host = _cookie_host_key(req_host)
+        if not req_host:
+            return None
+        now = time.time() if now is None else float(now)
+        domain = req_host
+        host_only = True
+        path = _cookie_default_path(req_path)
+        secure = False
+        httponly = False
+        expires = 0
+        expires_set = False
+        max_age = None
+        invalid = False
+        for part in raw.split(";")[1:]:
+            part = part.strip()
+            if not part:
+                continue
+            if "=" in part:
+                k, a = part.split("=", 1)
+                k = k.strip().lower()
+                a = a.strip()
+            else:
+                k, a = part.strip().lower(), ""
+            if k == "domain":
+                dd = a.strip().strip('"').lstrip(".").lower()
+                if _cookie_domain_allowed(req_host, dd):
+                    domain = dd
+                    host_only = False
+                else:
+                    invalid = True
+            elif k == "path":
+                if a.startswith("/"):
+                    path = a
+            elif k == "secure":
+                secure = True
+            elif k == "httponly":
+                httponly = True
+            elif k == "max-age":
+                try:
+                    max_age = int(a)
+                except Exception:
+                    pass
+            elif k == "expires":
+                try:
+                    dt = email.utils.parsedate_to_datetime(a)
+                    if dt is not None:
+                        if getattr(dt, "tzinfo", None) is None:
+                            import datetime
+                            dt = dt.replace(tzinfo=datetime.timezone.utc)
+                        expires = int(dt.timestamp())
+                        expires_set = True
+                except Exception:
+                    pass
+        if invalid:
+            return None
+        # RFC 6265bis Cookie 前缀规则：浏览器会拒绝不合规的 __Secure-/__Host- Cookie，代理侧保持一致
+        lname = name.lower()
+        if lname.startswith("__secure-") and not secure:
+            return None
+        if lname.startswith("__host-"):
+            if not secure or not host_only or path != "/":
+                return None
+        if max_age is not None:
+            if max_age <= 0:
+                return {"delete": True, "name": name, "domain": domain, "path": path, "ts": now}
+            expires = int(now + max_age)
+        if expires_set and expires <= int(now):
+            return {"delete": True, "name": name, "domain": domain, "path": path, "ts": now}
+        return {
+            "name": name, "value": value, "domain": domain, "host_only": host_only,
+            "path": path, "secure": bool(secure), "httponly": bool(httponly),
+            "expires": int(expires or 0), "ts": now,
+        }
+    except Exception:
+        return None
+
+
+def _response_set_cookie_values(resp):
+    if resp is None:
+        return []
+    hdrs = getattr(resp, "headers", None)
+    if hdrs is None:
+        return []
+    vals = []
+    try:
+        if hasattr(hdrs, "get_all"):
+            vals = hdrs.get_all("set-cookie") or []
+        else:
+            v = hdrs.get("set-cookie")
+            if isinstance(v, (list, tuple)):
+                vals = list(v)
+            elif v:
+                vals = [v]
+    except Exception:
+        vals = []
+    out = []
+    for v in vals:
+        if isinstance(v, (list, tuple)):
+            out.extend(str(x) for x in v if x)
+        elif v:
+            out.append(str(v))
+    return out
+
+
+def _update_response_cookies(flow):
+    """采集响应 Set-Cookie（含 HttpOnly/Path/Secure/过期属性与删除事件），补齐只靠请求头收集会漏掉的新登录态。"""
+    try:
+        host = _cookie_host_key(flow.request.host)
+        if not host:
+            return False
+        vals = _response_set_cookie_values(flow.response)
+        if not vals:
+            return False
+        req_path = urllib.parse.urlparse(flow.request.path or "/").path or "/"
+        now = time.time()
+        changed = False
+        for raw in vals:
+            rec = _parse_set_cookie(raw, host, req_path, now)
+            if rec and _apply_cookie_record(host, rec):
+                changed = True
+        if changed:
+            _save_cookies()
+        return changed
+    except Exception:
+        return False
+
+
+def _cookie_path_match(req_path, cookie_path):
+    """RFC 6265 path-match。"""
+    rp = str(req_path or "/")
+    cp = str(cookie_path or "/")
+    if rp == cp:
+        return True
+    if not rp.startswith(cp):
+        return False
+    if cp.endswith("/"):
+        return True
+    return len(rp) > len(cp) and rp[len(cp)] == "/"
+
+
+def _update_cookies(flow):
+    """采集请求 Cookie 头；跨子域查找匹配的结构化记录并刷新值，保留 Domain/Path/Secure 等属性。"""
+    try:
+        host = _cookie_host_key(flow.request.host)
         if not host:
             return
         ck = flow.request.headers.get("cookie") or ""
@@ -453,20 +894,102 @@ def _update_cookies(flow):
         pairs = _cookie_header_to_map(ck)
         if not pairs:
             return
-        with _LOCK:
-            ent = _COOKIES.get(host) or {"cookies": {}, "ts": 0}
-            m = ent.get("cookies") if isinstance(ent, dict) else None
-            if not isinstance(m, dict):
-                m = {}
-            m.update(pairs)
-            # 限制单手域大小
-            if len(m) > 200:
-                m = dict(list(m.items())[-200:])
-            _COOKIES[host] = {"cookies": m, "ts": time.time()}
-        _save_cookies()
+        now = time.time()
+        req_path = urllib.parse.urlparse(flow.request.path or "/").path or "/"
+        changed = False
+        for name, value in pairs.items():
+            best = None
+            best_key = None
+            best_ent = None
+            with _LOCK:
+                for hk, ent in list(_COOKIES.items()):
+                    if not isinstance(ent, dict):
+                        continue
+                    jar = ent.get("jar")
+                    if not isinstance(jar, list):
+                        continue
+                    for x in jar:
+                        if not isinstance(x, dict) or str(x.get("name") or "") != name:
+                            continue
+                        dom = _cookie_host_key(x.get("domain"))
+                        if not _cookie_domain_allowed(host, dom):
+                            continue
+                        p = str(x.get("path") or "/")
+                        if not _cookie_path_match(req_path, p):
+                            continue
+                        try:
+                            xts = float(x.get("ts") or 0)
+                        except Exception:
+                            xts = 0.0
+                        key = (len(p), xts)
+                        best_prev_key = ((len(str(best.get("path") or "/")), _safe_float(best.get("ts"), 0.0))
+                                         if best is not None else None)
+                        if best_prev_key is None or key > best_prev_key:
+                            best, best_key, best_ent = x, hk, ent
+                if best is not None:
+                    best["value"] = value
+                    best["ts"] = now
+                    # 浏览器本次请求确实携带了该 Cookie，说明它仍有效；若旧记录的过期时间
+                    # 已过期（例如只靠请求头捕获到刷新后的值），必须清掉过期时间，否则
+                    # worker 筛选时会再次把它当成过期 Cookie 丢掉。
+                    try:
+                        _exp = int(best.get("expires") or 0)
+                    except Exception:
+                        _exp = 0
+                    if _exp and _exp <= now:
+                        best["expires"] = 0
+                    m = best_ent.get("cookies")
+                    if not isinstance(m, dict):
+                        m = {}
+                    m[name] = value
+                    best_ent["cookies"] = m
+                    best_ent["ts"] = now
+                    _cookie_trim_entry(best_ent, best_key)
+                    _COOKIES[best_key] = best_ent
+            if best is None:
+                _apply_cookie_record(host, {
+                    "name": name, "value": value, "domain": host, "host_only": True,
+                    "path": "/", "secure": False, "httponly": False, "expires": 0, "ts": now,
+                })
+            changed = True
+        if changed:
+            _save_cookies()
     except Exception:
         pass
 
+
+def _note_site_page(url):
+    """记录各站最近访问的观看页，供媒体请求缺 Referer 时按站点回退（不跨站乱用）。"""
+    try:
+        if not url or _site_registry is None:
+            return
+        ad = _site_registry.get_site_adapter(url=url)
+        if not ad:
+            return
+        clean = str(url).split("#", 1)[0]
+        with _LOCK:
+            _LAST_SITE_PAGE[ad["site_id"]] = (clean, time.time())
+            if len(_LAST_SITE_PAGE) > 200:
+                keep = sorted(_LAST_SITE_PAGE, key=lambda k: float(_LAST_SITE_PAGE[k][1] or 0), reverse=True)[:100]
+                for k in list(_LAST_SITE_PAGE):
+                    if k not in keep:
+                        _LAST_SITE_PAGE.pop(k, None)
+    except Exception:
+        pass
+
+
+def _recent_site_page(site_id, max_age=21600.0):
+    try:
+        with _LOCK:
+            ent = _LAST_SITE_PAGE.get(site_id)
+        if not ent:
+            return ""
+        url, ts = ent
+        if time.time() - float(ts or 0) <= float(max_age):
+            return str(url or "")
+    except Exception:
+        pass
+    return ""
 
 def _enqueue_job(key, kind, url, site="", title="", headers=None, extra=None):
     if not key or not url:
@@ -491,21 +1014,59 @@ def _enqueue_job(key, kind, url, site="", title="", headers=None, extra=None):
                         _QUEUED_AT.pop(k, None)
             except Exception:
                 pass
+    hdrs = dict(headers or {})
+    site_id = ""
+    ad = None
+    try:
+        if _site_registry is not None:
+            # 直链任务若带观看页 Referer，以 Referer 页面所属站点为准（共享父域媒体 CDN 如 qq.com 才能正确归到微视/腾讯视频）
+            ref_for_site = str(hdrs.get("referer") or "").strip()
+            ad = _site_registry.get_site_adapter(url=ref_for_site) if ref_for_site else None
+            if not ad:
+                ad = _site_registry.get_site_adapter(url=url, label=site)
+            if ad:
+                site_id = str(ad.get("site_id") or "")
+                if not hdrs.get("referer"):
+                    hdrs["referer"] = hdrs.get("origin") or ad.get("referer") or url
+                if not hdrs.get("origin") and ad.get("origin"):
+                    hdrs["origin"] = ad.get("origin")
+                if kind == "page" and site_id:
+                    _note_site_page(hdrs.get("referer") or url)
+    except Exception:
+        pass
     job = {
         "key": key,
         "kind": kind,
         "url": url,
         "site": site or "",
+        "site_id": site_id,
         "title": _clean_title(title),
-        "headers": headers or {},
+        "headers": hdrs,
         "ts": time.time(),
     }
     if extra:
         job.update(extra)
     try:
+        # 入队前强制落盘：避免 _save_cookies 的 0.8 秒节流导致 worker 读不到刚 Set-Cookie 的新登录态
+        try:
+            _save_cookies(force=True)
+        except Exception:
+            pass
         line = json.dumps(job, ensure_ascii=False)
         with _LOCK:
+            # 若上次异常退出留下没有换行的半截 JSON 行，先补一个换行把它隔离成坏行；
+            # 否则新任务会粘在残行后面，worker 的 json.loads 会把新任务一起丢弃。
+            need_nl = False
+            try:
+                if os.path.isfile(JOBS) and os.path.getsize(JOBS) > 0:
+                    with open(JOBS, "rb") as rf:
+                        rf.seek(-1, os.SEEK_END)
+                        need_nl = rf.read(1) != b"\n"
+            except Exception:
+                need_nl = False
             with open(JOBS, "a", encoding="utf-8") as f:
+                if need_nl:
+                    f.write("\n")
                 f.write(line + "\n")
         _log({"t": time.strftime("%H:%M:%S"), "event": "browser-queued",
               "key": key, "kind": kind, "site": job["site"], "title": job["title"] or url[:60]})
@@ -522,9 +1083,33 @@ def _enqueue_job(key, kind, url, site="", title="", headers=None, extra=None):
 
 def _headers_for_media(flow):
     h = flow.request.headers
+    hdr_referer = h.get("referer") or ""
+    origin = h.get("origin") or ""
+    referer = hdr_referer
+    ad = None
+    try:
+        if _site_registry is not None:
+            req_host = flow.request.host or ""
+            req_url = getattr(flow.request, "pretty_url", "") or ""
+            # 优先按 Referer 页面匹配站点；媒体 CDN 域名按媒体域映射回所属站点
+            ad = _site_registry.get_site_adapter(url=referer) if referer else None
+            if not ad:
+                ad = _site_registry.get_site_adapter(url=req_url) or _site_registry.get_site_adapter(host=req_host)
+            if ad:
+                sid = ad.get("site_id") or ""
+                if not referer:
+                    # 只有 Origin（没有 Referer）时，优先用最近打开的本站观看页（完整视频 URL），
+                    # 其次适配表默认 Referer；都不能才退回 Origin，避免把 Origin 根地址当观看页。
+                    referer = _recent_site_page(sid) or ad.get("referer") or referer
+                if not origin and ad.get("origin"):
+                    origin = ad.get("origin") or ""
+    except Exception:
+        pass
+    if not referer:
+        referer = origin
     return {
-        "referer": h.get("referer") or h.get("origin") or "",
-        "origin": h.get("origin") or "",
+        "referer": referer,
+        "origin": origin,
         "cookie": h.get("cookie") or "",
         "user_agent": h.get("user-agent") or "",
     }
@@ -584,7 +1169,7 @@ def parse_page_url(url):
             tid = m.group(1)
             return {"key": "x:" + tid, "url": "https://x.com/i/status/" + tid,
                     "site": "X", "enqueue": True, "id": tid, "title": _get_title_for(url)}
-        m = re.search(r"/i/broadcasts/([0-9A-Za-z_]+)", path)
+        m = re.search(r"/i/broadcasts/([0-9A-Za-z_-]+)", path)
         if m:
             bid = m.group(1)
             return {"key": "xbc:" + bid, "url": "https://x.com/i/broadcasts/" + bid,
@@ -593,6 +1178,12 @@ def parse_page_url(url):
 
     # Bilibili
     if _host_in(host, "bilibili.com"):
+        # 直播间（live.bilibili.com/房间号）：交给页面任务，由 yt-dlp/直播探测处理
+        if host.startswith("live.") and re.fullmatch(r"/(?:blanc/)?\d+/?", path):
+            room = re.search(r"(\d+)", path).group(1)
+            live_url = "https://live.bilibili.com/" + room
+            return {"key": "bili:live:" + room, "url": live_url, "site": "B站",
+                    "enqueue": True, "id": room, "live_hint": True, "title": _get_title_for(url)}
         m = re.search(r"/video/(BV[0-9A-Za-z]{10}|av\d+)", path, re.I)
         if m:
             vid = m.group(1)
@@ -636,6 +1227,13 @@ def parse_page_url(url):
             if code:
                 return {"key": "dy:short:" + code, "url": "https://v.douyin.com/" + code + "/",
                         "site": "抖音", "enqueue": True, "id": code, "title": _get_title_for(url)}
+
+    # Facebook 短链（fb.watch/xxxx）：跳转到 facebook.com 视频页，直接交给 yt-dlp
+    if host == "fb.watch":
+        code = path.strip("/").split("/")[0]
+        if code:
+            return {"key": "facebook:short:" + code, "url": "https://fb.watch/" + code + "/",
+                    "site": "Facebook", "enqueue": True, "id": code, "title": _get_title_for(url)}
 
     # 百度好看视频 / 百度系视频：yt-dlp 不支持，靠媒体嗅探（只登记标题，不入队页面任务）
     if _host_in(host, "haokan.baidu.com"):
@@ -780,8 +1378,45 @@ def _yt_html_live_hint(body, vid):
         return False
 
 
+def _yt_html_has_player_response(body):
+    try:
+        text = (body[:3000000].decode("utf-8", "replace")
+                if isinstance(body, (bytes, bytearray)) else str(body)[:3000000])
+        return bool(re.search(r"ytInitialPlayerResponse\s*=\s*\{", text))
+    except Exception:
+        return False
+
+
+def _note_live_hint(key):
+    """记下播放器确认的直播任务键，让已排队的页面任务也能被 worker 识别为直播。"""
+    if not key:
+        return
+    try:
+        now = time.time()
+        with _LOCK:
+            data = {}
+            try:
+                if os.path.isfile(LIVE_HINTS):
+                    with open(LIVE_HINTS, "r", encoding="utf-8") as f:
+                        raw = json.load(f)
+                    if isinstance(raw, dict):
+                        data = raw
+            except Exception:
+                data = {}
+            data[str(key)] = now
+            data = {k: v for k, v in data.items()
+                    if isinstance(v, (int, float)) and now - float(v) < 600.0}
+            if len(data) > 200:
+                keep = sorted(data, key=lambda k: data.get(k, 0), reverse=True)[:100]
+                data = {k: data[k] for k in keep}
+            _atomic_json(LIVE_HINTS, data)
+    except Exception:
+        pass
+
+
 def _handle_page_document(flow, url):
-    ref = parse_page_url(url)
+    _note_site_page(url)
+    ref = _spa_ref_from_url(url)
     if ref:
         title = _get_title_for(url)
         body_html = b""
@@ -805,9 +1440,19 @@ def _handle_page_document(flow, url):
                 _p_low = (urllib.parse.urlparse(url).path or "").lower()
             except Exception:
                 _p_low = ""
-            if (ref.get("live_hint") or "/live" in _p_low
-                    or (ref.get("site") == "YouTube" and _yt_html_live_hint(body_html, ref.get("id") or ""))):
+            yt_live = False
+            if ref.get("site") == "YouTube":
+                has_pr = _yt_html_has_player_response(body_html)
+                yt_live = bool(has_pr and _yt_html_live_hint(body_html, ref.get("id") or ""))
+                # 没有内嵌 ytInitialPlayerResponse 的页面（验证码/同意页等）先不入队，
+                # 等 /youtubei/v1/player 响应带准确的 isLive 状态再入队；若该响应也没抓到，
+                # googlevideo 媒体嗅探仍会走 ytstreams 兜底保存。
+                if not has_pr and not ref.get("live_hint") and "/live" not in _p_low:
+                    return
+            if ref.get("live_hint") or "/live" in _p_low or yt_live:
                 extra_page["live_hint"] = True
+                if ref.get("site") == "YouTube":
+                    _note_live_hint(ref["key"])
             ok = _enqueue_job(ref["key"], "page", ref["url"], ref["site"], title,
                               headers={
                                   "referer": url,
@@ -911,6 +1556,8 @@ def _handle_direct_media(flow, url, ct, path_low):
             return
         hdr = _headers_for_media(flow)
         ref_url = (hdr.get("referer") or "").split("#")[0]
+        if ref_url:
+            _note_site_page(ref_url)
         if _page_job_handles(ref_url):
             return
         title = _get_title_for(ref_url, url)
@@ -946,11 +1593,16 @@ def _handle_direct_media(flow, url, ct, path_low):
         key = "direct:" + hashlib.sha1(key_src.encode("utf-8", "replace")).hexdigest()[:16]
         ext = (".m3u8" if is_hls else ".mpd" if is_dash else
                ".webm" if (ct.startswith("video/webm") or path_low.endswith(".webm")) else
-               ".flv" if (ct.startswith("video/x-flv") or path_low.endswith(".flv")) else ".mp4")
+               ".flv" if (ct.startswith("video/x-flv") or path_low.endswith(".flv")) else
+               ".mov" if (ct.startswith("video/quicktime") or path_low.endswith(".mov")) else ".mp4")
+        # 站点标签优先取观看页 Referer 所属站点：共享父域媒体 CDN（如 qq.com 同时被腾讯视频/微视使用）
+        # 仅凭媒体域名会误判为腾讯视频，导致 Cookie/请求头归属错误。
         site_label = _site_label(host)
-        if site_label == "网页视频" and ref_url:
+        if ref_url:
             try:
-                site_label = _site_label(urllib.parse.urlparse(ref_url).hostname or "")
+                ref_label = _site_label(urllib.parse.urlparse(ref_url).hostname or "")
+                if ref_label and ref_label != "网页视频":
+                    site_label = ref_label
             except Exception:
                 pass
         _enqueue_job(key, "direct", url, site_label, title, headers=hdr,
@@ -974,7 +1626,7 @@ def _site_label(host):
             return label
     if _site_registry is not None:
         try:
-            site = _site_registry.match_site(h, None)
+            site = _site_registry.match_media_site(h)
             if site:
                 return site["zh"]
         except Exception:
@@ -1064,8 +1716,21 @@ def _handle_youtube_player_response(flow, body):
         is_live = _yt_json_is_live(j, vid)
         # 把页任务补齐标题；带上浏览器真实 UA / Cookie / Referer，减少触发人机验证的概率
         key = "yt:" + vid
+        if is_live:
+            _note_live_hint(key)
         with _LOCK:
             already = key in _QUEUED and (time.time() - _QUEUED_AT.get(key, 0) < _QUEUE_TTL)
+        if already and is_live:
+            # 如果之前的页面任务已失败（例如开播前打开页面被判定为离线），立即放行一次直播重试。
+            _scan_failed_keys()
+            fts = float(_FAILED_KEYS.get(key) or 0)
+            with _LOCK:
+                qts = float(_QUEUED_AT.get(key) or 0)
+            if fts and fts >= qts - 0.5:
+                with _LOCK:
+                    _QUEUED.discard(key)
+                    _QUEUED_AT.pop(key, None)
+                already = False
         if not already:
             # SPA 切视频时 Referer 可能还是上一个视频，页面任务的 Referer 必须指向本次视频本身
             if not ref_pid or (ref_pid.get("id") or "") != vid:
@@ -1146,9 +1811,15 @@ def _yt_streams_snapshot(video_id):
         }
 
 
+def _yt_mime_is_h264(s):
+    mime = str(s.get("mime") or "").lower()
+    return ("avc1" in mime) or ("h264" in mime) or ("h.264" in mime)
+
+
 def _pick_ytstreams(video_id):
     """从已观察到的 googlevideo 直链里选最高的一套：
-    - 优先原画（h264）模式：优先 H.264 MP4 + M4A（兼容 Windows 播放器），同容器按高度/码率最高；
+    - 优先原画（h264）模式：优先 H.264 MP4 + M4A（兼容 Windows 播放器），
+      有 H.264 时优先于 AV1/VP9（即使后者分辨率更高），同编码按高度/码率最高；
     - 最佳画质（best）模式：不挑容器，按画面高度/码率选最高。
     切清晰度时新出现的更高清流会排在旧流前面，低清重播不会覆盖已选高清。"""
     ent = _yt_streams_snapshot(video_id)
@@ -1182,30 +1853,59 @@ def _pick_ytstreams(video_id):
             auds.append((clen, itag, s))
         elif mime.startswith("video/") or s.get("kind") == "video":
             vids.append((height, clen, itag, s))
-    if vids and auds:
-        # 同高度再按体积（码率）比较；普清模式优先 MP4 便于 Windows 直接播放
-        vpool = vids
+
+    def _rank_video(x):
+        return (x[0], x[1])
+
+    def _pick_h264_pool(pool):
+        avc = [x for x in pool if _yt_mime_is_h264(x[3])]
+        if avc:
+            return max(avc, key=_rank_video), 3
+        mp4 = [x for x in pool if "mp4" in str(x[3].get("mime") or "").lower()]
+        if mp4:
+            return max(mp4, key=_rank_video), 2
+        return max(pool, key=_rank_video), 1
+
+    def _pick_audio(pool, video_mime=""):
+        if prefer_h264 or "mp4" in str(video_mime or "").lower():
+            m4a = [x for x in pool if "mp4" in str(x[2].get("mime") or "").lower()]
+            return max(m4a or pool, key=lambda x: x[0])
+        return max(pool, key=lambda x: x[0])
+
+    dash_ok = bool(vids and auds)
+    if dash_ok:
         if prefer_h264:
-            v_mp4 = [x for x in vids if "mp4" in str(x[3].get("mime") or "").lower()]
-            vpool = v_mp4 or vids
-        v_rank, _vclen, _vitag, v = max(vpool, key=lambda x: (x[0], x[1]))
-        if "mp4" in str(v.get("mime") or "").lower() or prefer_h264:
-            a_m4a = [x for x in auds if "mp4" in str(x[2].get("mime") or "").lower()]
-            apool = a_m4a or auds
+            v_choice, v_kind = _pick_h264_pool(vids)
+            if muxed:
+                m_choice, m_kind = _pick_h264_pool(muxed)
+                if (m_kind > v_kind
+                        or (m_kind == v_kind and _rank_video(m_choice) > _rank_video(v_choice))):
+                    mheight, _mclen, _mitag, m = m_choice
+                    pick = {"muxed": {"url": m["url"], "itag": m.get("itag"), "clen": m.get("clen"),
+                                      "mime": m.get("mime"), "height": mheight}}
+                    return pick, "muxed-%s" % m.get("itag"), ent.get("title") or ""
         else:
-            apool = auds
-        _aclen, _aitag, a = max(apool, key=lambda x: x[0])
+            v_choice = max(vids, key=_rank_video)
+            if muxed:
+                m_choice = max(muxed, key=_rank_video)
+                if m_choice[0] > v_choice[0]:
+                    mheight, _mclen, _mitag, m = m_choice
+                    pick = {"muxed": {"url": m["url"], "itag": m.get("itag"), "clen": m.get("clen"),
+                                      "mime": m.get("mime"), "height": mheight}}
+                    return pick, "muxed-%s" % m.get("itag"), ent.get("title") or ""
+        v_rank, _vclen, _vitag, v = v_choice
+        a = _pick_audio(auds, v.get("mime") or "")
         pick = {"video": {"url": v["url"], "itag": v.get("itag"), "clen": v.get("clen"),
                           "mime": v.get("mime"), "height": v_rank},
-                "audio": {"url": a["url"], "itag": a.get("itag"), "clen": a.get("clen"),
-                          "mime": a.get("mime")}}
-        return pick, "dash-%s-%s" % (v.get("itag"), a.get("itag")), ent.get("title") or ""
+                "audio": {"url": a[2]["url"], "itag": a[2].get("itag"), "clen": a[2].get("clen"),
+                          "mime": a[2].get("mime")}}
+        return pick, "dash-%s-%s" % (v.get("itag"), a[2].get("itag")), ent.get("title") or ""
     if muxed:
-        mpool = muxed
         if prefer_h264:
-            m_mp4 = [x for x in muxed if "mp4" in str(x[3].get("mime") or "").lower()]
-            mpool = m_mp4 or muxed
-        mheight, _mclen, _mitag, m = max(mpool, key=lambda x: (x[0], x[1]))
+            m_choice, _mk = _pick_h264_pool(muxed)
+        else:
+            m_choice = max(muxed, key=_rank_video)
+        mheight, _mclen, _mitag, m = m_choice
         pick = {"muxed": {"url": m["url"], "itag": m.get("itag"), "clen": m.get("clen"),
                           "mime": m.get("mime"), "height": mheight}}
         return pick, "muxed-%s" % m.get("itag"), ent.get("title") or ""
@@ -1294,11 +1994,16 @@ def _maybe_enqueue_ytstreams(video_id):
         t.start()
 
 
+_YT_REQUEST_VARIANT_KEYS = {"range", "rn", "rbuf", "cpn"}
+
+
 def _yt_stream_sig(url):
-    """直链身份签名：忽略 range 参数（拖动/分段请求只变 range，不应被当成切清晰度重置防抖）。"""
+    """直链身份签名：忽略仅随分段/播放请求变化的参数（range/rn/rbuf/cpn），
+    但保留签名/过期/客户端标识等鉴权参数——同一清晰度重新播放时签名刷新必须更新 URL。"""
     try:
         u = urllib.parse.urlparse(url)
-        q = [(k, v) for k, v in urllib.parse.parse_qsl(u.query, keep_blank_values=True) if k != "range"]
+        q = [(k, v) for k, v in urllib.parse.parse_qsl(u.query, keep_blank_values=True)
+             if k.lower() not in _YT_REQUEST_VARIANT_KEYS]
         return urllib.parse.urlunparse(u._replace(query=urllib.parse.urlencode(q)))
     except Exception:
         return url
@@ -1763,6 +2468,7 @@ class BrowserCapture:
             resp = flow.response
             if resp is None:
                 return
+            _update_response_cookies(flow)
             url = req.pretty_url
             host = (req.host or "").lower()
             ct = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()

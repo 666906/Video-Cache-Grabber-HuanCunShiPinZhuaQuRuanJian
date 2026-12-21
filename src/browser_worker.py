@@ -39,6 +39,11 @@ try:
 except Exception:
     douyin_share = None
 
+try:
+    import site_registry as _site_registry
+except Exception:
+    _site_registry = None
+
 ROOT = os.environ.get("DY_CAPTURE_ROOT") or os.path.join(
     os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "DouyinVideoHelper", "capture")
 OUT = os.environ.get("DY_OUT_DIR") or os.path.join(os.path.expanduser("~"), "Desktop", "缓存视频导出", "自动保存")
@@ -51,6 +56,8 @@ DIRECT_META = os.path.join(ROOT, "direct_saved.json")
 PIDFILE = os.path.join(ROOT, "browser_worker.pid")
 HB = os.path.join(ROOT, "browser_worker.hb")
 AUTOLOG = os.path.join(ROOT, "auto_log.jsonl")
+LIVE_HINTS = os.path.join(ROOT, "live_hints.json")
+_LIVE_HINT_CACHE = {"ts": 0.0, "mtime": 0.0, "data": {}}
 UPSTREAM = os.environ.get("DY_UPSTREAM_PROXY", "").strip()
 DOUYIN_CAPTURE = os.environ.get("DY_DOUYIN_CAPTURE", "1").strip() != "0"
 # 安全模式：保守少请求（等待更久、退避更慢、重试更少、B站始终直连）
@@ -190,6 +197,21 @@ def _format_selector(mode, ffmpeg_available, hls=False):
             "b[ext=mp4][vcodec!=none]/b[ext=mp4]/b[acodec!=none]/b")
 
 
+_MULTI_LEVEL_PUBLIC_SUFFIXES = {
+    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
+    "com.hk", "com.tw", "co.jp", "co.uk", "com.au", "com.kr", "com.sg", "co.in", "com.br",
+    "co.za", "co.kr", "co.nz", "com.mx", "com.ar", "com.tr", "com.vn", "co.id", "co.th",
+    "com.my", "com.ph", "com.pt", "com.ua", "com.pl", "com.eg", "com.sa", "com.ng", "com.pk",
+    "com.bd", "com.pe", "com.co", "com.uy", "com.ve", "com.ec", "com.py", "com.bo", "com.do",
+    "com.gt", "com.sv", "com.hn", "com.ni", "com.pa", "com.cr", "com.pr", "co.il", "co.ke",
+    "co.ug", "co.tz", "co.zw", "co.bw", "co.ao", "co.mz",
+    # 公共托管/CDN 平台后缀：各租户子域各自算独立站点，不能把 Cookie 合并到平台根域
+    "cloudfront.net", "akamaized.net", "fastly.net", "github.io", "gitlab.io", "pages.dev",
+    "workers.dev", "vercel.app", "netlify.app", "herokuapp.com", "appspot.com", "blogspot.com",
+    "azurewebsites.net", "onrender.com", "repl.co", "glitch.me", "wpengine.com",
+}
+
+
 def _base_domain(host):
     host = (host or "").lower().strip(".")
     if not host or re.fullmatch(r"[\d.]+", host) or ":" in host:
@@ -198,9 +220,19 @@ def _base_domain(host):
     if len(parts) <= 2:
         return host
     two = ".".join(parts[-2:])
-    if two in ("com.cn", "com.hk", "com.tw", "co.jp", "co.uk", "com.au", "co.kr", "com.sg"):
+    if two in _MULTI_LEVEL_PUBLIC_SUFFIXES:
         return ".".join(parts[-3:])
     return two
+
+
+def _is_public_suffix_domain(dom):
+    """域名本身是公共后缀（含公共托管/CDN 私有后缀或单段 TLD）时不可作为 Cookie 域。"""
+    d = str(dom or "").lower().strip(".")
+    if not d:
+        return True
+    if "." not in d:
+        return d != "localhost"
+    return d in _MULTI_LEVEL_PUBLIC_SUFFIXES
 
 
 def _load_cookies_json():
@@ -212,58 +244,358 @@ def _load_cookies_json():
         return {}
 
 
+def _safe_float(v, default=0.0):
+    try:
+        return float(v)
+    except Exception:
+        return default
+
+
+def _host_matches_domain(host, domain, host_only=False):
+    h = str(host or "").strip().lower().strip(".")
+    d = str(domain or "").strip().lower().strip(".")
+    if not h or not d:
+        return False
+    if host_only:
+        return h == d
+    return h == d or h.endswith("." + d)
+
+
+def _cookie_path_matches(req_path, cookie_path):
+    p = str(req_path or "/")
+    if not p.startswith("/"):
+        p = "/" + p
+    cp = str(cookie_path or "/")
+    if not cp.startswith("/"):
+        cp = "/" + cp
+    if cp == "/":
+        return True
+    if p == cp:
+        return True
+    if p.startswith(cp.rstrip("/") + "/"):
+        return True
+    return False
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """下载重定向保护：跨主机跳转时不把 Cookie 原样带到新主机；
+    有 cookie_provider 时按新 URL 重新计算该带的 Cookie，否则直接剥离。"""
+
+    def __init__(self, cookie_provider=None):
+        super().__init__()
+        self.cookie_provider = cookie_provider
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        try:
+            old_u = urllib.parse.urlparse(req.full_url)
+            new_u = urllib.parse.urlparse(newurl)
+            old_host = (old_u.hostname or "").lower()
+            new_host = (new_u.hostname or "").lower()
+            downgrade = (old_u.scheme or "").lower() == "https" and (new_u.scheme or "").lower() == "http"
+        except Exception:
+            old_host = new_host = ""
+            downgrade = False
+        cross_host = (old_host != new_host)
+        new_ck = ""
+        if self.cookie_provider is not None:
+            try:
+                new_ck = self.cookie_provider(newurl) or ""
+            except Exception:
+                new_ck = ""
+        # 同主机且配置里没有可重算的新 Cookie：保留原头（避免旧任务/手动任务因未落盘 Cookie 丢失登录态）
+        if not cross_host and not downgrade and not new_ck:
+            return new_req
+        # 跨主机、HTTPS→HTTP 降级，或已按新 URL 重算出 Cookie：替换/剥离旧 Cookie 头
+        if not cross_host and not downgrade and self.cookie_provider is None:
+            return new_req
+        for container in (new_req.headers, getattr(new_req, "unredirected_hdrs", {})):
+            for k in list(container):
+                if str(k).lower() == "cookie":
+                    del container[k]
+        if new_ck:
+            new_req.add_header("Cookie", new_ck)
+        return new_req
+
+
+def _clean_cookie_value(v):
+    return str(v or "").replace("\t", " ").replace("\r", " ").replace("\n", " ")
+
+
+def _site_adapter_for(url="", site="", site_id="", host=""):
+    if _site_registry is None:
+        return None
+    try:
+        return _site_registry.get_site_adapter(site_id=site_id, host=host or None, url=url or None, label=site)
+    except Exception:
+        return None
+
+
 def _write_cookie_jar():
-    """把 browser_cookies.json 合并写成 Netscape cookies.txt；返回路径或空串。"""
+    """把 browser_cookies.json 合并写成 Netscape cookies.txt；返回路径或空串。
+    优先使用 addon 采集的结构化 jar（保留 Domain/Path/Secure/HttpOnly/Expires），
+    对旧版本没有 jar 字段的 JSON 继续沿用按基础域合并的兼容逻辑。"""
     data = _load_cookies_json()
     if not data:
         return ""
-    merged = {}
+    now = int(time.time())
+    records = {}          # (domain_col, path, name) -> [domain_col, include, path, secure, exp, name, value, ts]
+    legacy_best = {}      # (domain_col, name) -> (ts, value)
+    suppressed_legacy = {}  # base_domain -> set(names)（结构化记录已覆盖同名 Cookie，避免旧字段过期值复活）
+
     for host, ent in data.items():
         if not isinstance(ent, dict):
             continue
-        m = ent.get("cookies") or {}
-        ts = float(ent.get("ts") or 0)
-        if not isinstance(m, dict):
-            continue
-        dom = "." + _base_domain(host)
-        for k, v in m.items():
-            if not k:
-                continue
-            old = merged.get((dom, k))
-            if old is None or ts >= old[1]:
-                merged[(dom, k)] = (str(v).replace("\t", " ").replace("\n", " "), ts)
-    if not merged:
+        ts = _safe_float(ent.get("ts"), 0.0)
+        base = _base_domain(host)
+        jar = ent.get("jar")
+        if isinstance(jar, list):
+            for rec in jar:
+                if not isinstance(rec, dict):
+                    continue
+                name = str(rec.get("name") or "").strip()
+                if not name:
+                    continue
+                suppressed_legacy.setdefault(base, set()).add(name)
+                dom = str(rec.get("domain") or host).strip().lower().strip(".")
+                if not dom or _is_public_suffix_domain(dom):
+                    continue
+                host_only = bool(rec.get("host_only"))
+                if not _host_matches_domain(host, dom, host_only):
+                    # host-only 记录必须精确等于宿主域；Domain Cookie 必须匹配宿主或其父域，
+                    # 防止 JSON 被手工改坏后把 Cookie 发给无关域名或扩大 host-only 作用域
+                    continue
+                try:
+                    expires = int(rec.get("expires") or 0)
+                except Exception:
+                    expires = 0
+                if expires and expires <= now:
+                    continue
+                path = str(rec.get("path") or "/")
+                if not path.startswith("/"):
+                    path = "/"
+                dom_col = dom if host_only else "." + dom.lstrip(".")
+                include = "FALSE" if host_only else "TRUE"
+                secure = "TRUE" if rec.get("secure") else "FALSE"
+                value = _clean_cookie_value(rec.get("value"))
+                rts = _safe_float(rec.get("ts") or ts, ts)
+                key = (dom_col, path, name)
+                old = records.get(key)
+                if old is None or rts >= old[7]:
+                    records[key] = [dom_col, include, path, secure, max(0, expires), name, value, rts]
+        # 旧版字段：只在结构化 jar 未覆盖同名 Cookie 时兼容写入
+        legacy = ent.get("cookies")
+        if isinstance(legacy, dict) and not _is_public_suffix_domain(base):
+            dom_col = "." + base
+            for k, v in legacy.items():
+                name = str(k or "").strip()
+                if not name:
+                    continue
+                if name in suppressed_legacy.get(base, set()):
+                    continue
+                value = _clean_cookie_value(v)
+                lk = (dom_col, name)
+                old = legacy_best.get(lk)
+                if old is None or ts >= old[0]:
+                    legacy_best[lk] = (ts, value)
+
+    for (dom_col, name), (ts, value) in legacy_best.items():
+        key = (dom_col, "/", name)
+        if key not in records:
+            records[key] = [dom_col, "TRUE", "/", "TRUE", 0, name, value, ts]
+
+    if not records:
+        try:
+            if os.path.exists(COOKIE_JAR):
+                os.remove(COOKIE_JAR)
+        except Exception:
+            pass
         return ""
+
     try:
         lines = ["# Netscape HTTP Cookie File", "# generated by DouyinVideoHelper"]
-        for (dom, k), (v, _ts) in merged.items():
-            lines.append("\t".join([dom, "TRUE", "/", "TRUE", "0", str(k), v]))
-        tmp = COOKIE_JAR + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write("\n".join(lines) + "\n")
-        os.replace(tmp, COOKIE_JAR)
-        return COOKIE_JAR
+        for key in sorted(records):
+            dom_col, include, path, secure, expires, name, value, _ts = records[key]
+            lines.append("\t".join([dom_col, include, path, secure, str(expires), name, value]))
+        # 每个线程独立临时文件：多个直播探测/下载线程同时导出 cookies.txt 时不会互相截断
+        tmp = "%s.%d.%d.tmp" % (COOKIE_JAR, os.getpid(), threading.get_ident())
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(lines) + "\n")
+            # Windows 上目标文件可能正被 yt-dlp 短暂读取，os.replace 会抛 PermissionError；
+            # 稍等重试，避免一次并发读就让本次任务完全拿不到 Cookie。
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, COOKIE_JAR)
+                    return COOKIE_JAR
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+            return COOKIE_JAR
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+            # 替换始终失败时，如果已有旧 jar 可读则退而使用它（仍受域匹配约束），
+            # 比直接无 Cookie 导致 403/登录态丢失更可用。
+            try:
+                if os.path.isfile(COOKIE_JAR) and os.path.getsize(COOKIE_JAR) > 0:
+                    return COOKIE_JAR
+            except Exception:
+                pass
+            return ""
     except Exception:
         return ""
 
 
-def _cookie_header_for_url(url):
-    """给直链下载拼 Cookie 头：优先用任务里记录的浏览器 Cookie，其次按域从 cookie 库拼。"""
+def _allowed_cookie_domains(url, data, page_url="", site_id="", site=""):
+    """计算本次下载可用的关联 Cookie 域：URL 自身域 + 站点适配表里的关联域（不把无关站 Cookie 发出去）。"""
+    host = (urllib.parse.urlparse(str(url or "")).hostname or "").lower().strip(".")
+    domains = set()
+    if host:
+        domains.add(host)
+        domains.add(_base_domain(host))
+    page_host = ""
+    if page_url:
+        page_host = (urllib.parse.urlparse(str(page_url)).hostname or "").lower().strip(".")
+    ad = _site_adapter_for(url=url, site_id=site_id, site=site)
+    if not ad and page_url:
+        ad = _site_adapter_for(url=page_url, site_id=site_id, site=site)
+    if not ad and page_host:
+        ad = _site_adapter_for(host=page_host, site_id=site_id, site=site)
+    if ad:
+        # 只有当前下载 URL 自身属于该站点（站点域/媒体 CDN 域/关联 Cookie 域）时，
+        # 才扩展该站的关联 Cookie 域，防止错误站点标签或第三方 CDN 把别站 Cookie 带给无关域名。
+        member_domains = []
+        for k in ("domains", "media_domains", "cookie_domains"):
+            member_domains.extend(ad.get(k) or [])
+        belongs = any(_host_matches_domain(host, d, False) for d in member_domains if d)
+        if belongs:
+            for d in ad.get("cookie_domains") or []:
+                if d:
+                    domains.add(str(d).lower().strip("."))
+            for d in ad.get("domains") or []:
+                if d:
+                    domains.add(str(d).lower().strip("."))
+        else:
+            ad = None
+    return domains, ad
+
+
+def _domain_in_allowed(dom, allowed):
+    d = str(dom or "").lower().strip(".")
+    if not d:
+        return False
+    for a in allowed:
+        a = str(a or "").lower().strip(".")
+        if a and (d == a or d.endswith("." + a) or a.endswith("." + d)):
+            return True
+    return False
+
+
+def _cookie_header_for_url(url, page_url="", site_id="", site=""):
+    """给直链/ffmpeg 拼 Cookie 头：优先结构化 Cookie（校验域/路径/Secure/过期），
+    在站点适配配置允许的关联域内合并旧版 Cookie 字段。"""
     try:
-        host = (urllib.parse.urlparse(url).hostname or "").lower()
-        bd = _base_domain(host)
+        u = urllib.parse.urlparse(str(url or ""))
+        host = (u.hostname or "").lower().strip(".")
+        if not host:
+            return ""
+        path = u.path or "/"
+        is_https = (u.scheme or "").lower() == "https"
         data = _load_cookies_json()
-        pairs = {}
+        if not data:
+            return ""
+        now = time.time()
+        allowed, _ad = _allowed_cookie_domains(url, data, page_url=page_url, site_id=site_id, site=site)
+        auth_names = set(str(x) for x in ((_ad or {}).get("auth_cookies") or []))
+        # name -> (path_len, ts, value)
+        best = {}
+        structured_names = set()
         for h, ent in data.items():
-            if _base_domain(h) != bd:
+            if not isinstance(ent, dict):
                 continue
-            m = ent.get("cookies") if isinstance(ent, dict) else None
-            if isinstance(m, dict):
-                pairs.update({str(k): str(v) for k, v in m.items()})
-        return "; ".join("%s=%s" % (k, v) for k, v in pairs.items())
+            ent_ts = _safe_float(ent.get("ts"), 0.0)
+            jar = ent.get("jar")
+            base = _base_domain(h)
+            entry_related = (h in allowed or base in allowed or _domain_in_allowed(base, allowed))
+            if isinstance(jar, list):
+                # 结构化记录是权威来源：即使它因 host-only/Secure/路径/过期不适用于当前 URL，
+                # 也不允许同名的旧字段 Cookie 绕过这些限制复活。
+                if entry_related:
+                    for rec in jar:
+                        if isinstance(rec, dict):
+                            _n = str(rec.get("name") or "").strip()
+                            if _n:
+                                structured_names.add(_n)
+                for rec in jar:
+                    if not isinstance(rec, dict):
+                        continue
+                    name = str(rec.get("name") or "").strip()
+                    if not name:
+                        continue
+                    dom = str(rec.get("domain") or h).strip().lower().strip(".")
+                    host_only = bool(rec.get("host_only"))
+                    if _is_public_suffix_domain(dom):
+                        continue
+                    # 标准浏览器域匹配；或非 host-only 的登录态 Cookie 精确属于本站适配表登记的关联域，
+                    # 才允许映射到本站媒体 CDN（不做父子域泛化，避免把 v.qq.com 等子域 Cookie 带给兄弟站点；
+                    # 跨域映射只带适配表登记的登录态 Cookie，避免把同域其它隐私 Cookie 一并外发）
+                    standard_domain_match = _host_matches_domain(host, dom, host_only)
+                    if not (standard_domain_match
+                            or (not host_only and dom in allowed and name in auth_names)):
+                        continue
+                    structured_names.add(name)
+                    try:
+                        expires = int(rec.get("expires") or 0)
+                    except Exception:
+                        expires = 0
+                    if expires and expires <= now:
+                        continue
+                    cp = str(rec.get("path") or "/")
+                    if not _cookie_path_matches(path, cp):
+                        continue
+                    if rec.get("secure") and not is_https:
+                        continue
+                    value = str(rec.get("value") or "")
+                    priority = len(cp)
+                    rts = _safe_float(rec.get("ts") or ent_ts, ent_ts)
+                    old = best.get(name)
+                    if old is None or (priority, rts) >= (old[0], old[1]):
+                        best[name] = (priority, rts, value)
+            # 旧格式：仅当同一基础域没有被结构化记录覆盖同名 Cookie 时补入
+            legacy = ent.get("cookies")
+            h_norm = str(h or "").lower().strip(".")
+            if _is_public_suffix_domain(h_norm):
+                legacy = None
+            if isinstance(legacy, dict) and (_host_matches_domain(host, h_norm, False) or h_norm in allowed):
+                legacy_standard = _host_matches_domain(host, h_norm, False)
+                for k, v in legacy.items():
+                    name = str(k or "").strip()
+                    if not name or name in structured_names:
+                        continue
+                    if not (legacy_standard or name in auth_names):
+                        continue  # 跨域映射仅带登录态 Cookie
+                    old = best.get(name)
+                    # 旧字段无路径信息，优先级按根路径 0；ts 新者优先
+                    if old is None or (0, ent_ts) > (old[0], old[1]):
+                        best[name] = (0, ent_ts, str(v or ""))
+        if not best:
+            return ""
+        parts = []
+        # 登录态 Cookie 排在最前，其余按路径长度/名称排序；服务端若截断/调试日志也更易看到关键登录态
+        for name in sorted(best, key=lambda n: (0 if n in auth_names else 1, -best[n][0], n)):
+            _priority, _ts, value = best[name]
+            v = str(value).replace("\r", "").replace("\n", "").strip()
+            parts.append("%s=%s" % (name, v))
+        return "; ".join(parts)
     except Exception:
         return ""
-
 
 def _open_url(url, headers=None, timeout=45, use_range=True):
     """构造带代理的 urllib opener 并返回 response。B站官方 CDN 直连，其余按上游代理策略。"""
@@ -273,6 +605,7 @@ def _open_url(url, headers=None, timeout=45, use_range=True):
         handlers.append(urllib.request.ProxyHandler({"http": _up, "https": _up}))
     else:
         handlers.append(urllib.request.ProxyHandler({}))
+    handlers.append(_SafeRedirectHandler())
     opener = urllib.request.build_opener(*handlers)
     req = urllib.request.Request(url, headers=headers or {})
     if use_range:
@@ -330,28 +663,36 @@ class _DownloadFatal(RuntimeError):
     """不可重试的下载错误（超过大小上限、续传位置不一致、返回数据超过声明长度等）。"""
 
 
-def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 3):
+def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 3,
+                     site="", site_id="", page_url=""):
     """直链下载：支持 206 Range 断点续传、连接中断自动重试、退避限速。
     普通模式重试更积极（8 次、退避更快）；安全模式更保守（4 次、退避更慢）。
     dest 为最终文件（先写 .part，成功后再原子改名）。"""
     url = _clean_media_url(url)
     headers = dict(headers or {})
+    page_url = page_url or headers.get("referer") or headers.get("page_url") or ""
+    ad = _site_adapter_for(url=url, site_id=site_id, site=site) or (
+        _site_adapter_for(url=page_url, site_id=site_id, site=site) if page_url else None)
     base_h = {
         "User-Agent": headers.get("user_agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                                                   "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
         "Accept": "video/webm,video/ogg,video/*;q=0.9,*/*;q=0.5",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.6",
     }
-    ref = headers.get("referer") or headers.get("origin") or ""
+    ref = headers.get("referer") or page_url or (ad.get("referer") if ad else "") or ""
+    origin = headers.get("origin") or (ad.get("origin") if ad else "") or ""
     if ref:
         base_h["Referer"] = ref
         try:
             u = urllib.parse.urlparse(ref)
             if u.scheme and u.netloc:
-                base_h["Origin"] = headers.get("origin") or (u.scheme + "://" + u.netloc)
+                base_h["Origin"] = origin or (u.scheme + "://" + u.netloc)
         except Exception:
             pass
-    ck = headers.get("cookie") or _cookie_header_for_url(url)
+    elif origin:
+        base_h["Origin"] = origin
+    ck = headers.get("cookie") or _cookie_header_for_url(
+        url, page_url=page_url, site_id=site_id, site=site)
     if ck:
         base_h["Cookie"] = ck
     tmp = dest + ".part"
@@ -379,7 +720,11 @@ def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 
                 h["Range"] = "bytes=%d-" % size
             req = urllib.request.Request(url, headers=h)
             media_proxy = _proxy_for_media_url(url)
-            handlers = [urllib.request.ProxyHandler({"http": media_proxy, "https": media_proxy} if media_proxy else {})]
+            handlers = [
+                urllib.request.ProxyHandler({"http": media_proxy, "https": media_proxy} if media_proxy else {}),
+                _SafeRedirectHandler(lambda newurl, _pu=page_url, _sid=site_id, _site=site:
+                                     _cookie_header_for_url(newurl, page_url=_pu, site_id=_sid, site=_site)),
+            ]
             progressed = False
             try:
                 with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as r:
@@ -483,6 +828,8 @@ def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 
                 ("：" + last_err) if last_err else ""))
         if final_size < 30 * 1024:
             raise RuntimeError("下载文件过小（%d 字节），可能被站点拒绝" % final_size)
+        if os.path.splitext(dest)[1].lower() in (".mp4", ".m4v", ".mov") and not _mp4_structure_ok(tmp):
+            raise RuntimeError("下载结果不是完整有效的 MP4（可能连接中断、被截断或被站点拦截）")
         os.replace(tmp, dest)
         return final_size
     except Exception:
@@ -508,6 +855,47 @@ def _parse_total_from_headers(hdrs):
     return None
 
 
+def _mp4_structure_ok(path):
+    """扫描 MP4/MOV 顶层盒结构：要求 moov + 非空 mdat，且每个盒边界都严格落在文件内并以 EOF 结束。
+    旧版 QuickTime .mov 可以没有 ftyp，因此不强制 ftyp；只读盒头+seek 跳过 mdat，大文件几乎零开销。"""
+    try:
+        size = os.path.getsize(path)
+        if size < 4096:
+            return False
+        has_moov = False
+        has_mdat = False
+        pos = 0
+        boxes = 0
+        with open(path, "rb") as f:
+            while pos + 8 <= size and boxes < 200000:
+                boxes += 1
+                f.seek(pos)
+                hdr = f.read(16)
+                if len(hdr) < 8:
+                    return False
+                sz = int.from_bytes(hdr[:4], "big")
+                typ = hdr[4:8]
+                hlen = 8
+                if sz == 1:
+                    if len(hdr) < 16:
+                        return False
+                    sz = int.from_bytes(hdr[8:16], "big")
+                    hlen = 16
+                elif sz == 0:
+                    sz = size - pos
+                if sz < hlen or pos + sz > size:
+                    return False
+                if typ == b"moov":
+                    has_moov = True
+                elif typ == b"mdat" and sz > hlen:
+                    has_mdat = True
+                pos += sz
+            # 必须包含带实际数据的 mdat：只有 ftyp/moov 的空壳或恰好截断在 mdat 之前也必须拒绝
+            return pos == size and has_moov and has_mdat
+    except Exception:
+        return False
+
+
 def _quick_file_ok(path, ext):
     try:
         sz = os.path.getsize(path)
@@ -518,8 +906,9 @@ def _quick_file_ok(path, ext):
         ext = (ext or os.path.splitext(path)[1]).lower()
         if ext in (".mp4", ".m4v", ".mov"):
             return (b"ftyp" in head) or (b"moov" in head) or (b"mdat" in head) or (b"ftyp" in head[:32])
-        if ext == ".webm":
-            return head[:4] == b"\x1aE\xdf\xa3" or sz > 100 * 1024
+        if ext in (".webm", ".mkv"):
+            # 合法 WebM/Matroska 必须以 EBML 头开始；不能仅凭体积大就放行错误页/截断垃圾文件
+            return head[:4] == b"\x1aE\xdf\xa3"
         if ext == ".flv":
             return head[:3] == b"FLV"
         return sz > 30 * 1024
@@ -631,7 +1020,9 @@ def _install_bili_backup_patch():
         return False
     if getattr(BiliBiliIE, "_dy_backup_patched", False):
         return True
-    orig = BiliBiliIE._download_playinfo
+    orig = getattr(BiliBiliIE, "_download_playinfo", None)
+    if not callable(orig):
+        return False
 
     def _patched(self, *args, **kwargs):
         r = orig(self, *args, **kwargs)
@@ -921,7 +1312,8 @@ def _kill_proc_tree(proc):
 
 
 _YTDLP_INTERMEDIATE_RE = re.compile(
-    r"(?:\.f[a-z0-9][a-z0-9-]*|-frag\d+)\.(?:mp4|m4a|webm|mkv|flv|ts|m4v|mov|aac|ogg|opus|mp3)$",
+    r"(?:\.[fF](?:(?=[a-z0-9-]*\d)[a-z0-9-]{1,24}|best|bestvideo|bestaudio|audio|video)"
+    r"|-frag\d+)\.(?:mp4|m4a|webm|mkv|flv|ts|m4v|mov|aac|ogg|opus|mp3)$",
     re.I)
 
 
@@ -1026,11 +1418,17 @@ def _run_ytdlp_once(args, out_dir, site="", title_hint="", progress_key=""):
     return rc, filepath, timed_out["v"], lines
 
 
-def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kind="page", ext_hint=".mp4", progress_key=""):
+def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kind="page", ext_hint=".mp4", progress_key="",
+               site_id=""):
     is_bili = _is_bili_page_url(url)
     if extra_kind == "page" and is_bili:
-        fp, err = _run_bili_ytdlp(url, title_hint=title_hint, site=site, referer=referer,
-                                  user_agent=user_agent, ext_hint=ext_hint, progress_key=progress_key)
+        try:
+            fp, err = _run_bili_ytdlp(url, title_hint=title_hint, site=site, referer=referer,
+                                      user_agent=user_agent, ext_hint=ext_hint, progress_key=progress_key)
+        except Exception as e:
+            _log({"t": _now_t(), "event": "worker-error",
+                  "err": "bili fast path failed, fallback to generic yt-dlp: " + repr(e)[:160]})
+            fp = None
         if fp:
             return fp, ""
     ytdlp = _ytdlp_path()
@@ -1065,8 +1463,14 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
         base_args += ["--cookies", jar]
     if user_agent:
         base_args += ["--user-agent", user_agent]
+    _ad = _site_adapter_for(url=url, site_id=site_id, site=site)
+    if not referer and _ad:
+        referer = str(_ad.get("referer") or "")
     if referer:
         base_args += ["--referer", referer]
+    # 直链 HLS/DASH 的流媒体请求补本站 Origin（很多 CDN 校验 Origin；普通页面任务交给 yt-dlp 提取器自行处理）
+    if extra_kind != "page" and _ad and _ad.get("origin"):
+        base_args += ["--add-header", "Origin:%s" % _ad["origin"]]
 
     before = set(os.listdir(out_dir))
     attempts = [None] + _youtube_fallback_arg_sets(url)
@@ -1127,8 +1531,10 @@ def _repair_file(path, ext=""):
 #   · 先用 TS 落盘（断流/强停也能播放），结束后无转码封装为 MP4，失败则保留 TS
 # ======================================================================
 def _http_get_text(url, hdr=None, proxy="", timeout=6.0, max_bytes=300000):
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler(
-        {"http": proxy, "https": proxy} if proxy else {}))
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {}),
+        _SafeRedirectHandler(),
+    )
     h = hdr or {}
     ua = h.get("user_agent") or h.get("User-Agent") or (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1172,7 +1578,7 @@ def _hls_live_state(text):
     return None
 
 
-def _probe_hls_live(url, hdr, proxy="", depth=0):
+def _probe_hls_live(url, hdr, proxy="", depth=0, site_id="", site="", page_url=""):
     try:
         text = _http_get_text(url, hdr, proxy, timeout=6.0, max_bytes=512 * 1024)
     except Exception:
@@ -1181,9 +1587,28 @@ def _probe_hls_live(url, hdr, proxy="", depth=0):
     if isinstance(st, tuple) and st[0] == "master" and depth < 2:
         try:
             sub = urllib.parse.urljoin(url, st[1])
+            try:
+                same_host = ((urllib.parse.urlparse(url).hostname or "").lower()
+                             == (urllib.parse.urlparse(sub).hostname or "").lower())
+            except Exception:
+                same_host = False
+            sub_hdr = dict(hdr or {})
+            if not same_host:
+                try:
+                    ck = _cookie_header_for_url(sub, page_url=page_url or sub_hdr.get("referer") or "",
+                                                site_id=site_id, site=site)
+                    if ck:
+                        sub_hdr["cookie"] = ck
+                    else:
+                        sub_hdr.pop("cookie", None)
+                        sub_hdr.pop("Cookie", None)
+                except Exception:
+                    sub_hdr.pop("cookie", None)
+                    sub_hdr.pop("Cookie", None)
         except Exception:
             return None
-        return _probe_hls_live(sub, hdr, proxy, depth + 1)
+        return _probe_hls_live(sub, sub_hdr, proxy, depth + 1,
+                               site_id=site_id, site=site, page_url=page_url)
     if st is True:
         return True
     if st is False:
@@ -1214,9 +1639,36 @@ _LIVE_CHANNEL_HOSTS = ("twitch.tv", "kick.com", "douyu.com", "huya.com",
                        "afreecatv.com", "showroom-live.com", "openrec.tv")
 
 
+def _page_has_live_hint(key):
+    """读取 addon 在 YouTube 播放器响应识别到直播时写入的提示，避免已入队页面任务漏判直播。"""
+    if not key:
+        return False
+    try:
+        st = os.stat(LIVE_HINTS)
+        now = time.time()
+        cache = _LIVE_HINT_CACHE
+        if (cache.get("mtime") != st.st_mtime or cache.get("size") != st.st_size
+                or now - float(cache.get("ts") or 0) > 2.0):
+            data = {}
+            try:
+                with open(LIVE_HINTS, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, dict):
+                    data = raw
+            except Exception:
+                data = {}
+            cache.update({"ts": now, "mtime": st.st_mtime, "size": st.st_size, "data": data})
+        ts = float((cache.get("data") or {}).get(key) or 0)
+        return ts > 0 and now - ts < 600.0
+    except Exception:
+        return False
+
+
 def _page_live_candidate(job):
     """快速判断页面是否值得用 yt-dlp 做直播元数据检查（只在后台分类线程里执行，不阻塞主循环）。"""
     if job.get("live_hint"):
+        return True
+    if _page_has_live_hint(job.get("key") or ""):
         return True
     for u in (job.get("url") or "", job.get("page_url") or ""):
         try:
@@ -1339,14 +1791,18 @@ def _ytdlp_live_info(job):
         if not sel:
             sel = [picked[0]]
         urls = [u for _f, u in sel[:2]]
-        # ffmpeg 请求头：优先采用 yt-dlp 返回的格式请求头，缺的用浏览器的补齐
+        # ffmpeg 请求头：优先采用 yt-dlp 返回的格式请求头，缺的用浏览器的补齐。
+        # 注意不要把页面任务的 Cookie 塞进格式头：页面 Cookie 属于观看页域名，
+        # 实际流地址在 CDN 域时由 _process_live_job 按流地址重新计算；只有 yt-dlp
+        # 针对该流地址明确返回的 Cookie 才单独标记为 stream_cookie_explicit。
         merged = {
             "referer": hdr.get("referer") or "",
             "user_agent": hdr.get("user_agent") or "",
-            "cookie": hdr.get("cookie") or "",
+            "cookie": "",
             "origin": hdr.get("origin") or "",
         }
         fmt_seen = set()
+        fmt_cookie = ""
         for f, _u in sel[:2]:
             fh = f.get("http_headers") or {}
             if not isinstance(fh, dict):
@@ -1357,9 +1813,15 @@ def _ytdlp_live_info(job):
                           "cookie": "cookie", "origin": "origin"}
                 mk = keymap.get(kl)
                 if mk and v and mk not in fmt_seen:
-                    merged[mk] = str(v)
+                    if mk == "cookie":
+                        fmt_cookie = str(v)
+                    else:
+                        merged[mk] = str(v)
                     fmt_seen.add(mk)
+        if fmt_cookie:
+            merged["cookie"] = fmt_cookie
         return {"urls": urls, "headers": merged,
+                "stream_cookie_explicit": bool(fmt_cookie),
                 "title": str(info.get("title") or job.get("title") or "")[:160]}
     except Exception:
         return None
@@ -1380,7 +1842,14 @@ def _classify_live_job(job):
         except Exception:
             proxy = ""
         if ext == ".m3u8" or "mpegurl" in ct:
-            if _probe_hls_live(url, hdr, proxy) is True:
+            probe_ctx = {}
+            if job.get("site_id"):
+                probe_ctx["site_id"] = job.get("site_id") or ""
+            if job.get("site"):
+                probe_ctx["site"] = job.get("site") or ""
+            if job.get("page_url") or hdr.get("referer"):
+                probe_ctx["page_url"] = job.get("page_url") or hdr.get("referer") or ""
+            if _probe_hls_live(url, hdr, proxy, **probe_ctx) is True:
                 return {"type": "direct", "live_kind": "hls"}
             return None
         if ext == ".mpd" or "dash+xml" in ct:
@@ -1618,7 +2087,7 @@ def _finalize_live_ts(temp_ts, safe, tag):
                                text=True, encoding="utf-8", errors="replace",
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                                timeout=300)
-            if r.returncode == 0 and _quick_file_ok(mp4_path, ".mp4"):
+            if r.returncode == 0 and _mp4_structure_ok(mp4_path):
                 return mp4_path
         except Exception:
             pass
@@ -1650,32 +2119,85 @@ def _process_live_job(job, live_info):
     title = job.get("title") or ""
     job_ts = job.get("ts") or 0
     if LIVE_MAX_SECONDS == 0:
-        err = "直播录制已在设置中关闭"
-        _event("browser-failed", key=key, kind=kind, site=site, title=(title or url)[:80],
-               url=url[:200], err=err)
-        return {"status": "failed", "err": err, "ts": time.time(), "job_ts": job_ts}
+        why = "直播录制已在设置中关闭"
+        _event("browser-skip", key=key, kind=kind, site=site,
+               title=(title or url)[:80], url=url[:200], why=why)
+        return {"status": "skipped", "file": "", "err": why, "ts": time.time(), "job_ts": job_ts}
     if not _ffmpeg_path():
         err = "缺少 ffmpeg，无法录制直播流"
         _event("browser-failed", key=key, kind=kind, site=site, title=(title or url)[:80],
                url=url[:200], err=err)
         return {"status": "failed", "err": err, "ts": time.time(), "job_ts": job_ts}
     info = live_info or {}
-    hdr = dict(job.get("headers") or {})
+    # 统一成小写键，避免 "Cookie"/"cookie" 或 "Referer"/"referer" 并存时旧值抢先命中
+    hdr = {str(k).lower(): v for k, v in (job.get("headers") or {}).items() if v is not None}
+    _ad_live = None
+    _page_u = ""
+    try:
+        _ad_live = _site_adapter_for(url=url, site_id=job.get("site_id") or "", site=site)
+        _page_u = job.get("page_url") or hdr.get("referer") or (url if kind == "page" else "")
+        if not hdr.get("referer"):
+            hdr["referer"] = _page_u or (_ad_live.get("referer") if _ad_live else "") or url
+        if kind == "page" and not _page_u:
+            _page_u = hdr.get("referer") or url
+        if not hdr.get("origin") and _ad_live and _ad_live.get("origin"):
+            hdr["origin"] = _ad_live["origin"]
+        if not hdr.get("cookie"):
+            hdr["cookie"] = _cookie_header_for_url(
+                url, page_url=_page_u, site_id=job.get("site_id") or "", site=site)
+    except Exception:
+        pass
+    info_hdrs = info.get("headers") if isinstance(info.get("headers"), dict) else {}
+    page_based = (info.get("type") == "page") or kind == "page"
     if info.get("type") == "page":
         urls = [str(u) for u in (info.get("urls") or []) if u][:2]
         if info.get("title") and not title:
             title = info["title"]
-        if isinstance(info.get("headers"), dict):
-            for k, v in info["headers"].items():
-                if v:
-                    hdr[k] = v
+        for k, v in info_hdrs.items():
+            if v:
+                hdr[str(k).lower()] = v
     else:
         urls = [url] if url else []
+    # 页面任务的 Cookie 属于观看页域名，不能原样转发给流媒体 CDN（如 YouTube→googlevideo、B站→bilivideo）。
+    # 按实际流地址重新计算 Cookie；只有解析器针对该流地址明确给出的 Cookie 才直接使用。
+    if page_based and urls:
+        try:
+            explicit_stream_ck = ""
+            if info.get("stream_cookie_explicit"):
+                explicit_stream_ck = str(info_hdrs.get("cookie") or info_hdrs.get("Cookie") or "").strip()
+            if explicit_stream_ck:
+                hdr["cookie"] = explicit_stream_ck
+            else:
+                stream_ck = _cookie_header_for_url(
+                    urls[0], page_url=_page_u, site_id=job.get("site_id") or "", site=site)
+                if stream_ck:
+                    hdr["cookie"] = stream_ck
+                else:
+                    hdr.pop("cookie", None)
+                    hdr.pop("Cookie", None)
+        except Exception:
+            hdr.pop("cookie", None)
+            hdr.pop("Cookie", None)
     if not urls:
         err = "未找到可录制的直播流地址"
         _event("browser-failed", key=key, kind=kind, site=site, title=(title or url)[:80],
                url=url[:200], err=err)
         return {"status": "failed", "err": err, "ts": time.time(), "job_ts": job_ts}
+    # ffmpeg 对多个 -i 输入共用同一份 headers（含 Cookie）；若多个流地址落在完全不同的注册域，
+    # 把其中一个站的 Cookie 发给另一个站就是跨站泄露。此时剥离 Cookie，宁可失败也不外泄。
+    if len(urls) > 1 and (hdr.get("cookie") or hdr.get("Cookie")):
+        try:
+            bases = set()
+            for u in urls:
+                h = (urllib.parse.urlparse(str(u)).hostname or "").lower().strip(".")
+                if h:
+                    bases.add(_base_domain(h))
+            if len(bases) > 1:
+                hdr.pop("cookie", None)
+                hdr.pop("Cookie", None)
+        except Exception:
+            hdr.pop("cookie", None)
+            hdr.pop("Cookie", None)
     unlimited = LIVE_MAX_SECONDS < 0
     minutes = 0 if unlimited else max(1, int(round(LIVE_MAX_SECONDS / 60.0)))
     _event("browser-live", key=key, kind=kind, site=site,
@@ -1843,7 +2365,8 @@ def _save_direct_job(job):
     ext = job.get("ext") or ".mp4"
     if ext in (".m3u8", ".mpd"):
         fp, err = _run_ytdlp(url, title_hint=title, site=site, referer=hdr.get("referer") or "",
-                             user_agent=hdr.get("user_agent") or "", extra_kind="hls", progress_key=job.get("key"))
+                             user_agent=hdr.get("user_agent") or "", extra_kind="hls", progress_key=job.get("key"),
+                             site_id=job.get("site_id") or "")
         if not fp:
             return None, err or "流媒体下载失败"
         return fp, ""
@@ -1852,7 +2375,8 @@ def _save_direct_job(job):
     if not safe or safe == "视频":
         safe = _site_label_fallback(site)
     dest = _unique_path(os.path.join(OUT, "%s_%s%s" % (safe, keyhash, ext)))
-    _download_direct(url, dest, hdr)
+    _download_direct(url, dest, hdr, site=site, site_id=job.get("site_id") or "",
+                     page_url=job.get("page_url") or hdr.get("referer") or "")
     if not _quick_file_ok(dest, ext):
         try:
             os.remove(dest)
@@ -2150,7 +2674,8 @@ def _run_ytstreams_job(job):
             dest = _unique_path(os.path.join(OUT, "%s_%s%s" % (safe, tag, m_ext)))
             tmp = os.path.join(ROOT, "ytstream_%s_v.part" % tag)
             temps.append(tmp)
-            _download_direct(src["url"], tmp, hdr)
+            _download_direct(src["url"], tmp, hdr, site="YouTube",
+                             page_url=hdr.get("referer") or "https://www.youtube.com/")
             shutil.move(tmp, dest)
             if not _quick_file_ok(dest, m_ext):
                 try: os.remove(dest)
@@ -2166,8 +2691,10 @@ def _run_ytstreams_job(job):
         tmp_v = os.path.join(ROOT, "ytstream_%s_v.part" % tag)
         tmp_a = os.path.join(ROOT, "ytstream_%s_a.part" % tag)
         temps += [tmp_v, tmp_a]
-        _download_direct(v["url"], tmp_v, hdr)
-        _download_direct(a["url"], tmp_a, hdr)
+        _download_direct(v["url"], tmp_v, hdr, site="YouTube",
+                         page_url=hdr.get("referer") or "https://www.youtube.com/")
+        _download_direct(a["url"], tmp_a, hdr, site="YouTube",
+                         page_url=hdr.get("referer") or "https://www.youtube.com/")
         mimes = (str(v.get("mime") or "") + " " + str(a.get("mime") or "")).lower()
         ext = ".mkv" if "webm" in mimes else ".mp4"
         out_tmp = os.path.join(ROOT, "ytstream_%s_merge%s" % (tag, ext))
@@ -2335,7 +2862,7 @@ def _run_page_job(job):
     # 百度好看等已知 yt-dlp 不支持的页面（addon 不会再入队 page，这里兜底）
     fp, err = _run_ytdlp(url, title_hint=title, site=site, referer=hdr.get("referer") or url,
                          user_agent=hdr.get("user_agent") or "", extra_kind="page",
-                         progress_key=job.get("key"))
+                         progress_key=job.get("key"), site_id=job.get("site_id") or "")
     if fp and _repair_file(fp):
         return fp, ""
     return None, err or "下载失败"
@@ -2591,8 +3118,11 @@ def _save_state(state):
         try:
             proc = state.get("processed") or {}
             if len(proc) > 3000:
-                # 优先保留已保存记录，其次保留最近记录
-                items = sorted(proc.items(), key=lambda kv: (kv[1].get("status") == "saved", kv[1].get("ts", 0)), reverse=True)
+                # 优先保留已保存记录，其次保留最近记录（容忍异常状态中的损坏时间戳/非字典值）
+                items = sorted(proc.items(), key=lambda kv: (
+                    isinstance(kv[1], dict) and kv[1].get("status") == "saved",
+                    _safe_float(kv[1].get("ts"), 0.0) if isinstance(kv[1], dict) else 0.0,
+                ), reverse=True)
                 state["processed"] = dict(items[:2200])
             tmp = STATE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -2610,6 +3140,13 @@ def _should_skip(rec, job):
         # 若 worker 在录制中途正常重启，旧记录不应让这条直播永远卡在 recording。
         return False
     if rec.get("status") == "saved":
+        # 直播：保存记录对应的是上一场直播；同一频道/页面下一场直播是新任务（job_ts 更新），
+        # 即使旧录像文件仍在也必须重新录制。回放历史任务（job_ts 相同或更旧）仍然跳过。
+        if rec.get("live"):
+            try:
+                return float(job.get("ts") or 0) <= float(rec.get("job_ts") or rec.get("ts") or 0) + 1e-6
+            except Exception:
+                return True
         fp = rec.get("file") or ""
         if fp and os.path.isfile(fp) and os.path.getsize(fp) > 30 * 1024:
             return True
@@ -2676,7 +3213,18 @@ def _bili_enqueue(key, url, title="", via=""):
         line = json.dumps(job, ensure_ascii=False) + "\n"
         os.makedirs(ROOT, exist_ok=True)
         with _BILI_JOBS_LOCK:
+            # 防止浏览器插件异常退出留下的无换行残行把新任务粘成一条坏 JSON
+            need_nl = False
+            try:
+                if os.path.isfile(JOBS) and os.path.getsize(JOBS) > 0:
+                    with open(JOBS, "rb") as rf:
+                        rf.seek(-1, os.SEEK_END)
+                        need_nl = rf.read(1) != b"\n"
+            except Exception:
+                need_nl = False
             with open(JOBS, "a", encoding="utf-8") as f:
+                if need_nl:
+                    f.write("\n")
                 f.write(line)
                 f.flush()
         _event("browser-queued", key=key, kind="page", site="B站",

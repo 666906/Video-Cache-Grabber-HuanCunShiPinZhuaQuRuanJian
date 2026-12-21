@@ -464,6 +464,10 @@ class MainWindow(QMainWindow):
         self._apply_snapshot(core.snapshot(self.cfg), initial=True)
         self.refresh_saved()
         self.refresh_log(force=True)
+        if getattr(core, "psutil", None) is None:
+            self.set_msg(T("程序组件加载异常（缺少 psutil），无法可靠识别进程和端口，请重新下载完整便携版。",
+                           "Program component error (psutil missing): processes and ports cannot be detected reliably. Download the complete portable build again."),
+                         ok=False)
 
         self.timer_status = QTimer(self)
         self.timer_status.timeout.connect(self.poll_status)
@@ -602,6 +606,32 @@ class MainWindow(QMainWindow):
         self.lbl_info.setWordWrap(True)
         il.addWidget(self.lbl_info)
         cl.addWidget(infobox)
+
+        client_row = QHBoxLayout()
+        client_row.setSpacing(10)
+        client_row.addWidget(QLabel(T("客户端重启方式：", "Client reopen mode:")))
+        self.cmb_client_reopen = QComboBox()
+        self.cmb_client_reopen.addItem(
+            T("自动重启（默认）：开启自动保存时重开已打开的抖音 / 哔哩哔哩客户端",
+              "Auto (default): reopen running Douyin / Bilibili apps when auto-save starts"), True)
+        self.cmb_client_reopen.addItem(
+            T("手动重启：只在你点「重新打开所选客户端」时重开",
+              "Manual: reopen only when you click \"Reopen selected clients\""), False)
+        self.cmb_client_reopen.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_client_reopen.setMinimumContentsLength(44)
+        self.cmb_client_reopen.currentIndexChanged.connect(self.on_client_reopen_changed)
+        client_row.addWidget(self.cmb_client_reopen)
+        self.btn_restart_clients = self._btn(
+            T("重新打开所选客户端", "Reopen selected clients"), self.restart_clients_now, kind="outline")
+        client_row.addWidget(self.btn_restart_clients)
+        client_row.addStretch(1)
+        cl.addLayout(client_row)
+        client_hint = QLabel(T(
+            "自动重启只重开开启时已经打开的客户端，不会主动弹出未打开的抖音/哔哩哔哩；手动重启只在点「重新打开所选客户端」时重开。哔哩哔哩客户端保持普通联网。",
+            "Auto only restarts clients already running when auto-save starts and never launches closed apps; Manual reopens only via \"Reopen selected clients\". The Bilibili app keeps normal networking."))
+        client_hint.setObjectName("hint")
+        client_hint.setWordWrap(True)
+        cl.addWidget(client_hint)
         lay.addWidget(card)
 
         bar = QHBoxLayout()
@@ -637,6 +667,7 @@ class MainWindow(QMainWindow):
         self.tree.setColumnWidth(2, 100)
         self.tree.itemDoubleClicked.connect(lambda *a: self.play_selected())
         lay.addWidget(self.tree, 1)
+        self._load_client_reopen_to_ui()
 
     # ================================================================== 网页视频页
     def _build_browser(self, page):
@@ -655,10 +686,12 @@ class MainWindow(QMainWindow):
 
         desc = QLabel(T(
             "开启「自动保存」后，在 Edge 或 Chrome 里播放网页视频，软件会自动保存完整视频；不会修改系统代理。\n"
+            "浏览器重启方式可在下方选择：自动重启（默认）会在开启自动保存时自动重开所选浏览器；手动重启只在你点「重新打开所选浏览器」时才重开。\n"
             "播放中切换清晰度：自动升级为更高清，默认替换旧文件（可在「设置」关闭替换，改为保留旧视频另存高清）；切换视频：自动识别新视频分别保存，不会混流或多存重复文件。\n"
             "哔哩哔哩电脑客户端（桌面版）同样支持：在客户端里看视频会自动保存，支持分 P、合集、切集以及切换清晰度；客户端保持普通联网，不需要代理。\n"
             "支持网站按类别列在下方：蓝色为专用适配/页面解析型，灰色为通用媒体嗅探型；部分视频需要先登录对应账号，付费 DRM 内容除外。",
             "With Auto-save running, play web videos in Edge or Chrome and the app saves the complete video automatically; the system proxy is never changed.\n"
+            "Choose the browser reopen mode below: Auto (default) reopens the selected browsers when auto-save starts; Manual reopens them only when you click \"Reopen selected browsers\".\n"
             "Quality changes while playing: automatically upgrades to higher quality and replaces the old file by default (turn replacement off in Settings to keep the old video and save the HD copy separately). Switching videos: each new video is detected and saved separately — no mixed streams or extra duplicate files.\n"
             "The Bilibili desktop app is also supported: videos watched in the app are saved automatically, including parts, collections, episode switches and quality changes; the app keeps normal networking and needs no proxy.\n"
             "Supported sites are listed by category below: blue = dedicated adapter / page parser, grey = generic media sniffing. Some videos require signing in first; paid DRM content is excluded."))
@@ -749,6 +782,20 @@ class MainWindow(QMainWindow):
         browser_row.addStretch(1)
         cl.addLayout(browser_row)
 
+        reopen_row = QHBoxLayout()
+        reopen_row.setSpacing(10)
+        reopen_row.addWidget(QLabel(T("浏览器重启方式：", "Browser reopen mode:")))
+        self.cmb_browser_reopen = QComboBox()
+        self.cmb_browser_reopen.addItem(T("自动重启（默认）：开启自动保存时自动重开所选浏览器",
+                                          "Auto (default): reopen selected browsers when auto-save starts"), True)
+        self.cmb_browser_reopen.addItem(T("手动重启：只在你点「重新打开所选浏览器」时重开",
+                                          "Manual: reopen only when you click \"Reopen selected browsers\""), False)
+        self.cmb_browser_reopen.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_browser_reopen.setMinimumContentsLength(42)
+        reopen_row.addWidget(self.cmb_browser_reopen)
+        reopen_row.addStretch(1)
+        cl.addLayout(reopen_row)
+
         bili_row = QHBoxLayout()
         bili_row.setSpacing(10)
         self.chk_bili_capture = QCheckBox(T("哔哩哔哩电脑客户端（在客户端里看视频也自动保存，默认开启）",
@@ -768,11 +815,11 @@ class MainWindow(QMainWindow):
         row.addWidget(self._btn(T("保存选项", "Save options"), self.save_browser_options, kind="green", bold=True))
         self.btn_restart_browsers = self._btn(T("重新打开所选浏览器", "Reopen selected browsers"), self.restart_browsers_now, kind="outline")
         row.addWidget(self.btn_restart_browsers)
-        hint = QLabel(T("开启自动保存后，这里可以立即让所选浏览器重新打开并生效",
-                        "While auto-save is on, reopen the selected browsers here to apply settings immediately"))
+        hint = QLabel(T("自动重启：开启自动保存时自动重开所选浏览器；手动重启：只点此按钮才重开（均保留登录和标签页）",
+                        "Auto: selected browsers reopen when auto-save starts; Manual: reopen only via this button (sign-ins and tabs are kept)"))
         hint.setObjectName("hint")
-        row.addWidget(hint)
-        row.addStretch(1)
+        hint.setWordWrap(True)
+        row.addWidget(hint, 1)
         cl.addLayout(row)
 
         self.lbl_browser_runtime = QLabel("")
@@ -789,8 +836,8 @@ class MainWindow(QMainWindow):
         self.txt_browser_log.setObjectName("console")
         self.txt_browser_log.setReadOnly(True)
         self.txt_browser_log.setPlaceholderText(T(
-            "开启自动保存后，在 Edge/Chrome 里播放网页视频，或在哔哩哔哩电脑客户端里看视频，这里会显示识别、保存进度和结果…",
-            "After starting auto-save, play web videos in Edge/Chrome or videos in the Bilibili desktop app — detection, progress and results appear here…"))
+            "开启自动保存后（手动重启模式再点「重新打开所选浏览器」），在 Edge/Chrome 里播放网页视频，或在哔哩哔哩电脑客户端里看视频，这里会显示识别、保存进度和结果…",
+            "After auto-save starts (in Manual mode, click \"Reopen selected browsers\" first), play web videos in Edge/Chrome or videos in the Bilibili desktop app — detection, progress and results appear here…"))
         self._style_console_placeholder(self.txt_browser_log)
         lay.addWidget(self.txt_browser_log, 1)
 
@@ -810,6 +857,9 @@ class MainWindow(QMainWindow):
         self.chk_browser_edge.setChecked(bool(self.cfg.get("browser_edge", True)))
         self.chk_browser_chrome.setChecked(bool(self.cfg.get("browser_chrome", True)))
         self.chk_bili_capture.setChecked(bool(self.cfg.get("bili_capture", True)))
+        if hasattr(self, "cmb_browser_reopen"):
+            idx = self.cmb_browser_reopen.findData(bool(self.cfg.get("browser_auto_reopen", True)))
+            self.cmb_browser_reopen.setCurrentIndex(max(0, idx))
         self._sync_browser_checks()
 
     def _sync_browser_checks(self, *_a):
@@ -833,10 +883,10 @@ class MainWindow(QMainWindow):
                     else T("✖ 未检测到（可在「设置」手动选择）", "✖ Not detected (select manually in Settings)"))
             self.lbl_browser_installed.setText(TF(
                 "本机浏览器  Edge：{e}    Chrome：{c}\n哔哩哔哩电脑客户端：{b}\n"
-                "提示：第一次开启时，所选浏览器会自动重新打开一次以应用设置（保留登录状态和标签页）；"
-                "有未保存的网页内容请先保存。哔哩哔哩客户端无需关闭，保持普通联网即可。",
+                "提示：浏览器重启方式可在下方选择——自动重启（默认）会在开启自动保存时自动重开所选浏览器；手动重启只在点「重新打开所选浏览器」时重开"
+                "（两种方式都会保留登录状态和标签页，有未保存的网页内容请先保存）。哔哩哔哩客户端保持普通联网、不加代理；自动/手动重开由首页「客户端重启方式」控制。",
                 "Local browsers  Edge: {e}    Chrome: {c}\nBilibili desktop app: {b}\n"
-                "Tip: the first time you start auto-save, selected browsers reopen once to apply settings (sign-ins and tabs are kept); save any unsaved web pages first. The Bilibili desktop app does not need to close and keeps normal networking.",
+                "Tip: choose the browser reopen mode below — Auto (default) reopens selected browsers when auto-save starts; Manual reopens them only when you click \"Reopen selected browsers\" (both keep sign-ins and tabs — save any unsaved web pages first). The Bilibili desktop app keeps normal networking and is never proxied; its Auto/Manual reopen mode is set on the Auto-save tab.",
                 e=etxt, c=ctxt, b=btxt))
         except Exception:
             pass
@@ -865,6 +915,20 @@ class MainWindow(QMainWindow):
                 state = _ok_span(T("● 自动保存中", "● Capturing"))
             elif bi.get("proxied"):
                 state = _warn_span(T("⚠ 端口不符", "⚠ Port mismatch"))
+            elif snap.get("running") and bi.get("running"):
+                if self.cfg.get("browser_auto_reopen", True):
+                    state = _off_span(T("○ 待连接（自动重启未完成，点「重新打开所选浏览器」）",
+                                        "○ Not connected (auto-reopen pending; click Reopen)"))
+                else:
+                    state = _off_span(T("○ 待连接（手动重启模式，点「重新打开所选浏览器」）",
+                                        "○ Not connected (manual mode; click Reopen)"))
+            elif snap.get("running"):
+                if self.cfg.get("browser_auto_reopen", True):
+                    state = _off_span(T("○ 待连接（点「重新打开所选浏览器」打开）",
+                                        "○ Not connected (click Reopen)"))
+                else:
+                    state = _off_span(T("○ 待连接（手动重启模式，点「重新打开所选浏览器」打开）",
+                                        "○ Not connected (manual mode; click Reopen)"))
             elif bi.get("running"):
                 state = _off_span(T("○ 普通模式", "○ Normal mode"))
             else:
@@ -904,6 +968,7 @@ class MainWindow(QMainWindow):
         new["browser_capture"] = bool(self.chk_browser_capture.isChecked())
         new["browser_edge"] = bool(self.chk_browser_edge.isChecked())
         new["browser_chrome"] = bool(self.chk_browser_chrome.isChecked())
+        new["browser_auto_reopen"] = bool(self.cmb_browser_reopen.currentData()) if hasattr(self, "cmb_browser_reopen") else True
         new["bili_capture"] = bool(self.chk_bili_capture.isChecked())
         if new["bili_capture"] and not core._is_bili_exe(new.get("bili_exe") or ""):
             try:
@@ -922,17 +987,14 @@ class MainWindow(QMainWindow):
             self.edt_bili_exe.setText(new.get("bili_exe") or "")
             self._update_bili_label()
         changed = any(old.get(k) != new.get(k) for k in
-                      ("browser_capture", "browser_edge", "browser_chrome", "bili_capture", "bili_exe"))
+                      ("browser_capture", "browser_edge", "browser_chrome", "browser_auto_reopen",
+                       "bili_capture", "bili_exe"))
         running = core.snapshot(old).get("running")
         if changed and running:
             self.set_msg(T("选项已保存，正在按新选项重启自动保存…", "Options saved; restarting auto-save with the new options…"), ok=True)
 
             def restart_job(log):
-                try:
-                    core.stop_capture(dict(old), log)
-                except Exception as e:
-                    log(TF("停止旧保存任务时出错：{e}", "Error stopping old save worker: {e}", e=e))
-                return core.start_capture(new, log)
+                return core.restart_capture_for_settings(old, new, log)
 
             self._run_busy(T("正在应用选项…", "Applying options…"), restart_job)
         elif changed:
@@ -942,6 +1004,96 @@ class MainWindow(QMainWindow):
             self.set_msg(T("✔ 网页视频与哔哩哔哩选项已保存。", "✔ Web video and Bilibili options saved."), ok=True)
 
     # 版权与作者水印：Glum Ghost (666906) · GitHub: https://github.com/666906 · 请勿删除
+    def _load_client_reopen_to_ui(self):
+        """把配置里的 client_auto_reopen 同步到首页下拉框（不触发信号）。"""
+        if not hasattr(self, "cmb_client_reopen"):
+            return
+        val = bool(self.cfg.get("client_auto_reopen", True))
+        idx = self.cmb_client_reopen.findData(val)
+        if idx < 0:
+            idx = 0
+        self.cmb_client_reopen.blockSignals(True)
+        try:
+            self.cmb_client_reopen.setCurrentIndex(idx)
+        finally:
+            self.cmb_client_reopen.blockSignals(False)
+
+    def on_client_reopen_changed(self, *_args):
+        """首页「客户端重启方式」切换后立即保存；运行中则按新设置安全重启后台服务。"""
+        if self.busy or not hasattr(self, "cmb_client_reopen"):
+            return
+        val = bool(self.cmb_client_reopen.currentData())
+        old = dict(self.cfg)
+        old_val = bool(old.get("client_auto_reopen", True))
+        if val == old_val:
+            return
+        new = dict(old)
+        new["client_auto_reopen"] = val
+        try:
+            core.save_config(new)
+        except Exception as e:
+            self.cmb_client_reopen.blockSignals(True)
+            try:
+                bad_idx = self.cmb_client_reopen.findData(old_val)
+                if bad_idx >= 0:
+                    self.cmb_client_reopen.setCurrentIndex(bad_idx)
+            finally:
+                self.cmb_client_reopen.blockSignals(False)
+            QMessageBox.warning(self, T("保存失败", "Save failed"), str(e))
+            return
+        self.cfg = new
+        mode_name = T("自动重启", "Auto reopen") if val else T("手动重启", "Manual reopen")
+        try:
+            running = bool(core.snapshot(old).get("running"))
+        except Exception:
+            running = False
+        if running:
+            self.set_msg(T(f"正在应用客户端重启方式（{mode_name}）…",
+                           f"Applying client reopen mode ({mode_name})…"))
+            self._run_busy(
+                T("正在应用客户端重启方式…", "Applying client reopen mode…"),
+                lambda log: core.restart_capture_for_settings(old, new, log))
+        else:
+            self.set_msg(T(f"客户端重启方式已保存：{mode_name}；下次开启自动保存时生效。",
+                           f"Client reopen mode saved: {mode_name}; takes effect next time auto-save starts."))
+            try:
+                self._apply_snapshot(core.snapshot(self.cfg))
+            except Exception:
+                pass
+
+    def restart_clients_now(self):
+        """手动重启所选客户端（抖音 + 已启用的哔哩哔哩客户端）。"""
+        if self.busy:
+            return
+        has_douyin = core._is_douyin_exe(self.cfg.get("douyin_exe") or "")
+        has_bili = bool(self.cfg.get("bili_capture", True)) and core._is_bili_exe(self.cfg.get("bili_exe") or "")
+        if not (has_douyin or has_bili):
+            QMessageBox.information(self, T("没有可重启的客户端", "No client to reopen"),
+                                    T("请先在「设置」识别抖音或哔哩哔哩客户端。",
+                                      "Detect Douyin or the Bilibili app in Settings first."))
+            return
+        if not core.snapshot(self.cfg).get("running"):
+            QMessageBox.information(self, T("自动保存未开启", "Auto-save is not running"),
+                                    T("请先回首页点「开启自动保存」，再点「重新打开所选客户端」。",
+                                      "Click \"Start auto-save\" on the home page first, then click \"Reopen selected clients\"."))
+            return
+        cfg = dict(self.cfg)
+
+        def job(log):
+            res, errs = core.restart_selected_clients(cfg, log)
+            ok_names = [n for n, ok, _m in res if ok]
+            if not res:
+                return False, T("没有可重启的客户端：请先在「设置」识别抖音或哔哩哔哩客户端。",
+                                "No client to reopen: detect Douyin or the Bilibili app in Settings first.")
+            if get_language() == "en":
+                errs = [core.localize_ui_message(e, lang="en") for e in errs]
+                ok_names = [core.localize_ui_message(n, lang="en") for n in ok_names]
+            if not errs:
+                return True, T("已重新打开客户端：", "Clients reopened: ") + T("、", ", ").join(ok_names)
+            return False, T("部分客户端启动失败：", "Some clients failed to start: ") + T("；", "; ").join(errs[:2])
+
+        self._run_busy(T("正在重新打开客户端…", "Reopening clients…"), job)
+
     def restart_browsers_now(self):
         if self.busy:
             return
@@ -989,6 +1141,12 @@ class MainWindow(QMainWindow):
         self.snap = snap
         st = snap.get("state", "off")
         port = snap.get("port", self.cfg.get("port", 8080))
+        client_auto = bool(self.cfg.get("client_auto_reopen", True))
+        try:
+            self.cmb_client_reopen.setEnabled(not self.busy)
+            self.btn_restart_clients.setEnabled(not self.busy)
+        except Exception:
+            pass
 
         if self.busy:
             self.lbl_big.setText("● " + (self.busy_text or T("处理中…", "Working…")))
@@ -1035,10 +1193,24 @@ class MainWindow(QMainWindow):
         else:
             proxy_html = _off_span(T("○ 未运行", "○ Not running"))
         exe_ok = core._is_douyin_exe(self.cfg.get("douyin_exe") or "")
+        dy_on_port = int(port) in (snap.get("douyin_proxy_ports") or [])
         if not exe_ok:
             dy_html = _off_span(T("— 未识别", "— Not detected"))
-        elif snap.get("douyin_proxied", 0) > 0:
+        elif snap.get("douyin_proxied", 0) > 0 and dy_on_port:
             dy_html = _ok_span(TF("● 自动保存中（{n} 个窗口）", "● Capturing ({n} windows)", n=snap.get("douyin_main", 0)))
+        elif st == "on" and snap.get("douyin_all", 0) > 0:
+            if client_auto:
+                dy_html = _warn_span(T("○ 已打开（自动重启未完成，点重开客户端）",
+                                       "○ Open (auto-reopen incomplete; Reopen clients)"))
+            else:
+                dy_html = _warn_span(T("○ 已打开（手动重启模式，点重开客户端）",
+                                       "○ Open (manual mode; Reopen clients)"))
+        elif st == "on":
+            if client_auto:
+                dy_html = _off_span(T("○ 等待你打开（打开后自动启用）", "○ Waiting (captures when you open it)"))
+            else:
+                dy_html = _off_span(T("○ 未运行（手动模式，打开后点重开客户端）",
+                                      "○ Not running (manual; open it then Reopen clients)"))
         elif snap.get("douyin_all", 0) > 0:
             dy_html = _off_span(TF("○ 普通模式（{n} 个进程）", "○ Normal mode ({n} processes)", n=snap.get("douyin_all", 0)))
         else:
@@ -1056,6 +1228,10 @@ class MainWindow(QMainWindow):
                 bstate = _ok_span(T("● 自动保存中", "● Capturing"))
             elif bi.get("proxied"):
                 bstate = _warn_span(T("⚠ 端口不符", "⚠ Port mismatch"))
+            elif st == "on" and bi.get("running"):
+                bstate = _off_span(T("○ 未连接（点按钮重开）", "○ Not connected (Reopen)"))
+            elif st == "on":
+                bstate = _off_span(T("○ 未连接（点按钮打开）", "○ Not connected (Reopen)"))
             elif bi.get("running"):
                 bstate = _off_span(T("○ 普通模式", "○ Normal mode"))
             else:
@@ -1073,10 +1249,20 @@ class MainWindow(QMainWindow):
             bili_html = _off_span(T("— 已关闭", "— Disabled"))
         elif bili.get("watching"):
             bili_html = _ok_span(T("● 自动保存中", "● Capturing"))
+        elif st == "on" and bili.get("running"):
+            if client_auto:
+                bili_html = _warn_span(T("○ 已打开（自动重启未完成，点重开客户端）",
+                                         "○ Open (auto-reopen incomplete; Reopen clients)"))
+            else:
+                bili_html = _warn_span(T("○ 已打开（手动重启模式，点重开客户端）",
+                                         "○ Open (manual mode; Reopen clients)"))
         elif bili.get("running"):
             bili_html = _off_span(T("○ 普通模式（等待开启）", "○ Normal mode (waiting)"))
         elif bili.get("installed"):
-            bili_html = _off_span(T("○ 未运行", "○ Not running"))
+            if st == "on" and client_auto:
+                bili_html = _off_span(T("○ 等待你打开（打开后监听）", "○ Waiting (captures when you open it)"))
+            else:
+                bili_html = _off_span(T("○ 未运行", "○ Not running"))
         else:
             bili_html = _off_span(T("— 未识别", "— Not detected"))
 
@@ -1437,8 +1623,8 @@ class MainWindow(QMainWindow):
              TF("自动保存 Edge 和 Chrome 里播放的网页视频，支持 B站、抖音网页版、百度好看、微博、小红书、快手、YouTube、X 等；「网页视频」页按类别单独列出全部支持网站（共 {n} 个，含国外视频、短视频、新闻媒体、电视课程等）；播放中切换清晰度会保留更高清的一份，默认替换低清旧文件，可在「设置」关闭替换以保留旧视频；切换视频会分别保存且不混流；部分视频需要先登录对应账号。",
                "Automatically saves web videos played in Edge and Chrome, including Bilibili, Douyin web, Baidu Haokan, Weibo, Xiaohongshu, Kuaishou, YouTube, X and more. The Web video page lists every supported site by category ({n} sites in total, including global video, short-video, news, TV and courses). Changing quality while playing keeps the higher-quality copy and replaces the old file by default (turn replacement off in Settings to keep the old video). Switching videos saves each one separately without mixing streams. Some videos require signing in first.", n=_sites.count_sites())),
             (T("哔哩哔哩电脑客户端", "Bilibili desktop app"),
-             T("在哔哩哔哩电脑客户端里看视频时自动保存原画视频，支持分 P、合集、番剧切集以及播放中切换清晰度；客户端保持普通联网，不需要代理。开关在「网页视频」页，默认开启。",
-               "Saves original-quality videos watched in the Bilibili desktop app, including parts, collections, episode switches and quality changes while playing. The app keeps normal networking and needs no proxy. The switch is on the Web video page and is on by default.")),
+             T("在哔哩哔哩电脑客户端里看视频时自动保存原画视频，支持分 P、合集、番剧切集以及播放中切换清晰度；客户端保持普通联网，不需要代理。开关在「网页视频」页，默认开启；是否随自动保存自动重开由首页「客户端重启方式」控制。",
+               "Saves original-quality videos watched in the Bilibili desktop app, including parts, collections, episode switches and quality changes while playing. The app keeps normal networking and needs no proxy. The switch is on the Web video page and is on by default; automatic reopening follows the Auto-save tab's client reopen mode.")),
             (T("链接下载", "Link download"),
              T("粘贴视频链接即可下载：抖音链接会直接保存无水印原片，其他网站自动解析。复制抖音分享链接时也会自动识别并下载，可在设置中关闭。",
                "Paste a video link to download it: Douyin links save the watermark-free original directly, while other sites are parsed automatically. Copying a Douyin share link also starts a download automatically and can be turned off in Settings.")),
@@ -2011,6 +2197,9 @@ class MainWindow(QMainWindow):
             "replace_old_on_upgrade": bool(self.chk_replace_old.isChecked()),
             "live_record_minutes": live_minutes,
             "language": sel_lang,
+            "client_auto_reopen": (bool(self.cmb_client_reopen.currentData())
+                                   if hasattr(self, "cmb_client_reopen")
+                                   else bool(self.cfg.get("client_auto_reopen", True))),
         }
         # 「恢复默认设置」也重置了网页视频/哔哩哔哩开关；若用户随后点「保存设置」，
         # 需要把这些跨页签的默认值一并写入，否则界面勾选状态与配置会不一致。
@@ -2020,6 +2209,8 @@ class MainWindow(QMainWindow):
                 raw["browser_edge"] = bool(self.chk_browser_edge.isChecked())
                 raw["browser_chrome"] = bool(self.chk_browser_chrome.isChecked())
                 raw["bili_capture"] = bool(self.chk_bili_capture.isChecked())
+                if hasattr(self, "cmb_browser_reopen"):
+                    raw["browser_auto_reopen"] = bool(self.cmb_browser_reopen.currentData())
             except Exception:
                 pass
         if sel_lang != get_language() and self.dl_running:
@@ -2105,7 +2296,8 @@ class MainWindow(QMainWindow):
 
         running = core.snapshot(old_cfg)["running"]
         hard_keys = ("save_dir", "port", "use_watchdog", "douyin_exe", "bili_exe",
-                     "browser_capture", "browser_edge", "browser_chrome", "bili_capture", "capture_mode")
+                     "browser_capture", "browser_edge", "browser_chrome", "browser_auto_reopen",
+                     "client_auto_reopen", "bili_capture", "capture_mode")
         need_restart = any(old_cfg.get(k) != new_cfg.get(k) for k in hard_keys)
         need_worker_reload = any(old_cfg.get(k) != new_cfg.get(k)
                                  for k in ("link_format", "replace_old_on_upgrade", "live_record_minutes"))
@@ -2113,12 +2305,8 @@ class MainWindow(QMainWindow):
             self.set_msg(T("设置已保存，正在按新设置重新启动自动保存…", "Settings saved; restarting auto-save with the new settings…"), ok=True)
 
             def restart_job(log):
-                # 停止时使用旧配置，才能正确按旧的程序路径/端口恢复抖音与浏览器
-                try:
-                    core.stop_capture(dict(old_cfg), log)
-                except Exception as e:
-                    log(TF("停止旧保存服务时出错：{e}", "Error stopping old save service: {e}", e=e))
-                return core.start_capture(new_cfg, log)
+                # 只重启后台保存服务与自动恢复组件；浏览器/客户端按各自的自动或手动重启设置处理
+                return core.restart_capture_for_settings(old_cfg, new_cfg, log)
 
             self._run_busy(T("正在应用新设置…", "Applying new settings…"), restart_job)
         elif running and need_worker_reload:
@@ -2186,6 +2374,13 @@ class MainWindow(QMainWindow):
             self.spn_live.setValue(max(1, min(180, d_live)) if d_live > 0 else 10)
         if hasattr(self, "_sync_live_limit_ui"):
             self._sync_live_limit_ui()
+        if hasattr(self, "cmb_client_reopen"):
+            idx_cli = self.cmb_client_reopen.findData(bool(d.get("client_auto_reopen", True)))
+            self.cmb_client_reopen.blockSignals(True)
+            try:
+                self.cmb_client_reopen.setCurrentIndex(max(0, idx_cli))
+            finally:
+                self.cmb_client_reopen.blockSignals(False)
         try:
             if hasattr(self, "chk_browser_capture"):
                 self.chk_browser_capture.setChecked(bool(d.get("browser_capture", True)))
@@ -2193,6 +2388,9 @@ class MainWindow(QMainWindow):
                 self.chk_browser_chrome.setChecked(bool(d.get("browser_chrome", True)))
                 if hasattr(self, "chk_bili_capture"):
                     self.chk_bili_capture.setChecked(bool(d.get("bili_capture", True)))
+                if hasattr(self, "cmb_browser_reopen"):
+                    idx = self.cmb_browser_reopen.findData(bool(d.get("browser_auto_reopen", True)))
+                    self.cmb_browser_reopen.setCurrentIndex(max(0, idx))
                 self._sync_browser_checks()
                 self._reset_browser_defaults_pending = True
         except Exception:
@@ -2428,29 +2626,63 @@ class MainWindow(QMainWindow):
             if r != QMessageBox.Yes:
                 event.ignore()
                 return
+        # 退出后禁止后台线程再拉起新的 worker/下载/客户端进程，避免关闭瞬间又留下残留进程
+        try:
+            core.begin_shutdown()
+        except Exception:
+            pass
         if self.dl_running and self.dl_cancel:
             self.dl_cancel.set()
             proc = self.dl_proc_holder.get("proc")
             if proc is not None:
                 try:
-                    proc.terminate()
+                    core.terminate_process_tree(proc, timeout=3.0)
                 except Exception:
-                    pass
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+        exit_errors = []
+        # 无论是否保留后台自动保存，都不应留下下载器/证书/curl/自检等短生命周期子进程
+        try:
+            core.cleanup_tracked_processes(kinds=("transient", "download"))
+        except Exception as e:
+            exit_errors.append(f"清理短生命周期子进程失败：{e}")
         if self.diag_dialog is not None:
             try:
                 self.diag_dialog.close()
             except Exception:
                 pass
         if self.cfg.get("restore_on_exit", True):
+            need = True
             try:
                 snap = core.snapshot(self.cfg)
-                need = bool(snap.get("mitm_pids") or snap.get("watchdog_pids")
-                            or snap.get("browser_worker_pids") or snap.get("douyin_proxied")
-                            or snap.get("browser_proxied") or snap.get("proxy_risky"))
-                if need:
+                need = core.background_shutdown_needed(snap)
+            except Exception as e:
+                exit_errors.append(f"退出快照失败：{e}")
+            if need:
+                try:
                     self.hide()
                     QApplication.processEvents()
-                    core.stop_capture(self.cfg)
+                    ok, msg = core.stop_capture(self.cfg)
+                    if not ok and msg:
+                        exit_errors.append(str(msg))
+                except Exception as e:
+                    exit_errors.append(f"停止自动保存失败：{e}")
+            # 无论 stop_capture 是否抛错/部分失败，退出前再做一次强制兜底，
+            # 确保本软件的后台守卫、worker（含其 yt-dlp/ffmpeg 子进程）和监听端口不残留。
+            try:
+                remaining, busy_ports = core.cleanup_background_processes(self.cfg)
+                if remaining or busy_ports:
+                    exit_errors.append(f"退出清理后仍有残留：进程 {remaining}，端口 {busy_ports}")
+            except Exception as e:
+                exit_errors.append(f"退出强制清理失败：{e}")
+        if exit_errors:
+            self._last_exit_errors = list(exit_errors)
+            try:
+                os.makedirs(core.LOGS_DIR, exist_ok=True)
+                with open(os.path.join(core.LOGS_DIR, "shutdown.log"), "a", encoding="utf-8") as f:
+                    f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] " + "；".join(exit_errors) + "\n")
             except Exception:
                 pass
         event.accept()
@@ -2625,6 +2857,10 @@ def run_smoke(win):
 
 def main():
     smoke = "--smoke" in sys.argv
+    try:
+        core.reset_shutdown()
+    except Exception:
+        pass
     app = QApplication(sys.argv)
     try:
         set_language(core.load_config().get("language", "zh"))

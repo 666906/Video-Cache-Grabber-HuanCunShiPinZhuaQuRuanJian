@@ -25,6 +25,164 @@ import psutil
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 BROWSER_PROC = {"edge": "msedge.exe", "chrome": "chrome.exe"}
 
+_PROXY_PORT_RE = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)(?!\d)", re.I)
+
+
+def _proxy_url(host, port):
+    h = str(host or "127.0.0.1").strip()
+    if h in ("", "0.0.0.0", "::"):
+        h = "127.0.0.1"
+    if ":" in h and not h.startswith("["):
+        h = "[" + h + "]"
+    return f"http://{h}:{int(port)}"
+
+
+def proxy_port_from_cmdline(cmd):
+    """从命令行里解析 --proxy-server=... 的本地端口；无代理返回 0。"""
+    s = str(cmd or "")
+    for m in re.finditer(r"--proxy-server=(?:\"[^\"]*\"|'[^']*'|\S+)", s, re.I):
+        seg = m.group(0)
+        mp = _PROXY_PORT_RE.search(seg)
+        if mp:
+            try:
+                return int(mp.group(1))
+            except Exception:
+                continue
+    return 0
+
+
+def _listener_pid_on(port):
+    """返回监听指定本地端口的进程 PID；拿不到返回 0。"""
+    try:
+        for c in psutil.net_connections(kind="tcp"):
+            try:
+                if c.status == psutil.CONN_LISTEN and c.laddr and int(c.laddr.port) == int(port) and c.pid:
+                    return int(c.pid)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return 0
+
+
+def _is_our_mitm_process(pid, data_dir=""):
+    """判断进程是不是本数据目录下的 worker_mitm（避免把恰好占用同端口的外部程序当保存服务）。"""
+    if not pid or int(pid) <= 0:
+        return False
+    try:
+        cmd = " ".join(psutil.Process(int(pid)).cmdline() or []).lower()
+    except Exception:
+        return False
+    if "worker_mitm.py" not in cmd and not ("mitmdump" in cmd and "capture_addon" in cmd):
+        return False
+    dl = str(data_dir or "").lower()
+    if dl and dl not in cmd:
+        return False
+    return True
+
+
+def listener_is_ours(owner_pid, mitm_pid, data_dir=""):
+    """端口监听者归属校验：指定了本软件 worker PID 时必须匹配，或监听者确为本数据目录 worker。"""
+    owner_pid = int(owner_pid or 0)
+    mitm_pid = int(mitm_pid or 0)
+    if owner_pid <= 0:
+        return False
+    if mitm_pid > 0 and owner_pid == mitm_pid:
+        return True
+    return _is_our_mitm_process(owner_pid, data_dir)
+
+
+class DouyinLaunchWatcher:
+    """等待用户自己打开抖音，然后触发一次性切到 --proxy-server 模式。
+
+    设计约束：
+    - 绝不会因为“开启自动保存”而主动拉起抖音；
+    - 启动时已经存在的普通模式抖音（创建时间 <= start_ts）列入忽略名单，不关闭、不重启；
+    - 用户关闭旧抖音后重新打开（新 PID/新创建时间），才调用 on_switch()；
+    - 切换后等待带当前端口代理的抖音主进程出现；超时或失败只记日志并冷却，不循环弹窗。
+    """
+
+    def __init__(self, port, exe, start_ts=0.0, list_main=None, on_switch=None, log=None, now=None):
+        self.port = int(port)
+        self.exe = exe or ""
+        self.start_ts = float(start_ts or 0.0)
+        self.list_main = list_main or (lambda: [])
+        self.on_switch = on_switch or (lambda: False)
+        self._log = log or (lambda _s: None)
+        self._now = now or time.time
+        self.ignored = set()
+        self.initialized = False
+        self.pending = False
+        self.pending_until = 0.0
+        self.cooldown_until = 0.0
+        self.switch_count = 0
+
+    @staticmethod
+    def _key(m):
+        try:
+            return (int(m.get("pid") or 0), round(float(m.get("created") or 0.0), 3))
+        except Exception:
+            return (0, 0.0)
+
+    def _on_port(self, cmd):
+        return proxy_port_from_cmdline(cmd) == self.port
+
+    def poll(self):
+        now = self._now()
+        mains = [m for m in (self.list_main() or []) if isinstance(m, dict)]
+        alive = {self._key(m) for m in mains}
+        self.ignored &= alive
+        proxied = [m for m in mains if self._on_port(m.get("cmdline") or "")]
+        unproxied = [m for m in mains if not self._on_port(m.get("cmdline") or "")]
+        if not self.initialized:
+            for m in unproxied:
+                created = float(m.get("created") or 0.0)
+                if self.start_ts <= 0 or created <= 0 or created <= self.start_ts + 0.5:
+                    self.ignored.add(self._key(m))
+            self.initialized = True
+        else:
+            for m in unproxied:
+                created = float(m.get("created") or 0.0)
+                if self.start_ts > 0 and created > 0 and created <= self.start_ts + 0.5:
+                    self.ignored.add(self._key(m))
+        if self.pending:
+            if proxied:
+                self.pending = False
+                self._log("检测到你打开的抖音已进入自动保存模式")
+                return "capturing"
+            if now < self.pending_until:
+                return "switching"
+            self.pending = False
+            self.cooldown_until = now + 8.0
+            for m in unproxied:
+                self.ignored.add(self._key(m))
+            self._log("自动切换抖音超时：没有检测到带保存代理的抖音进程；请关闭抖音后重新打开再试")
+            return "timeout"
+        if proxied:
+            return "capturing"
+        if now < self.cooldown_until:
+            return "cooldown"
+        fresh = [m for m in unproxied
+                 if self._key(m) not in self.ignored and self._key(m)[0] > 0]
+        if not fresh:
+            return "idle"
+        self._log("检测到你手动打开了抖音，正在自动切换为自动保存模式…")
+        try:
+            ok = bool(self.on_switch())
+        except Exception as e:
+            self._log(f"自动切换抖音失败：{e}")
+            ok = False
+        if ok:
+            self.pending = True
+            self.switch_count += 1
+            self.pending_until = self._now() + 12.0
+            return "switching"
+        for m in unproxied:
+            self.ignored.add(self._key(m))
+        self.cooldown_until = now + 10.0
+        self._log("自动切换抖音失败：请关闭抖音后重新打开再试")
+        return "failed"
+
 
 def _detect_browser_path(exe, key):
     if exe and os.path.isfile(exe):
@@ -57,6 +215,9 @@ def main():
     ap.add_argument("--mitm-pid", type=int, default=0)
     ap.add_argument("--browser-edge", default="")
     ap.add_argument("--browser-chrome", default="")
+    ap.add_argument("--watch-douyin", action="store_true")
+    ap.add_argument("--no-recover-service", action="store_true")
+    ap.add_argument("--start-ts", type=float, default=0.0)
     args = ap.parse_args()
 
     logs = os.path.join(args.data_dir, "logs")
@@ -89,12 +250,18 @@ def main():
         except Exception:
             return False
 
-    def ping():
-        return mitm_alive() and port_ok()
-
     base = os.path.basename(args.douyin_exe or "douyin.exe").lower()
-    proxy_re = re.compile(re.escape("--proxy-server=") + r"(?:https?://)?(?:127\.0\.0\.1|localhost):%d" % args.port, re.I)
+    proxy_re = re.compile(re.escape("--proxy-server=") + r"(?:https?://)?(?:127\.0\.0\.1|localhost|\[::1\]):%d" % args.port, re.I)
     data_low = args.data_dir.lower()
+
+    def ping():
+        if not port_ok() or not mitm_alive():
+            return False
+        owner = _listener_pid_on(args.port)
+        if args.mitm_pid > 0 and owner <= 0:
+            # 极少数拿不到端口 PID 的情况：已确认本软件 worker 存活且端口可连接
+            return True
+        return listener_is_ours(owner, args.mitm_pid, args.data_dir)
 
     def procs_by_name(name):
         res = []
@@ -211,20 +378,89 @@ def main():
                 pass
         return killed
 
-    # 等主程序把抖音/浏览器以自动保存模式拉起（最多 20 秒）
-    t0 = time.time()
-    while time.time() - t0 < 20:
+    def list_douyin_main():
+        """返回抖音主进程（排除 --type= 渲染/GPU 子进程），带创建时间供判断是否启动前已存在。"""
+        res = []
+        for p in psutil.process_iter(["pid", "name", "cmdline", "create_time"]):
+            try:
+                info = p.info
+                if (info.get("name") or "").lower() != base:
+                    continue
+                cmd = " ".join(info.get("cmdline") or [])
+                if "--type=" in cmd:
+                    continue
+                created = info.get("create_time")
+                if created is None:
+                    try:
+                        created = p.create_time()
+                    except Exception:
+                        created = 0.0
+                res.append({"pid": int(info.get("pid") or p.pid), "cmdline": cmd,
+                            "created": float(created or 0.0)})
+            except Exception:
+                pass
+        return res
+
+    def switch_to_proxy():
+        """结束用户刚打开的普通模式抖音，仅这一次用 --proxy-server 重新启动。"""
+        exe = args.douyin_exe
+        if not base or not os.path.isfile(exe):
+            log(f"找不到抖音程序，无法自动切换：{exe}")
+            return False
+        procs = procs_by_name(base)
+        if procs:
+            log(f"正在关闭普通模式抖音（{len(procs)} 个进程）并切换为自动保存模式（端口 {args.port}）…")
+            kill_all(procs, 4.0)
+            time.sleep(0.6)
+            left = procs_by_name(base)
+            if left:
+                kill_all(left, 2.0)
+        if procs_by_name(base):
+            log("抖音未能完全关闭，本次自动切换中止。")
+            return False
         if not ping():
-            break
-        time.sleep(1.0)
+            log("视频保存服务已退出，取消本次抖音自动切换。")
+            return False
+        url = _proxy_url(args.host, args.port)
+        try:
+            subprocess.Popen([exe, "--proxy-server=" + url], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=CREATE_NO_WINDOW, close_fds=True,
+                             cwd=os.path.dirname(exe) or None)
+            log(f"已重新启动抖音（自动保存模式，{url}）。")
+            return True
+        except Exception as e:
+            log(f"重新启动抖音失败：{e}")
+            return False
+
+    watcher = None
+    if args.watch_douyin and base and args.douyin_exe:
+        watcher = DouyinLaunchWatcher(args.port, args.douyin_exe, start_ts=args.start_ts,
+                                      list_main=list_douyin_main, on_switch=switch_to_proxy, log=log)
+        log("抖音自动接管监视已启动：不会主动弹出抖音；只有你自己打开抖音时才自动切换为自动保存模式。")
+
+    # 等主程序把视频保存服务拉起（最多 8 秒）；服务已就绪时立刻进入监视循环
+    t0 = time.time()
+    while time.time() - t0 < 8.0 and not ping():
+        time.sleep(0.25)
 
     fails = 0
     while True:
-        time.sleep(1.2)
+        time.sleep(0.8)
         if ping():
             fails = 0
+            if watcher is not None:
+                try:
+                    watcher.poll()
+                except Exception as e:
+                    log(f"抖音自动接管检查出错：{e}")
             continue
         fails += 1
+        if args.no_recover_service:
+            if fails >= 3:
+                log("视频保存服务已退出，抖音自动接管监视结束。")
+                return 0
+            continue
         if fails < 2:
             continue
         log("检测到视频保存服务已退出，开始恢复抖音与浏览器为普通联网…")

@@ -41,6 +41,19 @@ def _url_host(u):
         return ""
 
 
+def _replace_playwm_url(u):
+    """只替换 URL 路径中的 playwm（或 playwm. 主机前缀），保留签名/查询串里的同名子串不被破坏。"""
+    try:
+        p = urllib.parse.urlsplit(u)
+        path = re.sub(r"/playwm(?=/|$)", "/play", p.path)
+        netloc = p.netloc
+        if netloc.lower().startswith("playwm."):
+            netloc = "play." + netloc[len("playwm."):]
+        return urllib.parse.urlunsplit((p.scheme, netloc, path, p.query, p.fragment))
+    except Exception:
+        return u.replace("/playwm/", "/play/").replace("playwm", "play")
+
+
 def is_douyin_video_url(u):
     host = _url_host(u)
     if not (host == "douyin.com" or host.endswith(".douyin.com")
@@ -228,7 +241,7 @@ def _stream_download_url(url, part_path, total_hint, on_progress=None, cancel_ev
                     got += len(chunk)
                     if total > 0:
                         pct = min(99.0, got * 100.0 / total)
-                        if pct - last_pct >= 0.5 or pct >= 99.0:
+                        if pct - last_pct >= 0.5 or (pct >= 99.0 and last_pct < 99.0):
                             last_pct = pct
                             try:
                                 on_progress(pct)
@@ -291,7 +304,7 @@ def download_douyin_share(url, out_dir, on_line=None, on_progress=None, cancel_e
     cands = []
     cand_hints = {}
     for u in raw_urls:
-        u2 = u.replace("/playwm/", "/play/").replace("playwm", "play")
+        u2 = _replace_playwm_url(u)
         if "playwm" in u2.lower():
             continue
         if u2 not in cand_hints:

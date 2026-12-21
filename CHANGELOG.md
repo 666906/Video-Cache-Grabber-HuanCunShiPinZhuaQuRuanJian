@@ -1,5 +1,69 @@
 # Changelog
 
+## v3.7.7（2026-12-21）
+
+> 对比基准：GitHub 上一版 **v3.7.6**（commit `03fd59d`）/ Baseline: previous GitHub **v3.7.6** (commit `03fd59d`).
+
+### 中文
+
+#### 修复的 Bug
+
+- **修复开启自动保存时自动弹出抖音窗口**：客户端重启默认改为「自动重启」，开启时只重开**已经打开**的抖音 / 哔哩哔哩客户端，未打开的绝不主动启动；抖音未打开时会等你之后自己打开，再由后台守卫自动切换到保存模式。若改为「手动重启」，开启自动保存完全不重开、不接管客户端，需要时点首页「重新打开所选客户端」。
+- **修复「抖音没有成功启动」误报与端口 8080 / 8082 等无论换哪个端口都显示被占用**：现在只把「当前数据目录下本软件 worker 真正监听当前端口」判定为运行中，不再把残留旧 worker 或外部程序占用误判为启动失败；外部程序占用端口时自动选择空闲端口；验证启动时必须确认监听者就是刚启动的本软件 worker PID，绝不把恰好占同端口的外部程序当成保存服务。
+- **修复退出后残留后台进程 / 监听端口**：关闭窗口时先触发关停闸门，禁止退出瞬间再次拉起后台进程；登记并结束本软件的后台守卫、保存 worker、网页视频 / B 站 worker 及其 yt-dlp / ffmpeg 子进程树；等待并释放本软件监听端口（含旧端口残留 worker）。清理前校验数据目录与命令行归属，**绝不结束用户客户端，也绝不触碰其他代理软件或外部程序的端口**。即使停止流程抛错，退出前也会再兜底清理一次；快照检测异常时改用轻量后台扫描兜底。
+- **修复退出清理误报成功 / 部分退出**：无论是否保留后台自动保存，退出时都会清掉下载器、证书、curl、自检等短生命周期子进程；关闭日志会记录未完全退出的残留项。
+- **修复设置保存时重复重启不需要代理的 B 站客户端**，并修复端口变化 / 取消勾选浏览器后的代理恢复与重开逻辑；没有下载 worker 时不再误报网页视频 / B 站任务已启动成功。
+- **修复 Cookie 采集与持久化缺陷**：补齐响应 Set-Cookie 采集（含 HttpOnly、Domain、Path、Secure、Max-Age / Expires 与删除事件）；按 RFC 6265 及公共托管 / CDN 私有后缀校验域和路径，避免跨站共享或泄露；结构化 Cookie 成为权威来源，旧字段不会再让过期同名 Cookie 复活；修复并发写 JSON 截断、Windows 文件占用导致写盘失败、日志半行导致新任务丢失、坏时间戳导致整条流程异常等问题；裁剪 Cookie 时优先保留逐站登记的登录态 Cookie。
+- **修复下载 / 跳转中的 Cookie 越权**：跨主机重定向、HTTPS→HTTP 降级时重新计算或剥离 Cookie；页面任务的观看页 Cookie 不再直接转发给媒体 CDN；多输入直播 ffmpeg 共用请求头时若跨注册域则剥离 Cookie，防止串站泄露。
+- **修复直播录制判定与重录问题**：同一频道/页面的下一场直播会作为新任务重新录制，不因上一场录像仍存在而跳过；开播前失败的页面任务可重新尝试；YouTube 页面没有内嵌 `ytInitialPlayerResponse` 时等待 `/youtubei/v1/player` 确认直播状态，避免漏录；修复历史失败任务和损坏时间戳导致直播被误跳过。
+- **修复视频完整性校验缺口**：新增 MP4 / MOV 顶层盒结构校验（要求 `moov` + 非空 `mdat` 且盒边界完整）与 WebM/Matroska EBML 头校验，拒绝把截断文件、空壳或错误 HTML 页当成视频保存；修复异常的 `Content-Range` 尺寸解析。
+- **修复抖音分享链接 `playwm` 替换误伤签名 / 查询串**：只替换 URL 路径或 `playwm.` 主机前缀，不再破坏签名参数。
+- **修复视频流接口 JSON 条目注入风险**：只信任抖音 / 字节官方接口域返回的 `aweme_list` / `play_addr_h264` 等推荐流 JSON，避免其它网站伪造条目污染时长匹配和下载地址。
+- **修复 YouTube 链接下载人机验证重试**：按错误类型自动追加多套解析参数重试，清理本次未完成分片，并只认本次新生成文件，绝不把下载目录里的旧视频冒充成本次结果；全部失败时给出明确提示。
+- **修复界面状态与配置不同步**：客户端重启方式、浏览器重启方式、代理/客户端状态提示与实际运行状态保持一致，运行中切换设置会按新规则安全重启后台服务。
+
+#### 改进与新增功能
+
+- **全部 109 个站点逐站 Cookie 与请求头适配**：在 `site_registry.py` 为每个站点建立独立适配配置，包含关联 Cookie 域、登录态 Cookie 名称优先级、默认 Origin / Referer、媒体 CDN 域映射；按观看页 / 站点标签优先归属共享父域 CDN，未列出的普通网站仍可通过通用媒体嗅探保存。
+- **Cookie 与请求头全链路适配**：浏览器插件记录各站最近观看页，媒体请求缺失 Referer 时按站点回退；直链 HLS / DASH 自动补 Origin；yt-dlp 与 ffmpeg 请求头统一小写并补齐 Cookie / Referer / Origin；Cookie 相关写盘全部改为线程独立临时文件 + 原子替换并带短暂重试。
+- **客户端重启方式（自动 / 手动）**：首页新增「客户端重启方式」，默认「自动重启」；自动模式只重开开启时已经运行的抖音 / B 站客户端（抖音切到保存模式，B 站保持普通联网、始终不加代理）；手动模式通过「重新打开所选客户端」按需重启；抖音后打开时由后台守卫自动接管。
+- **浏览器重启方式（自动 / 手动）**：「网页视频」页单独设置，默认「自动重启」；仅重开已勾选的 Edge / Chrome，保留配置、登录和标签页；手动模式仅在点击「重新打开所选浏览器」时执行；端口变化、取消勾选浏览器时按模式恢复普通联网。
+- **退出清理策略完善**：默认勾选「退出软件时停止自动保存并恢复普通联网」，关闭窗口即停止全部本软件后台并释放端口；取消勾选时按设置保留后台自动保存；不修改 Windows 系统代理，不写开机自启或系统服务，外部代理软件配置和端口不受影响。
+- **直播录制能力完善**：支持不限时（默认录到直播结束）、限时录制（1–180 分钟）与关闭录制；新增 `live_hints.json` 与 HLS 直播探测，增强 YouTube / 斗鱼 / 虎牙 / Twitch / Kick 等直播页面识别与请求头 / Cookie 计算，断流或结束自动封装 MP4，失败保留可播放 TS。
+- **网页视频与下载稳定性**：DASH 优先选择 H.264 兼容组合；抖音分享链接下载稳定；下载超时 / 429 / 5xx 重试与子进程树清理；B 站 `playinfo` 兼容包装；清晰度升级替换、切视频隔离与分 P 跟踪继续保留；浏览器插件与 worker 状态文件写入改为原子替换，增强多标签并发与异常恢复。
+- **文档与测试**：新增完整自动化测试套件（`tests/`，14 个文件、248 项 pytest）并扩展 CI 为 `compileall` + `pyflakes` + `pytest`；中英双语使用说明补充客户端/浏览器自动与手动重启、退出清理、常见问题排查，并保留精简双语版本。
+- 保留作者署名水印（Glum Ghost / 666906）、GitHub 关注信息与非商业许可。
+
+### English
+
+#### Bug Fixes
+
+- **Fixed Douyin popping up automatically when starting auto-save**: client reopen mode is now "Auto" by default and only reopens Douyin / Bilibili clients that were **already running** when auto-save starts; closed clients are never launched automatically. If Douyin is closed, open it yourself later and the background guard takes it over automatically. In "Manual" mode, starting auto-save neither reopens nor takes over any client; use "Reopen selected clients" on the Auto-save tab when needed.
+- **Fixed false "Douyin failed to start" errors and false "port in use" reports on 8080 / 8082 or any other port**: the service is now considered running only when a worker from the current app data directory is actually listening on the current port. Stale workers from old ports or unrelated programs no longer cause false failures; an occupied port automatically falls back to a free port; startup verification confirms the listener PID is our own newly started worker and never treats an unrelated process on the same port as the capture service.
+- **Fixed leftover background processes / listening ports after exit**: closing the window now triggers a shutdown gate that blocks new background processes from spawning during exit, terminates our background guard, capture worker, web / Bilibili workers and their yt-dlp / ffmpeg child process trees, and waits for and releases ports owned by this app (including stale old-port workers). Cleanup verifies the data directory and command line first, so it **never kills user clients and never touches ports or processes of other proxy tools or unrelated apps**. A final fallback cleanup runs even if the normal stop flow throws, and a lightweight background scan covers snapshot failures.
+- **Fixed partial exit cleanup reporting success**: short-lived helper processes (downloaders, certificate helper, curl, self-check) are cleaned on exit regardless of the keep-background option; shutdown logs report any remaining items.
+- **Fixed redundant Bilibili client restarts when saving settings**, and fixed proxy restoration / browser reopen behavior after port changes or unticking browsers; web / Bilibili tasks no longer report success when no download worker is running.
+- **Fixed cookie capture and persistence defects**: response `Set-Cookie` headers are now captured, including HttpOnly, Domain, Path, Secure, Max-Age / Expires and deletion events; RFC 6265 domain/path/Secure checks and public-suffix / hosted-CDN isolation prevent cross-site leaks or sharing; structured cookies are authoritative and legacy fields can no longer revive expired duplicates; atomic JSON writes with retries avoid truncation and Windows file-lock failures, partial log lines no longer cause new jobs to be dropped, and corrupt timestamps no longer break the whole pipeline; auth cookies configured per site are kept first when trimming.
+- **Fixed cookie leaks across redirects and streams**: cross-host redirects and HTTPS→HTTP downgrades recalculate or strip cookies; page cookies are no longer forwarded blindly to media CDNs; ffmpeg headers shared by multiple inputs in different registrable domains drop cookies to avoid cross-site leaks.
+- **Fixed live stream detection and re-recording**: the next live stream on the same channel/page is recorded as a new task even when the previous recording still exists; failed pre-start page jobs can retry; YouTube pages without embedded `ytInitialPlayerResponse` wait for `/youtubei/v1/player` to confirm live status; corrupted timestamps or failed history entries no longer cause silent skips.
+- **Fixed video integrity validation gaps**: MP4 / MOV top-level box validation (`moov` + non-empty `mdat` with valid box boundaries) and WebM/Matroska EBML header checks reject truncated files, shells or HTML error pages; malformed `Content-Range` sizes are handled safely.
+- **Fixed Douyin share-link `playwm` replacement corrupting signatures / query strings**: only the URL path or `playwm.` hostname prefix is rewritten.
+- **Fixed feed JSON injection risk**: only Douyin / ByteDance official API domains are trusted for `aweme_list` / `play_addr_h264` feed JSON, preventing forged entries from other sites from polluting duration matching or download URLs.
+- **Fixed YouTube link-download bot-check fallback**: retries with multiple argument sets based on the error, cleans partial fragments from the current attempt, and accepts only files newly produced by this attempt instead of reusing old files; gives a clear message if all attempts fail.
+- **Fixed UI/config desync**: client and browser reopen modes, proxy status and client indicators now match real runner state; changing settings while running safely restarts only the background service according to the selected modes.
+
+#### Improvements & New Features
+
+- **Per-site cookie and request-header adapters for all 109 sites**: `site_registry.py` now defines per-site cookie domains, priority auth-cookie names, default Origin / Referer and media CDN mappings; shared-parent CDN domains are attributed by the watched page / site label, while unlisted ordinary sites still work through generic media sniffing.
+- **End-to-end cookie and header adaptation**: the browser add-on remembers the latest watched page per site and supplies a matching Referer when media requests omit it; direct HLS / DASH downloads add Origin; yt-dlp and ffmpeg headers are normalized to lowercase and completed with Cookie / Referer / Origin; cookie persistence uses per-thread temp files with atomic replace and retries.
+- **Client reopen mode (Auto / Manual)**: new option on the Auto-save tab, default "Auto". Auto mode reopens only Douyin / Bilibili clients already running at start (Douyin switches to capture mode; Bilibili stays on normal networking and is never proxied); Manual mode reopens on demand with "Reopen selected clients"; a Douyin opened later is taken over by the background guard automatically.
+- **Browser reopen mode (Auto / Manual)**: configured separately on the Web video tab, default "Auto". Only ticked Edge / Chrome instances are reopened with profiles, sign-ins and tabs preserved; Manual mode acts only on "Reopen selected browsers"; port changes and unticking browsers restore normal networking according to the mode.
+- **Exit cleanup policy**: "Stop auto-save and restore normal networking when exiting" is checked by default; closing the window stops all app background tasks and releases owned ports. If unchecked, background auto-save intentionally continues. Windows system proxy, startup entries and Windows services are never touched, and external proxy tools keep their settings and ports.
+- **Live stream recording**: unlimited (default until the live ends), timed (1–180 minutes) and disabled modes; new `live_hints.json` plus HLS live probing improve live detection and cookie/header calculation for YouTube, Douyu, Huya, Twitch, Kick and more; automatic MP4 remux on end/disconnect with playable TS fallback.
+- **Web capture and download stability**: DASH prefers H.264-compatible combinations; stable Douyin share-link downloads; download timeout / 429 / 5xx retries and child process-tree cleanup; Bilibili `playinfo` compatibility wrapper; quality-upgrade replacement, video-switch isolation and multi-part tracking preserved; atomic state writes improve multi-tab concurrency and crash recovery.
+- **Docs and tests**: added a full automated test suite (`tests/`, 14 files, 248 pytest tests) and expanded CI to `compileall` + `pyflakes` + `pytest`; bilingual guides now document Auto/Manual client and browser reopen, exit cleanup and troubleshooting while keeping the simplified bilingual edition.
+- Preserved author watermark (Glum Ghost / 666906), GitHub follow info and the Non-Commercial License.
+
 ## v3.7.6
 
 ### 中文
