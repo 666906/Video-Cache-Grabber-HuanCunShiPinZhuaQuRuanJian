@@ -30,6 +30,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -50,7 +51,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "4.1.0"
+APP_VERSION = "4.2.0"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -305,7 +306,7 @@ DEFAULT_FEATURE_FLAGS = {
     "safe_live_conservative": True,  # 安全模式直播：备选流最多试 1 个
     "safe_no_upgrade": True,         # 安全模式插件侧：切到更高清晰度时不重复下载/替换
     "hls_ad_filter": True,           # HLS(m3u8) 广告分片过滤（按 #EXT-X-CUE-OUT/IN 与广告 URL 关键词剔除）
-    "native_site_adapters": True,    # v4.1.0：逐站原生提取适配器（B站/腾讯/AcFun/抖音直播/虎牙直播等，失败自动回退 yt-dlp）
+    "native_site_adapters": True,    # v4.2.0：上游完整提取器 + 原生移植（抖音/抖音直播/快手/好看/虎牙直播），失败自动回退 yt-dlp
 }
 FEATURE_FLAG_ORDER = list(DEFAULT_FEATURE_FLAGS.keys())
 
@@ -5204,13 +5205,22 @@ def _run_douyin_worker(url, out_dir, on_line, on_progress, cancel_event, proc_ho
         return False, False, "", ""
     if cancel_event.is_set() or shutdown_requested():
         return True, False, "已取消", ""
+    _dy_env = _worker_env("")
+    try:
+        # v4.2.0：把浏览器采集到的抖音 Cookie（含 UIFID 时）带进下载子进程，
+        # 让 download_douyin_share 优先走 ABogus 官方详情接口（多码率无水印），失败再回退分享页
+        _dy_ck = _link_cookie_header(url)
+        if _dy_ck:
+            _dy_env["DY_DOUYIN_COOKIE"] = _dy_ck
+    except Exception:
+        pass
     try:
         proc = _spawn_process(
             [PYTHON, "-u", WORKER_DOWNLOAD, "--url", url, "--out-dir", out_dir],
             track=proc_holder, kind="download",
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace", bufsize=1,
-            env=_worker_env(""), creationflags=CREATE_NO_WINDOW)
+            env=_dy_env, creationflags=CREATE_NO_WINDOW)
     except Exception as e:
         if cancel_event.is_set() or shutdown_requested():
             return True, False, "已取消", ""
@@ -5331,7 +5341,7 @@ def _youtube_link_fallback_arg_sets(url):
     ]
 
 
-def build_ytdlp_args(url, cfg, out_dir, proxy=""):
+def build_ytdlp_args(url, cfg, out_dir, proxy="", cookie_jar=""):
     fmt = _norm_link_format(cfg.get("link_format", "h264"))
     has_ff = os.path.isfile(FFMPEG)
     if fmt == "best":
@@ -5404,6 +5414,10 @@ def build_ytdlp_args(url, cfg, out_dir, proxy=""):
         args += ["--merge-output-format", "mp4", "--ffmpeg-location", FFMPEG]
     if proxy:
         args += ["--proxy", proxy]
+    if cookie_jar:
+        # v4.2.0：把浏览器抓取时采集到的该站登录 Cookie 交给 yt-dlp 上游提取器
+        # （B站高清晰度/大会员、YouTube 年龄限制、微博/小红书登录可见内容等），任务结束后临时文件即删除
+        args += ["--cookies", cookie_jar]
     args.append(url)
     return args
 
@@ -5499,7 +5513,212 @@ def _link_text_en(s):
     return out
 
 
+def _cookie_domain_match(host, domain, host_only=False):
+    host = str(host or "").lower().strip(".")
+    domain = str(domain or "").lower().strip(".")
+    if not host or not domain:
+        return False
+    if host_only:
+        return host == domain
+    return host == domain or host.endswith("." + domain)
+
+
+_COOKIE_MULTI_LEVEL_SUFFIXES = {
+    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "com.hk", "com.tw", "com.sg",
+    "com.jp", "co.jp", "ne.jp", "or.jp", "co.uk", "org.uk", "ac.uk", "co.kr", "com.au",
+    "net.au", "com.br", "co.in", "com.mx", "co.nz", "com.tr", "com.vn", "com.my",
+}
+
+
+def _cookie_base_domain(host):
+    """URL 主机所属的注册域（带常见二级公共后缀保护，避免把 .co.uk 之类公共后缀卷进允许列表）。"""
+    host = str(host or "").lower().strip(".")
+    if not host or "." not in host or re.fullmatch(r"[\d.]+", host) or ":" in host:
+        return host
+    parts = [p for p in host.split(".") if p]
+    if len(parts) <= 2:
+        return host
+    two = ".".join(parts[-2:])
+    if two in _COOKIE_MULTI_LEVEL_SUFFIXES:
+        return ".".join(parts[-3:])
+    return two
+
+
+def _link_cookie_allowed_domains(url):
+    """本次链接下载可携带的 Cookie 域：URL 自身域/注册域 + 站点注册表里该站的关联 Cookie 域。"""
+    try:
+        host = (urllib.parse.urlparse(str(url or "")).hostname or "").lower().strip(".")
+    except Exception:
+        host = ""
+    allowed = set()
+    if not host:
+        return host, allowed
+    allowed.add(host)
+    base = _cookie_base_domain(host)
+    if base and base != host:
+        allowed.add(base)
+    try:
+        if _site_registry is not None and getattr(_site_registry, "cookie_domains_for", None):
+            for d in (_site_registry.cookie_domains_for(url=url) or []):
+                d = str(d or "").lower().strip(".")
+                if d:
+                    allowed.add(d)
+    except Exception:
+        pass
+    return host, allowed
+
+
+def _link_cookie_records(url):
+    """读取 browser_cookies.json 中与 url 关联域匹配的 Cookie；只返回属于本 URL 站点的记录。
+    返回 [(domain_col, include_sub, path, secure, expires, name, value, ts)]，按 cookie 名去重取最新。"""
+    host, allowed = _link_cookie_allowed_domains(url)
+    if not host or not allowed:
+        return []
+    p = os.path.join(CAPTURE_ROOT, "browser_cookies.json")
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    now = int(time.time())
+    recs = {}
+    covered = {}   # (base_domain, name) -> True（结构化 jar 已有的同名 Cookie，旧字段不再复活）
+    for ent_host, ent in data.items():
+        if not isinstance(ent, dict):
+            continue
+        ts = 0.0
+        try:
+            ts = float(ent.get("ts") or 0.0)
+        except Exception:
+            ts = 0.0
+        jar = ent.get("jar")
+        if isinstance(jar, list):
+            for rec in jar:
+                if not isinstance(rec, dict):
+                    continue
+                name = str(rec.get("name") or "").strip()
+                if not name:
+                    continue
+                eh = str(ent_host or "").lower().strip(".")
+                dom = str(rec.get("domain") or eh).lower().strip(".")
+                host_only = bool(rec.get("host_only"))
+                eff = dom
+                # 必须属于本 URL 的关联域（或其子域），绝不把无关站点 Cookie 塞进 jar
+                if "." not in eff or not any(_cookie_domain_match(eff, a, False) for a in allowed):
+                    continue
+                covered[(_cookie_base_domain(eff), name)] = True
+                try:
+                    expires = int(rec.get("expires") or 0)
+                except Exception:
+                    expires = 0
+                if expires and expires <= now:
+                    continue
+                path = str(rec.get("path") or "/")
+                if not path.startswith("/"):
+                    path = "/"
+                dom_col = eff if host_only else "." + eff.lstrip(".")
+                include = "FALSE" if host_only else "TRUE"
+                secure = "TRUE" if rec.get("secure") else "FALSE"
+                val = str(rec.get("value") or "").replace("\t", " ").replace("\r", " ").replace("\n", " ")
+                rts = 0.0
+                try:
+                    rts = float(rec.get("ts") or ts or 0.0)
+                except Exception:
+                    rts = ts
+                key = (dom_col, path, name)
+                old = recs.get(key)
+                if old is None or rts >= old[7]:
+                    recs[key] = [dom_col, include, path, secure, max(0, expires), name, val, rts]
+        legacy = ent.get("cookies")
+        if isinstance(legacy, dict):
+            eh = str(ent_host or "").lower().strip(".")
+            dom = _cookie_base_domain(eh)
+            if "." in dom and any(_cookie_domain_match(dom, a, False) for a in allowed):
+                for k, v in legacy.items():
+                    name = str(k or "").strip()
+                    if not name or (dom, name) in covered:
+                        continue
+                    val = str(v or "").replace("\t", " ").replace("\r", " ").replace("\n", " ")
+                    key = ("." + dom, "/", name)
+                    old = recs.get(key)
+                    cand = ["." + dom, "TRUE", "/", "TRUE", 0, name, val, ts]
+                    if old is None or ts >= old[7]:
+                        recs[key] = cand
+    return sorted(recs.values(), key=lambda r: (r[0], r[2], r[5]))
+
+
+def _link_cookie_header(url):
+    """把匹配该 URL 主机的 Cookie 拼成 Cookie 请求头（给原生提取器使用）。"""
+    host = ""
+    try:
+        host = (urllib.parse.urlparse(str(url or "")).hostname or "").lower().strip(".")
+    except Exception:
+        host = ""
+    try:
+        req_path = urllib.parse.urlparse(str(url or "")).path or "/"
+    except Exception:
+        req_path = "/"
+    parts = []
+    seen = set()
+    for rec in _link_cookie_records(url):
+        dom_col, include, path, secure, expires, name, value, ts = rec
+        host_only = (include == "FALSE")
+        if not _cookie_domain_match(host, dom_col, host_only):
+            continue
+        if expires and expires <= int(time.time()):
+            continue
+        ck_path = str(path or "/")
+        if ck_path != "/" and not (req_path == ck_path or req_path.startswith(ck_path.rstrip("/") + "/")):
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        parts.append("%s=%s" % (name, value))
+    return "; ".join(parts)
+
+
+def _link_cookie_jar_for(url):
+    """为单次链接下载生成独立临时 Netscape cookies.txt；无可用 Cookie 时返回空串。
+    使用 mkstemp 唯一文件名，多个下载并发进行时互不覆盖、不删别人的文件。"""
+    recs = _link_cookie_records(url)
+    if not recs:
+        return ""
+    lines = ["# Netscape HTTP Cookie File", "# generated by Video Cache Grabber (temporary)"]
+    for dom_col, include, path, secure, expires, name, value, ts in recs:
+        lines.append("\t".join([dom_col, include, path, secure, str(expires), name, value]))
+    try:
+        fd, path = tempfile.mkstemp(prefix="vcg_cookies_", suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines) + "\n")
+        return path
+    except Exception:
+        return ""
+
+
 def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=None, proc_holder=None):
+    """下载一个链接（阻塞，必须在后台线程调用）。返回 (ok, message, filepath)。
+    v4.2.0：每次下载生成独立的临时 Cookie jar（只含该站关联域），结束后立即删除。"""
+    cookie_jar = ""
+    try:
+        cookie_jar = _link_cookie_jar_for(url)
+    except Exception:
+        cookie_jar = ""
+    try:
+        return _run_link_download_impl(url, cfg, on_line=on_line, on_progress=on_progress,
+                                       cancel_event=cancel_event, proc_holder=proc_holder,
+                                       cookie_jar=cookie_jar)
+    finally:
+        if cookie_jar:
+            try:
+                os.remove(cookie_jar)
+            except Exception:
+                pass
+
+
+def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_event=None,
+                            proc_holder=None, cookie_jar=""):
     """下载一个链接（阻塞，必须在后台线程调用）。返回 (ok, message, filepath)。"""
     cancel_event = cancel_event or threading.Event()
     lg = _norm_language(cfg.get("language"))
@@ -5550,14 +5769,27 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
             link_proxy = ""
         if link_proxy:
             on_line(_i18n.pickf(lg, "检测到可用网络代理，国外站点将通过它下载：{p}", "Network proxy detected; overseas sites will download through it: {p}", p=link_proxy))
-    base_args = build_ytdlp_args(url, cfg, out_dir, proxy=link_proxy)
-    # v4.1.0：逐站原生提取适配器（设置开关 native_site_adapters，默认开；合集下载不启用）
-    # 原生提取拿到的是站点公开接口发给普通播放器的媒体直链；下载失败会自动回退原链接走 yt-dlp 通用解析。
+    base_args = build_ytdlp_args(url, cfg, out_dir, proxy=link_proxy, cookie_jar=cookie_jar)
+    # v4.2.0：只有 yt-dlp 未覆盖/更弱的站点（抖音、快手、好看）才走原生适配器；
+    # B站/腾讯/AcFun/微博/小红书/西瓜/YouTube/TikTok 等直接交给 yt-dlp 上游完整提取器
+    # （多清晰度 DASH、字幕、分P/合集、站点签名参数都由上游持续维护），不再被简化原生版降级。
     native_args = None
-    if (_site_extractors is not None and not bool(cfg.get("link_playlist", False))
-            and feature_on(cfg, "native_site_adapters")):
+    _sid_video = ""
+    try:
+        _sid_video = _site_extractors.detect_site(url) if _site_extractors is not None else ""
+    except Exception:
+        _sid_video = ""
+    if (_site_extractors is not None and _sid_video and not bool(cfg.get("link_playlist", False))
+            and feature_on(cfg, "native_site_adapters")
+            and _site_extractors.uses_native(_sid_video, "video")
+            and not _site_extractors.is_live_url(url, _sid_video)):
         try:
-            _nx = _site_extractors.extract(url, timeout=10.0, proxy=link_proxy)
+            _nx_cookie = ""
+            try:
+                _nx_cookie = _link_cookie_header(url)
+            except Exception:
+                _nx_cookie = ""
+            _nx = _site_extractors.extract(url, timeout=10.0, proxy=link_proxy, cookie=_nx_cookie)
             _nx_stream = _site_extractors.best_stream(_nx) if isinstance(_nx, dict) and _nx.get("ok") else None
             if _nx_stream and _nx_stream.get("url"):
                 on_line(_i18n.pickf(lg, "站点原生适配：{s}", "Native site adapter: {s}",
@@ -5567,10 +5799,8 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
                 if _hdr_args:
                     _nargs = list(_nargs[:-1]) + list(_hdr_args) + [_nargs[-1]]
                 native_args = _nargs
-            elif (isinstance(_nx, dict) and _nx.get("error")
-                  and _site_extractors.has_extractor(_site_extractors.detect_site(url))
-                  and _site_extractors.detect_site(url) != "douyin"):
-                # 只在“本站有原生适配器但本次未命中”时提示；没有适配器的站点保持安静走 yt-dlp
+            elif isinstance(_nx, dict) and _nx.get("error"):
+                # 仅原生站点（抖音/快手/好看）未命中时提示，随后照常走 yt-dlp 通用解析
                 on_line(_i18n.pickf(lg, "原生适配未命中（{e}），改用 yt-dlp…",
                                     "Native adapter missed ({e}); using yt-dlp…", e=str(_nx.get("error") or "")[:80]))
         except Exception:

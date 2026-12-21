@@ -1,5 +1,73 @@
 # Changelog
 
+## v4.2.0（2026-12-21）
+
+> 对比基准：v4.1.0（commit `ada3826`）。**核心改动：撤掉 v4.1.0 手写的 12 站「简化版」提取器，改为逐站对比开源上游后选最适配的引擎直接拿来改造**——yt-dlp 已完整覆盖的 8 个站点（B站 / 腾讯视频 / AcFun / 微博 / 小红书 / 西瓜 / YouTube / TikTok）直接走上游完整提取器，不再被简化版抢先降级；yt-dlp 没有覆盖或更弱的站点（抖音视频 / 抖音直播 / 快手 / 好看 / 虎牙直播）移植上游真实实现（Douyin_TikTok_Download_API 的 ABogus + x-secsdk-web-signature、lux 的快手/好看方案、DouyinLiveRecorder 的虎牙 profileRoom + 抖音直播清晰度映射）。同时给 yt-dlp 注入浏览器 Cookie（按站关联域过滤的临时 jar），修复 v4.1 适配逻辑与自测发现的 13 处缺陷（另有 1 项清理）。回归测试 478 → 476 条（移除已失效的 53 条 v4.1 简化版夹具测试，新增 51 条 v4.2 上游引擎/移植/集成测试；全量 100% 通过）。
+
+### 中文
+
+#### 改动一：修正 v4.1 的站点适配降级（引擎选型表）
+
+v4.1.0 的 12 个手写「简化版」原生提取器在 `run_link_download` 与 worker `_run_page_job` 中抢先于 yt-dlp 执行，导致原本 yt-dlp 能拿到的能力被降级。v4.2.0 逐站对比上游源码后重新选型，并新增 `engine_for / uses_native / native_video_ids / native_live_ids` 调度 API；`extract()` 对 yt-dlp 站点直接返回 `ok=False, engine="yt-dlp"`，**不再执行任何原生请求**。
+
+| 站点 | v4.1.0（已撤掉） | v4.2.0 最终引擎（上游来源） | 说明 |
+|---|---|---|---|
+| 哔哩哔哩 | 手写 html5 单档 720P MP4 | **yt-dlp** BiliBiliIE/BangumiIE（Unlicense） | WBI 签名、DASH 1080P+/4K、多 P、番剧、字幕；保留本软件 backupUrl 高速 CDN 补丁；浏览器 Cookie 注入（大会员清晰度） |
+| 腾讯视频 | 手写 getinfo 单档 | **yt-dlp** TencentBaseIE/VQQVideoIE | cKey AES-CBC 签名、ld/sd/hd/shd/fhd 多档、HLS/MP4、原生字幕 |
+| AcFun | 手写 ksPlayJson 单档 | **yt-dlp** AcFunVideoIE/AcFunBangumiIE | 多清晰度 m3u8、多 P、番剧、字幕 |
+| 微博 | 手写 statuses/show 单流 | **yt-dlp** WeiboIE/WeiboVideoIE/WeiboUserIE | tv/show、视频详情、用户页多视频，自动站点请求头 |
+| 小红书 | 手写 __INITIAL_STATE__ | **yt-dlp** XiaoHongShuIE | noteDetailMap 多编码流（h264/h265/av1）与图文笔记 |
+| 西瓜视频 | 手写 SSR state | **yt-dlp** IxiguaIE | 自动注入浏览器 Cookie 与指纹 |
+| YouTube | 手写 InnerTube 渐进式 | **yt-dlp** YouTube 提取器组 | 多客户端/JS 挑战、DASH 高码率、字幕、直播 |
+| TikTok | 手写 embed v2 单流 | **yt-dlp** TikTokIE | web/app API、短链、多清晰度 |
+| 虎牙（视频） | — | **yt-dlp** HuyaVideoIE；**直播**走原生 | 直播：移植 DouyinLiveRecorder `mp.huya.com profileRoom` 的已签名 hls/flv multiLine（按 `webPriorityRate` 排序；实测 AL 节点 403 时自动降档） |
+| 抖音（视频） | 仅分享页 | **原生移植 DTDA**（`src/douyin_web.py` 等 4 个模块） | Cookie 带 UIFID 时走官方 web 详情接口（ABogus + x-secsdk-web-signature，多码率无水印）；无 UIFID 立即跳过不发请求 → 分享页 `_ROUTER_DATA` 兜底；`playwm→play` 只替换主机/路径，不破坏查询串 |
+| 抖音（直播） | 仅页面内嵌 stream_url | **原生移植 DTDA/DLR** | `live.douyin.com/webcast/room/web/enter/` 接口（ttwid + s_v_web_id + 假 msToken + ABogus，**2026-12-21 实测无需 UIFID 即 HTTP 200**）；解析 `live_core_sdk_data.pull_data.stream_data`（origin/uhd/hd/md/sd/ld 的 main/backup 原画流）+ hls/flv map，实测 12 路 HLS + 14 路 FLV（0.8s）；未开播直接判定，不再无效回退；接口 403/异常才回退 v4.1 页面内嵌解析 |
+| 快手 | 手写 state + 正则 | **原生移植 lux** | 先 GET 领 Cookie 再请求作品页、`"photoUrl"` 正则、__APOLLO_STATE__/__NEXT_DATA__/__INITIAL_STATE__ 多流、短链跟随（新增 `/f/<id>` 落地页）、`<video>`/og 兜底 |
+| 好看视频 | 手写 state | **原生移植 lux + 保留 state** | `__PRELOADED_STATE__.curVideoMeta` 多清晰度 → `<video class="video">` / `"playurl"` / og:video / og:title 兜底；加密页（encrptedVideoMeta）回退 yt-dlp |
+
+- **新增模块**：`src/douyin_sm3.py`、`src/douyin_abogus.py`、`src/douyin_websign.py`、`src/douyin_web.py`（全部只依赖 Python 标准库，线程安全、无全局可变状态；已保留上游 Apache-2.0 署名，详见 `THIRD_PARTY_NOTICES.md`）。
+- **直播判定 `_native_live_info`**：抖音/虎牙直播原生优先，失败回退 yt-dlp；安全模式仍只保留 1 个备选流；`live_alternates` 开关照旧生效。
+
+#### 改动二：浏览器 Cookie 注入（链接下载 / 页面任务 / 抖音下载子进程）
+
+- `app_core.build_ytdlp_args` 新增 `cookie_jar` 参数（`--cookies <临时 jar>`）；`run_link_download` 外层改为创建一次性临时 Cookie jar，结束后 `finally` 删除（`mkstemp` 唯一文件名，多个链接并发下载互不覆盖、不会误删别人的文件）。
+- **只发送该站关联 Cookie**：从 `captureRoot/browser_cookies.json` 读取浏览器抓取采集的结构化 jar + 旧版字段，按「URL 自身域 + 注册域（含 com.cn/co.uk 等二级公共后缀保护）+ 站点注册表 `cookie_domains`」过滤；校验 `host_only` 作用域、Cookie Path、过期时间；绝不会把无关站 Cookie（如 YouTube/其他站点）塞进 jar。原生提取器同样拿到该 URL 的 `Cookie` 请求头。
+- **抖音链接下载子进程**：`_run_douyin_worker` 通过环境变量 `DY_DOUYIN_COOKIE` 把带 UIFID 的 Cookie 传给 `worker_download.py`，子进程内优先走 ABogus 详情接口，失败/无 UIFID 自动回退分享页（旧测试桩不传 cookie 时行为不变）。
+- **自动保存页面任务**：`browser_worker._run_page_job` 的抖音分支把 `_cookie_header_for_url(...)` 传给 `douyin_share.download_douyin_share(..., cookie=...)`；非原生站点的最终 yt-dlp 调用按 URL 自动推断 `site_id`（任务未带 site_id 时也能拿到正确的站点 Cookie/请求头适配）。
+- **原生站点判断**：`run_link_download` 与 worker 只在 `uses_native(sid, "video")`（抖音/快手/好看）时调用原生提取器；直播链接在链接下载里跳过视频原生提取，不再产生无谓请求与误导提示。
+
+#### 修复（v4.2.0 自测发现并修复）
+
+1. **清晰度排序表 key 未归一化**：`FULL_HD1` 归一化成 `fullhd1` 后查不到表里带下划线的 `full_hd1`，被正则误判成与 HD1 同档；现在用归一化表 `_LIVE_Q_RANK_NORM`，FULL_HD1 正确排到 HD1 之前。
+2. **`playwm→play` 全局替换破坏查询串**：`_video_streams` 原来对整个 URL `replace("playwm","play")`，签名/令牌中若含 `playwm` 子串会被改坏；现在改用 `_replace_playwm_url`，只替换主机前缀与路径段，查询串原样保留。
+3. **无 UIFID 仍创建会话对象**：`extract_video_item` 先判断 `cookie_has_uifid(cookie)` 再建立 `_Session`，没有 UIFID 时零网络零会话，直接 skipped。
+4. **直播链接触发视频原生提取**：`run_link_download` 对 `live.douyin.com` 链接跳过原生视频提取，不再先请求一次直播接口再报「原生适配未命中」。
+5. **Cookie 基础域可能卷进公共后缀**：`www.bbc.co.uk` 这类域名用简单「取后两段」会得到 `co.uk`，可能扩大 Cookie 允许域；新增 `_cookie_base_domain` 二级公共后缀保护，同时修正 legacy/结构化去重键。
+6. **Cookie 头未按 Path 过滤**：`_link_cookie_header` 增加 Path 匹配（如 `/video` 路径 Cookie 不发给首页/其他路径）。
+7. **页面任务 yt-dlp `site_id` 丢失**：任务未带 site_id 时最终 yt-dlp 调用传空串，cookie/站点头适配取不到；现在按 URL 用 `detect_site` 推断。
+8. **虎牙 `webPriorityRate` 非数字异常**：改为安全解析，脏数据按 0 排序不抛异常。
+9. **好看 `vid` 拼接未 URL 编码**：统一 `urllib.parse.quote`，避免异常字符注入查询串。
+10. **快手短链 `/f/<id>` 识别不到**：补充 `/f/` 落地页正则（页面首屏 HTML 仍会被解析提取）。
+11. **抖音直播间号正则过窄**：`live.douyin.com/<rid>` 由 `\d{5,15}` 放宽为完整路径段的 `\d{1,20}`。
+12. **Cookie 合并优先级颠倒 / 过期 msToken 被复用**：`_Session.cookie_map` 原来让浏览器旧快照覆盖本次服务端新下发的 `Set-Cookie`，且浏览器里过期的 `msToken` 会被直接复用；现在优先级为「浏览器快照 < 本次 Set-Cookie < 本次显式刷新」，抖音直播与视频详情请求每次都生成新鲜 126 字符假 `msToken` 并同步写入 Cookie 头与查询参数（用带 `msToken=STALE` 的 Cookie 实际联网复测抖音直播 0.66s 成功，12 HLS/14 FLV）。
+13. **虎牙接口异常结构抛 `AttributeError`**：`profileRoom` 的 `data` / `liveData` 非对象时直接 `.get` 会抛异常；现在先做类型校验，异常 JSON 安全返回失败。
+14. 清理 v4.1 遗留的 8 个手写提取器与无用常量（`_b64_url`、`_TV_UA`、`_BILI_QN` 等）；`site_registry`/GUI 文案同步为 v4.2.0 引擎语义。
+
+#### 测试与静态检查
+
+- 新增 `tests/test_v42_upstream_engines.py` 51 条 + `tests/fixtures/douyin/`（上游 DTDA Apache-2.0 合成夹具 4 份；域名均为 `*.example-cdn.invalid`）：引擎选型表/yt-dlp 站点不进入原生、令牌与 ABogus/websign 签名、直播接口夹具（开播/下播/403/坏 JSON/异常不抛出）、视频详情接口（无 UIFID 零请求 / 带 UIFID 签名 / 空作品 / HTTP 错误）、`live_stream_lists` 清晰度排序与去重、`_video_streams` playwm 路径替换、抖音详情→分享页回退、直播 API→页面兜底、虎牙/好看/快手夹具、`douyin_share` Cookie 路径、Cookie jar 过滤/Path/host_only/过期/公共后缀/并发唯一/用完即删、`build_ytdlp_args --cookies`、`run_link_download`（yt-dlp 站点跳过原生 + 临时 jar；原生站点带 Cookie 命中与回退；开关关闭；直播跳过原生）、worker（yt-dlp 站点不调原生、原生站点 out_base/请求头、未命中回退、抖音传 Cookie）、`worker_download` 环境变量 Cookie、`_run_douyin_worker` 环境变量传递、`_native_live_info`/`_classify_live_job`、`_run_ytdlp` 参数去重。
+- 全量 `python3 -m pytest -q`：**476 passed**；`pyflakes` 零告警（见下方测试记录）；`compileall` 通过。
+- **真实联网实测（2026-12-21，开发机）**：抖音直播 `80017709309` → API 命中 12 路 HLS + 14 路 FLV（0.8s，标题/主播正常）；4 线程并发同时提取 4 次 → 全部成功（0.79s，无串数据/无共享状态）；虎牙直播 `660000` → 5 HLS + 5 FLV（0.59s）；抖音视频 `7121925069625937165` → 无 UIFID 走分享页命中「原画 1080」；带伪造 UIFID → 详情接口 403 → 自动回退分享页成功；yt-dlp 2026.12.12 携带 `--cookies` 实测腾讯视频、AcFun（360P/540P/720P 多档）、虎牙直播格式列表正常。B站开发机 IP 被风控返回 HTTP 412（非代码问题，未据此改动）。
+- 已知限制：抖音详情接口 `/aweme/v1/web/aweme/detail/` 需要浏览器登录态 UIFID 且受平台 ArgusSecurityPlugin 校验，伪造 UIFID 会 403，因此没有 UIFID 时不做无谓请求、直接用分享页（仍为无水印原片多码率）；抖音直播接口无需登录。
+
+### English
+
+- **Replaced v4.1's 12 hand-written simplified extractors with the strongest upstream engine per site** (engine map: `engine_for / uses_native / native_video_ids / native_live_ids`). Sites fully covered by yt-dlp (Bilibili, Tencent Video, AcFun, Weibo, Xiaohongshu, Xigua, YouTube, TikTok) now go straight to yt-dlp's full extractors (multi-quality DASH, subtitles, parts/playlists, cKey/WBI signing, JS challenges) — `site_extractors.extract()` returns `ok=False, engine="yt-dlp"` and performs **no** native request. Sites yt-dlp lacks or is weaker at use ported upstream implementations: Douyin video/live via Douyin_TikTok_Download_API (pure-Python ABogus + x-secsdk-web-signature + live web-enter + SDK origin streams; new modules `src/douyin_sm3.py`, `douyin_abogus.py`, `douyin_websign.py`, `douyin_web.py`), Kuaishou/Haokan via lux (cookie bootstrap + photoUrl + state/regex fallbacks), Huya live via DouyinLiveRecorder profileRoom multiLine sorted by `webPriorityRate`. Douyin video uses the signed detail API only when the Cookie contains UIFID (no UIFID → skipped with zero requests → share-page fallback); live API works without UIFID (12 HLS + 14 FLV measured live).
+- **Browser Cookie injection**: `build_ytdlp_args(..., cookie_jar=)` adds `--cookies`; `run_link_download` creates a per-task `mkstemp` Netscape jar from `browser_cookies.json`, filtered to the URL's host/registrable domain (multi-level public-suffix guard) + site-registry `cookie_domains`, honoring host_only, Path and expiry, and always deleted in `finally` (concurrent downloads never collide). Native extractors receive the URL's Cookie header; Douyin link downloads pass `DY_DOUYIN_COOKIE` to `worker_download.py`; worker Douyin page jobs pass `cookie=` to `douyin_share.download_douyin_share`; final worker yt-dlp calls infer `site_id` from URL when the job lacks it. Native video extraction is skipped for live URLs in link downloads.
+- **Fixed in self-test**: FULL_HD1/live quality rank not normalized; playwm→play global replace corrupting query strings (now path/host-only); UIFID check before creating a session; live link triggering video extractor; Cookie base domain pulling in public suffixes; Cookie header ignoring Path; worker yt-dlp `site_id` empty; Huya non-numeric priority crash; Haokan vid not URL-encoded; Kuaishou `/f/<id>` links not recognized; Douyin live room id regex too narrow; Cookie merge priority inverted & stale browser msToken reused (now fresh fake msToken per request, verified live 0.66s with a STALE cookie); Huya profileRoom non-dict `data`/`liveData` crash guarded. Also verified real yt-dlp 2026.12.12 loads the generated Netscape jar with host-only/Domain/path flags correctly.
+- **Tests**: removed the obsolete 53 v4.1 simplified-extractor tests, added `tests/test_v42_upstream_engines.py` (51 tests) + `tests/fixtures/douyin/` synthetic fixtures from DTDA (Apache-2.0). Total **476 passed**. Live network verification on 2026-12-21: Douyin live API 12 HLS/14 FLV 0.8s, 4 concurrent threads all OK 0.79s; Huya live 5/5 0.59s; Douyin video share-page fallback (原画 1080) and fake-UIFID 403 → fallback OK; yt-dlp 2026.12.12 with `--cookies` works for Tencent, AcFun and Huya live.
+
 ## v4.1.0（2026-12-21）
 
 > 对比基准：v4.0.0（commit `13803c1`）。逐站原生提取适配器落地：把开源下载器（BBDown / yt-dlp / lux / Douyin_TikTok_Download_API / DouyinLiveRecorder / bilibili-API-collect）对各大站点的适配思路，重写为 12 站独立原生适配器（新模块 `src/site_extractors.py`），接入链接下载、自动保存页面任务、直播判定三条链路；新增第 13 个功能开关 `native_site_adapters`（默认开）。只读取站点公开页面/公开接口本就发给普通播放器的媒体地址，不破解 DRM、不绕过付费墙/登录/验证码；未命中或原生直链下载失败一律自动回退 yt-dlp / 嗅探，不改变原本可下载性。回归测试 425 → 478（新增 53 条 v4.1.0 专项测试）。

@@ -4020,11 +4020,16 @@ def _run_page_job(job):
                 handled = "douyin.com" in url
             if handled:
                 os.makedirs(OUT, exist_ok=True)
+                try:
+                    _dy_cookie = _cookie_header_for_url(url, page_url=url, site_id="douyin", site="抖音")
+                except Exception:
+                    _dy_cookie = ""
                 res = douyin_share.download_douyin_share(
                     url, OUT,
                     on_line=lambda m: _event("browser-progress", key=job.get("key"), site="抖音",
                                              title=(title or "抖音视频")[:60], msg=str(m)[:80]),
-                    on_progress=lambda p: None)
+                    on_progress=lambda p: None,
+                    cookie=_dy_cookie or "")
                 if isinstance(res, (tuple, list)) and len(res) >= 4:
                     ok, msg, path = bool(res[1]), str(res[2] or ""), str(res[3] or "")
                 else:
@@ -4038,13 +4043,14 @@ def _run_page_job(job):
         except Exception as e:
             _event("browser-progress", key=job.get("key"), site=site, title=(title or url)[:60],
                    msg="原生解析异常，改用 yt-dlp：" + repr(e)[:80])
-    # v4.1.0：逐站原生提取适配器（B站仍走专属 _run_bili_ytdlp 快速通道，保留 backupUrl 加速与合并）
+    # v4.2.0：只有 yt-dlp 未覆盖/更弱的站点（抖音、快手、好看）才走原生适配器；
+    # B站/腾讯/AcFun/微博/小红书/西瓜/YouTube/TikTok 等直接走 yt-dlp 完整提取器（避免降级）。
     if site_extractors is not None and _flag("native_site_adapters") and not _is_bili_page_url(url):
         _nx_sid = job.get("site_id") or ""
         try:
             if not _nx_sid:
                 _nx_sid = site_extractors.detect_site(url)
-            if (_nx_sid and site_extractors.has_extractor(_nx_sid)
+            if (_nx_sid and site_extractors.uses_native(_nx_sid, "video")
                     and not site_extractors.is_live_url(url, _nx_sid)):
                 _nx_hdr = dict(hdr or {})
                 if _sanitize_active():
@@ -4093,10 +4099,17 @@ def _run_page_job(job):
         except Exception as e:
             _log({"t": _now_t(), "event": "native-adapter-error", "site": _nx_sid,
                   "key": job.get("key") or "", "err": repr(e)[:120]})
-    # 百度好看等已知 yt-dlp 不支持的页面（addon 不会再入队 page，这里兜底）
+    # 其余页面（yt-dlp 覆盖的站点、原生站点未命中、百度好看等）统一交给 yt-dlp。
+    # v4.2.0：任务里没带 site_id 时按 URL 推断，保证 yt-dlp 拿到正确的站点适配（Cookie/请求头/格式）。
+    _final_sid = job.get("site_id") or ""
+    if not _final_sid and site_extractors is not None:
+        try:
+            _final_sid = site_extractors.detect_site(url)
+        except Exception:
+            _final_sid = ""
     fp, err = _run_ytdlp(url, title_hint=title, site=site, referer=hdr.get("referer") or url,
                          user_agent=hdr.get("user_agent") or "", extra_kind="page",
-                         progress_key=job.get("key"), site_id=job.get("site_id") or "")
+                         progress_key=job.get("key"), site_id=_final_sid)
     if fp and _repair_file(fp):
         return fp, ""
     return None, err or "下载失败"

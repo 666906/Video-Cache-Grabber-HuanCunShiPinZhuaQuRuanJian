@@ -36,12 +36,21 @@ def main():
     ap.add_argument("--url", required=True)
     ap.add_argument("--out-dir", required=True)
     args = ap.parse_args()
+    cookie = os.environ.get("DY_DOUYIN_COOKIE", "")
     try:
-        handled, ok, msg, path = ds.download_douyin_share(
-            args.url, args.out_dir,
-            on_line=lambda s: emit("LOG", s),
-            on_progress=lambda p: emit("PROGRESS", f"{float(p):.2f}"),
-        )
+        if cookie:
+            handled, ok, msg, path = ds.download_douyin_share(
+                args.url, args.out_dir,
+                on_line=lambda s: emit("LOG", s),
+                on_progress=lambda p: emit("PROGRESS", f"{float(p):.2f}"),
+                cookie=cookie,
+            )
+        else:
+            handled, ok, msg, path = ds.download_douyin_share(
+                args.url, args.out_dir,
+                on_line=lambda s: emit("LOG", s),
+                on_progress=lambda p: emit("PROGRESS", f"{float(p):.2f}"),
+            )
     except Exception as e:
         emit("ERROR", f"{type(e).__name__}: {e}")
         return 2

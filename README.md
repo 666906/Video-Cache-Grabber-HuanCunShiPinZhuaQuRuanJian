@@ -9,12 +9,31 @@
 > This project is for personal, educational and non-commercial use only. **Any commercial use is strictly prohibited** without prior written permission, including resale, paid distribution, paid services, advertising or monetization, commercial deployment, and integration into commercial products.
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
-![Version](https://img.shields.io/badge/version-v4.1.0-green)
+![Version](https://img.shields.io/badge/version-v4.2.0-green)
 ![License](https://img.shields.io/badge/license-Non--Commercial-red)
 
 ---
 
 ## 中文
+
+### v4.2.0 更新摘要（对比 v4.1.0：撤掉简化版，逐站改用上游完整提取器 + 真移植抖音/直播/快手/好看/虎牙直播 + Cookie 注入 + 13 处修复）
+
+**核心修正：v4.1.0 手写的 12 站「简化版」原生提取器抢先于 yt-dlp，会把多清晰度 DASH / 字幕 / 分P 降级成单条 720P。v4.2.0 逐站对比上游源码后重新选型：**
+
+| 站点 | v4.2.0 最终引擎 | 上游方案 | 实测（2026-12-21） |
+|---|---|---|---|
+| 哔哩哔哩 / 腾讯视频 / AcFun / 微博 / 小红书 / 西瓜 / YouTube / TikTok | **yt-dlp 完整提取器** | yt-dlp（B站保留本软件 backupUrl CDN 补丁） | yt-dlp 2026.12.12 带 `--cookies`：腾讯、AcFun 多档正常；B站开发机 IP 受 412 风控 |
+| 虎牙直播 | **原生移植**（虎牙视频仍 yt-dlp） | DouyinLiveRecorder `profileRoom` multiLine 按优先级排序 | 5 HLS + 5 FLV，0.59s |
+| 抖音视频 | **原生移植 DTDA** | ABogus + x-secsdk-web-signature 详情接口（Cookie 带 UIFID 才请求）+ 分享页兜底 | 分享页命中「原画 1080」；伪造 UIFID 403 → 自动回退成功 |
+| 抖音直播 | **原生移植 DTDA/DLR** | `webcast/room/web/enter/` + ABogus（无需 UIFID）+ SDK origin/uhd/hd/md/sd/ld 原画流 | 12 路 HLS + 14 路 FLV，0.8s；4 线程并发 4/4 成功 |
+| 快手 / 好看 | **原生移植 lux + 页面状态** | Cookie 引导 + `photoUrl` / `<video class="video">` / playurl / og 兜底 | 离线夹具 + 真实页面验证 |
+
+- **yt-dlp 站点不再被原生精简版抢先**：`site_extractors.extract()` 对这些站点直接返回 `engine="yt-dlp"` 且零请求；链接下载与自动保存页面任务只对 抖音 / 快手 / 好看 调用原生视频提取器。
+- **新增标准库移植模块**：`src/douyin_sm3.py`、`douyin_abogus.py`、`douyin_websign.py`、`douyin_web.py`（ABogus、websign、访客令牌、直播 web-enter 接口、视频详情接口；线程安全无全局状态；保留上游 Apache-2.0 署名，见 `THIRD_PARTY_NOTICES.md`）。
+- **浏览器 Cookie 注入**：链接下载每次任务生成独立临时 Netscape Cookie jar（`mkstemp` 唯一名、仅含该站关联域/路径/host_only/未过期项，含 `co.uk` 等公共后缀保护，结束 `finally` 即删），yt-dlp 自动带 `--cookies`（B站高清/大会员、YouTube 年龄限制、微博/小红书登录内容等）；原生提取器同样拿到该 URL 的 Cookie 头。
+- **抖音下载子进程 / 页面任务传 Cookie**：`worker_download.py` 通过 `DY_DOUYIN_COOKIE` 拿到带 UIFID 的 Cookie，优先 ABogus 详情接口多码率无水印；自动保存页面任务抖音分支同样传 Cookie；worker 最终 yt-dlp 调用按 URL 自动推断站点 ID。
+- **修复（v4.2.0 自测 13 处）**：直播清晰度表 `FULL_HD1`/`full_hd` 带下划线 key 未归一化导致排档错误；`playwm→play` 全局替换破坏查询串（改为只替换主机/路径）；无 UIFID 仍创建会话；直播链接触发视频原生提取；Cookie 基础域可能卷进公共后缀；Cookie 头未按 Path 过滤；页面任务 yt-dlp `site_id` 丢失；虎牙 `webPriorityRate` 非数字异常；好看 vid 未 URL 编码；快手 `/f/<id>` 短链识别不到；抖音直播间号正则过窄；Cookie 合并优先级颠倒且复用浏览器过期 msToken（改为本次 Set-Cookie 优先 + 每请求新鲜假 msToken，联网带 STALE Cookie 实测 0.66s 成功）；虎牙 profileRoom 异常 JSON 结构崩溃防护；另清理 8 个手写提取器与无用常量。
+- **测试**：移除已失效的 53 条 v4.1 简化版夹具测试，新增 `tests/test_v42_upstream_engines.py` 51 条 + `tests/fixtures/douyin/`（上游 DTDA 合成夹具）；全量 **476 passed**。详单见 [CHANGELOG.md](CHANGELOG.md) 顶部 v4.2.0 条目与 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
 ### v4.1.0 更新摘要（对比 v4.0.0：逐站原生提取适配器 —— 12 站独立适配 + 第 13 个开关 + 9 处自测修复）
 
@@ -115,11 +134,11 @@
 - **清晰度升级**：播放中切换到更高清晰度时自动用高清新版替换低清版本；可在设置中关闭替换并保留旧版。
 - **切换视频跟踪**：站内跳转、推荐流、合集、分 P、剧集切换时分别保存，旧视频的分片不会混入新视频。
 - **直播流录制**：默认不限时录制到直播结束；也可设为限时录制（1–180 分钟）或不录制直播。
-- **多站点适配**：按分类列出 109 个网站，每个网站单独适配 Cookie 域、登录态 Cookie 优先级、Origin / Referer 与媒体 CDN 域；其中 12 个站点另有 v4.1.0 逐站原生提取适配器（见上表，B站 / 腾讯视频 / AcFun / 好看 / 抖音视频与直播 / 虎牙直播已现场实测，其余为离线夹具验证并自动回退 yt-dlp）；未列出的普通网站只要播放标准媒体流也可通过通用嗅探保存。
+- **多站点适配**：按分类列出 109 个网站，每个网站单独适配 Cookie 域、登录态 Cookie 优先级、Origin / Referer 与媒体 CDN 域；其中 12 个重点站点另有 v4.2.0 站点专用提取器（引擎选型见上表：B站/腾讯/AcFun/微博/小红书/西瓜/YouTube/TikTok 走 yt-dlp 完整提取器；抖音视频与直播/快手/好看/虎牙直播走移植上游的原生方案；未命中自动回退 yt-dlp）；未列出的普通网站只要播放标准媒体流也可通过通用嗅探保存。
 - **退出清理**：默认关闭窗口时停止后台自动保存、结束本软件子进程并释放本软件端口，恢复普通联网；只清理本软件自己的进程和端口，不修改系统代理，也不影响其他代理软件。
 - **中英文界面**：设置页可在简体中文与 English 之间即时切换。
 - **下载稳定性**：断点续传、429/5xx 退避重试、超时子进程树清理、视频完整性校验、YouTube 人机验证自动切换解析通道重试；普通模式分片并发 8 路、大文件多连接 Range 分片、直播备选流降档重试。
-- **功能开关（默认全开）**：设置页提供 11 个独立开关（分片并发、多连接 Range、直播备选流、元数据/封面、安全模式限速 / 任务延迟 / 请求头消毒 / 日志脱敏 / 临时 Cookie / 直播保守降档 / 不重复升级），保存即热生效，不打断正在进行的任务。
+- **功能开关（默认全开）**：设置页提供 13 个独立开关（分片并发、多连接 Range、直播备选流、元数据/封面、安全模式限速 / 任务延迟 / 请求头消毒 / 日志脱敏 / 临时 Cookie / 直播保守降档 / 不重复升级、HLS 广告分片过滤、站点专用提取器），保存即热生效，不打断正在进行的任务。
 
 ### 支持来源
 
@@ -207,6 +226,17 @@
 
 ## English
 
+### What's New in v4.2.0 (vs v4.1.0: simplified extractors removed, strongest upstream engine per site, real Douyin/live/Kuaishou/Haokan ports, Cookie injection, 13 fixes)
+
+**Main correction: v4.1.0's 12 hand-written "simplified" extractors ran before yt-dlp and downgraded multi-quality DASH / subtitles / parts to a single 720P stream. v4.2.0 compares upstream implementations per site and picks the best one directly:**
+
+- **yt-dlp full extractors** for Bilibili (keeps the project's backupUrl CDN patch), Tencent Video, AcFun, Weibo, Xiaohongshu, Xigua, YouTube, TikTok — `site_extractors.extract()` returns `ok=False, engine="yt-dlp"` with zero native requests; link downloads and auto-save page jobs only call native video extractors for Douyin / Kuaishou / Haokan.
+- **Native upstream ports**: Douyin video via Douyin_TikTok_Download_API (pure-Python ABogus + x-secsdk-web-signature; detail API requested only when Cookie has UIFID, otherwise skipped with zero requests and share-page `_ROUTER_DATA` fallback; `playwm→play` only on host/path so query tokens stay intact); Douyin live via `webcast/room/web/enter/` + ABogus (no UIFID required, measured 12 HLS + 14 FLV in 0.8s; SDK origin/uhd/hd/md/sd/ld streams; offline detected directly; page-embedded parser as fallback); Kuaishou/Haokan via lux (cookie bootstrap, `photoUrl`, state walk, `<video>`/playurl/og fallbacks; `/f/<id>` short links); Huya live via DouyinLiveRecorder `profileRoom` multiLine sorted by priority (5 HLS + 5 FLV, 0.59s; AL 403 nodes auto-demoted).
+- **New stdlib-only modules**: `src/douyin_sm3.py`, `douyin_abogus.py`, `douyin_websign.py`, `douyin_web.py` (thread-safe, no global mutable state; upstream Apache-2.0 attribution retained, see `THIRD_PARTY_NOTICES.md` and `licenses/`).
+- **Browser Cookie injection**: each link download creates a unique temporary Netscape cookie jar (`mkstemp`) from `browser_cookies.json`, filtered to the URL's host/registrable domain (multi-level public-suffix guard + site-registry `cookie_domains`), honoring `host_only`, Path and expiry, and always deleted in `finally`; passed to yt-dlp via `--cookies` and to native extractors as a Cookie header. `worker_download.py` receives `DY_DOUYIN_COOKIE` for the Douyin detail API; worker Douyin page jobs pass `cookie=` to `douyin_share.download_douyin_share`; worker yt-dlp calls infer `site_id` from URL when absent; live links skip native video extraction.
+- **Fixed in v4.2.0 self-testing (13)**: live quality table keys with underscores (`FULL_HD1`/`full_hd`) never matched after normalization; global `playwm→play` corrupting query strings; session created before UIFID check; live link triggering video extraction; naive cookie base domain exposing public suffixes; Cookie header ignoring Path; worker yt-dlp `site_id` empty; Huya non-numeric `webPriorityRate` crash; Haokan vid not URL-encoded; Kuaishou `/f/<id>` links not recognized; Douyin live room id regex too narrow; cookie merge priority inverted and stale browser msToken reused (now server Set-Cookie wins + fresh fake msToken per request, verified live in 0.66s with a STALE cookie); Huya profileRoom non-dict JSON guard; plus removal of 8 obsolete hand-written extractors and dead constants.
+- **Tests**: replaced the obsolete 53 v4.1 simplified-extractor tests with 51 new tests in `tests/test_v42_upstream_engines.py` + `tests/fixtures/douyin/` synthetic fixtures (Apache-2.0); total **476 passed**. Full details in [CHANGELOG.md](CHANGELOG.md) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
 ### What's New in v4.1.0 (vs v4.0.0: per-site native extractors — 12 sites + 13th feature switch + 9 self-test fixes)
 
 **New: 12 per-site native extractors (`src/site_extractors.py`, rewritten from open-source ideas; no DRM/paywall/captcha circumvention)**
@@ -290,11 +320,11 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the full itemized list.
 - **Quality upgrade**: automatically replaces a lower-quality copy when a higher quality is detected; can be disabled to keep both versions.
 - **Video-switch tracking**: separate saves for in-site navigation, recommendations, collections, parts, and episodes without mixing segments.
 - **Live recording**: unlimited recording until the live ends by default; optional timed recording (1–180 minutes) or disable live recording.
-- **Site adapters**: 109 named sites grouped by category, each with dedicated cookie domains, auth-cookie priorities, Origin / Referer and media CDN domains; unlisted ordinary sites playing standard media streams can also be captured via generic sniffing.
+- **Site adapters**: 109 named sites grouped by category, each with dedicated cookie domains, auth-cookie priorities, Origin / Referer and media CDN domains; 12 key sites have v4.2.0 per-site extractors (engine map above: Bilibili/Tencent/AcFun/Weibo/Xiaohongshu/Xigua/YouTube/TikTok use full yt-dlp extractors; Douyin video & live/Kuaishou/Haokan/Huya live use ported upstream implementations, falling back to yt-dlp automatically); unlisted ordinary sites playing standard media streams can also be captured via generic sniffing.
 - **Exit cleanup**: by default closing the window stops background auto-save, terminates this app's child processes and releases its ports, restoring normal networking. Only this app's own processes and ports are touched; the system proxy and other proxy tools are never modified.
 - **Bilingual UI**: switch between Simplified Chinese and English without restarting.
 - **Reliability**: resumable downloads, 429/5xx backoff retries, timeout process-tree cleanup, video integrity validation, automatic YouTube anti-bot channel fallback; 8-way fragment concurrency, multi-connection range download for large files and lower-quality live stream retries in Normal mode.
-- **Feature switches (all on by default)**: 11 independent switches in Settings (fragment concurrency, range parts, live backups, metadata/thumbnail, Safe mode rate limit / task delay / header sanitizing / log redaction / temporary cookies / strict live fallback / no re-download on upgrade); applied live on save without interrupting running tasks.
+- **Feature switches (all on by default)**: 13 independent switches in Settings (fragment concurrency, range parts, live backups, metadata/thumbnail, Safe mode rate limit / task delay / header sanitizing / log redaction / temporary cookies / strict live fallback / no re-download on upgrade, HLS ad-segment filtering, per-site extractors); applied live on save without interrupting running tasks.
 
 ### Supported Sources
 

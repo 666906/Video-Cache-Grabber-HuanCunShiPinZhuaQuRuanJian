@@ -1,5 +1,5 @@
-缓存视频抓取软件 v4.1.0（便携版）使用说明
-Cache Video Capture v4.1.0 (Portable) — Bilingual User Guide
+缓存视频抓取软件 v4.2.0（便携版）使用说明
+Cache Video Capture v4.2.0 (Portable) — Bilingual User Guide
 ============================================================
 
 【作者水印 / Author Watermark】作者：Glum Ghost (666906) · GitHub：https://github.com/666906（欢迎关注 / Follow） · 邮箱：1909572420@qq.com
@@ -70,18 +70,14 @@ Cache Video Capture v4.1.0 (Portable) — Bilingual User Guide
 - 安全模式不因切清晰度重复下载：安全模式下把同一视频切到更高清晰度时不再额外下载/替换已保存版本。
 - 开关生效方式：点「保存设置」后立即写入开关文件；正在进行的任务沿用开始时的设置，之后新建的任务按新开关执行，无需重启软件，也不会打断正在进行的下载或录制。反复开关不会产生重复任务或损坏配置。
 - HLS 广告分片过滤（v4.0.0 新增，默认开）：录制/下载 HLS 时剔除 CUE-OUT～CUE-IN 广告段分片与命中广告关键词的分片，过滤失败自动回退原始地址重试，不影响正常保存。
-- 逐站原生提取适配器（v4.1.0 新增，默认开）：优先用内置原生适配器直接读取站点公开页面/接口本来就发送给播放器的媒体地址；未命中或原生直链下载失败会自动回退 yt-dlp 通用解析，原本能下的链接不会变差。覆盖站点与做法：
-  · 哔哩哔哩（BBDown / yt-dlp / bilibili-API-collect 思路）：匿名指纹 → view 接口 → playurl html5 通道取 720P 单文件 MP4（免登录；1080P DASH 仍交 yt-dlp）；多段 durl 与番剧自动判断。
-  · 腾讯视频（yt-dlp TencentPlay / lux 思路）：getinfo 取 fn+fvkey+ul 拼直链；封面页 /x/cover/... 用 float_vinfo2 取首个 vid。
-  · AcFun（lux acfun 思路）：页面 pageInfo → ksPlayJson，取 H.264 m3u8 多清晰度 + 备用 CDN。
-  · 好看视频（旧版结构）：curVideoMeta 未加密时取直链；新版加密页（encrptedVideoMeta）自动放弃并回退 yt-dlp（不做解密）。
-  · 抖音视频：沿用内置无水印分享页解析（douyin_share），统一登记在原生适配表。
-  · 抖音直播（DouyinLiveRecorder 思路）：直播页内嵌 stream_url → HLS/FLV 多清晰度映射（FULL_HD1 > HD1 > SD1 > SD2），昵称作标题。
-  · 虎牙直播（DouyinLiveRecorder 思路）：mp.huya.com profileRoom 接口取已签名的 hls/flv multiLine，按优先级排序；某个 CDN 节点录制失败时自动降档到下一个节点。
-  · YouTube（InnerTube 公开协议）、TikTok（embed v2 / 页面结构化数据）、微博、快手、小红书、西瓜视频：按公开页面/接口结构实现的适配器（开发机网络受限，已用离线夹具测试覆盖），现场未命中会自动回退 yt-dlp。
-  · 直播链接（live.douyin.com、虎牙房间页）不会被当成普通视频下载，而是进入直播判定与录制；原生直播适配失败仍回退 yt-dlp 直播探测。
-  · 开关关闭后新任务直接走原有 yt-dlp 链路；日志只显示标题/清晰度/UP 主，不打印带签名的直链地址。
-
+- 站点专用提取器（v4.2.0 新增语义，默认开）：按站点选择最强提取方案，只读取站点公开页面/接口本来就发送给普通播放器的媒体地址，不破解 DRM、不绕过付费墙/登录/验证码；未命中或原生直链下载失败会自动回退 yt-dlp 通用解析，原本能下的链接不会变差。
+  · 走 yt-dlp 上游完整提取器（v4.2.0 撤掉了 v4.1 会降级的简化版）：哔哩哔哩（WBI、DASH 1080P+/4K、多 P、番剧、字幕，保留本软件 backupUrl 高速 CDN 补丁）、腾讯视频（cKey 多档 HLS/MP4 + 字幕）、AcFun（多清晰度 m3u8 + 番剧）、微博、小红书、西瓜视频、YouTube（多客户端/JS 挑战/字幕/直播）、TikTok（web/app API 多清晰度）；虎牙视频也走 yt-dlp。
+  · 抖音视频（移植 Douyin_TikTok_Download_API）：浏览器 Cookie 带 UIFID 时走官方 web 详情接口（ABogus + x-secsdk-web-signature 签名，多码率无水印）；没有 UIFID 时不发无谓请求，直接用分享页 _ROUTER_DATA 解析（无水印原片多码率，实测原画 1080）；接口失败自动回退分享页。
+  · 抖音直播（移植 Douyin_TikTok_Download_API + DouyinLiveRecorder）：web-enter 接口（ttwid + s_v_web_id + 假 msToken + ABogus，无需登录/UIFID，实测 12 路 HLS + 14 路 FLV）解析 SDK origin/uhd/hd/md/sd/ld 原画流；主播未开播直接判定；接口 403/异常才回退页面内嵌 stream_url 解析。
+  · 虎牙直播（DouyinLiveRecorder 思路）：mp.huya.com profileRoom 接口取已签名 hls/flv multiLine，按 webPriorityRate 排序；某 CDN 节点失败时自动降档到下一备选流。
+  · 快手（lux 思路）：先 GET 领 Cookie 再请求作品页、解析 photoUrl 与页面状态多流，支持短链与 /f/<id> 落地页；好看视频（lux + 页面状态）：curVideoMeta 多清晰度，兜底 video 标签/playurl/og；加密页（encrptedVideoMeta）如实回退 yt-dlp。
+  · 浏览器 Cookie 自动注入：链接下载会从浏览器抓取采集的 browser_cookies.json 里只挑该站关联域、未过期、路径/主机匹配的 Cookie，生成一次性临时 cookies.txt 交给 yt-dlp（任务结束即删，多任务并发互不覆盖）；原生提取器同样带该站 Cookie 头。B站高清/大会员、YouTube 年龄限制、微博/小红书登录可见内容等因此更可用。
+  · 直播链接（live.douyin.com、虎牙房间页）不会被当成普通视频下载，而是进入直播判定与录制；开关关闭后新任务直接走 yt-dlp 链路；日志只显示标题/清晰度/UP 主，不打印带签名的直链地址。
 【高级抓取选项（v4.0.0 新增，设置页「高级抓取选项」，全部可选、默认保持旧行为）】
 - 站点黑白名单：关闭 / 黑名单 / 白名单；名单一行一个，支持 youtube.com、*.twitch.tv、哔哩哔哩 或直接粘贴网址（自动取域名、去 www.）；自动保存与链接下载共用，被拦截的任务直接跳过不联网。改动需保存设置后重载 worker 生效。
 - 命名模板：可用 {title} {id} {site} {uploader} {date} 组合文件名；留空沿用旧默认命名；非法占位符或非法字符会保存失败并提示，运行时遇到非法模板自动回退默认命名。
@@ -101,7 +97,7 @@ Cache Video Capture v4.1.0 (Portable) — Bilingual User Guide
 - 提示登录/人机验证或「无法下载验证码内容」：站点返回的是验证码/风控页，不是视频文件；先在浏览器完成验证或登录，降低并发，或切换可用的外部网络出口（软件不改代理配置）。
 - YouTube/X 没保存：确认外部网络可用；YouTube 可能要求登录或更换节点；X 推文需公开且包含视频，部分推文需登录。
 - 百度好看/百度系没保存：新版好看视频页面对视频信息做了加密，原生适配器会如实回退 yt-dlp；此时需要在浏览器中实际点击播放，由通用媒体嗅探或 yt-dlp 抓取。
-- 链接下载提示「原生适配未命中，改用 yt-dlp…」：说明该站点有原生适配器但这次没取到（如直播未开播、页面改版、需要登录），软件会自动继续走 yt-dlp，无需手动处理；想完全走旧链路可在设置页关闭「逐站原生提取适配器」开关。
+- 链接下载提示「原生适配未命中，改用 yt-dlp…」：说明该站点走原生方案（抖音/快手/好看）但这次没取到（如页面改版、需要登录），软件会自动继续走 yt-dlp，无需手动处理；想完全走 yt-dlp 链路可在设置页关闭「站点专用提取器（v4.2.0）」开关。
 - 抖音/浏览器打不开、黑屏或断网：打开「检查与日志」点「恢复正常网络」，或停止后重新开启自动保存。
 - 付费/DRM/加密直播：不支持保存。
 - 证书清理：在 certmgr.msc →「受信任的根证书颁发机构」中只删除本软件的 mitmproxy 证书。

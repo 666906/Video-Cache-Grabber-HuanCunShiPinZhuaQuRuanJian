@@ -129,16 +129,33 @@ def _resolve_douyin_id(url, log=None):
     return m.group(1) if m else ""
 
 
-def _douyin_share_item(aweme_id, log=None, depth=0):
-    """请求 iesdouyin 手机分享页，返回包含 desc / video.play_addr 的作品 dict。"""
+def _douyin_share_item(aweme_id, log=None, depth=0, cookie=""):
+    """取抖音作品 dict（含 desc / video.play_addr）。
+
+    v4.2.0：浏览器 Cookie 里带 UIFID（打开过抖音就有）时，优先走 DTDA 移植的官方
+    web 详情接口（ABogus + x-secsdk-web-signature，返回多码率无水印流）；
+    没有 UIFID 或接口失败，自动回退 iesdouyin 分享页 _ROUTER_DATA 解析。
+    """
     log = log or (lambda s: None)
+    if cookie:
+        try:
+            import douyin_web as _dw
+            if _dw.cookie_has_uifid(cookie):
+                res = _dw.extract_video_item(aweme_id, cookie=cookie, log=log)
+                if res.get("ok") and isinstance(res.get("item"), dict):
+                    log("抖音视频：官方 web 详情接口命中（ABogus 签名）")
+                    return res["item"]
+                if not res.get("skipped"):
+                    log(f"抖音 web 详情接口未命中（{res.get('error') or '未知'}），回退分享页")
+        except Exception as e:
+            log(f"抖音 web 详情接口异常（{type(e).__name__}），回退分享页")
     share_url = f"https://www.iesdouyin.com/share/video/{aweme_id}/"
     final, html = _http_get_text(share_url, log, limit=2_500_000, timeout=15)
     m = re.search(r"window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*</script>", html, re.S)
     if not m:
         m2 = re.search(r"/(?:share/)?video/(\d{15,25})", final or "")
         if m2 and str(m2.group(1)) != str(aweme_id) and depth < 2:
-            return _douyin_share_item(m2.group(1), log, depth + 1)
+            return _douyin_share_item(m2.group(1), log, depth + 1, cookie=cookie)
         raise RuntimeError("分享页里没有找到视频数据（页面结构可能已变化）")
     obj = json.loads(m.group(1))
     found = []
@@ -258,7 +275,7 @@ def _stream_download_url(url, part_path, total_hint, on_progress=None, cancel_ev
 
 
 # [Author Watermark] Glum Ghost (666906) · GitHub: https://github.com/666906 · 欢迎关注 / Follow on GitHub
-def download_douyin_share(url, out_dir, on_line=None, on_progress=None, cancel_event=None):
+def download_douyin_share(url, out_dir, on_line=None, on_progress=None, cancel_event=None, cookie=""):
     """抖音链接原生下载。返回 (handled, ok, message, filepath)。
     handled=False 表示无法从分享页解析（可交给 yt-dlp 再试）。"""
     on_line = on_line or (lambda s: None)
@@ -273,7 +290,10 @@ def download_douyin_share(url, out_dir, on_line=None, on_progress=None, cancel_e
         return False, False, "", ""
     on_line(f"识别到抖音视频 ID：{aid}")
     try:
-        item = _douyin_share_item(aid, on_line)
+        if cookie:
+            item = _douyin_share_item(aid, on_line, cookie=cookie)
+        else:
+            item = _douyin_share_item(aid, on_line)
     except Exception as e:
         on_line(f"抖音分享页解析失败：{e}")
         return False, False, "", ""

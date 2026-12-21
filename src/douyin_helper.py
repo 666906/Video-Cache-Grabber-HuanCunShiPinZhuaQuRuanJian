@@ -2087,9 +2087,9 @@ class MainWindow(QMainWindow):
              T("下载 HLS(m3u8) 视频前先剔除广告分片（#EXT-X-CUE-OUT…IN 广告段与广告 URL 关键词），过滤后下载失败会自动回退原始地址。",
                "Strip ad segments from HLS (m3u8) playlists before downloading (CUE-OUT…IN ad breaks and ad-URL keywords); falls back to the original URL if the filtered playlist fails.")),
             ("native_site_adapters",
-             T("逐站原生提取适配器（v4.1.0）", "Per-site native extractors (v4.1.0)"),
-             T("优先用内置原生适配器直接取站点公开接口的媒体地址（B站 720P 单文件、腾讯视频、AcFun、抖音直播、虎牙直播等 12 站）；未命中或下载失败自动回退 yt-dlp / 嗅探，不会变差。",
-               "Prefer built-in native extractors for media URLs from each site's public APIs (Bilibili 720P MP4, Tencent Video, AcFun, Douyin live, Huya live and more, 12 sites); misses or failures fall back to yt-dlp / sniffing automatically.")),
+             T("站点专用提取器（v4.2.0）", "Per-site extractors (v4.2.0)"),
+             T("按站点选择最强提取方案：B站/腾讯视频/AcFun/微博/小红书/西瓜/YouTube/TikTok 走 yt-dlp 上游完整提取器（多清晰度 DASH、字幕、分P/合集、站点签名），抖音/抖音直播/快手/好看/虎牙直播走原生移植方案（ABogus 签名、无水印、原画直播流）；未命中或下载失败自动回退通用解析。",
+               "Use the strongest extractor per site: Bilibili/Tencent/AcFun/Weibo/Xiaohongshu/Xigua/YouTube/TikTok use yt-dlp's full upstream extractors (multi-quality DASH, subtitles, parts/playlists, site signatures); Douyin/Douyin live/Kuaishou/Haokan/Huya live use native ports (ABogus signing, watermark-free, original-quality live streams). Misses or failures fall back to generic extraction.")),
         ]
         _rr = 2
         for _fk, _flabel, _fdesc in _flag_rows:
