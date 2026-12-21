@@ -1,0 +1,40 @@
+name: Finalize v4.5.0 release
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/finalize-v450.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  finalize:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download release kit
+        run: |
+          set -euo pipefail
+          curl -fL --retry 5 --retry-delay 3 -o /tmp/kit.zip "https://aka.doubaocdn.com/s/3nSwan78Kl"
+          echo "1a07f85ac9b547fc6d211153bb1ff6db5e7ca793ba302d4322548e71931fc2a2  /tmp/kit.zip" | sha256sum -c -
+          rm -rf /tmp/kit && mkdir -p /tmp/kit
+          unzip -q /tmp/kit.zip -d /tmp/kit
+
+      - name: Update release metadata and upload all source assets
+        run: |
+          set -euo pipefail
+          gh release edit v4.5.0 \
+            --title "v4.5.0 — 缓存视频抓取软件 / Video Cache Grabber" \
+            --notes-file /tmp/kit/notes/v4.5.0.md
+          gh release upload v4.5.0 \
+            /tmp/kit/source_zips/video-cache-grabber-v4.3.0-source.zip \
+            /tmp/kit/source_zips/video-cache-grabber-v4.4.0-source.zip \
+            /tmp/kit/source_zips/video-cache-grabber-v4.4.1-source.zip \
+            /tmp/kit/source_zips/video-cache-grabber-v4.4.2-source.zip \
+            /tmp/kit/source_zips/video-cache-grabber-v4.5.0-source.zip \
+            --clobber
+          gh release view v4.5.0 --json tagName,name,isDraft,isPrerelease,url,assets
+          gh release list --limit 30
