@@ -50,11 +50,20 @@ jobs:
         run: |
           set -euo pipefail
           TARGET=$(git rev-parse HEAD)
+          mkdir -p /tmp/upload
+          cp "releases/视频缓存抓取_v4.3.0_源码.zip" /tmp/upload/video-cache-grabber-v4.3.0-source.zip
+          cp "releases/视频缓存抓取_v4.4.0_源码.zip" /tmp/upload/video-cache-grabber-v4.4.0-source.zip
+          cp "releases/视频缓存抓取_v4.4.1_源码.zip" /tmp/upload/video-cache-grabber-v4.4.1-source.zip
+          cp "releases/视频缓存抓取_v4.4.2_源码.zip" /tmp/upload/video-cache-grabber-v4.4.2-source.zip
+          cp "releases/视频缓存抓取_v4.5.0_源码.zip" /tmp/upload/video-cache-grabber-v4.5.0-source.zip
           if gh release view v4.5.0 >/dev/null 2>&1; then
-            gh release upload v4.5.0 releases/*.zip --clobber
+            gh release upload v4.5.0 /tmp/upload/*.zip --clobber
             gh release edit v4.5.0 --notes-file releases/RELEASE_NOTES_v4.5.0.md
+            for a in _v4.3.0_.zip _v4.4.0_.zip _v4.4.1_.zip _v4.4.2_.zip _v4.5.0_.zip; do
+              gh release delete-asset v4.5.0 "$a" -y || true
+            done
           else
             gh release create v4.5.0 --target "$TARGET" \
               --title "v4.5.0 — 缓存视频抓取软件 / Video Cache Grabber" \
-              --notes-file releases/RELEASE_NOTES_v4.5.0.md releases/*.zip
+              --notes-file releases/RELEASE_NOTES_v4.5.0.md /tmp/upload/*.zip
           fi
