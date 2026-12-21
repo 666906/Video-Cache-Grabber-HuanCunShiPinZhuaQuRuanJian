@@ -9,20 +9,28 @@
 > This project is for personal, educational and non-commercial use only. **Any commercial use is strictly prohibited** without prior written permission, including resale, paid distribution, paid services, advertising or monetization, commercial deployment, and integration into commercial products.
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
-![Version](https://img.shields.io/badge/version-v3.8.0-green)
+![Version](https://img.shields.io/badge/version-v3.9.0-green)
 ![License](https://img.shields.io/badge/license-Non--Commercial-red)
 
 ---
 
 ## 中文
 
-### v3.8.0 更新摘要（对比上一版 v3.7.9）
+### v3.9.0 更新摘要（对比上一版 v3.7.8；并入 v3.8.0 的分片并发 / 多连接 Range / 直播备选流改动）
 
-**新增与改进（借鉴开源同类项目）**
-- **yt-dlp 分片并发**：网页 HLS/DASH 分片普通模式 4 路并发下载，安全模式保持 1 路顺序请求（覆盖链接下载、网页视频 / 直链 HLS、B站快速通道）。
-- **直链大文件多连接 Range 分片下载**：普通模式下 ≥8MB 且服务端支持 `Accept-Ranges: bytes` 的直链自动 2–4 片并行下载（每片独立重试 + 断点续传），不支持时自动回退单连接；安全模式仍为单连接。
-- **直播备选流降档重试**：页面直播首选清晰度流失败时，自动按其它清晰度 / 协议降档重试（最多 3 个备选流）。
-- 新增 `tests/test_v380_borrowings.py` 回归测试；全量 271 项 pytest、compileall、pyflakes 全部通过。
+**新增：功能开关列表（设置页最下方，默认全部开启，可逐项关闭）**
+- 11 个开关：分片并发下载（普通模式 8 路）、直链大文件多连接分片下载、直播首选流失败自动降档重试、同时保存元数据与封面、安全模式下载限速 1MB/s、安全模式任务间隔延迟 1.5 秒、安全模式请求头消毒、安全模式日志脱敏、安全模式任务结束即删临时 Cookie、安全模式直播降档更保守、安全模式不因切清晰度重复下载。
+- 保存设置后写入 `feature_flags.json` 热加载：正在跑的任务沿用开始时的开关快照，之后新建的任务按新开关执行，**无需重启、不打断下载**；反复开关不会产生重复任务或损坏配置；旧版配置缺开关字段时按默认全开补齐。
+
+**安全模式新增 / 强化**
+- 请求头消毒：只保留必要请求头、清除控制字符；站点因此拒绝（400 / 403 / 416）时自动换回原始请求头重试一次（直链下载、直播 ffmpeg、yt-dlp 全链路）。
+- 下载限速 1MB/s（yt-dlp `--limit-rate 1M` + 直链 1MB/s 节流）、任务间延迟 1.5 秒、诊断日志脱敏（链接只留域名与路径、抹掉 Cookie / auth_key / signature 等值）、任务结束即删临时 cookies.txt、直播备选流最多试 1 个、切更高清晰度不再重复下载。
+
+**普通模式新增（借鉴开源项目思路，已在 README 致谢中标注出处）**
+- HLS/DASH 分片并发 8 路（yt-dlp `--concurrent-fragments`，安全模式固定 1 路）。
+- 直链大文件（≥8MB 且服务器支持 Range）2–4 段多连接并行下载，每片重试/校验 Content-Range，服务端忽略 Range 时自动回退单连接断点续传；安全模式永不启用。
+- 直播首选流录制失败时，按 yt-dlp 给出的其它清晰度依次降档重试（最多 3 个备选）。
+- yt-dlp 下载时顺带保存 `.info.json` 元数据与封面图。
 
 完整逐项清单见 [`CHANGELOG.md`](CHANGELOG.md)。
 
@@ -45,7 +53,8 @@
 - **多站点适配**：按分类列出 109 个网站，每个网站单独适配 Cookie 域、登录态 Cookie 优先级、Origin / Referer 与媒体 CDN 域；未列出的普通网站只要播放标准媒体流也可通过通用嗅探保存。
 - **退出清理**：默认关闭窗口时停止后台自动保存、结束本软件子进程并释放本软件端口，恢复普通联网；只清理本软件自己的进程和端口，不修改系统代理，也不影响其他代理软件。
 - **中英文界面**：设置页可在简体中文与 English 之间即时切换。
-- **下载稳定性**：断点续传、429/5xx 退避重试、超时子进程树清理、视频完整性校验、YouTube 人机验证自动切换解析通道重试。
+- **下载稳定性**：断点续传、429/5xx 退避重试、超时子进程树清理、视频完整性校验、YouTube 人机验证自动切换解析通道重试；普通模式分片并发 8 路、大文件多连接 Range 分片、直播备选流降档重试。
+- **功能开关（默认全开）**：设置页提供 11 个独立开关（分片并发、多连接 Range、直播备选流、元数据/封面、安全模式限速 / 任务延迟 / 请求头消毒 / 日志脱敏 / 临时 Cookie / 直播保守降档 / 不重复升级），保存即热生效，不打断正在进行的任务。
 
 ### 支持来源
 
@@ -102,6 +111,20 @@
 └─ .gitignore
 ```
 
+### 致谢与借鉴的开源项目
+
+本软件的部分思路与参数设计参考了以下开源项目，代码均为自行重写实现，在此致谢（若其中有项目采用 GPL 等许可证，相关内容仅作思路借鉴并在代码注释中标明出处）：
+
+| 项目 | 许可证 | 借鉴内容 |
+| --- | --- | --- |
+| putyy/res-downloader | Apache-2.0 | 多线程分片下载（FileDownloader）→ 直链多连接 Range 分片 `_download_direct_parallel` |
+| xifangczy/cat-catch | GPL-3.0 | 媒体流嗅探与多线程分片下载思路 → 分片并发、功能开关列表 |
+| ihmily/DouyinLiveRecorder | GPL-3.0 | 直播清晰度降档回退 → `_live_alternate_urls` 直播备选流重试 |
+| nilaoda/N_m3u8DL-RE | MIT | HLS/DASH 多线程分片 → `--concurrent-fragments` |
+| Douyin_TikTok_Download_API | MIT | 请求头清理 / 消毒思路 → 安全模式 `_sanitize_headers` |
+| yt-dlp | Unlicense | 下载引擎（元数据/封面、分片并发、限速） |
+| BBDown | MIT | B站清晰度/通道切换思路 |
+
 ### 贡献与许可
 
 - 本仓库仅维护者可直接写入和合并；其他人请 **Fork → 新建分支 → 修改 → 提交 Pull Request**，经维护者审核后合并。详见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
@@ -117,13 +140,21 @@
 
 ## English
 
-### What's New in v3.8.0 (compared with v3.7.9)
+### What's New in v3.9.0 (compared with v3.7.8; also includes the v3.8.0 parallel-download work)
 
-**Improvements (borrowed from open-source peers)**
-- **Concurrent yt-dlp fragments**: web HLS/DASH downloads use 4 concurrent fragment requests in Normal mode (Safe mode keeps 1 sequential request), covering link downloads, web video / direct HLS and the Bilibili fast path.
-- **Multi-connection Range download for large direct files**: in Normal mode, files >= 8MB served with `Accept-Ranges: bytes` are downloaded in 2–4 parallel Range parts (each retried and resumed independently), falling back to a single connection when Range is not honoured; Safe mode stays single-stream.
-- **Live-stream fallback to alternate qualities**: if the preferred live stream from a live page fails, the recorder retries up to 3 alternate qualities / protocols.
-- Added `tests/test_v380_borrowings.py`; all 271 pytest tests, compileall and pyflakes pass.
+**New: Feature switch list (bottom of Settings, all ON by default, turn off any item)**
+- 11 switches: parallel fragment download (8 streams in Normal mode), multi-connection range download for large direct files, retry lower-quality live stream on failure, save metadata + thumbnail, Safe mode speed limit 1MB/s, Safe mode 1.5s inter-task delay, Safe mode request-header sanitizing, Safe mode log redaction, Safe mode delete temporary cookies after each task, Safe mode stricter live fallback, Safe mode no re-download on quality switch.
+- Saving writes `feature_flags.json` and is hot-reloaded: the task already running keeps its start-time snapshot, later tasks use the new switches — **no restart, no interrupted download**. Repeated toggling creates no duplicate tasks and cannot corrupt the config; old configs without the field default to all ON.
+
+**Safe mode additions / hardening**
+- Request-header sanitizing: keep only required headers, strip control characters; if the site rejects them (400 / 403 / 416) fall back to the original headers once (direct download, live ffmpeg and yt-dlp paths).
+- 1MB/s speed limit (yt-dlp `--limit-rate 1M` + direct-link throttle), 1.5s delay between tasks, redacted diagnostics (URLs keep scheme/host/path only; cookie / auth_key / signature values masked), temporary cookies.txt deleted after each task, at most 1 backup live stream, no re-download on higher quality.
+
+**Normal mode additions (ideas borrowed from open-source projects, credited in README)**
+- 8-way HLS/DASH fragment concurrency (yt-dlp `--concurrent-fragments`; Safe mode always 1).
+- Large direct files (≥8MB on Range-capable servers) download in 2–4 parallel parts with per-part retries and Content-Range validation; if the server ignores Range it falls back to a single resumable connection; never used in Safe mode.
+- When the preferred live stream fails, retry lower qualities reported by yt-dlp (up to 3 backups).
+- yt-dlp also saves the `.info.json` metadata and thumbnail file.
 
 See [`CHANGELOG.md`](CHANGELOG.md) for the full itemized list.
 
@@ -146,7 +177,8 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the full itemized list.
 - **Site adapters**: 109 named sites grouped by category, each with dedicated cookie domains, auth-cookie priorities, Origin / Referer and media CDN domains; unlisted ordinary sites playing standard media streams can also be captured via generic sniffing.
 - **Exit cleanup**: by default closing the window stops background auto-save, terminates this app's child processes and releases its ports, restoring normal networking. Only this app's own processes and ports are touched; the system proxy and other proxy tools are never modified.
 - **Bilingual UI**: switch between Simplified Chinese and English without restarting.
-- **Reliability**: resumable downloads, 429/5xx backoff retries, timeout process-tree cleanup, video integrity validation, and automatic YouTube anti-bot channel fallback.
+- **Reliability**: resumable downloads, 429/5xx backoff retries, timeout process-tree cleanup, video integrity validation, automatic YouTube anti-bot channel fallback; 8-way fragment concurrency, multi-connection range download for large files and lower-quality live stream retries in Normal mode.
+- **Feature switches (all on by default)**: 11 independent switches in Settings (fragment concurrency, range parts, live backups, metadata/thumbnail, Safe mode rate limit / task delay / header sanitizing / log redaction / temporary cookies / strict live fallback / no re-download on upgrade); applied live on save without interrupting running tasks.
 
 ### Supported Sources
 
@@ -202,6 +234,20 @@ To prepare a source environment:
 ├─ requirements.txt
 └─ .gitignore
 ```
+
+### Acknowledgements
+
+Some ideas and parameter choices were inspired by the following open-source projects; all code here is our own re-implementation and sources are credited in code comments:
+
+| Project | License | Idea borrowed |
+| --- | --- | --- |
+| putyy/res-downloader | Apache-2.0 | Multi-threaded chunked download (FileDownloader) → `_download_direct_parallel` range parts |
+| xifangczy/cat-catch | GPL-3.0 | Media sniffing and multi-threaded chunk download ideas → fragment concurrency, feature switch list |
+| ihmily/DouyinLiveRecorder | GPL-3.0 | Live quality fallback → `_live_alternate_urls` backup stream retries |
+| nilaoda/N_m3u8DL-RE | MIT | Multi-threaded HLS/DASH fragments → `--concurrent-fragments` |
+| Douyin_TikTok_Download_API | MIT | Header cleanup ideas → Safe mode `_sanitize_headers` |
+| yt-dlp | Unlicense | Download engine (metadata/thumbnail, fragment concurrency, rate limit) |
+| BBDown | MIT | Bilibili quality / channel switching ideas |
 
 ### Contributing and License
 

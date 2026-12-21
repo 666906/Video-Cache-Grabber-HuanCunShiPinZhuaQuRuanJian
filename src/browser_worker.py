@@ -68,6 +68,102 @@ if _CAPTURE_MODE not in ("normal", "safe"):
 _SAFE_MODE = _CAPTURE_MODE == "safe"
 _DOUYIN_WAIT_SEC = 30.0 if _SAFE_MODE else 6.0
 _BILI_OPEN_DEDUP_SEC = 20.0 if _SAFE_MODE else 6.0
+
+# 普通模式 HLS/DASH 分片并发数 / 安全模式限速与任务间隔（与 app_core.py 中常量保持一致）
+NORMAL_FRAGMENT_CONCURRENCY = "8"
+SAFE_YTDLP_LIMIT_RATE = "1M"
+SAFE_DOWNLOAD_RATE_BPS = 1 * 1024 * 1024   # 安全模式直链下载限速：1MB/s
+SAFE_TASK_DELAY_SEC = 1.5                  # 安全模式任务间延迟（秒）
+_PARALLEL_MIN_BYTES = 8 * 1024 * 1024      # 多连接 Range 分片的最小文件大小
+_PARALLEL_CHUNK_BYTES = 1 * 1024 * 1024    # 单个 Range 分片目标大小
+
+# ----------------------------------------------------------------------
+# 功能开关（默认全部开启；app_core.save_config 写入 ROOT/feature_flags.json 热加载）
+#   - _flag(name) 优先用“当前任务开始时”拍的快照：任务进行中改开关不影响本任务，
+#     只对之后新建的任务生效（反复开关不会打断或改变正在跑的任务）。
+# ----------------------------------------------------------------------
+FEATURE_FLAGS_FILE = os.path.join(ROOT, "feature_flags.json")
+_FEATURE_FLAGS = {}
+_FF_MTIME = {"v": "init"}
+_FLAGS_TLS = threading.local()
+
+
+def _flags_bool(v):
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return bool(v)
+    sv = str(v or "").strip().lower()
+    if sv in ("0", "false", "no", "off", "否", "关闭"):
+        return False
+    if sv in ("1", "true", "yes", "on", "是", "开启"):
+        return True
+    return True  # 未知/空值 → 默认开
+
+
+def _load_feature_flags(force=False):
+    """读取功能开关：优先 ROOT/feature_flags.json（按 mtime 热加载），否则环境变量 DY_FEATURE_FLAGS；缺省全开。"""
+    global _FEATURE_FLAGS
+    try:
+        st = os.stat(FEATURE_FLAGS_FILE) if os.path.isfile(FEATURE_FLAGS_FILE) else None
+        # 缓存键用 (纳秒 mtime, 文件大小)：同一时间片内连续保存也能感知变化
+        mt = (st.st_mtime_ns, st.st_size) if st is not None else None
+    except Exception:
+        mt = None
+    if not force and mt is not None and _FF_MTIME.get("v") == mt:
+        return _FEATURE_FLAGS
+    data = None
+    if mt is not None:
+        try:
+            with open(FEATURE_FLAGS_FILE, "r", encoding="utf-8") as f:
+                j = json.load(f)
+            if isinstance(j, dict):
+                if isinstance(j.get("feature_flags"), dict):
+                    data = j["feature_flags"]
+                elif any(k in j for k in ("concurrent_fragments", "safe_limit_rate", "parallel_range")):
+                    data = j
+        except Exception:
+            data = None
+    if not isinstance(data, dict):
+        raw = os.environ.get("DY_FEATURE_FLAGS", "")
+        if raw:
+            try:
+                j = json.loads(raw)
+                if isinstance(j, dict):
+                    ff = j.get("feature_flags") if isinstance(j.get("feature_flags"), dict) else j
+                    data = ff if isinstance(ff, dict) else None
+            except Exception:
+                data = None
+    out = {}
+    if isinstance(data, dict):
+        for k, v in data.items():
+            out[str(k)] = _flags_bool(v)
+    _FEATURE_FLAGS = out
+    _FF_MTIME["v"] = mt
+    return out
+
+
+def _flag(name):
+    """查询功能开关：任务快照优先；否则实时读取；未配置视为开启（默认全开）。"""
+    snap = getattr(_FLAGS_TLS, "snap", None)
+    if isinstance(snap, dict):
+        return bool(snap.get(name, True))
+    return bool(_load_feature_flags().get(name, True))
+
+
+def _begin_task_flags():
+    """任务开始：对当前线程拍一份功能开关快照（任务中途反复改开关不影响本任务）。"""
+    try:
+        _FLAGS_TLS.snap = dict(_load_feature_flags(force=True))
+    except Exception:
+        _FLAGS_TLS.snap = {}
+
+
+def _end_task_flags():
+    try:
+        _FLAGS_TLS.snap = None
+    except Exception:
+        pass
 # 清晰度升级时是否自动替换旧视频（默认开启）；关闭时旧视频改名保留，高清新版另存一份
 REPLACE_OLD_ON_UPGRADE = str(os.environ.get("DY_REPLACE_OLD_ON_UPGRADE", "1") or "1").strip().lower() not in (
     "0", "false", "no", "off")
@@ -92,9 +188,70 @@ _STATE_LOCK = threading.RLock()
 
 _ILLEGAL = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
+# 安全模式日志脱敏：URL 只留 协议/主机/路径（查询串可能带签名、auth_key、Cookie 令牌），
+# 文本里的 cookie=/token=/auth_key=/signature= 等参数值与 Cookie 串里的关键键值抹掉。
+_SECRET_QUERY_RE = re.compile(
+    r"(?i)((?:cookie|token|auth_key|signature|sig|key|expires|secret|session|sessdata|password|passwd|ticket)"
+    r"\s*=\s*)[^&\s'\"#]+")
+_COOKIE_SECRET_KEYS = {
+    "sessdata", "bili_jct", "dedeuserid", "dedeuserid__ckmd5", "sid", "sessionid", "csrftoken",
+    "ttwid", "mstoken", "odin_tt", "passport_csrf_token", "uid_tt", "sessionid_ss", "access_token",
+}
+_COOKIE_KV_RE = re.compile(r"\b([A-Za-z0-9_\-]{2,32})=([^;\s]+)")
+
+
+def _redact_url(u):
+    """URL 脱敏：只保留 协议://主机/路径，查询串整体省略。"""
+    try:
+        s = str(u or "")
+        p = urllib.parse.urlsplit(s)
+        if p.scheme and p.netloc:
+            return "%s://%s%s%s" % (p.scheme, p.netloc, p.path, "?***" if p.query else "")
+        return s
+    except Exception:
+        return str(u or "")
+
+
+def _redact_text(s, limit=400):
+    """文本脱敏：抹掉敏感参数值与 Cookie 串里的关键键值。"""
+    try:
+        t = str(s or "")
+        t = _SECRET_QUERY_RE.sub(r"\1***", t)
+        t = re.sub(r"(?i)((?:cookie|set-cookie)\s*[:=]\s*)[^\r\n]+", r"\1***", t)
+        t = _COOKIE_KV_RE.sub(
+            lambda m: (m.group(1) + "=***") if m.group(1).lower() in _COOKIE_SECRET_KEYS else m.group(0), t)
+        return t[:limit]
+    except Exception:
+        return str(s or "")[:limit]
+
+
+def _redact_obj(obj):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if kl in ("cookie", "cookies", "set-cookie", "headers", "authorization"):
+                out[k] = "***"
+            elif kl in ("url", "page_url", "referer", "referrer", "src", "webpage_url"):
+                out[k] = _redact_url(v)
+            elif isinstance(v, (dict, list, tuple)):
+                out[k] = _redact_obj(v)
+            elif isinstance(v, str):
+                out[k] = _redact_text(v)
+            else:
+                out[k] = v
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [_redact_obj(x) for x in obj]
+    if isinstance(obj, str):
+        return _redact_text(obj)
+    return obj
+
 
 def _log(obj):
     try:
+        if _SAFE_MODE and _flag("safe_log_redaction"):
+            obj = _redact_obj(obj)
         with open(AUTOLOG, "a", encoding="utf-8") as f:
             f.write(json.dumps(obj, ensure_ascii=False) + "\n")
     except Exception:
@@ -663,143 +820,83 @@ class _DownloadFatal(RuntimeError):
     """不可重试的下载错误（超过大小上限、续传位置不一致、返回数据超过声明长度等）。"""
 
 
+class _ParallelUnavailable(Exception):
+    """多连接 Range 分片不可用（服务端实际不支持 Range / 分片全部失败）→ 回退单连接继续。"""
+
+
 # ----------------------------------------------------------------------
-# 直链多连接 Range 分片下载
-#   思路参考 putyy/res-downloader 的 FileDownloader（Apache-2.0，重写实现）：
-#   HEAD/首个响应确认 Accept-Ranges: bytes 后按大小切成 2~4 片并行 Range 下载，
-#   每片单独重试并从断点续传，全部完成后按序拼接再交给原有完整性校验。
-#   仅在普通模式 + 文件 >= 8MB + 服务端声明支持 Range 时启用；任何异常自动回退单连接。
+# 请求头消毒（安全模式 safe_header_sanitize 开关；思路借鉴 Douyin_TikTok_Download_API 的请求头清理）
+#   - 丢弃会“申明来源/伪装身份/附带凭据”的头（Origin 校验冲突、Sec-Fetch-*、If-None-Match 等）
+#   - 值里去掉 CR/LF 等控制字符，防止 ffmpeg header 块 / HTTP 头注入
+#   - 若站点仍拒绝（400/403/416），自动回退一次未消毒的原始请求头
 # ----------------------------------------------------------------------
-_PARALLEL_MIN_BYTES = 8 * 1024 * 1024
-_PARALLEL_MAX_THREADS = 4
+_HEADER_BLACKLIST = {
+    "origin", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user",
+    "if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "if-range",
+    "purpose", "x-purpose", "x-moz", "x-requested-with", "x-client-data", "x-b3-traceid",
+    "x-b3-spanid", "x-b3-parentspanid", "x-b3-sampled", "x-b3-flags", "x-ot-span-context",
+    "x-goog-visitor-id", "x-youtube-client-name", "x-youtube-client-version",
+    "accept-encoding", "connection", "keep-alive", "te", "trailer", "transfer-encoding",
+    "upgrade-insecure-requests", "dnt", "save-data", "cookie2",
+}
+_HEADER_BLACKLIST_PREFIXES = ("sec-ch-", "x-b3-", "x-cloud-trace-", "x-goog-", "x-youtube-")
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
+_HEADER_KEEP_ONLY = ("user_agent", "user-agent", "referer", "referrer", "cookie", "authorization",
+                     "accept", "accept-language", "x-real-uuid", "x-client-data")
 
 
-class _ParallelUnavailable(RuntimeError):
-    """并行分片不可用（服务端不支持/忽略 Range 等），回退单连接下载。"""
+def _sanitize_active():
+    """安全模式 + safe_header_sanitize 开关 → 启用请求头消毒。"""
+    return bool(_SAFE_MODE and _flag("safe_header_sanitize"))
 
 
-def _parallel_parts_for(total):
-    """按文件大小决定分片数（每片不小于 1MB，片数随大小收敛，最多 4 片）。"""
-    if total >= 64 * 1024 * 1024:
-        return _PARALLEL_MAX_THREADS
-    if total >= 24 * 1024 * 1024:
-        return 3
-    if total >= _PARALLEL_MIN_BYTES:
-        return 2
-    return 1
-
-
-def _download_direct_parallel(url, dest, base_h, total, timeout=45, page_url="", site_id="", site=""):
-    """把直链按 Range 分片并行下载到 <dest>.part.N，全部完成后拼接到 <dest>.part。
-    成功返回 total；服务端不支持 Range 时抛 _ParallelUnavailable（上层回退单连接）。"""
-    tmp = dest + ".part"
-    n = _parallel_parts_for(total)
-    if n <= 1:
-        raise _ParallelUnavailable("file smaller than parallel threshold")
+def _sanitize_header_value(v):
     try:
-        from concurrent.futures import ThreadPoolExecutor
+        s = str(v if v is not None else "")
+        s = re.sub(r"[\x00-\x1f\x7f]+", "", s)
+        return s.strip()[:4096]
     except Exception:
-        raise _ParallelUnavailable("concurrent.futures unavailable")
-    try:
-        media_addr = _proxy_for_media_url(url)
-    except Exception:
-        media_addr = ""
-    part_paths = ["%s.p%d" % (tmp, i) for i in range(n)]
-
-    def _cleanup_parts():
-        for pth in part_paths:
-            try:
-                if os.path.exists(pth):
-                    os.remove(pth)
-            except Exception:
-                pass
-
-    def _fetch_part(i, start, end):
-        path = part_paths[i]
-        want = end - start + 1
-        try:
-            have = os.path.getsize(path) if os.path.isfile(path) else 0
-        except Exception:
-            have = 0
-        if have > want:
-            try:
-                os.remove(path)
-            except Exception:
-                pass
-            have = 0
-        max_attempts = 4 if _SAFE_MODE else 8
-        attempts = 0
-        while have < want:
-            attempts += 1
-            if attempts > max_attempts:
-                raise RuntimeError("分片 %d 下载失败（%d / %d 字节）" % (i, have, want))
-            h = dict(base_h)
-            h["Range"] = "bytes=%d-%d" % (start + have, end)
-            req = urllib.request.Request(url, headers=h)
-            openers = [
-                urllib.request.ProxyHandler({"http": media_addr, "https": media_addr} if media_addr else {}),
-                _SafeRedirectHandler(lambda newurl, _pu=page_url, _sid=site_id, _site=site:
-                                     _cookie_header_for_url(newurl, page_url=_pu, site_id=_sid, site=_site)),
-            ]
-            try:
-                with urllib.request.build_opener(*openers).open(req, timeout=timeout) as r:
-                    st = getattr(r, "status", 200)
-                    if st != 206:
-                        raise _ParallelUnavailable("server ignored Range (HTTP %s)" % st)
-                    cr = r.headers.get("Content-Range") or ""
-                    m = re.search(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", cr)
-                    if not m or int(m.group(1)) != start + have:
-                        raise _ParallelUnavailable("unexpected Content-Range: %s" % cr[:60])
-                    if m.group(3) != "*" and int(m.group(3)) != total:
-                        raise _ParallelUnavailable("file size changed during parallel download")
-                    mode = "ab" if have > 0 else "wb"
-                    with open(path, mode) as f:
-                        while have < want:
-                            chunk = r.read(min(1024 * 128, want - have))
-                            if not chunk:
-                                break
-                            f.write(chunk)
-                            have += len(chunk)
-            except _ParallelUnavailable:
-                raise
-            except Exception:
-                # 网络抖动/断流：已写入的分片字节保留，退避后从断点继续该分片
-                time.sleep(min(2.0, 0.25 * attempts) + random.uniform(0.02, 0.12))
-        return path
-
-    try:
-        parts = []
-        for i in range(n):
-            start = total * i // n
-            end = total * (i + 1) // n - 1
-            parts.append((i, start, end))
-        with ThreadPoolExecutor(max_workers=n) as ex:
-            futs = [ex.submit(_fetch_part, i, s, e) for i, s, e in parts]
-            for f in futs:
-                f.result()
-        with open(tmp, "wb") as out:
-            for pth in part_paths:
-                with open(pth, "rb") as fh:
-                    shutil.copyfileobj(fh, out, 1024 * 256)
-        if os.path.getsize(tmp) != total:
-            raise RuntimeError("并行下载拼接后大小不一致（%d / %d）" % (os.path.getsize(tmp), total))
-        return total
-    finally:
-        _cleanup_parts()
+        return ""
 
 
-def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 3,
-                     site="", site_id="", page_url=""):
-    """直链下载：支持 206 Range 断点续传、连接中断自动重试、退避限速。
-    普通模式重试更积极（8 次、退避更快）；安全模式更保守（4 次、退避更慢）。
-    dest 为最终文件（先写 .part，成功后再原子改名）。"""
-    url = _clean_media_url(url)
-    headers = dict(headers or {})
-    page_url = page_url or headers.get("referer") or headers.get("page_url") or ""
-    ad = _site_adapter_for(url=url, site_id=site_id, site=site) or (
-        _site_adapter_for(url=page_url, site_id=site_id, site=site) if page_url else None)
+def _sanitize_headers(headers):
+    """安全模式请求头消毒：保留一份最小化白名单，黑名单头/伪装头/控制字符全部去掉。"""
+    out = {}
+    if not isinstance(headers, dict):
+        return out
+    for k, v in headers.items():
+        if v is None:
+            continue
+        ks = str(k).strip().lower()
+        if not ks or not _HEADER_NAME_RE.match(ks):
+            continue
+        if ks in _HEADER_BLACKLIST or any(ks.startswith(p) for p in _HEADER_BLACKLIST_PREFIXES):
+            continue
+        # 页面抓包里的原始头有几十个（sec-fetch / priority / 各种 token），安全模式只保留真正必要的几项
+        if ks not in _HEADER_KEEP_ONLY and not ks.startswith("x-") and not ks.startswith("x_"):
+            continue
+        if ks in ("cookie",):
+            # Cookie 只留 name=value 形式，去掉引号/换行等异常字符；由 _cookie_header_for_url 按域名另行裁剪
+            cv = _sanitize_header_value(v)
+            if cv:
+                out["cookie"] = cv
+            continue
+        sv = _sanitize_header_value(v)
+        if sv:
+            # 键名归一化：下游统一按 user_agent / referer 读取
+            if ks == "user-agent":
+                ks = "user_agent"
+            elif ks == "referrer":
+                ks = "referer"
+            out[ks] = sv
+    return out
+
+
+def _direct_base_headers(headers, page_url="", ad=None, url="", site_id="", site=""):
+    """直链下载/直播录制的基础请求头（Referer / Origin / Cookie / UA）。"""
+    headers = headers or {}
     base_h = {
-        "User-Agent": headers.get("user_agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "User-Agent": headers.get("user_agent") or headers.get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                                                   "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
         "Accept": "video/webm,video/ogg,video/*;q=0.9,*/*;q=0.5",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.6",
@@ -810,16 +907,159 @@ def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 
         base_h["Referer"] = ref
         try:
             u = urllib.parse.urlparse(ref)
-            if u.scheme and u.netloc:
+            if u.scheme and u.netloc and "origin" not in base_h:
                 base_h["Origin"] = origin or (u.scheme + "://" + u.netloc)
         except Exception:
             pass
     elif origin:
         base_h["Origin"] = origin
-    ck = headers.get("cookie") or _cookie_header_for_url(
+    if _sanitize_active():
+        for _hk in list(base_h.keys()):
+            _sv = _sanitize_header_value(base_h[_hk])
+            if _sv:
+                base_h[_hk] = _sv
+            else:
+                base_h.pop(_hk, None)
+    ck = headers.get("cookie") or headers.get("Cookie") or _cookie_header_for_url(
         url, page_url=page_url, site_id=site_id, site=site)
     if ck:
-        base_h["Cookie"] = ck
+        base_h["Cookie"] = _sanitize_header_value(ck) if _sanitize_active() else ck
+    return base_h
+
+
+def _parallel_parts_for(total, target=_PARALLEL_CHUNK_BYTES, min_chunk=2 * 1024 * 1024, max_parts=4):
+    """把 [0, total) 切成若干 Range 分段：2MB 起、目标 1MB/段、最多 4 段。"""
+    try:
+        total = int(total)
+        if total <= 0:
+            return []
+        parts = max(2, min(max_parts, (total + target - 1) // target))
+        while parts > 2:
+            approx = total // parts
+            if approx >= min_chunk:
+                break
+            parts -= 1
+        base = total // parts
+        rem = total % parts
+        out = []
+        start = 0
+        for i in range(parts):
+            ln = base + (1 if i < rem else 0)
+            if ln <= 0:
+                continue
+            out.append((start, start + ln - 1))
+            start += ln
+        return out
+    except Exception:
+        return []
+
+
+def _download_direct_parallel(url, dest, base_h, total, timeout=45, page_url="", site_id="", site=""):
+    """直链大文件多连接 Range 分片并行下载（借鉴 putyy/res-downloader 的 FileDownloader 多线程分片思路，重写）。
+    - 仅在普通模式且 parallel_range 开关打开时调用（安全模式不启用，保持单连接温和限速）。
+    - 每片最多重试 3 次（Range 局部续传）；任何分片失败 → 抛 _ParallelUnavailable，调用方回退单连接断点续传。
+    - 下载前校验 Content-Range，服务端忽略 Range 返回 200 整包时立即中止、不浪费流量。"""
+    parts = _parallel_parts_for(total)
+    if len(parts) < 2:
+        raise _ParallelUnavailable("not enough parts")
+    tmp = dest + ".part"
+    try:
+        os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+        with open(tmp, "wb") as f:
+            f.truncate(total)
+    except Exception as e:
+        raise _ParallelUnavailable("preallocate failed: %r" % (e,))
+
+    errs = []
+    lock = threading.Lock()
+
+    def _fetch_part(idx, start, end):
+        expect = end - start + 1
+        last = ""
+        for attempt in range(4):
+            try:
+                h = dict(base_h)
+                h["Range"] = "bytes=%d-%d" % (start, end)
+                h["Accept-Encoding"] = "identity"
+                media_proxy = _proxy_for_media_url(url)
+                handlers = [
+                    urllib.request.ProxyHandler({"http": media_proxy, "https": media_proxy} if media_proxy else {}),
+                    _SafeRedirectHandler(lambda newurl, _pu=page_url, _sid=site_id, _site=site:
+                                         _cookie_header_for_url(newurl, page_url=_pu, site_id=_sid, site=_site)),
+                ]
+                req = urllib.request.Request(url, headers=h)
+                got = 0
+                with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as r:
+                    status = getattr(r, "status", 200)
+                    if status != 206:
+                        raise _ParallelUnavailable("server ignored Range (status %s)" % status)
+                    cr = r.headers.get("Content-Range") or ""
+                    m = re.search(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", cr)
+                    if not m or int(m.group(1)) != start or int(m.group(2)) != end:
+                        raise _ParallelUnavailable("unexpected Content-Range: %s" % cr[:60])
+                    with open(tmp, "r+b") as fp:
+                        fp.seek(start)
+                        while got < expect:
+                            chunk = r.read(min(262144, expect - got))
+                            if not chunk:
+                                break
+                            fp.write(chunk)
+                            got += len(chunk)
+                if got == expect:
+                    return True
+                last = "short read %d/%d" % (got, expect)
+            except _ParallelUnavailable as e:
+                # 服务端不支持 Range / 分片被拒：记录原因，由主线程统一回退单连接（不在子线程里抛异常）
+                with lock:
+                    errs.append(str(e))
+                return False
+            except urllib.error.HTTPError as e:
+                if e.code in (400, 401, 403, 404, 410, 416):
+                    with lock:
+                        errs.append("HTTP %s" % e.code)
+                    return False
+                last = "HTTP %s" % e.code
+            except Exception as e:
+                last = "%s: %s" % (type(e).__name__, str(e)[:80])
+            time.sleep(min(2.0, 0.3 * (2 ** attempt)))
+        with lock:
+            errs.append("part %d-%d: %s" % (start, end, last))
+        return False
+
+    threads = []
+    for i, (a, b) in enumerate(parts):
+        t = threading.Thread(target=_fetch_part, args=(i, a, b), daemon=True)
+        threads.append(t)
+        t.start()
+    for t in threads:
+        t.join()
+    if errs:
+        raise _ParallelUnavailable("; ".join(errs[:2]))
+    final_size = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+    if final_size != total:
+        raise _ParallelUnavailable("size mismatch %d/%d" % (final_size, total))
+    if os.path.splitext(dest)[1].lower() in (".mp4", ".m4v", ".mov") and not _mp4_structure_ok(tmp):
+        raise _ParallelUnavailable("bad mp4 structure after parallel download")
+    os.replace(tmp, dest)
+    return final_size
+
+
+def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 3,
+                     site="", site_id="", page_url=""):
+    """直链下载：支持 206 Range 断点续传、连接中断自动重试、退避限速。
+    普通模式重试更积极（8 次、退避更快），大文件支持多连接 Range 分片；安全模式更保守（4 次、退避更慢、单连接、可选限速）。
+    dest 为最终文件（先写 .part，成功后再原子改名）。"""
+    url = _clean_media_url(url)
+    headers = dict(headers or {})
+    raw_headers = dict(headers)
+    if _sanitize_active():
+        # 安全模式：请求头消毒（黑名单头丢弃 + 控制字符清洗），保留原始副本用于被拒回退
+        headers = _sanitize_headers(headers)
+    page_url = page_url or headers.get("referer") or raw_headers.get("referer") or raw_headers.get("page_url") or ""
+    ad = _site_adapter_for(url=url, site_id=site_id, site=site) or (
+        _site_adapter_for(url=page_url, site_id=site_id, site=site) if page_url else None)
+    base_h = _direct_base_headers(headers, page_url, ad, url, site_id, site)
+    raw_fallback_pending = bool(_sanitize_active() and raw_headers != headers)
     tmp = dest + ".part"
     try:
         if os.path.exists(tmp):
@@ -832,6 +1072,8 @@ def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 
         backoff_base = 0.6 if _SAFE_MODE else 0.25
         backoff_cap = 6.0 if _SAFE_MODE else 3.0
         jitter_lo, jitter_hi = (0.05, 0.25) if _SAFE_MODE else (0.02, 0.12)
+        # 安全模式限速：按 1MB/s 节流直链读取（safe_limit_rate 开关）
+        _limit_bps = SAFE_DOWNLOAD_RATE_BPS if (_SAFE_MODE and _flag("safe_limit_rate")) else 0
         fails = 0
         conns = 0
         last_err = ""
@@ -882,22 +1124,22 @@ def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 
                         raise RuntimeError("下载服务器返回异常状态 %s" % status)
                     if total is not None and total > max_bytes:
                         raise _DownloadFatal("文件超过 %s 上限" % _fmt_bytes(max_bytes))
-                    # 普通模式 + 首包完整响应 + 服务端支持 Range + 文件够大 → 走多连接分片下载
+                    # 普通模式 + parallel_range 开关 + 首包完整响应 + 服务端支持 Range + 文件够大 → 多连接分片下载
                     if (status == 200 and size == 0 and total and not _SAFE_MODE
+                            and _flag("parallel_range")
                             and total >= _PARALLEL_MIN_BYTES
                             and "bytes" in str(r.headers.get("Accept-Ranges") or "").lower()):
                         try:
-                            _download_direct_parallel(url, dest, base_h, total, timeout=timeout,
-                                                       page_url=page_url, site_id=site_id, site=site)
-                            size = total
-                            finished = True
-                            break
+                            return _download_direct_parallel(url, dest, base_h, total, timeout=timeout,
+                                                             page_url=page_url, site_id=site_id, site=site)
                         except _ParallelUnavailable:
-                            # 服务端实际不支持 Range：继续用当前这条未读的响应做单连接下载
+                            # 服务端实际不支持 Range / 分片失败：继续用当前这条未读的响应做单连接下载
                             pass
                     mode = "ab" if (status == 206 and size > 0) else "wb"
                     if mode == "wb":
                         size = 0
+                    _t_start = time.monotonic()
+                    _written = 0
                     with open(tmp, mode) as f:
                         while True:
                             chunk = r.read(1024 * 256)
@@ -905,11 +1147,17 @@ def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 
                                 break
                             f.write(chunk)
                             size += len(chunk)
+                            _written += len(chunk)
                             progressed = True
                             if size > max_bytes:
                                 raise _DownloadFatal("文件超过 %s 上限" % _fmt_bytes(max_bytes))
                             if total is not None and size > total:
                                 raise _DownloadFatal("服务器返回的数据超过声明长度")
+                            if _limit_bps:
+                                _due = _written / float(_limit_bps)
+                                _spent = time.monotonic() - _t_start
+                                if _due > _spent:
+                                    time.sleep(min(2.0, _due - _spent))
                 if progressed:
                     fails = 0
                 if total is None or size >= total:
@@ -922,6 +1170,12 @@ def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 
                         raise RuntimeError("下载没有进展（%s / %s）" % (_fmt_bytes(size), _fmt_bytes(total)))
                     time.sleep(0.4 * fails)
             except urllib.error.HTTPError as e:
+                if size == 0 and e.code in (400, 403, 416) and raw_fallback_pending:
+                    # 安全模式：消毒后的请求头被站点拒绝 → 自动换回未消毒的原始头重试一次
+                    raw_fallback_pending = False
+                    base_h = _direct_base_headers(raw_headers, page_url, ad, url, site_id, site)
+                    last_err = "消毒请求头被拒（HTTP %s），已回退原始请求头重试" % e.code
+                    continue
                 if e.code == 416 and size > 0:
                     # 本地分段已到达/超过文件总长；未知总长时先用 416 响应的 Content-Range 再确认一次
                     if total is None:
@@ -1087,6 +1341,8 @@ def _strip_proxy_env(env):
 
 def _humanize_error(text):
     t = str(text or "")
+    if _SAFE_MODE and _flag("safe_log_redaction"):
+        t = _redact_text(t, limit=2000)
     low = t.lower()
     if ("sign in to confirm you" in low or "not a bot" in low
             or "confirm you're not a bot" in low or "confirm you are not a bot" in low):
@@ -1235,6 +1491,9 @@ def _install_bili_backup_patch():
 
 def _run_bili_ytdlp(url, title_hint="", site="", referer="", user_agent="", ext_hint=".mp4", progress_key=""):
     """B站页面专用下载：yt-dlp 提取元数据（换高速 backupUrl）→ --load-info-json 下载合并。"""
+    if _sanitize_active():
+        referer = _sanitize_header_value(referer)
+        user_agent = _sanitize_header_value(user_agent)
     ytdlp = _ytdlp_path()
     if not ytdlp:
         return None, "便携运行环境缺少 yt-dlp"
@@ -1295,12 +1554,17 @@ def _run_bili_ytdlp(url, title_hint="", site="", referer="", user_agent="", ext_
         "--windows-filenames", "--socket-timeout", "30",
         "--retries", "2" if _SAFE_MODE else "4",
         "--fragment-retries", "4" if _SAFE_MODE else "12",
-        "--concurrent-fragments", "1" if _SAFE_MODE else "4",
+        "--concurrent-fragments", ("1" if (_SAFE_MODE or not _flag("concurrent_fragments"))
+                                   else NORMAL_FRAGMENT_CONCURRENCY),
         "-P", out_dir, "-o", "%(title).80B_%(id)s.%(ext)s",
         "--merge-output-format", "mp4", "--print", "after_move:FILE:%(filepath)s",
     ]
     if _SAFE_MODE:
         args += ["--sleep-requests", "0.5"]
+        if _flag("safe_limit_rate"):
+            args += ["--limit-rate", SAFE_YTDLP_LIMIT_RATE]
+    elif _flag("metadata_sidecar"):
+        args += ["--write-info-json", "--write-thumbnail"]
     # 第二次调用 yt-dlp 走 --load-info-json，Cookie / UA / Referer 不会从 info 自动恢复；
     # 不补这些参数会导致登录后的 1080P+/大会员流在真正下载时被 CDN 403。
     if jar:
@@ -1579,14 +1843,19 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
     os.makedirs(out_dir, exist_ok=True)
     fmt = os.environ.get("DY_LINK_FORMAT", "h264") or "h264"
     selector = _format_selector(fmt, bool(ffmpeg), hls=(extra_kind == "hls"))
+    if _sanitize_active():
+        referer = _sanitize_header_value(referer)
+        user_agent = _sanitize_header_value(user_agent)
     retries = "2" if _SAFE_MODE else "4"
     frag_retries = "4" if _SAFE_MODE else "12"
-    # 分片并发：借鉴 N_m3u8DL-RE / 猫抓的多线程分片下载思路；安全模式保持 1 路顺序请求
-    frag_parallel = "1" if _SAFE_MODE else "4"
+    # 分片并发（借鉴 N_m3u8DL-RE / 猫抓的多线程分片思路）：普通模式 8 路，安全模式固定 1 路；开关关闭统一 1 路
+    frag_parallel = ("1" if (_SAFE_MODE or not _flag("concurrent_fragments"))
+                     else NORMAL_FRAGMENT_CONCURRENCY)
     base_args = _ytdlp_cmd(ytdlp, url, {}) + [
         "--no-playlist", "--newline", "--no-colors", "--no-warnings", "--encoding", "utf-8",
         "--windows-filenames", "--socket-timeout", "30", "--retries", retries,
-        "--fragment-retries", frag_retries, "--concurrent-fragments", frag_parallel,
+        "--fragment-retries", frag_retries,
+        "--concurrent-fragments", frag_parallel,
         "-P", out_dir, "-o", "%(title).80B_%(id)s.%(ext)s",
         "-f", selector, "--merge-output-format", "mp4",
         "--print", "after_move:FILE:%(filepath)s",
@@ -1600,6 +1869,12 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
         base_args += ["--proxy", use_proxy]
     if _SAFE_MODE:
         base_args += ["--sleep-requests", "0.5"]
+        if _flag("safe_limit_rate"):
+            # 安全模式限速：流量更平滑，降低被站点风控的概率
+            base_args += ["--limit-rate", SAFE_YTDLP_LIMIT_RATE]
+    elif _flag("metadata_sidecar"):
+        # 普通模式：顺带保存视频元数据与封面
+        base_args += ["--write-info-json", "--write-thumbnail"]
     if jar:
         base_args += ["--cookies", jar]
     if user_agent:
@@ -1611,7 +1886,9 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
         base_args += ["--referer", referer]
     # 直链 HLS/DASH 的流媒体请求补本站 Origin（很多 CDN 校验 Origin；普通页面任务交给 yt-dlp 提取器自行处理）
     if extra_kind != "page" and _ad and _ad.get("origin"):
-        base_args += ["--add-header", "Origin:%s" % _ad["origin"]]
+        _origin = _sanitize_header_value(_ad["origin"]) if _sanitize_active() else str(_ad["origin"])
+        if _origin:
+            base_args += ["--add-header", "Origin:%s" % _origin]
 
     before = set(os.listdir(out_dir))
     attempts = [None] + _youtube_fallback_arg_sets(url)
@@ -1677,6 +1954,8 @@ def _http_get_text(url, hdr=None, proxy="", timeout=6.0, max_bytes=300000):
         _SafeRedirectHandler(),
     )
     h = hdr or {}
+    if _sanitize_active():
+        h = _sanitize_headers(h)
     ua = h.get("user_agent") or h.get("User-Agent") or (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
@@ -1687,6 +1966,8 @@ def _http_get_text(url, hdr=None, proxy="", timeout=6.0, max_bytes=300000):
     ck = h.get("cookie") or h.get("Cookie") or ""
     if ck:
         req_h["Cookie"] = ck
+    if _sanitize_active():
+        req_h = {k: _sanitize_header_value(v) for k, v in req_h.items()}
     req = urllib.request.Request(url, headers=req_h)
     with opener.open(req, timeout=timeout) as r:
         data = r.read(max_bytes)
@@ -1825,53 +2106,6 @@ def _page_live_candidate(job):
     return False
 
 
-def _live_alternate_urls(info, primary_urls):
-    """从 yt-dlp 的 formats 里收集备选直播流（其它清晰度/协议），供首选流失败时降档重试。
-    思路参考 DouyinLiveRecorder：当前清晰度探测失败时自动降一档继续尝试。"""
-    try:
-        fmts = info.get("formats") if isinstance(info, dict) else None
-        if not isinstance(fmts, list) or not fmts:
-            return []
-        primary = tuple(str(u) for u in (primary_urls or []) if u)
-        seen = {primary}
-        audio_url = ""
-        for f in fmts:
-            if not isinstance(f, dict):
-                continue
-            ac = str(f.get("acodec") or "").lower()
-            vc = str(f.get("vcodec") or "").lower()
-            if ac not in ("none", "") and vc == "none":
-                u = str(f.get("manifest_url") or f.get("url") or "")
-                if u:
-                    audio_url = u
-                    break
-        alts = []
-        for f in fmts:
-            if not isinstance(f, dict):
-                continue
-            if len(alts) >= 3:
-                break
-            vc = str(f.get("vcodec") or "").lower()
-            ac = str(f.get("acodec") or "").lower()
-            if vc in ("none", "", "images"):
-                continue
-            u = str(f.get("manifest_url") or f.get("url") or "")
-            if not u:
-                continue
-            if ac in ("none", "") and audio_url and audio_url != u:
-                pair = [u, audio_url]
-            else:
-                pair = [u]
-            t = tuple(pair)
-            if t in seen:
-                continue
-            seen.add(t)
-            alts.append(pair)
-        return alts
-    except Exception:
-        return []
-
-
 def _ytdlp_live_info(job):
     """用 yt-dlp 元数据判断页面是否正在直播；直播时取出视频/音频清单 URL 供 ffmpeg 录制。"""
     url = job.get("url") or ""
@@ -1881,6 +2115,8 @@ def _ytdlp_live_info(job):
     if not ytdlp:
         return None
     hdr = job.get("headers") or {}
+    if _sanitize_active():
+        hdr = _sanitize_headers(hdr)
     ffmpeg = _ffmpeg_path()
     fmt = os.environ.get("DY_LINK_FORMAT", "h264") or "h264"
     selector = _format_selector(fmt, bool(ffmpeg), hls=True)
@@ -2016,6 +2252,59 @@ def _ytdlp_live_info(job):
         return None
 
 
+def _live_alternate_urls(info, primary_urls):
+    """直播备选流降档列表（借鉴 ihmily/DouyinLiveRecorder 清晰度降档回退思路）：
+    从 yt-dlp 返回的 formats 里按 清晰度/码率 从高到低取其它可直接录制的流地址（排掉主用 URL 同域名同路径的）。"""
+    try:
+        if not isinstance(info, dict):
+            return []
+        prim = set(str(u) for u in (primary_urls or []) if u)
+
+        def _norm(u):
+            try:
+                p = urllib.parse.urlsplit(str(u))
+                return (p.hostname or "").lower() + p.path
+            except Exception:
+                return str(u)
+
+        prim_sig = set(_norm(u) for u in prim)
+        fmts = info.get("formats") or info.get("requested_formats") or []
+        if not isinstance(fmts, list):
+            return []
+        ranked = []
+        for idx, f in enumerate(fmts):
+            if not isinstance(f, dict):
+                continue
+            u = f.get("manifest_url") or f.get("url") or ""
+            if not u or str(u) in prim or _norm(u) in prim_sig:
+                continue
+            vc = str(f.get("vcodec") or "").lower()
+            ac = str(f.get("acodec") or "").lower()
+            if vc in ("none", "") and ac in ("none", ""):
+                continue
+            if str(f.get("protocol") or "").lower() in ("mhtml",):
+                continue
+            try:
+                score = (int(f.get("height") or 0), int(f.get("width") or 0),
+                         int(f.get("tbr") or f.get("vbr") or 0) or 0, idx)
+            except Exception:
+                score = (0, 0, 0, idx)
+            ranked.append((score, str(u)))
+        ranked.sort(key=lambda x: x[0], reverse=True)
+        out = []
+        seen = set()
+        for _sc, u in ranked:
+            if u in seen:
+                continue
+            seen.add(u)
+            out.append(u)
+            if len(out) >= 5:
+                break
+        return out
+    except Exception:
+        return []
+
+
 def _classify_live_job(job):
     """判断任务是否为直播流；不是返回 None。探测失败按非直播处理，保留原有下载路径。"""
     kind = job.get("kind") or ""
@@ -2125,8 +2414,12 @@ def _ffmpeg_header_block(hdr):
                 v = str(h.get(k))
                 break
         if v:
-            v = v.replace("\r", "").replace("\n", "")
-            lines.append("%s: %s" % (name, v))
+            if _sanitize_active():
+                v = _sanitize_header_value(v)
+            else:
+                v = v.replace("\r", "").replace("\n", "")
+            if v:
+                lines.append("%s: %s" % (name, v))
     return ("\r\n".join(lines) + "\r\n") if lines else ""
 
 
@@ -2336,6 +2629,10 @@ def _process_live_job(job, live_info):
                 url, page_url=_page_u, site_id=job.get("site_id") or "", site=site)
     except Exception:
         pass
+    _live_raw_hdr = dict(hdr)
+    if _sanitize_active():
+        # 安全模式：ffmpeg 请求头消毒（去掉 Origin/多余头/控制字符）
+        hdr = _sanitize_headers(hdr)
     info_hdrs = info.get("headers") if isinstance(info.get("headers"), dict) else {}
     page_based = (info.get("type") == "page") or kind == "page"
     if info.get("type") == "page":
@@ -2411,26 +2708,48 @@ def _process_live_job(job, live_info):
             ok, ferr, timed_out = _record_live_ts(urls, temp_ts, hdr, LIVE_MAX_SECONDS, proxy=proxy)
         else:
             ok, ferr, timed_out = _record_live_ts(urls, temp_ts, hdr, LIVE_MAX_SECONDS)
-        # 首选流失败（非超时、非无数据）时，按备选清晰度/协议依次降档重试（借鉴 DouyinLiveRecorder 的清晰度回退）
-        if not ok and not timed_out and "没有新数据" not in (ferr or ""):
-            for alt in (info.get("alternates") or [])[:3]:
-                alt_urls = [str(u) for u in (alt or []) if u]
-                if not alt_urls or alt_urls == [str(u) for u in urls]:
-                    continue
+        # 安全模式：消毒后的请求头被拒 → 自动换回未消毒的原始请求头重试一次
+        if (not ok and not timed_out and "没有新数据" not in (ferr or "")
+                and _sanitize_active() and _live_raw_hdr != hdr
+                and "缺少 ffmpeg" not in (ferr or "")):
+            try:
+                if temp_ts and os.path.exists(temp_ts):
+                    os.remove(temp_ts)
+            except Exception:
+                pass
+            _rhdr = {str(k).lower(): v for k, v in _live_raw_hdr.items() if v is not None}
+            if proxy:
+                ok, ferr, timed_out = _record_live_ts(urls, temp_ts, _rhdr, LIVE_MAX_SECONDS, proxy=proxy)
+            else:
+                ok, ferr, timed_out = _record_live_ts(urls, temp_ts, _rhdr, LIVE_MAX_SECONDS)
+        # 直播备选流降档重试：首选流失败（非超时、非"无新数据"）时按其它清晰度/协议依次重试
+        if not ok and _flag("live_alternates") and not timed_out and "缺少 ffmpeg" not in (ferr or "") \
+                and info.get("type") != "page":
+            _alts = [str(u) for u in (info.get("alternates") or []) if u][:3]
+            if _SAFE_MODE and _flag("safe_live_conservative"):
+                # 安全模式：最多只降档试 1 个备选流
+                _alts = _alts[:1]
+            for _alt_u in _alts:
+                _alt_hdr = dict(hdr)
                 try:
-                    alt_proxy = _proxy_for_media_url(alt_urls[0])
+                    _alt_hdr["referer"] = hdr.get("referer") or url
+                    _alt_pxy = _proxy_for_media_url(_alt_u)
                 except Exception:
-                    alt_proxy = proxy
-                if alt_proxy:
-                    ok, ferr2, timed_out = _record_live_ts(alt_urls, temp_ts, hdr, LIVE_MAX_SECONDS, proxy=alt_proxy)
-                else:
-                    ok, ferr2, timed_out = _record_live_ts(alt_urls, temp_ts, hdr, LIVE_MAX_SECONDS)
+                    _alt_pxy = proxy
+                try:
+                    if _alt_pxy:
+                        ok, ferr, timed_out = _record_live_ts([_alt_u], temp_ts, _alt_hdr, LIVE_MAX_SECONDS, proxy=_alt_pxy)
+                    else:
+                        ok, ferr, timed_out = _record_live_ts([_alt_u], temp_ts, _alt_hdr, LIVE_MAX_SECONDS)
+                except Exception:
+                    ok = False
                 if ok:
-                    ferr = ferr2
                     break
-                ferr = ferr2 or ferr
-                if timed_out or "没有新数据" in (ferr or ""):
-                    break
+                try:
+                    if temp_ts and os.path.exists(temp_ts):
+                        os.remove(temp_ts)
+                except Exception:
+                    pass
         if not ok:
             if ferr and "没有新数据" in ferr:
                 err = "直播流已结束或未收到媒体数据"
@@ -2471,40 +2790,77 @@ def _process_live_job(job, live_info):
 
 
 def _live_thread_main(job, live_info, key, state, processed):
+    _begin_task_flags()
     try:
-        result = _process_live_job(job, live_info)
-    except Exception as e:
-        err = _humanize_error(repr(e))
-        _event("browser-failed", key=key, kind=job.get("kind") or "",
-               site=job.get("site") or "", title=(job.get("title") or job.get("url") or key)[:80],
-               url=str(job.get("url") or "")[:200], err=err)
-        result = {"status": "failed", "err": err, "ts": time.time()}
-    result["job_ts"] = job.get("ts") or 0
-    with _STATE_LOCK:
-        processed[key] = result
-        _save_state(state)
-    with _LIVE_LOCK:
-        _LIVE_ACTIVE.discard(key)
-        _live_fp_release_locked(key, _live_stream_fp(job))
+        try:
+            result = _process_live_job(job, live_info)
+        except Exception as e:
+            err = _humanize_error(repr(e))
+            _event("browser-failed", key=key, kind=job.get("kind") or "",
+                   site=job.get("site") or "", title=(job.get("title") or job.get("url") or key)[:80],
+                   url=str(job.get("url") or "")[:200], err=err)
+            result = {"status": "failed", "err": err, "ts": time.time()}
+        result["job_ts"] = job.get("ts") or 0
+        with _STATE_LOCK:
+            processed[key] = result
+            _save_state(state)
+    finally:
+        _end_task_flags()
+        with _LIVE_LOCK:
+            _LIVE_ACTIVE.discard(key)
+            _live_fp_release_locked(key, _live_stream_fp(job))
+
+
+def _safe_after_task_sleep():
+    """安全模式任务间延迟（safe_task_delay 开关）：降低连续请求密度，普通模式不延迟。"""
+    try:
+        if _SAFE_MODE and _flag("safe_task_delay"):
+            time.sleep(SAFE_TASK_DELAY_SEC)
+    except Exception:
+        pass
+
+
+def _safe_cleanup_cookie_jar():
+    """安全模式：任务结束后立即删除临时 cookies.txt（safe_cookie_ephemeral 开关），不把凭据留在磁盘。"""
+    try:
+        if _SAFE_MODE and _flag("safe_cookie_ephemeral") and os.path.isfile(COOKIE_JAR):
+            os.remove(COOKIE_JAR)
+    except Exception:
+        pass
 
 
 def _handle_normal_job(job, key, state, processed):
+    _begin_task_flags()
+    result = None
     try:
-        result = process_job(job)
-    except Exception as e:
-        # 单个任务内部异常不能把这一行任务吞掉：记录失败结果，后续新任务仍可正常处理
-        err = _humanize_error(repr(e))
-        _event("browser-failed", key=key, kind=job.get("kind") or "",
-               site=job.get("site") or "", title=(job.get("title") or job.get("url") or key)[:80],
-               url=str(job.get("url") or "")[:200], err=err)
-        result = {"status": "failed", "err": err, "ts": time.time()}
-    result["job_ts"] = job.get("ts") or 0
-    with _STATE_LOCK:
-        processed[key] = result
-        _save_state(state)
+        try:
+            result = process_job(job)
+        except Exception as e:
+            # 单个任务内部异常不能把这一行任务吞掉：记录失败结果，后续新任务仍可正常处理
+            err = _humanize_error(repr(e))
+            _event("browser-failed", key=key, kind=job.get("kind") or "",
+                   site=job.get("site") or "", title=(job.get("title") or job.get("url") or key)[:80],
+                   url=str(job.get("url") or "")[:200], err=err)
+            result = {"status": "failed", "err": err, "ts": time.time()}
+        result["job_ts"] = job.get("ts") or 0
+        with _STATE_LOCK:
+            processed[key] = result
+            _save_state(state)
+        _safe_cleanup_cookie_jar()
+        _safe_after_task_sleep()
+    finally:
+        _end_task_flags()
 
 
 def _live_classify_thread(job, key, state, processed):
+    _begin_task_flags()
+    try:
+        _live_classify_thread_inner(job, key, state, processed)
+    finally:
+        _end_task_flags()
+
+
+def _live_classify_thread_inner(job, key, state, processed):
     """后台探测直播候选：真正直播则转入直播录制；点播/探测失败则交回主循环按普通任务顺序下载。"""
     live_info = None
     try:

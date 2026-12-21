@@ -72,6 +72,69 @@ if _CAPTURE_MODE not in ("normal", "safe"):
     _CAPTURE_MODE = "normal"
 _SAFE_MODE = _CAPTURE_MODE == "safe"
 
+# ----------------------------------------------------------------------
+# 功能开关（默认全部开启；与 worker 共用同一份 ROOT/feature_flags.json，按 mtime 热加载）
+# ----------------------------------------------------------------------
+FEATURE_FLAGS_FILE = os.path.join(ROOT, "feature_flags.json")
+_FF_CACHE = {"mtime": "init", "flags": {}}
+
+
+def _flags_bool(v):
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return bool(v)
+    sv = str(v or "").strip().lower()
+    if sv in ("0", "false", "no", "off", "否", "关闭"):
+        return False
+    return True
+
+
+def _feature_flags():
+    """读取功能开关：优先 ROOT/feature_flags.json（mtime 变化即重读），否则环境变量 DY_FEATURE_FLAGS；缺省全开。"""
+    try:
+        st = os.stat(FEATURE_FLAGS_FILE) if os.path.isfile(FEATURE_FLAGS_FILE) else None
+        # 缓存键用 (纳秒 mtime, 文件大小)：同一时间片内连续保存也能感知变化
+        mt = (st.st_mtime_ns, st.st_size) if st is not None else None
+    except Exception:
+        mt = None
+    if mt is not None and _FF_CACHE.get("mtime") == mt:
+        return _FF_CACHE.get("flags") or {}
+    data = None
+    if mt is not None:
+        try:
+            with open(FEATURE_FLAGS_FILE, "r", encoding="utf-8") as f:
+                j = json.load(f)
+            if isinstance(j, dict):
+                if isinstance(j.get("feature_flags"), dict):
+                    data = j["feature_flags"]
+                elif any(k in j for k in ("safe_no_upgrade", "safe_limit_rate", "concurrent_fragments")):
+                    data = j
+        except Exception:
+            data = None
+    if not isinstance(data, dict):
+        raw = os.environ.get("DY_FEATURE_FLAGS", "")
+        if raw:
+            try:
+                j = json.loads(raw)
+                if isinstance(j, dict):
+                    ff = j.get("feature_flags") if isinstance(j.get("feature_flags"), dict) else j
+                    data = ff if isinstance(ff, dict) else None
+            except Exception:
+                data = None
+    out = {}
+    if isinstance(data, dict):
+        for k, v in data.items():
+            out[str(k)] = _flags_bool(v)
+    _FF_CACHE["mtime"] = mt
+    _FF_CACHE["flags"] = out
+    return out
+
+
+def _flag(name):
+    return bool(_feature_flags().get(name, True))
+
+
 _LOCK = threading.Lock()
 _QUEUED = set()
 _QUEUED_AT = {}         # key -> 入队时间；超过 _QUEUE_TTL 后允许重试（之前失败/重播也会被永久去重）
@@ -1947,6 +2010,9 @@ def _flush_ytstreams(video_id, token=None):
                     key = last.get("key") or base_key
                     upgrade = False
                 else:
+                    if _SAFE_MODE and _flag("safe_no_upgrade"):
+                        # 安全模式：切到更高清晰度时不重复下载/替换已保存版本，避免额外请求（safe_no_upgrade 开关）
+                        return
                     suffix = re.sub(r"[^0-9A-Za-z_-]", "", str(quality or ""))[:40]
                     key = base_key + ":q:" + (suffix or str(rank))
                     upgrade = True

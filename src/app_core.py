@@ -44,7 +44,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "3.8.0"
+APP_VERSION = "3.9.0"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -262,6 +262,7 @@ def _localappdata():
 DATA_DIR = os.path.abspath(os.environ.get("DY_DATA_DIR") or os.path.join(_localappdata(), "DouyinVideoHelper"))
 CONFIG = os.path.join(DATA_DIR, "config.json")
 CAPTURE_ROOT = os.path.join(DATA_DIR, "capture")
+FEATURE_FLAGS_FILE = os.path.join(CAPTURE_ROOT, "feature_flags.json")
 RUNTIME_SETTINGS = os.path.join(CAPTURE_ROOT, "runtime_settings.json")
 UPSTREAM_FALLBACK = os.path.join(CAPTURE_ROOT, "upstream_fallback.json")
 AUTOLOG = os.path.join(CAPTURE_ROOT, "auto_log.jsonl")
@@ -278,6 +279,52 @@ BILI_HB = os.path.join(CAPTURE_ROOT, "bili_watch.hb")
 CA_CERT = os.path.join(MITM_CONF, "mitmproxy-ca-cert.cer")
 
 _EXPORT_ROOT = os.path.join(_desktop_dir(), "缓存视频导出")
+
+# ----------------------------------------------------------------------
+# 功能开关（默认全部开启，可在「设置 → 功能开关」逐项关闭）
+#   - 旧配置缺 feature_flags 时按“默认全开”补齐；单个键缺失同样默认开。
+#   - save_config 会把规整后的开关同步写到 CAPTURE_ROOT/feature_flags.json，
+#     worker / 浏览器插件按文件修改时间热加载：改开关无需重启，只影响之后新建的任务。
+# ----------------------------------------------------------------------
+DEFAULT_FEATURE_FLAGS = {
+    "concurrent_fragments": True,    # HLS/DASH 分片并发下载（普通模式 8 路；安全模式固定 1 路）
+    "parallel_range": True,          # 直链大文件多连接 Range 分片下载（仅普通模式）
+    "live_alternates": True,         # 直播首选流失败时按备选清晰度/协议降档重试
+    "metadata_sidecar": True,        # yt-dlp 下载时顺带保存 info.json 与封面（仅普通模式）
+    "safe_limit_rate": True,         # 安全模式下载限速（yt-dlp --limit-rate 1M / 直链 1MB/s）
+    "safe_task_delay": True,         # 安全模式每个任务结束后稍等再处理下一个（降低请求密度）
+    "safe_header_sanitize": True,    # 安全模式请求头消毒（黑名单 + 控制字符清洗，被拒自动回退）
+    "safe_log_redaction": True,      # 安全模式诊断日志脱敏（不写 Cookie / 签名参数）
+    "safe_cookie_ephemeral": True,   # 安全模式任务结束后立即删除临时 cookies.txt
+    "safe_live_conservative": True,  # 安全模式直播：备选流最多试 1 个
+    "safe_no_upgrade": True,         # 安全模式插件侧：切到更高清晰度时不重复下载/替换
+}
+FEATURE_FLAG_ORDER = list(DEFAULT_FEATURE_FLAGS.keys())
+
+# 普通模式 HLS/DASH 分片并发数 / 安全模式 yt-dlp 限速参数（与 browser_worker.py 中常量保持一致）
+YTDLP_FRAGMENT_CONCURRENCY_NORMAL = "8"
+SAFE_YTDLP_LIMIT_RATE = "1M"
+
+
+def normalize_feature_flags(raw):
+    """规整功能开关：未知键丢弃；缺失键或非法值一律按默认 True（全开）。"""
+    out = dict(DEFAULT_FEATURE_FLAGS)
+    if isinstance(raw, dict):
+        for k in out:
+            if k in raw:
+                out[k] = _coerce_bool(raw.get(k), True)
+    return out
+
+
+def feature_flags_from_cfg(cfg):
+    """从配置里取规整后的功能开关字典（缺省=全开）。"""
+    return normalize_feature_flags((cfg or {}).get("feature_flags"))
+
+
+def feature_on(cfg, name):
+    """查询某个功能开关是否开启（缺省=True）。"""
+    return bool(feature_flags_from_cfg(cfg).get(name, True))
+
 
 DEFAULT_CONFIG = {
     "save_dir": os.path.join(_EXPORT_ROOT, "自动保存"),
@@ -300,6 +347,7 @@ DEFAULT_CONFIG = {
     "browser_auto_reopen": True,   # True=开启自动保存时自动重开所选浏览器（默认）；False=只在点「重新打开所选浏览器」时执行
     "client_auto_reopen": True,    # True=开启自动保存时自动重开已打开的抖音/哔哩哔哩客户端（默认，不主动弹出未打开的）；False=只在点「重新打开所选客户端」时重开
     "close_douyin_on_exit": True,  # True=关闭软件（退出）时自动关闭抖音，而不是以普通模式重新打开；False=恢复为普通模式重启抖音
+    "feature_flags": dict(DEFAULT_FEATURE_FLAGS),  # 功能开关（默认全部开启，可按项关闭）
 }
 
 
@@ -364,6 +412,8 @@ def load_config(path=None):
                             cfg[k] = v.strip()
                         else:
                             cfg[k] = v
+            if isinstance(data.get("feature_flags"), dict):
+                cfg["feature_flags"] = normalize_feature_flags(data.get("feature_flags"))
     except FileNotFoundError:
         pass
     except Exception:
@@ -380,6 +430,7 @@ def save_config(cfg, path=None):
     path = path or CONFIG
     os.makedirs(os.path.dirname(path) or DATA_DIR, exist_ok=True)
     data = {k: cfg.get(k, DEFAULT_CONFIG[k]) for k in DEFAULT_CONFIG}
+    data["feature_flags"] = normalize_feature_flags(data.get("feature_flags"))
     data["capture_mode"] = _norm_capture_mode(data.get("capture_mode"))
     data["link_format"] = _norm_link_format(data.get("link_format"))
     data["language"] = _norm_language(data.get("language"))
@@ -387,6 +438,15 @@ def save_config(cfg, path=None):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
+    # 同步写功能开关文件：worker / 插件热加载用（原子替换；失败不影响配置保存）
+    try:
+        os.makedirs(os.path.dirname(FEATURE_FLAGS_FILE) or ".", exist_ok=True)
+        ff_tmp = "%s.%d.tmp" % (FEATURE_FLAGS_FILE, os.getpid())
+        with open(ff_tmp, "w", encoding="utf-8") as f:
+            json.dump({"feature_flags": data["feature_flags"]}, f, ensure_ascii=False)
+        os.replace(ff_tmp, FEATURE_FLAGS_FILE)
+    except Exception:
+        pass
 
 
 def validate_config(cfg, require_douyin=False):
@@ -2618,6 +2678,11 @@ def _worker_env(out_dir, upstream="", cfg=None):
     env["DY_CAPTURE_MODE"] = _norm_capture_mode((cfg or {}).get("capture_mode", "normal"))
     env["DY_REPLACE_OLD_ON_UPGRADE"] = ("1" if bool((cfg or {}).get("replace_old_on_upgrade", True)) else "0")
     try:
+        # 功能开关：JSON 下发（默认全开）；worker / 插件热加载 feature_flags.json 优先于本环境变量
+        env["DY_FEATURE_FLAGS"] = json.dumps(feature_flags_from_cfg(cfg), ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        pass
+    try:
         live_m = int((cfg or {}).get("live_record_minutes", -1))
         if live_m < 0:
             live_m = -1
@@ -4635,11 +4700,14 @@ def build_ytdlp_args(url, cfg, out_dir, proxy=""):
                         "b[ext=mp4][acodec!=none]/b[vcodec^=avc1][acodec!=none]/"
                         "b[ext=mp4][vcodec!=none]/b[ext=mp4]/b[acodec!=none]/b")
     safe_mode = _norm_capture_mode(cfg.get("capture_mode", "normal")) == "safe"
+    flags = feature_flags_from_cfg(cfg)
     retries = "2" if safe_mode else "4"
     frag_retries = "4" if safe_mode else "12"
-    # 分片并发数：借鉴 N_m3u8DL-RE（默认 10 线程）/猫抓（6 线程）的多线程分片思路；
-    # 安全模式保持 1（逐片顺序请求，最保守），普通模式 4 路并发加速 HLS/DASH。
-    frag_parallel = "1" if safe_mode else "4"
+    # 分片并发（借鉴 N_m3u8DL-RE / 猫抓的多线程分片思路）：普通模式 8 路，安全模式固定 1 路；开关关闭统一 1 路
+    if safe_mode or not flags.get("concurrent_fragments", True):
+        frag_parallel = "1"
+    else:
+        frag_parallel = YTDLP_FRAGMENT_CONCURRENCY_NORMAL
     args = [PYTHON, "-m", "yt_dlp", "--no-playlist", "--newline", "--progress", "--no-colors", "--no-warnings",
             "--encoding", "utf-8", "--windows-filenames", "--socket-timeout", "30",
             "--retries", retries, "--fragment-retries", frag_retries,
@@ -4648,6 +4716,12 @@ def build_ytdlp_args(url, cfg, out_dir, proxy=""):
             "-f", selector, "--print", "after_move:FILE:%(filepath)s"]
     if safe_mode:
         args += ["--sleep-requests", "0.5"]
+        if flags.get("safe_limit_rate", True):
+            # 安全模式限速：流量更平滑，降低被站点风控的概率
+            args += ["--limit-rate", SAFE_YTDLP_LIMIT_RATE]
+    elif flags.get("metadata_sidecar", True):
+        # 普通模式：顺带保存视频元数据与封面
+        args += ["--write-info-json", "--write-thumbnail"]
     if has_ff:
         args += ["--merge-output-format", "mp4", "--ffmpeg-location", FFMPEG]
     if proxy:

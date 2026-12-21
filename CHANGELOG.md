@@ -1,64 +1,87 @@
 # Changelog
 
-## v3.8.0（2026-12-21）
+## v3.9.0（2026-12-21）
 
-> 对比基准：GitHub 上一版 **v3.7.9**（commit `56f7b7c`）/ Baseline: previous GitHub **v3.7.9** (commit `56f7b7c`).
-
-### 中文
-
-#### 新增与改进（借鉴开源同类项目）
-
-- **yt-dlp 分片并发下载**：网页 HLS/DASH 任务在普通模式下默认 4 路并发下载分片（`--concurrent-fragments 4`），安全模式保持 1 路顺序请求。覆盖链接下载（`build_ytdlp_args`）、网页视频 / 直链 HLS（`_run_ytdlp`）、B站快速通道（`_run_bili_ytdlp`）。思路参考 N_m3u8DL-RE / 猫抓（cat-catch）的多线程分片下载。
-- **直链大文件多连接 Range 分片下载**：普通模式下，直链响应声明 `Accept-Ranges: bytes` 且文件 ≥ 8MB 时，自动拆成 2–4 片并行 Range 下载（每片独立重试 + 断点续传），全部完成后按序拼接再做原有完整性校验与原子改名；服务端忽略 Range / 返回异常时自动回退原有单连接下载；安全模式保持单连接。新增 `_download_direct_parallel`（`browser_worker.py`），参考 putyy/res-downloader 的 FileDownloader 思路重写（Apache-2.0）。
-- **直播备选流降档重试**：yt-dlp 解析页面直播（YouTube / Twitch / Kick 等）时，额外从 `formats` 收集其它清晰度/协议的备选流；首选流录制失败（非超时、非无数据）时依次降档重试最多 3 个备选流。参考 DouyinLiveRecorder 的清晰度回退思路。
-- 使用说明（中英）同步更新：补 v3.7.9「关闭软件时自动关闭抖音」说明并新增「下载加速」条目；文档标题更新为 v3.8.0。
-- 新增 `tests/test_v380_borrowings.py`（7 项回归）；全量 **271 项** pytest、`compileall`、`pyflakes` 全部通过。
-
-### English
-
-#### Improvements (borrowed from open-source peers)
-
-- **Concurrent yt-dlp fragments**: in Normal mode, web HLS/DASH downloads now use 4 concurrent fragment requests (`--concurrent-fragments 4`); Safe mode keeps a single sequential request. Applies to link downloads (`build_ytdlp_args`), web video / direct HLS (`_run_ytdlp`) and the Bilibili fast path (`_run_bili_ytdlp`). Inspired by the multi-threaded fragment downloading of N_m3u8DL-RE and cat-catch.
-- **Multi-connection Range download for large direct files**: in Normal mode, when the response advertises `Accept-Ranges: bytes` and the file is >= 8MB, it is split into 2–4 parallel Range parts (each retried independently and resumed from its own offset), then concatenated in order before the existing integrity check and atomic rename. If the server ignores Range or returns an unexpected response, it falls back to the original single-connection download. Safe mode stays single-connection. New `_download_direct_parallel` in `browser_worker.py`, rewritten after the FileDownloader design of putyy/res-downloader (Apache-2.0).
-- **Live-stream fallback to alternate qualities**: when yt-dlp reports a live page (YouTube / Twitch / Kick, etc.), alternate video/audio formats are collected from `formats`; if the preferred stream fails (not a timeout and not "no new data"), the recorder retries up to 3 alternates in order. Inspired by DouyinLiveRecorder's quality fallback.
-- Synced the Chinese / English user guides: added the v3.7.9 "Close Douyin automatically when the app exits" note and a new "Download acceleration" item; the guide titles now read v3.8.0.
-- Added `tests/test_v380_borrowings.py` (7 regression tests); all **271** pytest tests plus `compileall` and `pyflakes` pass.
-
-## v3.7.9（2026-12-21）
-
-> 对比基准：GitHub 上一版 **v3.7.8**（commit `6fd80b8`）/ Baseline: previous GitHub **v3.7.8** (commit `6fd80b8`).
+> 对比基准：本仓库上一版 **v3.7.8**（commit `5500ae1`）；同时并入 v3.8.0 的分片并发 / 多连接 Range / 直播备选流改动。 / Baseline: previous **v3.7.8** (commit `5500ae1`), also folding in the v3.8.0 parallel-download work.
 
 ### 中文
+
+#### 新增：功能开关列表（设置页最下方，默认全部开启，可逐项关闭）
+
+- 11 个独立开关：`concurrent_fragments`（分片并发 8 路）、`parallel_range`（直链多连接 Range 分片）、`live_alternates`（直播备选流降档重试）、`metadata_sidecar`（元数据 + 封面）、`safe_limit_rate`（安全模式限速 1MB/s）、`safe_task_delay`（安全模式任务间隔 1.5 秒）、`safe_header_sanitize`（安全模式请求头消毒）、`safe_log_redaction`（安全模式日志脱敏）、`safe_cookie_ephemeral`（安全模式任务结束即删临时 Cookie）、`safe_live_conservative`（安全模式直播最多 1 个备选流）、`safe_no_upgrade`（安全模式切更高清晰度不再重复下载）。
+- 配置读写：`DEFAULT_FEATURE_FLAGS` / `normalize_feature_flags` / `feature_flags_from_cfg` / `feature_on`；旧版配置缺 `feature_flags` 字段或个别键缺失/值非法时，一律按默认「开启」补齐；未知键丢弃。
+- 热生效不打断任务：`save_config` 保存配置时同步原子写入 `captureRoot/feature_flags.json`，worker 与浏览器插件按文件 mtime 热加载；每个任务开始时拍一份开关快照，任务中途反复改开关只影响之后新建的任务，不会打断或改变正在下载 / 录制的任务，也不会产生重复任务或残留。
+- `_worker_env` 同时通过 `DY_FEATURE_FLAGS` 环境变量下发开关（文件读不到时兜底）。
+- 设置页「恢复默认设置」会把 11 个开关全部恢复为开启。
+
+#### 安全模式新增 / 强化
+
+- **请求头消毒**（借鉴 Douyin_TikTok_Download_API 的请求头清理思路，代码重写）：安全模式只保留必要请求头（UA / Referer / Origin / Cookie / Accept / Accept-Language 等），丢弃 `Origin` 伪造、`Sec-Fetch-*`、`sec-ch-*`、`x-b3-*`、`x-goog-*`、`If-None-Match` 等头，并清除 CR/LF 等控制字符；键名归一化（`user-agent` → `user_agent`、`referrer` → `referer`）确保下游能取到 UA/Referer。若站点因此拒绝（直链下载 / 直播录制 400 / 403 / 416），自动换回未消毒的原始请求头重试一次。接入直链下载、ffmpeg 直播请求头块、`_http_get_text`、yt-dlp 主路径与 B 站快速路径、直播元数据解析。
+- **下载限速 1MB/s**：安全模式 yt-dlp 加 `--limit-rate 1M`，直链下载按 1MB/s 节流（每 256KB 分块后补齐时间差，单次最多睡 2 秒）。
+- **任务间延迟 1.5 秒**：安全模式每个普通任务结束后稍等再处理下一个，降低连续请求密度。
+- **日志脱敏**：安全模式写 `auto_log.jsonl` 前，链接只保留 `协议://主机/路径`（查询串整体替换为 `?***`），`cookie / token / auth_key / signature / expires / session` 等参数值与 Cookie 串里的关键键值（SESSDATA、bili_jct、msToken 等）全部抹成 `***`；`_humanize_error` 错误文案同样脱敏。
+- **临时 Cookie 不落盘**：安全模式每个任务结束后立即删除导出的临时 `cookies.txt`。
+- **直播备选流更保守**：安全模式直播录制失败时最多只降档尝试 1 个备选流。
+- **切清晰度不重复下载**：安全模式在浏览器把同一视频切到更高清晰度时，不再额外下载 / 替换已保存版本。
+
+#### 普通模式新增（借鉴开源项目思路）
+
+- **HLS/DASH 分片并发**（借鉴 N_m3u8DL-RE / 猫抓）：yt-dlp 增加 `--concurrent-fragments 8`（普通模式）/ `1`（安全模式），覆盖 `build_ytdlp_args`、worker `_run_ytdlp`、`_run_bili_ytdlp`；开关关闭或安全模式统一 1 路。
+- **直链大文件多连接 Range 分片**（借鉴 putyy/res-downloader 的 FileDownloader 多线程分片思路，代码重写）：首包完整响应 200、`Accept-Ranges: bytes`、文件 ≥8MB 且普通模式时，把文件切成 2–4 段（每段 ≥2MB）并行请求 Range，逐段校验 `Content-Range` 与字节数、每片最多重试 4 次；任一分片失败或服务端忽略 Range 时自动回退单连接断点续传（不丢已下载内容、不重复整包）；下载完成后同样做 MP4 结构校验与原子改名；安全模式永不启用。
+- **直播备选流降档重试**（借鉴 ihmily/DouyinLiveRecorder）：`_ytdlp_live_info` 返回 `alternates`（按高度 / 码率从高到低、剔除主用流与重复项，最多 5 个）；首选流录制失败（非超时、非"无新数据"、非缺 ffmpeg）时依次重试最多 3 个备选（安全模式最多 1 个）。
+- **元数据与封面**：普通模式 yt-dlp 增加 `--write-info-json --write-thumbnail`，下载视频时顺带保存元数据与封面（安全模式不保存）。
 
 #### 修复的 Bug
 
-- **修复退出恢复普通联网时又把浏览器重新拉起 / 弹出**：恢复浏览器普通联网不再使用「缺了就启动」的逻辑，只处理确实走本软件代理的浏览器进程；未打开的浏览器绝不会被主动启动或弹出窗口。
-- **修复「打开后浏览器完全没网」**：新增浏览器代理端口识别（`browser_proxy_port` / `browser_proxied_ours`）。当端口被自动切换、浏览器仍挂在旧死代理端口上时，也能正确识别为本软件的残留代理并恢复普通联网；后台守卫的 `restore_douyin` / `restore_browsers` 不再只认当前端口，改为按每个进程命令行里真实的 `--proxy-server` 端口 + 端口归属（本软件 worker 在监听 / 已无人监听 / 外部程序在监听）判断。
-- **修复系统代理被误清、误关外部代理**：`clean_system_proxy` 改为保守策略，只清理**确定属于本软件**的本地代理项（本软件 worker 正在监听该端口，或端口等于本软件当前端口且已无人监听）；**绝不触碰 Hiddify 等外部代理**（无论它正在运行还是暂时没监听），也不再因为某个本地死端口就把系统 `ProxyEnable` 关掉。
-- **修复开启自动保存时 B 站客户端被无谓关闭重开**：`start_capture` 不再因日志监听启动而杀掉并重开已打开的哔哩哔哩客户端，改为日志监听直接接管（B 站客户端不需要代理，始终不该被关闭）。
-- **修复退出时「关闭抖音」逻辑无法触发的参数遮蔽 bug**：`stop_capture` 的布尔参数原来叫 `close_douyin`，与模块级同名函数冲突，导致退出时 `close_douyin(cfg, log)` 被当成布尔值调用而报错。参数改名为 `close_douyin_on_exit`，退出关抖音逻辑恢复正常。
-- **修复 Edge / Chrome 无窗口后台进程误判**：`browser_is_open` 额外忽略 `--crashpad-handler` 等无窗口后台进程，避免启动增强 / 崩溃处理器被当成「浏览器已打开」而误触发重开。
+- 修复 `_sanitize_headers` 键名大小写/连字符不一致导致消毒后 UA 丢失（回退默认 UA）的问题。
+- 修复多连接 Range 分片完成后 `.part` 已被原子改名为目标文件、但原流程仍按 `.part` 校验导致误报「下载不完整（0.00 MB）」的问题（改为分片成功直接返回大小）。
+- 修复并行分片线程内 `_ParallelUnavailable` 未被捕获、抛出线程未处理异常的问题（改为记录原因由主线程统一回退单连接）。
+- 修复默认配置、旧配置升级、环境变量下发、配置保存任一处缺少功能开关字段时行为不一致的问题。
 
-#### 改进与新增功能
+#### 测试
 
-- **新增「关闭软件时自动关闭抖音」设置项（默认开启）**：勾选时退出本软件直接把抖音关掉，而不是以普通模式重新打开；取消勾选则退出时把已接管的抖音恢复为普通联网。设置页含中英文说明，旧配置自动取默认值开启。
-- **补充自动化回归测试**：新增 `tests/test_v379_fixes.py`（9 项），覆盖退出关抖音不重启、默认仍恢复抖音、浏览器死代理 / 外部代理 / 当前端口识别、系统代理只清自己的端口；全量 **264 项** pytest、`compileall`、`pyflakes` 全部通过。
+- 新增 `tests/test_v39_features.py`（31 项）：开关默认全开/规整/读写往返/环境变量下发、yt-dlp 参数（普通 / 安全 / 关闭开关）、worker 热加载与任务快照隔离、请求头消毒与 403 回退原生头、分片方案边界、多连接 Range 集成与服务端忽略 Range 回退、安全模式永不并发、直播备选流（普通 / 开关关闭 / 安全模式最多 1 个）、任务延迟、临时 Cookie 清理、URL/文本/日志/错误文案脱敏、插件 safe_no_upgrade。
+- 全量测试 295 项通过（原 264 项 + 新增 31 项）；`compileall`、`pyflakes` 通过。
+
+#### 致谢 / 借鉴的开源项目
+
+putyy/res-downloader（Apache-2.0）、xifangczy/cat-catch（GPL-3.0）、ihmily/DouyinLiveRecorder（GPL-3.0）、nilaoda/N_m3u8DL-RE（MIT）、Douyin_TikTok_Download_API（MIT）、yt-dlp（Unlicense）、BBDown（MIT）。
 
 ### English
 
+#### New: Feature switch list (bottom of Settings, all ON by default)
+
+- 11 independent switches: `concurrent_fragments`, `parallel_range`, `live_alternates`, `metadata_sidecar`, `safe_limit_rate`, `safe_task_delay`, `safe_header_sanitize`, `safe_log_redaction`, `safe_cookie_ephemeral`, `safe_live_conservative`, `safe_no_upgrade`.
+- Config handling: `DEFAULT_FEATURE_FLAGS` / `normalize_feature_flags` / `feature_flags_from_cfg` / `feature_on`; old configs without the field, or with missing/invalid values, default to ON; unknown keys are dropped.
+- Hot-applied without interrupting tasks: `save_config` atomically writes `captureRoot/feature_flags.json`; worker and browser add-on reload it by mtime; every task snapshots the flags at start, so toggling mid-task only affects new tasks — no interruption, no duplicate tasks, no leftovers.
+- `_worker_env` also passes the switches via `DY_FEATURE_FLAGS`; "Reset defaults" turns all 11 switches back on.
+
+#### Safe mode additions
+
+- Request-header sanitizing (keep a minimal whitelist, drop forged Origin / Sec-Fetch-* / sec-ch-* / x-b3-* / x-goog-* / If-None-Match, strip control characters, normalise key names); on 400/403/416 fall back to the original headers once. Wired into direct download, live ffmpeg headers, `_http_get_text`, both yt-dlp paths and live metadata probing.
+- 1MB/s rate limit (yt-dlp `--limit-rate 1M`, direct-link throttling), 1.5s delay between tasks, redacted diagnostics (URLs keep scheme/host/path only; secret query/cookie values masked; `_humanize_error` redacted too), temporary cookies.txt removed after each task, at most 1 backup live stream, no re-download on higher quality.
+
+#### Normal mode additions
+
+- `--concurrent-fragments 8` for HLS/DASH in Normal mode (always 1 in Safe mode).
+- Multi-connection range download (2–4 parts, ≥8MB, `Accept-Ranges: bytes`, Normal mode only) with per-part retries, Content-Range validation, MP4 structure check and fallback to single-connection resume when the server ignores Range.
+- Live backup stream retries (up to 3 backups; 1 in Safe mode) when the preferred stream fails.
+- `--write-info-json --write-thumbnail` in Normal mode.
+
 #### Bug Fixes
 
-- **Fixed browsers being relaunched / popped up again when exiting and restoring normal networking**: restoring browsers to normal networking no longer launches a browser that is missing; it only handles browsers that are actually proxied by this app, so a closed browser is never launched.
-- **Fixed "browser has no network after opening"**: added browser proxy-port detection (`browser_proxy_port` / `browser_proxied_ours`). When the port changes and the browser is still stuck on a stale dead proxy port, it is now correctly recognized as this app's leftover proxy and restored; the background guard's `restore_douyin` / `restore_browsers` no longer trust only the current port but check each process's real `--proxy-server` port plus port ownership (our worker listening / nobody listening / an external program listening).
-- **Fixed system proxy being wrongly cleared and external proxies being disabled**: `clean_system_proxy` is now conservative and only removes local proxy entries that definitely belong to this app (our worker is listening, or the port equals our current port and nothing is listening). It **never touches external proxies such as Hiddify** (running or temporarily silent) and no longer disables `ProxyEnable` just because of an unrelated dead local port.
-- **Fixed the Bilibili client being needlessly closed and reopened when starting auto-save**: `start_capture` no longer kills and reopens an already-open Bilibili client for log monitoring; the watcher takes it over directly (Bilibili never needs a proxy and should never be closed).
-- **Fixed a parameter-shadowing bug that made "close Douyin on exit" unreachable**: `stop_capture`'s boolean parameter was named `close_douyin`, colliding with the module-level function of the same name, so `close_douyin(cfg, log)` raised `TypeError` on exit. The parameter is renamed to `close_douyin_on_exit`, restoring the exit-close behavior.
-- **Fixed false "browser is open" detection from windowless Edge / Chrome background processes**: `browser_is_open` now also ignores `--crashpad-handler` and similar windowless processes, so startup boost / crash handlers are no longer mistaken for an open browser.
+- Fixed sanitised headers losing the User-Agent because of key-name differences.
+- Fixed the false "incomplete download (0.00 MB)" after range parts already atomically replaced `.part`.
+- Fixed uncaught `_ParallelUnavailable` inside range part threads.
+- Fixed inconsistent defaults between default config, config upgrade, env passing and saving.
 
-#### Improvements & New Features
+#### Tests
 
-- **New "Close Douyin automatically when the app exits" setting (on by default)**: when checked, exiting the app closes Douyin entirely instead of reopening it in normal mode; when unchecked, a captured Douyin is restored to normal networking on exit. The settings page includes Chinese / English descriptions, and existing configs default to on.
-- **Added automated regression tests**: new `tests/test_v379_fixes.py` (9 tests) covering exit-close vs. default restore, stale/external/current browser proxy detection, and conservative system-proxy cleanup; all **264** pytest tests plus `compileall` and `pyflakes` pass.
+- New `tests/test_v39_features.py` (31 tests); full suite 295 passed; `compileall` and `pyflakes` pass.
+
+#### Acknowledgements
+
+putyy/res-downloader (Apache-2.0), xifangczy/cat-catch (GPL-3.0), ihmily/DouyinLiveRecorder (GPL-3.0), nilaoda/N_m3u8DL-RE (MIT), Douyin_TikTok_Download_API (MIT), yt-dlp (Unlicense), BBDown (MIT).
 
 ## v3.7.8（2026-12-21）
 

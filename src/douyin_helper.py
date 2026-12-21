@@ -1978,6 +1978,91 @@ class MainWindow(QMainWindow):
             g3.addWidget(box, r, 0, 1, 2)
             r += 1
         hl.addWidget(card3)
+
+        # ---- 卡片四：功能开关（默认全部开启，可逐项关闭；保存后热生效，不动正在进行的任务）
+        card4 = QFrame()
+        card4.setObjectName("card")
+        g4 = QGridLayout(card4)
+        g4.setContentsMargins(22, 12, 22, 12)
+        g4.setHorizontalSpacing(10)
+        g4.setVerticalSpacing(6)
+        g4.setColumnStretch(0, 0)
+        g4.setColumnStretch(1, 1)
+        t4 = QLabel(T("功能开关（默认全部开启，可按需逐项关闭）", "Feature switches (all on by default; turn off any you don't need)"))
+        t4.setObjectName("secTitle")
+        g4.addWidget(t4, 0, 0, 1, 2)
+        hint4 = QLabel(T("保存设置后立即写入开关文件：正在下载/录制的任务保持原设置不变，之后新建的任务按新开关执行，无需重启软件。",
+                         "Saving writes the switch file right away: tasks already downloading or recording keep their settings, and new tasks use the new switches. No restart needed."))
+        hint4.setObjectName("hint")
+        hint4.setWordWrap(True)
+        g4.addWidget(hint4, 1, 0, 1, 2)
+        self._flag_checks = {}
+        _cur_flags = core.feature_flags_from_cfg(self.cfg)
+        _flag_rows = [
+            ("concurrent_fragments",
+             T("分片并发下载（普通模式 8 路）", "Parallel fragment download (8 streams in Normal mode)"),
+             T("HLS/DASH 分片最多 8 路并行，速度更快；关闭后统一单路顺序下载。安全模式始终单路。",
+               "Download up to 8 HLS/DASH fragments in parallel for speed; turn off for a single sequential stream. Safe mode is always single-stream.")),
+            ("parallel_range",
+             T("直链大文件多连接分片下载（普通模式）", "Multi-connection range download for large direct files (Normal mode)"),
+             T("≥8MB 且服务器支持 Range 的直链视频分 2–4 段并行下载；仅普通模式生效，安全模式不启用。",
+               "Direct videos ≥8MB on Range-capable servers download in 2–4 parallel parts. Normal mode only; never used in Safe mode.")),
+            ("live_alternates",
+             T("直播首选流失败时自动降档重试", "Retry lower-quality stream when the live stream fails"),
+             T("直播首选清晰度/协议录制失败时，依次尝试解析器给出的其它清晰度（最多 3 个备选；安全模式最多 1 个）。",
+               "When the preferred live stream fails to record, try the other qualities reported by the extractor (up to 3 backups; 1 in Safe mode).")),
+            ("metadata_sidecar",
+             T("同时保存视频元数据与封面（普通模式）", "Also save video metadata and thumbnail (Normal mode)"),
+             T("yt-dlp 下载时额外保存 .info.json 元数据与封面图；安全模式不保存。",
+               "yt-dlp also writes the .info.json metadata and thumbnail file; not in Safe mode.")),
+            ("safe_limit_rate",
+             T("安全模式下载限速 1MB/s", "Safe mode speed limit: 1MB/s"),
+             T("安全模式下 yt-dlp 加 --limit-rate 1M、直链按 1MB/s 节流，流量更平滑，降低被站点风控的概率。",
+               "In Safe mode yt-dlp uses --limit-rate 1M and direct downloads are throttled to 1MB/s for smoother traffic and lower risk of site anti-bot triggers.")),
+            ("safe_task_delay",
+             T("安全模式任务间隔延迟 1.5 秒", "Safe mode delay between tasks: 1.5s"),
+             T("安全模式每个任务完成后稍等再处理下一个，降低短时间连续请求的密度。",
+               "In Safe mode wait briefly after each task before the next one to reduce the request burst rate.")),
+            ("safe_header_sanitize",
+             T("安全模式请求头消毒", "Safe mode request-header sanitizing"),
+             T("只保留必要请求头并清除控制字符；若站点因此拒绝（400/403/416），自动换回原始请求头重试一次。",
+               "Keep only the required headers and strip control characters; if the site rejects them (400/403/416), fall back to the original headers once.")),
+            ("safe_log_redaction",
+             T("安全模式日志脱敏", "Safe mode log redaction"),
+             T("诊断日志里的链接只保留域名与路径（省略查询参数），并抹掉 Cookie / auth_key / signature 等敏感值。",
+               "Links in diagnostics keep only scheme/host/path (query dropped) and cookie / auth_key / signature values are masked.")),
+            ("safe_cookie_ephemeral",
+             T("安全模式任务结束即删临时 Cookie", "Safe mode: delete temporary cookies after each task"),
+             T("每个任务结束后立即删除导出的临时 cookies.txt，不把登录凭据留在磁盘上。",
+               "Delete the exported temporary cookies.txt right after each task so credentials are not left on disk.")),
+            ("safe_live_conservative",
+             T("安全模式直播降档更保守", "Safe mode: stricter live-stream fallback"),
+             T("安全模式直播录制失败时最多只降档尝试 1 个备选流。",
+               "In Safe mode try at most 1 backup stream when live recording fails.")),
+            ("safe_no_upgrade",
+             T("安全模式不因切清晰度重复下载", "Safe mode: no re-download when switching quality"),
+             T("安全模式下在浏览器把同一视频切到更高清晰度时，不再额外下载/替换已保存版本（减少重复请求）。",
+               "In Safe mode switching the same video to a higher quality in the browser no longer re-downloads/replaces the saved copy.")),
+        ]
+        _rr = 2
+        for _fk, _flabel, _fdesc in _flag_rows:
+            _chk = QCheckBox(_flabel)
+            _chk.setChecked(bool(_cur_flags.get(_fk, True)))
+            _box = QWidget()
+            _vb = QVBoxLayout(_box)
+            _vb.setContentsMargins(0, 1, 0, 1)
+            _vb.setSpacing(0)
+            _vb.addWidget(_chk, 0, Qt.AlignLeft)
+            _dl = QLabel(_fdesc)
+            _dl.setObjectName("hint")
+            _dl.setWordWrap(True)
+            _dl.setMinimumHeight(16)
+            _dl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+            _vb.addWidget(_dl)
+            g4.addWidget(_box, _rr, 0, 1, 2)
+            self._flag_checks[_fk] = _chk
+            _rr += 1
+        hl.addWidget(card4)
         hl.addStretch(1)
 
         # ---- 底部保存栏
@@ -2205,6 +2290,9 @@ class MainWindow(QMainWindow):
             "client_auto_reopen": (bool(self.cmb_client_reopen.currentData())
                                    if hasattr(self, "cmb_client_reopen")
                                    else bool(self.cfg.get("client_auto_reopen", True))),
+            "feature_flags": ({k: bool(c.isChecked()) for k, c in self._flag_checks.items()}
+                              if getattr(self, "_flag_checks", None)
+                              else core.feature_flags_from_cfg(self.cfg)),
         }
         # 「恢复默认设置」也重置了网页视频/哔哩哔哩开关；若用户随后点「保存设置」，
         # 需要把这些跨页签的默认值一并写入，否则界面勾选状态与配置会不一致。
@@ -2363,6 +2451,9 @@ class MainWindow(QMainWindow):
             self.chk_close_douyin.setChecked(bool(d.get("close_douyin_on_exit", True)))
         if hasattr(self, "chk_replace_old"):
             self.chk_replace_old.setChecked(bool(d.get("replace_old_on_upgrade", True)))
+        if getattr(self, "_flag_checks", None):
+            for _c in self._flag_checks.values():
+                _c.setChecked(True)  # 功能开关默认全开
         if hasattr(self, "cmb_language"):
             self.cmb_language.setCurrentIndex(0)
         self.cmb_fmt.setCurrentIndex(0)
