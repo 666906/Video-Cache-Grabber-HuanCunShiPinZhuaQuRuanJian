@@ -38,6 +38,7 @@ import urllib.request
 import winreg
 
 import douyin_share as _douyin_share
+import download_confirm as _download_confirm
 import i18n as _i18n
 import site_registry as _site_registry
 try:
@@ -51,7 +52,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "4.4.1"
+APP_VERSION = "4.4.2"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -4451,6 +4452,20 @@ def _event_text_en(s):
     m = re.match(r"^文件超过 (.+) 上限$", s)
     if m:
         return "File exceeds %s" % m.group(1)
+    m = re.match(r"^用户取消下载（文件约 (.+?)，超过 1 GB）$", s)
+    if m:
+        return "Download cancelled by user (file about %s, larger than 1 GB)" % m.group(1)
+    m = re.match(r"^等待用户确认超时（文件约 (.+?)，超过 1 GB），已取消下载$", s)
+    if m:
+        return "Timed out waiting for user confirmation (file about %s, larger than 1 GB); download cancelled" % m.group(1)
+    m = re.match(r"^已取消下载（文件约 (.+?)，超过 1 GB）$", s)
+    if m:
+        return "Download cancelled (file about %s, larger than 1 GB)" % m.group(1)
+    m = re.match(r"^磁盘空间不足：还需要约 (.+?)，可用 (.+?)$", s)
+    if m:
+        return "Not enough disk space: about %s needed, %s free" % (m.group(1), m.group(2))
+    if s == "磁盘空间不足：写入失败（磁盘已满）":
+        return "Not enough disk space: write failed (disk full)"
     m = re.match(r"^下载文件过小（(\d+) 字节），可能被站点拒绝$", s)
     if m:
         return "Downloaded file too small (%s bytes), possibly rejected by the site" % m.group(1)
@@ -4503,6 +4518,12 @@ def translate_event(ev, lang=None):
     if e == "failed":
         return (f"[{t}] ✖ Download failed: {ev.get('aweme_id')}  {str(ev.get('err') or '')[:120]}" if en
                 else f"[{t}] ✖ 下载失败：{ev.get('aweme_id')}  {str(ev.get('err') or '')[:120]}")
+    if e == "skip-large":
+        title = (ev.get("title") or ev.get("aweme_id") or "")[:34]
+        err = _event_text_en(ev.get("err")) if en else str(ev.get("err") or "")
+        if en:
+            return f"[{t}] ↷ Skipped large video: {title} — {err[:120]}"
+        return f"[{t}] ↷ 已跳过大文件视频：{title} — {err[:120]}"
     if e == "addon-loaded":
         return (f"[{t}] ● Video capture component loaded (catalog: {ev.get('catalog')}, saved: {ev.get('saved')})" if en
                 else f"[{t}] ● 视频保存组件已加载（目录 {ev.get('catalog')} 条，已保存 {ev.get('saved')} 条）")
@@ -5409,7 +5430,9 @@ def build_ytdlp_args(url, cfg, out_dir, proxy="", cookie_jar="", unique_names=Fa
             "--retries", retries, "--fragment-retries", frag_retries,
             "--concurrent-fragments", frag_parallel,
             "-P", out_dir, "-o", outtmpl,
-            "-f", selector, "--print", "after_move:FILE:%(filepath)s"]
+            "-f", selector,
+            "--print", "before_dl:__DY_SIZE__:%(filesize,filesize_approx)s",
+            "--print", "after_move:FILE:%(filepath)s"]
     if playlist:
         # 合集/播放列表批量下载：只下指定项（可选 1-10 / 1,3,5-8）
         pl_items = str(cfg.get("link_playlist_items") or "").strip()
@@ -5526,6 +5549,20 @@ _LINK_PREFIX_RE = (
      r"Original stream found (\1 candidates), starting download: "),
     (re.compile(r"^下载内容过小（(\d+(?:\.\d+)?)\s*字节）$"), r"Download too small (\1 bytes)"),
     (re.compile(r"^下载内容过小（([^）]*)）$"), r"Download too small (\1)"),
+    (re.compile(r"^检测到文件约 (.+?)（超过 1 GB），等待确认是否继续下载…$"),
+     r"File is about \1 (over 1 GB); waiting for confirmation..."),
+)
+_LINK_INLINE_RE = (
+    (re.compile(r"用户取消下载（文件约 (.+?)，超过 1 GB）"),
+     r"download cancelled by user (file about \1, larger than 1 GB)"),
+    (re.compile(r"等待用户确认超时（文件约 (.+?)，超过 1 GB），已取消下载"),
+     r"timed out waiting for user confirmation (file about \1, larger than 1 GB); download cancelled"),
+    (re.compile(r"已取消下载（文件约 (.+?)，超过 1 GB）"),
+     r"download cancelled (file about \1, larger than 1 GB)"),
+    (re.compile(r"磁盘空间不足：还需要约 (.+?)，可用 (.+?)"),
+     r"not enough disk space: about \1 needed, \2 free"),
+    (re.compile(r"磁盘空间不足：写入失败（磁盘已满）"),
+     r"not enough disk space: write failed (disk full)"),
 )
 
 
@@ -5544,6 +5581,8 @@ def _link_text_en(s):
     for zh, en in sorted(_LINK_TEXT_EN.items(), key=lambda kv: len(kv[0]), reverse=True):
         if zh in out:
             out = out.replace(zh, en)
+    for pat, repl in _LINK_INLINE_RE:
+        out = pat.sub(repl, out)
     return out
 
 
@@ -5987,11 +6026,49 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
             filepaths = []
             tail = []
             rc = None
+            large_state = {"checked": False, "declined": ""}
+            _parsed_url = urllib.parse.urlparse(url)
+            _large_title = (urllib.parse.unquote(os.path.basename(_parsed_url.path or ""))
+                            or (_parsed_url.hostname or "") or url)[:120]
+            _large_site = _parsed_url.hostname or ""
+
+            def _check_large_line(_line):
+                if _line.startswith("__DY_SIZE__:"):
+                    large_state["checked"] = False  # 新条目：每个文件单独询问
+                if large_state["checked"] or _download_confirm.threshold_bytes() <= 0:
+                    return True
+                _sz = _download_confirm.parse_ytdlp_total(_line)
+                if not _sz or not _download_confirm.needs_confirm(_sz):
+                    return True
+                large_state["checked"] = True
+                try:
+                    on_line(_i18n.pickf(
+                        lg, "检测到文件约 {s}（超过 1 GB），等待确认是否继续下载…",
+                        "File is about {s} (over 1 GB); waiting for confirmation…",
+                        s=_download_confirm.format_size(_sz)))
+                except Exception:
+                    pass
+                _allow, _why_c = _download_confirm.maybe_pause_and_confirm(
+                    proc, _sz, title=_large_title, site=_large_site, kind="link",
+                    cancel_event=cancel_event)
+                if not _allow:
+                    large_state["declined"] = _download_confirm.declined_message(_sz, _why_c)
+                    return False
+                return True
+
             try:
                 for line in proc.stdout:
                     line = line.rstrip("\r\n")
                     if not line:
                         continue
+                    if line.startswith("__DY_SIZE__:"):
+                        if not _check_large_line(line):
+                            terminate_process_tree(proc, timeout=5.0)
+                            break
+                        continue
+                    if not _check_large_line(line):
+                        terminate_process_tree(proc, timeout=5.0)
+                        break
                     if line.startswith("FILE:"):
                         _fp_line = line[5:].strip()
                         filepath = _fp_line
@@ -6018,6 +6095,9 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
             finally:
                 if proc_holder is not None:
                     proc_holder.pop("proc", None)
+            if large_state["declined"]:
+                _cleanup_partial_files(out_dir, before_files)
+                return False, large_state["declined"], ""
             if cancel_event.is_set() or shutdown_requested():
                 _cleanup_partial_files(out_dir, before_files)
                 return False, _i18n.pick(lg, "已取消", "Cancelled"), ""

@@ -43,6 +43,11 @@ except Exception:
     douyin_share = None
 
 try:
+    import download_confirm as _download_confirm
+except Exception:
+    _download_confirm = None
+
+try:
     import site_registry as _site_registry
 except Exception:
     _site_registry = None
@@ -1299,6 +1304,10 @@ def _download_direct_parallel(url, dest, base_h, total, timeout=45, page_url="",
                     return False
                 last = "HTTP %s" % e.code
             except Exception as e:
+                if getattr(e, "errno", None) == 28:  # ENOSPC：磁盘写满，重试无意义，立即交给兜底报错
+                    with lock:
+                        errs.append("磁盘空间不足：写入失败（磁盘已满）")
+                    return False
                 last = "%s: %s" % (type(e).__name__, str(e)[:80])
             time.sleep(min(2.0, 0.3 * (2 ** attempt)))
         with lock:
@@ -1326,10 +1335,11 @@ def _download_direct_parallel(url, dest, base_h, total, timeout=45, page_url="",
     return final_size
 
 
-def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 3,
+def _download_direct(url, dest, headers=None, timeout=45, max_bytes=None,
                      site="", site_id="", page_url=""):
     """直链下载：支持 206 Range 断点续传、连接中断自动重试、退避限速。
     普通模式重试更积极（8 次、退避更快），大文件支持多连接 Range 分片；安全模式更保守（4 次、退避更慢、单连接、可选限速）。
+    默认不设固定大小上限；文件超过 1 GB 时先询问用户是否继续，磁盘空间不足时给出明确错误。
     dest 为最终文件（先写 .part，成功后再原子改名）。"""
     url = _clean_media_url(url)
     headers = dict(headers or {})
@@ -1344,6 +1354,12 @@ def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 
     if not any(str(k).lower() == "accept-encoding" for k in base_h):
         base_h["Accept-Encoding"] = "identity"
     raw_fallback_pending = bool(_sanitize_active() and raw_headers != headers)
+    try:
+        limit = int(max_bytes) if max_bytes is not None else 0
+    except Exception:
+        limit = 0
+    confirm_checked = False
+    last_disk_check = 0
     tmp = dest + ".part"
     try:
         if os.path.exists(tmp):
@@ -1407,8 +1423,19 @@ def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 
                         total = cl if cl and cl > 0 else None
                     else:
                         raise RuntimeError("下载服务器返回异常状态 %s" % status)
-                    if total is not None and total > max_bytes:
-                        raise _DownloadFatal("文件超过 %s 上限" % _fmt_bytes(max_bytes))
+                    if limit > 0 and total is not None and total > limit:
+                        raise _DownloadFatal("文件超过 %s 上限" % _fmt_bytes(limit))
+                    if total is not None and _download_confirm is not None and not confirm_checked \
+                            and _download_confirm.needs_confirm(total):
+                        confirm_checked = True
+                        allow, why_c = _download_confirm.request_confirmation(
+                            total, title=os.path.basename(dest), site=site or site_id, kind="direct")
+                        if not allow:
+                            raise _DownloadFatal(_download_confirm.declined_message(total, why_c))
+                    if total is not None and _download_confirm is not None:
+                        _disk_err = _download_confirm.disk_space_problem(dest, max(0, total - size))
+                        if _disk_err:
+                            raise _DownloadFatal(_disk_err)
                     # 普通模式 + parallel_range 开关 + 首包完整响应 + 服务端支持 Range + 文件够大 → 多连接分片下载
                     if (status == 200 and size == 0 and total and not _SAFE_MODE
                             and _flag("parallel_range")
@@ -1434,8 +1461,21 @@ def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 
                             size += len(chunk)
                             _written += len(chunk)
                             progressed = True
-                            if size > max_bytes:
-                                raise _DownloadFatal("文件超过 %s 上限" % _fmt_bytes(max_bytes))
+                            if limit > 0 and size > limit:
+                                raise _DownloadFatal("文件超过 %s 上限" % _fmt_bytes(limit))
+                            if _download_confirm is not None:
+                                if not confirm_checked and _download_confirm.needs_confirm(size):
+                                    confirm_checked = True
+                                    allow, why_c = _download_confirm.request_confirmation(
+                                        size, title=os.path.basename(dest), site=site or site_id, kind="direct")
+                                    if not allow:
+                                        raise _DownloadFatal(_download_confirm.declined_message(size, why_c))
+                                if size - last_disk_check >= 32 * 1024 * 1024:
+                                    last_disk_check = size
+                                    _disk_err = _download_confirm.disk_space_problem(
+                                        dest, max(0, total - size) if total is not None else 0)
+                                    if _disk_err:
+                                        raise _DownloadFatal(_disk_err)
                             if total is not None and size > total:
                                 raise _DownloadFatal("服务器返回的数据超过声明长度")
                             if _limit_bps:
@@ -1486,6 +1526,8 @@ def _download_direct(url, dest, headers=None, timeout=45, max_bytes=4 * 1024 ** 
             except Exception as e:
                 if isinstance(e, _DownloadFatal):
                     raise
+                if getattr(e, "errno", None) == 28:  # ENOSPC
+                    raise _DownloadFatal("磁盘空间不足：写入失败（磁盘已满）")
                 last_err = "%s: %s" % (type(e).__name__, str(e)[:120])
                 if progressed:
                     # 断流前已经写入新数据：保留 .part，不把这次中断计作“连续无进展失败”
@@ -1629,6 +1671,8 @@ def _humanize_error(text):
     if _SAFE_MODE and _flag("safe_log_redaction"):
         t = _redact_text(t, limit=2000)
     low = t.lower()
+    if "no space left" in low or "errno 28" in low or "磁盘空间不足" in t:
+        return "磁盘空间不足，无法完成下载/合并：请清理磁盘空间后重试"
     if ("sign in to confirm you" in low or "not a bot" in low
             or "confirm you're not a bot" in low or "confirm you are not a bot" in low):
         return "YouTube 临时人机验证未通过（已自动切换多种解析通道重试）：请先在本软件浏览器中打开该视频页停留几秒再重新播放，或更换电脑上游代理节点"
@@ -1811,11 +1855,20 @@ def _run_bili_ytdlp(url, title_hint="", site="", referer="", user_agent="", ext_
         hdrs["Referer"] = referer
     opts["http_headers"] = hdrs
     info_json = ""
+    pre_confirmed = False
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
         if not isinstance(info, dict) or info.get("_type") == "playlist":
             return None, "B站解析结果异常"
+        _est_size = _info_total_bytes(info)
+        if _est_size and _download_confirm is not None and _download_confirm.needs_confirm(_est_size):
+            _allow_large, _why_large = _download_confirm.request_confirmation(
+                _est_size, title=str(info.get("title") or title_hint or "B站视频")[:160],
+                site=site or "哔哩哔哩", kind="bili")
+            if not _allow_large:
+                return None, _download_confirm.declined_message(_est_size, _why_large)
+            pre_confirmed = True
         rf = info.get("requested_formats") or []
         combo = "+".join(str(f.get("format_id")) for f in rf if f.get("format_id"))
         if not combo:
@@ -1844,7 +1897,9 @@ def _run_bili_ytdlp(url, title_hint="", site="", referer="", user_agent="", ext_
         "--concurrent-fragments", ("1" if (_SAFE_MODE or not _flag("concurrent_fragments"))
                                    else NORMAL_FRAGMENT_CONCURRENCY),
         "-P", out_dir, "-o", _ytdlp_outtmpl_env(),
-        "--merge-output-format", "mp4", "--print", "after_move:FILE:%(filepath)s",
+        "--merge-output-format", "mp4",
+        "--print", "before_dl:__DY_SIZE__:%(filesize,filesize_approx)s",
+        "--print", "after_move:FILE:%(filepath)s",
     ]
     if _SAFE_MODE:
         args += ["--sleep-requests", "0.5"]
@@ -1892,11 +1947,26 @@ def _run_bili_ytdlp(url, title_hint="", site="", referer="", user_agent="", ext_
     timer.daemon = True
     timer.start()
     rc = -1
+    large_state = {"checked": bool(pre_confirmed), "preconfirmed": bool(pre_confirmed)}
     try:
         for line in proc.stdout:
             line = line.rstrip("\r\n")
             if not line:
                 continue
+            if line.startswith("__DY_SIZE__:"):
+                _ok_large, _dmsg = _maybe_confirm_ytdlp_line(
+                    proc, line, large_state, title=title_hint, site=site or "哔哩哔哩", kind="bili")
+                if not _ok_large:
+                    lines.append("__DY_LARGE_DECLINED__:" + _dmsg)
+                    _kill_proc_tree(proc)
+                    break
+                continue
+            _ok_large, _dmsg = _maybe_confirm_ytdlp_line(
+                proc, line, large_state, title=title_hint, site=site or "哔哩哔哩", kind="bili")
+            if not _ok_large:
+                lines.append("__DY_LARGE_DECLINED__:" + _dmsg)
+                _kill_proc_tree(proc)
+                break
             lines.append(line)
             if len(lines) > 80:
                 lines = lines[-80:]
@@ -1925,6 +1995,11 @@ def _run_bili_ytdlp(url, title_hint="", site="", referer="", user_agent="", ext_
     if timed_out["v"]:
         _cleanup_partial_files(out_dir, before)
         return None, "下载超时（超过 20 分钟）"
+    _declined = next((l[len("__DY_LARGE_DECLINED__:"):] for l in lines
+                      if l.startswith("__DY_LARGE_DECLINED__:")), "")
+    if _declined:
+        _cleanup_partial_files(out_dir, before)
+        return None, _declined.strip()
     if rc == 0 and filepath and os.path.isfile(filepath) and os.path.getsize(filepath) >= _min_media_bytes_for_path(filepath):
         return filepath, ""
     if rc == 0:
@@ -2062,6 +2137,46 @@ def _youtube_fallback_arg_sets(url):
     ]
 
 
+def _info_total_bytes(info):
+    """估算 B站/yt-dlp info 的总字节数（分离音视频时求和）；未知返回 0。"""
+    try:
+        rf = info.get("requested_formats") or []
+        if rf:
+            total = 0
+            for f in rf:
+                sz = f.get("filesize") or f.get("filesize_approx") or 0
+                if not sz:
+                    return 0
+                total += int(sz)
+            return total
+        sz = info.get("filesize") or info.get("filesize_approx") or 0
+        return int(sz) if sz else 0
+    except Exception:
+        return 0
+
+
+def _maybe_confirm_ytdlp_line(proc, line, state, title="", site="", kind="ytdlp", cancel_event=None):
+    """解析 yt-dlp 输出行里的文件大小；超过阈值时挂起进程并询问用户。
+    返回 (allowed, declined_msg)。state 为 dict；同一文件只询问一次，新条目的 before_dl 标记会重新评估。"""
+    if _download_confirm is None:
+        return True, ""
+    if state.get("preconfirmed"):
+        return True, ""
+    if str(line or "").startswith("__DY_SIZE__:"):
+        state["checked"] = False  # 新条目/新 before_dl 钩子：每个文件单独询问
+    if state.get("checked"):
+        return True, ""
+    size = _download_confirm.parse_ytdlp_total(line)
+    if not size or not _download_confirm.needs_confirm(size):
+        return True, ""
+    state["checked"] = True
+    allow, why = _download_confirm.maybe_pause_and_confirm(
+        proc, size, title=title, site=site, kind=kind, cancel_event=cancel_event)
+    if not allow:
+        return False, _download_confirm.declined_message(size, why)
+    return True, ""
+
+
 def _run_ytdlp_once(args, out_dir, site="", title_hint="", progress_key=""):
     """执行一次 yt-dlp 子进程并返回 (rc, filepath, timed_out, lines)。"""
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -2073,6 +2188,7 @@ def _run_ytdlp_once(args, out_dir, site="", title_hint="", progress_key=""):
     last_progress_log = 0.0
     timed_out = {"v": False}
     rc = -1
+    large_state = {"checked": False}
 
     def _kill_on_timeout():
         timed_out["v"] = True
@@ -2086,6 +2202,20 @@ def _run_ytdlp_once(args, out_dir, site="", title_hint="", progress_key=""):
             line = line.rstrip("\r\n")
             if not line:
                 continue
+            if line.startswith("__DY_SIZE__:"):
+                _ok_large, _dmsg = _maybe_confirm_ytdlp_line(
+                    proc, line, large_state, title=title_hint, site=site, kind="ytdlp")
+                if not _ok_large:
+                    lines.append("__DY_LARGE_DECLINED__:" + _dmsg)
+                    _kill_proc_tree(proc)
+                    break
+                continue
+            _ok_large, _dmsg = _maybe_confirm_ytdlp_line(
+                proc, line, large_state, title=title_hint, site=site, kind="ytdlp")
+            if not _ok_large:
+                lines.append("__DY_LARGE_DECLINED__:" + _dmsg)
+                _kill_proc_tree(proc)
+                break
             lines.append(line)
             if len(lines) > 80:
                 lines = lines[-80:]
@@ -2232,6 +2362,7 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
                site_id="", out_base="", stream_headers=None):
     is_bili = _is_bili_page_url(url)
     if extra_kind == "page" and is_bili:
+        err = ""
         try:
             fp, err = _run_bili_ytdlp(url, title_hint=title_hint, site=site, referer=referer,
                                       user_agent=user_agent, ext_hint=ext_hint, progress_key=progress_key)
@@ -2241,6 +2372,8 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
             fp = None
         if fp:
             return fp, ""
+        if err and any(tag in err for tag in ("用户取消下载", "等待用户确认", "已取消下载", "磁盘空间不足")):
+            return None, err
     ytdlp = _ytdlp_path()
     if not ytdlp:
         return None, "便携运行环境缺少 yt-dlp"
@@ -2289,6 +2422,7 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
             "--concurrent-fragments", frag_parallel,
             "-P", out_dir, "-o", _out_tmpl,
             "-f", selector, "--merge-output-format", "mp4",
+            "--print", "before_dl:__DY_SIZE__:%(filesize,filesize_approx)s",
             "--print", "after_move:FILE:%(filepath)s",
         ]
         if stream_headers:
@@ -2363,6 +2497,11 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
                 if timed_out:
                     _cleanup_partial_files(out_dir, before)
                     return None, "下载超时（超过 20 分钟）"
+                _declined = next((l[len("__DY_LARGE_DECLINED__:"):] for l in lines
+                                  if l.startswith("__DY_LARGE_DECLINED__:")), "")
+                if _declined:
+                    _cleanup_partial_files(out_dir, before)
+                    return None, _declined.strip()
                 if rc == 0 and filepath and os.path.isfile(filepath) and os.path.getsize(filepath) >= _min_media_bytes_for_path(filepath):
                     return filepath, ""
                 # 有时 after_move 没打印（旧版模板差异）：找新增文件

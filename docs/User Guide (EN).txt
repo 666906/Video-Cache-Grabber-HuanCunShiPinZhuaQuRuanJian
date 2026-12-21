@@ -1,10 +1,12 @@
-Cache Video Capture v4.4.1 — Portable Edition User Guide (English)
+Cache Video Capture v4.4.2 — Portable Edition User Guide (English)
 ==================================================================
 
 [Author Watermark] Author: Glum Ghost (666906) · GitHub: https://github.com/666906 (welcome to follow) · Email: 1909572420@qq.com
 
 [Portable: copy the whole folder]
 Copy the entire portable folder (do not copy the exe alone) to a writable folder such as Desktop, D: or Documents, then double-click "缓存视频抓取软件.exe". No Python, mitmproxy, yt-dlp or ffmpeg installation is required. The app never adds a startup entry or Windows service and never edits the Windows system proxy. Douyin, the Bilibili desktop app and Edge / Chrome are detected automatically. Avoid C:\Program Files.
+
+[v4.4.2 changes] Removed the fixed 4GB size cap: larger 4K/long videos, direct links, Douyin originals, Bilibili/YouTube/yt-dlp/HLS/playlists keep downloading as long as disk space allows. Downloads over 1GB show a confirmation dialog with estimated size, title and site ("Download / Cancel"); cancelling stops mirror retries, and multi-item/playlist downloads ask per large file. Free disk space is checked before and during downloads (64MB reserve); low disk space or ENOSPC stops with a clear Chinese error instead of retrying mirrors.
 
 [v4.4.1 fixes] gzip/deflate response decoding across native extractors, HLS probes and Douyin HTTP (fixes garbled/empty pages such as Douyu); Douyu live WebEncrypt V1 signature verified live; Huajiao anchor homepage; JD Live fragment preservation; Kuaishou malformed API fallback; Mango TV/overseas status condition; Zhihu /video/ pages; shared live detection for Migu/Kugou; consistent domestic-direct/overseas-proxy link policy; extension-aware minimum sizes so small JPG/MP3 files are not rejected at 30KB.
 

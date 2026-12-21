@@ -154,7 +154,7 @@ def test_engine_selection_map_and_native_lists():
     assert sites["huya"].get("native", {}).get("live") is True
     assert sr.has_native_extractor("acfun") is True and sr.has_native_extractor("iqiyi") is True
     assert sr.has_native_extractor("sohu") is False
-    assert core.APP_VERSION == "4.4.1"
+    assert core.APP_VERSION == "4.4.2"
 
 
 def test_ytdlp_sites_never_run_native_extractor(monkeypatch):

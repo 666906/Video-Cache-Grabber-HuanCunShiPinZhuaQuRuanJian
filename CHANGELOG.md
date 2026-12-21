@@ -1,5 +1,20 @@
 # Changelog
 
+## v4.4.2（2026-12-21）
+
+> 对比基准：v4.4.1。取消固定 4GB 文件大小上限，改为超过 1GB 时询问用户是否继续下载，并补充磁盘空间保护；测试 548 → 570 条全通过。
+
+- **取消固定 4GB 上限**：`capture_addon` 移除 `MAX_CAPTURE_FILE_BYTES = 4GB`，`browser_worker._download_direct` 默认 `max_bytes=None`；只要磁盘够大，大于 4GB 的视频/直链/HLS/分片/播放列表/抖音原片/B站/YouTube 均可继续下载，不再报 `file too large (>4GB)` 或 `文件超过 4.00 GB 上限`。
+- **新增 `src/download_confirm.py`（跨进程确认模块）**：默认阈值 1GB（`1024**3`，仅严格大于 1GB 才询问；环境变量 `DY_LARGE_CONFIRM_BYTES=0` 可关闭）；worker / mitmproxy 插件 / 下载线程写入 `<capture>/_large_confirm/req-<id>.json` 并轮询应答；GUI `poll_status` 定时服务请求，弹窗显示文件大小、标题、站点，提供「继续下载 / 取消下载」（默认焦点在取消，窗口置顶）；拒绝/超时/取消均清理请求文件，进程已退出的陈旧请求自动移除。
+- **覆盖全部下载路径**：
+  - `capture_addon._download_h264`（抖音客户端/网页抓流）：按 `Content-Length` 预判，未知长度则在累计超过阈值时询问；拒绝后不换候选地址重试，写 `skip-large` 日志并支持中英文日志显示。
+  - `browser_worker._download_direct`：直链单连接/206 续传/多连接 Range 分片前询问；拒绝后直接失败，不进入分片/续传重试。
+  - `douyin_share._stream_download_url` / `download_douyin_share`：抖音链接原生原片下载前询问；拒绝/超时/磁盘不足直接停止换地址。
+  - yt-dlp 路径（`app_core` 链接下载、`browser_worker` 通用网页抓取与 B站快速通道）：新增 `--print before_dl:__DY_SIZE__:%(filesize,filesize_approx)s` 并解析下载进度行 `of X GiB`；超过阈值时挂起 yt-dlp 子进程、弹窗确认后再恢复，拒绝则终止并清理临时文件；B站按 `requested_formats` 合计预估大小提前询问；多条目/播放列表每个大文件分别询问；进度行兜底覆盖 before_dl 拿不到大小的流。
+- **磁盘空间保护**：新增 `download_confirm.disk_space_problem()`（预留 64MB，按剩余空间/文件总大小估算）；`capture_addon`、`_download_direct`、`douyin_share` 下载前及每 32MB 复查；写入 `ENOSPC` 转为明确中文错误并停止换地址重试；`browser_worker._humanize_error` 翻译 `No space left on device` / `Errno 28`；`app_core` 中英文翻译补全取消/超时/磁盘不足文案。
+- **版本与文档**：`APP_VERSION = "4.4.2"`；README、CHANGELOG、使用说明同步更新；测试 548 → 570 条全通过。
+- **验证**：新增 `tests/test_v442_large_confirm.py` 22 条（默认严格 >1GB 阈值、环境变量覆盖/关闭、自动允许/拒绝、跨进程请求应答允许/拒绝、超时清理、取消事件、死进程请求清理、yt-dlp 标记/进度解析、B站 requested_formats 求和、直链拒绝/磁盘不足/小文件不询问、抖音原片拒绝/允许、桌面抓流拒绝且不重试、中英文翻译、错误提示、多条目分别询问）；全量 **570 passed**，`pyflakes`/`compileall` 零告警。
+
 ## v4.4.1 真机运行加固（2026-12-21 追加）
 
 > Windows 主桌面 Hiddify 2.0.5 真实联网运行、隔离 worker/链接下载多轮实测发现并修复；测试 539 → 548 条全通过。
@@ -8,7 +23,7 @@
 - **防止系统代理绕过直连策略**：Windows 上 yt-dlp/urllib 会读取注册表系统代理（Hiddify `127.0.0.1:12334`），导致国内站点/B站直连策略被系统代理接管甚至 TLS 超时；`build_ytdlp_args`、`browser_worker` 的 yt-dlp CLI 与 B站 fast path 在无上游代理时显式传 `--proxy ""`（API 用 `proxy=""`），强制直连；有上游代理的海外站点仍显式传代理。
 - **OK.ru 原生解析**：匿名 `videoPlayerMetadata` API 返回登录页时，自动解析页面 flashvars 里 HTML 转义后的 `metadata` JSON (`movie/videos`)；修复后真实 OK.ru 视频解析成功（yt-dlp OdnoklassnikiIE 仍作兜底）。
 - **图集多条目下载**：pixivision 等返回多条 `entries` 的图集/合集，`browser_worker` 逐项保存全部条目并汇报进度；链接下载把多条流作为多 URL 传给 yt-dlp（自定义模板也强制带 `%(id)s`），不再只保存首图；实测 pixivision 保存 11/12 张（单条失败如实提示“部分完成”，单测第 5 张可正常下载）。
-- **桌面抓流大文件**：`capture_addon` 单文件上限由 500MB 提升至 4GB（旧上限误杀 35 分钟 4K 视频并报 `file too large`）；目标文件被播放器占用（PermissionError）时自动改用 `_2` 等新文件名，不再整次保存失败。
+- **桌面抓流大文件**：`capture_addon` 单文件上限由 500MB 提升至 4GB（旧上限误杀 35 分钟 4K 视频并报 `file too large`）；目标文件被播放器占用（PermissionError）时自动改用 `_2` 等新文件名，不再整次保存失败。（注：4GB 固定上限已在 v4.4.2 取消，改为超过 1GB 弹窗确认。）
 - **验证**：新增 `tests/test_v441_runtime_fixes.py` 9 条；全量 **548 passed**，`pyflakes`/`compileall` 零告警；实测斗鱼/YY/六间房/虎牙直播、虎扑、抖音、pixivision、Vimeo、OK.ru，Hiddify 开关代理下链接下载与 worker 任务均成功。
 
 ## v4.4.1（2026-12-21）

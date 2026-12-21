@@ -9,12 +9,19 @@
 > This project is for personal, educational and non-commercial use only. **Any commercial use is strictly prohibited** without prior written permission, including resale, paid distribution, paid services, advertising or monetization, commercial deployment, and integration into commercial products.
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
-![Version](https://img.shields.io/badge/version-v4.4.1-green)
+![Version](https://img.shields.io/badge/version-v4.4.2-green)
 ![License](https://img.shields.io/badge/license-Non--Commercial-red)
 
 ---
 
 ## 中文
+
+### v4.4.2 更新摘要（对比 v4.4.1：取消 4GB 固定上限，超 1GB 询问确认 + 磁盘空间保护）
+
+- **取消 4GB 固定大小上限**：移除 `capture_addon` 的 4GB 硬限制和 `browser_worker._download_direct` 的默认 4GB 上限；只要磁盘空间足够，更大的 4K/长视频、直链、抖音原片、B站/YouTube/yt-dlp/HLS/播放列表都可以继续下载，不再被固定字节数截断。
+- **超过 1 GB 弹窗询问**：下载前/下载中预知文件将超过 1 GB（> 1 GiB）时，通过 `capture_root/_large_confirm` 跨进程握手让主程序弹窗显示文件大小、标题、站点，用户选择「继续下载 / 取消下载」；取消后不重试其它镜像地址，日志给出清楚提示。覆盖桌面抓流、直链 Range/分片下载、抖音链接原生下载、链接下载 yt-dlp、网页抓取 yt-dlp（含 B站快速通道和 YouTube 回退）；yt-dlp 在等待确认期间自动挂起子进程，避免继续消耗流量，多条目/播放列表每个大文件分别询问。
+- **磁盘空间保护**：下载前按 Content-Length / 预估大小检查剩余空间（预留 64 MB），下载中每 32 MB 复查一次；磁盘不足或写入时遇到 `ENOSPC` 时直接给出中文错误并停止重试，不再盲目换地址重试。
+- **验证**：新增 `tests/test_v442_large_confirm.py` 22 条（阈值边界、跨进程允许/拒绝/超时/取消、yt-dlp 大小解析、直链/抖音/桌面抓流拒绝与磁盘不足、翻译与错误提示）；全量 **570 passed**；`pyflakes`/`compileall` 零告警。
 
 ### v4.4.1 更新摘要（对比 v4.4.0：全盘逐段复查与真实联网修复）
 
@@ -273,6 +280,13 @@
 ---
 
 ## English
+
+### What's New in v4.4.2 (vs v4.4.1: remove fixed 4GB cap, ask before downloads over 1GB, disk-space protection)
+
+- **No fixed 4GB limit**: removed the 4GB hard cap in `capture_addon` and the default 4GB ceiling in `browser_worker._download_direct`. Larger 4K/long videos, direct links, Douyin originals, Bilibili/YouTube/yt-dlp/HLS/playlists can download as long as disk space allows instead of being cut off at a fixed byte count.
+- **Ask before files over 1GB**: when a download is known or estimated to exceed 1GB (> 1 GiB), a cross-process handshake under `capture_root/_large_confirm` asks the GUI to show file size, title and site with "Download / Cancel". Cancelling stops retries on alternate mirrors and logs a clear message. Covers desktop capture, direct Range/parallel downloads, native Douyin links, yt-dlp link downloads and browser-worker yt-dlp jobs (Bilibili fast path and YouTube retries included); yt-dlp is paused while waiting for confirmation, and multi-item/playlist downloads ask per large file.
+- **Disk-space protection**: checks free space before downloading from Content-Length/estimates (64MB reserve) and every 32MB while streaming; low disk space or `ENOSPC` stops with a clear Chinese error instead of retrying mirrors.
+- **Verification**: new `tests/test_v442_large_confirm.py` (22 tests: threshold boundary, cross-process allow/deny/timeout/cancel, yt-dlp size parsing, direct/Douyin/capture decline and disk-full paths, translations); full suite **570 passed**; `pyflakes`/`compileall` clean.
 
 ### What's New in v4.4.1 (vs v4.4.0: full code audit and real-network fixes)
 

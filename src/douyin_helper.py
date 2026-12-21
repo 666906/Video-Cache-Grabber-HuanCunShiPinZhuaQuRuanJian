@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
 )
 
 import app_core as core
+import download_confirm as _download_confirm
 import i18n as _i18n
 import site_registry as _sites
 from i18n import T, TF, get_language, set_language
@@ -2979,9 +2980,100 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _service_large_confirm_requests(self):
+        """处理下载 worker 发来的大文件确认请求（>1GB 时弹窗询问是否继续下载）。"""
+        if getattr(self, "_large_confirm_busy", False):
+            return
+        try:
+            root = _download_confirm.confirm_dir()
+            _download_confirm.cleanup_stale_answers(root)
+            pending = _download_confirm.pending_requests(root)
+        except Exception:
+            return
+        if not pending:
+            return
+        self._large_confirm_busy = True
+        try:
+            seen = getattr(self, "_large_confirm_seen", None)
+            if seen is None:
+                seen = set()
+                self._large_confirm_seen = seen
+            for path, req in pending:
+                rid = str(req.get("id") or path)
+                if rid in seen:
+                    continue
+                seen.add(rid)
+                if len(seen) > 300:
+                    self._large_confirm_seen = set(list(seen)[-150:])
+                try:
+                    size = int(req.get("bytes") or 0)
+                except Exception:
+                    size = 0
+                size_text = str(req.get("size_text") or "") or _download_confirm.format_size(size)
+                title = str(req.get("title") or "").strip()
+                site = str(req.get("site") or "").strip()
+                body = TF("检测到下载文件约 {s}，超过 1 GB。\n\n是否继续下载？",
+                          "The download is about {s}, larger than 1 GB.\n\nContinue downloading?",
+                          s=size_text)
+                details = []
+                if title:
+                    details.append(TF("标题：{v}", "Title: {v}", v=title[:120]))
+                if site:
+                    details.append(TF("站点：{v}", "Site: {v}", v=site[:60]))
+                if details:
+                    body += "\n\n" + "\n".join(details)
+                msg = QMessageBox(self)
+                try:
+                    msg.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+                except Exception:
+                    pass
+                msg.setIcon(QMessageBox.Question)
+                msg.setWindowTitle(T("大文件下载确认", "Large Download Confirmation"))
+                msg.setText(body)
+                msg.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+                msg.setDefaultButton(QMessageBox.No)
+                try:
+                    msg.button(QMessageBox.Yes).setText(T("继续下载", "Download"))
+                    msg.button(QMessageBox.No).setText(T("取消下载", "Cancel"))
+                except Exception:
+                    pass
+                gone = {"v": False}
+                watch = QTimer(msg)
+                watch.setInterval(700)
+
+                def _close_if_request_gone(_msg=msg, _path=path, _gone=gone):
+                    try:
+                        if not os.path.exists(_path):
+                            _gone["v"] = True
+                            _msg.reject()
+                    except Exception:
+                        pass
+
+                watch.timeout.connect(_close_if_request_gone)
+                watch.start()
+                try:
+                    ret = msg.exec()
+                finally:
+                    watch.stop()
+                    try:
+                        watch.deleteLater()
+                    except Exception:
+                        pass
+                if gone["v"]:
+                    # worker 已超时/取消并收回请求：不要再写无效应答，避免留下无主 ans 文件
+                    break
+                _download_confirm.write_answer(root, path, ret == QMessageBox.Yes)
+                break  # 每次轮询处理一个请求；其余请求下一轮再问，避免连续弹窗卡住界面
+        finally:
+            self._large_confirm_busy = False
+
     def poll_status(self):
         if self.smoke:
             return
+        try:
+            self._service_large_confirm_requests()
+        except Exception:
+            pass
         if not self.busy:
             try:
                 snap = core.snapshot(self.cfg)

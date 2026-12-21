@@ -99,10 +99,10 @@ def test_okru_native_fallback_reads_unescaped_page_metadata():
     assert streams and streams.get("url") == "https://vd1.okcdn.ru/v1080.mp4"
 
 
-def test_capture_addon_allows_large_4k_video():
+def test_capture_addon_has_no_fixed_file_size_cap():
     import capture_addon as ca
-    # 旧 500MB 上限会误杀 35 分钟 4K 视频（实测失败原因 file too large）
-    assert ca.MAX_CAPTURE_FILE_BYTES >= 4 * 1024 ** 3
+    # v4.4.2：取消固定 4GB 硬上限，超过 1GB 改为跨进程询问用户确认
+    assert not hasattr(ca, "MAX_CAPTURE_FILE_BYTES")
 
 
 def test_capture_addon_moves_to_unique_name_when_dest_locked(monkeypatch, out_dir):

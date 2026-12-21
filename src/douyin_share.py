@@ -24,6 +24,13 @@ import urllib.parse
 import urllib.request
 import zlib
 
+try:
+    import download_confirm as _download_confirm
+except Exception:
+    _download_confirm = None
+
+_DL_CTX = threading.local()
+
 DOUYIN_MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
                     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
                     "Mobile/15E148 Safari/604.1")
@@ -273,10 +280,14 @@ def mp4_quick_ok(path):
         return False
 
 
-def _stream_download_url(url, part_path, total_hint, on_progress=None, cancel_event=None, timeout=30):
-    """流式下载到 .part；返回 (ok, err, total_bytes)。注意不要带 Referer（会触发 CDN 403）。"""
+def _stream_download_url(url, part_path, total_hint, on_progress=None, cancel_event=None, timeout=30,
+                         title="", site=""):
+    """流式下载到 .part；返回 (ok, err, total_bytes)。注意不要带 Referer（会触发 CDN 403）。
+    不设固定大小上限：超过 1 GB 时询问用户确认，磁盘空间不足时直接报错。"""
     on_progress = on_progress or (lambda p: None)
     cancel_event = cancel_event or threading.Event()
+    title = title or getattr(_DL_CTX, "title", "")
+    site = site or getattr(_DL_CTX, "site", "") or "抖音"
     req = urllib.request.Request(url, headers={
         "User-Agent": DOUYIN_MOBILE_UA,
         "Accept": "*/*",
@@ -287,6 +298,30 @@ def _stream_download_url(url, part_path, total_hint, on_progress=None, cancel_ev
     got = 0
     cl = 0
     last_pct = -1.0
+    _ctx_active = bool(getattr(_DL_CTX, "active", False))
+    confirm_checked = bool(_ctx_active and getattr(_DL_CTX, "large_confirmed", False))
+    last_disk_check = 0
+
+    def _ask_large(n):
+        """返回 (allowed, err_msg)；同一视频多个候选地址只确认一次。"""
+        nonlocal confirm_checked
+        if _download_confirm is None or confirm_checked or not _download_confirm.needs_confirm(n):
+            return True, ""
+        confirm_checked = True
+        allow, why_c = _download_confirm.request_confirmation(
+            n, title=title, site=site, kind="douyin", cancel_event=cancel_event)
+        if allow:
+            if _ctx_active:
+                _DL_CTX.large_confirmed = True
+            return True, ""
+        if why_c == "cancelled":
+            return False, "已取消"
+        return False, _download_confirm.declined_message(n, why_c)
+
+    if total > 0:
+        _ok, _err = _ask_large(total)
+        if not _ok:
+            return False, _err, total
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
                                               urllib.request.HTTPSHandler(context=ctx))
@@ -297,6 +332,14 @@ def _stream_download_url(url, part_path, total_hint, on_progress=None, cancel_ev
                     total = cl
             except Exception:
                 cl = 0
+            if _download_confirm is not None:
+                if cl > 0:
+                    _ok, _err = _ask_large(cl)
+                    if not _ok:
+                        return False, _err, total
+                _disk_err = _download_confirm.disk_space_problem(part_path, max(0, total - got) if total > 0 else 0)
+                if _disk_err:
+                    return False, _disk_err, total
             with open(part_path, "wb") as f:
                 while True:
                     if cancel_event.is_set():
@@ -306,6 +349,17 @@ def _stream_download_url(url, part_path, total_hint, on_progress=None, cancel_ev
                         break
                     f.write(chunk)
                     got += len(chunk)
+                    if _download_confirm is not None:
+                        _ok, _err = _ask_large(got)
+                        if not _ok:
+                            return False, _err, total
+                        if got - last_disk_check >= 32 * 1024 * 1024:
+                            last_disk_check = got
+                            _known = cl if cl > 0 else total
+                            _rem = max(0, _known - got) if _known > 0 else 0
+                            _disk_err = _download_confirm.disk_space_problem(part_path, _rem)
+                            if _disk_err:
+                                return False, _disk_err, total
                     if total > 0:
                         pct = min(99.0, got * 100.0 / total)
                         if pct - last_pct >= 0.5 or (pct >= 99.0 and last_pct < 99.0):
@@ -321,6 +375,8 @@ def _stream_download_url(url, part_path, total_hint, on_progress=None, cancel_ev
             return False, f"下载不完整（{got} / {expected} 字节）", total
         return True, "", total
     except Exception as e:
+        if getattr(e, "errno", None) == 28:  # ENOSPC
+            return False, "磁盘空间不足：写入失败（磁盘已满）", total
         return False, f"{type(e).__name__}: {e}", total
 
 
@@ -394,6 +450,9 @@ def download_douyin_share(url, out_dir, on_line=None, on_progress=None, cancel_e
     part = dest + ".part"
     on_line(f"找到原片直链（{len(cands)} 个候选），开始下载：{desc[:40]}")
     last_err = ""
+    _DL_CTX.title = desc[:90]
+    _DL_CTX.site = "抖音"
+    _DL_CTX.large_confirmed = False
     for idx, u in enumerate(cands):
         if cancel_event.is_set():
             try:
@@ -402,7 +461,11 @@ def download_douyin_share(url, out_dir, on_line=None, on_progress=None, cancel_e
                 pass
             return True, False, "已取消", ""
         on_line(f"尝试地址 {idx + 1}/{len(cands)}：{_url_host(u) or '未知主机'}")
-        ok, err, _total = _stream_download_url(u, part, cand_hints.get(u, 0), on_progress, cancel_event)
+        _DL_CTX.active = True
+        try:
+            ok, err, _total = _stream_download_url(u, part, cand_hints.get(u, 0), on_progress, cancel_event)
+        finally:
+            _DL_CTX.active = False
         if cancel_event.is_set():
             try:
                 os.remove(part)
@@ -428,6 +491,12 @@ def download_douyin_share(url, out_dir, on_line=None, on_progress=None, cancel_e
         else:
             last_err = err or "下载失败"
             on_line(f"该地址下载失败：{last_err}")
+            if any(tag in last_err for tag in ("用户取消下载", "等待用户确认", "已取消下载", "磁盘空间不足")):
+                try:
+                    os.remove(part)
+                except Exception:
+                    pass
+                break
         try:
             os.remove(part)
         except Exception:
