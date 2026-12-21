@@ -1,5 +1,5 @@
-缓存视频抓取软件 v3.8.0（便携版）使用说明
-Cache Video Capture v3.8.0 (Portable) — Bilingual User Guide
+缓存视频抓取软件 v4.5.0（便携版）使用说明
+Cache Video Capture v4.5.0 (Portable) — Bilingual User Guide
 ============================================================
 
 【作者水印 / Author Watermark】作者：Glum Ghost (666906) · GitHub：https://github.com/666906（欢迎关注 / Follow） · 邮箱：1909572420@qq.com
@@ -7,6 +7,10 @@ Cache Video Capture v3.8.0 (Portable) — Bilingual User Guide
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 一、中文说明
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+【v4.5.0 修复摘要】通用页面兜底扩展到所有可用非纯直播注册站点（支持内嵌 JSON 状态 / data-src / contentUrl / MPD）；链接下载在没有 Cookie jar 且 yt-dlp 失败后，Windows 下自动用 Edge/Chrome 登录 Cookie 重试；半次元和连接直播标注为已停运（可用 158 站）；网页视频页改为可滚动布局并精简文案，修复控件重叠挤压。
+
+【v4.4.1 修复摘要】修复 gzip/deflate 响应未解压（斗鱼等页面乱码/解析失败）；斗鱼直播改用新版 WebEncrypt V1 签名并真实联网验证；补花椒主播主页；修复京东直播 # fragment 丢失、快手坏数据阻断兜底、芒果TV/海外兜底状态判断、知乎 /video/ 视频页；直播候选复用统一 is_live_url（咪咕/酷狗判定）；链接下载代理策略统一；小体积 JPG/MP3 不再被 30KB 阈值误判失败。
 
 【快速开始】
 1. 将整个便携文件夹（不要只复制 exe）放到桌面、D 盘或文档等可写目录，双击「缓存视频抓取软件.exe」。
@@ -30,14 +34,13 @@ Cache Video Capture v3.8.0 (Portable) — Bilingual User Guide
 - 切换视频：站内跳转、推荐流、合集/分 P/剧集切换分别保存，旧分片不会混入新视频，同一视频不重复保存。
 - 直播：支持 HLS / DASH / FLV 直播流及 YouTube、Twitch、Kick、斗鱼、虎牙等直播页。默认不限时录到直播结束；可设限时 1–180 分钟或不录制。断流或约 2 分钟无新数据自动保存；输出 MP4，失败则保留可播放的 .ts。付费 DRM、加密直播、验证码/登录限制不支持。
 - 链接下载：抖音分享链接保存无水印原片；其他站点用内置 yt-dlp + ffmpeg 合并 H.264/AAC。
-- 下载加速：普通模式下，网页 HLS/DASH 分片默认 4 路并发下载（安全模式保持 1 路顺序请求）；较大的直链文件（≥8MB）在服务端支持 Range 时自动用 2–4 路 Range 分片并行下载（每片独立重试，失败自动回退单连接；安全模式仍为单连接）。直播解析出的首选清晰度流播放失败时，会自动按备选清晰度/协议降档重试。
-- 共 109 个网站分类适配（完整名单见下）；未列出的普通网站只要播放标准媒体流也会自动嗅探。部分站点需先在浏览器登录；海外站点需先连接电脑上的外部网络（软件不修改系统代理）。不绕过 DRM、付费内容、登录或验证码。
+- 共 160 个网站分类适配（海外 91 个）（完整名单见下）；未列出的普通网站只要播放标准媒体流也会自动嗅探。部分站点需先在浏览器登录；海外站点需先连接电脑上的外部网络（软件不修改系统代理）。不绕过 DRM、付费内容、登录或验证码。
 
-【支持网站分类（共 109 个）】
-· 国内视频平台（22）：哔哩哔哩、西瓜视频、腾讯视频、爱奇艺、优酷、芒果TV、AcFun、虎牙视频、斗鱼视频、央视网、央视频、搜狐视频、乐视视频、PPTV聚力、咪咕视频、凤凰视频、新浪视频、网易视频、1905电影网、百度好看视频、百度视频、百度百科视频
-· 国内短视频与社区（12）：抖音、快手、微博、小红书、知乎视频、今日头条视频、梨视频、美拍、微视、皮皮虾、豆瓣电影视频、澎湃新闻视频
-· 国外综合视频（26）：YouTube、X、Vimeo、Dailymotion、Twitch、Rumble、Odysee、BitChute、Newgrounds、Archive.org、Coub、Vevo、Niconico、ABEMA、TVer、Naver TV、Kick、iQIYI International、WeTV、Tubi、Pluto TV、Streamable、Imgur、9GAG、Vidyard、Patreon
-· 国外短视频与社交（12）：TikTok、Instagram、Facebook、Reddit、VK、OK.ru、Pinterest、Tumblr、Snapchat、Likee、Triller、Kwai
+【支持网站分类（共 160 个）】
+· 国内视频平台（32）：哔哩哔哩、西瓜视频、腾讯视频、爱奇艺、优酷、芒果TV、AcFun、虎牙视频、斗鱼视频、央视网、央视频、搜狐视频、乐视视频、PPTV聚力、咪咕视频、凤凰视频、新浪视频、网易视频、1905电影网、百度好看视频、百度视频、百度百科视频、YY直播、百度直播、网易Look直播、极客时间、虎扑、糖豆广场舞、秒拍、新片场、喜马拉雅、音悦台
+· 国内短视频与社区（30）：抖音、快手、微博、小红书、知乎视频、今日头条视频、梨视频、美拍、微视、皮皮虾、豆瓣电影视频、澎湃新闻视频、Blued直播、千度热播、猫耳FM直播、酷狗直播、花椒直播、流星直播、畅聊直播、映客直播、音播直播、嗨秀/乐嗨直播、VV星球、漂漂/花猫直播、六间房直播、淘宝直播、京东直播、连接直播、来秀直播、半次元
+· 国外综合视频（48）：YouTube、X、Vimeo、Dailymotion、Twitch、Rumble、Odysee、BitChute、Newgrounds、Archive.org、Coub、Vevo、Niconico、ABEMA、TVer、Naver TV、Kick、iQIYI International、WeTV、Tubi、Pluto TV、Streamable、Imgur、9GAG、Vidyard、SOOP Live、CHZZK、TwitCasting、SHOWROOM、17LIVE、LangLive、Picarto、Shopee Live、Patreon、Eporner、XVideos、StreamTape、PH、联合新闻网UDN、Zing MP3、pixivision、Bigo Live、PandaTV、WinkTV、FlexTV / TTingLive、PopkonTV、LiveMe、FACEIT
+· 国外短视频与社交（13）：TikTok、Threads、Instagram、Facebook、Reddit、VK、OK.ru、Pinterest、Tumblr、Snapchat、Likee、Triller、Kwai
 · 新闻与媒体视频（26）：BBC、CNN、NBC News、ABC News、CBS News、Fox News、Sky News、Reuters、The Guardian、The New York Times、The Washington Post、德国之声 DW、半岛电视台、France 24、Bloomberg、ESPN、TED、IMDb、NBA、CGTN、腾讯新闻视频、环球网视频、齐鲁网视频、中国日报 China Daily、人民视频、新华网视频
 · 电视、课程与更多（11）：Arte、ARD Mediathek、ZDF、France.tv、RTVE、SVT Play、NRK TV、DR TV、Udemy、CBS、MTV
 
@@ -49,20 +52,59 @@ Cache Video Capture v3.8.0 (Portable) — Bilingual User Guide
 - 不勾选的浏览器不会被操作；自动重启模式只重开开启时已经打开的勾选浏览器，未打开的不会主动弹出，手动重启模式只在你点「重新打开所选浏览器」时操作。可在「网页视频」页勾选或取消 Edge、Chrome、哔哩哔哩客户端。
 
 【设置、日志与数据】
-- 设置项：界面语言、视频/链接保存位置、抖音/B站程序路径、服务端口（占用时自动换空闲端口）、视频画质（H.264+AAC 优先 / 最佳）、抓取模式（普通 / 安全）、直播流录制（不限时 / 限时 1–180 分钟 / 不录制）、清晰度升级自动替换、自动恢复、剪贴板识别、退出时停止并恢复普通联网、关闭软件时自动关闭抖音。
-- 退出清理：默认勾选「退出软件时停止自动保存并恢复普通联网」；关闭窗口时会结束后台守卫、视频保存 worker、网页视频/B站任务（含 yt-dlp/ffmpeg 子进程）并释放本软件监听的端口（含旧端口残留）。若取消勾选，则按设置保留自动保存在后台继续，不会自动清理。默认勾选「关闭软件时自动关闭抖音」：退出本软件时直接把抖音关掉（而不是以普通模式重新打开）；取消勾选则退出时把已接管的抖音恢复为普通联网。
+- 设置项：界面语言、视频/链接保存位置、抖音/B站程序路径、服务端口（占用时自动换空闲端口）、视频画质（H.264+AAC 优先 / 最佳）、抓取模式（普通 / 安全）、直播流录制（不限时 / 限时 1–180 分钟 / 不录制）、清晰度升级自动替换、自动恢复、剪贴板识别、退出时停止并恢复普通联网、功能开关（默认全部开启，可逐项关闭，见下方【功能开关】）。
+- 退出清理：默认勾选「退出软件时停止自动保存并恢复普通联网」；关闭窗口时会结束后台守卫、视频保存 worker、网页视频/B站任务（含 yt-dlp/ffmpeg 子进程）并释放本软件监听的端口（含旧端口残留）。若取消勾选，则按设置保留自动保存在后台继续，不会自动清理。
 - 运行中修改设置只重启后台保存任务；客户端和浏览器按各自的重启方式处理（端口变化时，自动重启模式只会自动重开已经打开的抖音/浏览器（未打开的浏览器不会主动弹出），手动重启模式需点「重新打开所选客户端」或「重新打开所选浏览器」；哔哩哔哩不依赖代理，不会重复重开）。点击「保存设置」后生效。
 - 「检查与日志」：开始检查、恢复正常网络、复制结果、打开数据目录、刷新和查看实时日志。
 - 数据目录：%LOCALAPPDATA%\DouyinVideoHelper（配置、日志、证书、Cookie、任务状态）。
 - 默认保存位置：桌面\缓存视频导出\自动保存、桌面\缓存视频导出\链接下载；旧版本已设置的位置会继续沿用。
 - 便携文件夹本身不写配置，可整体复制到另一台 Windows 10/11 电脑；浏览器 Cookie/配置不会随文件夹带走。
 
+【功能开关（默认全部开启，可在「设置」页最下方逐项关闭）】
+- 分片并发下载（普通模式 8 路）：HLS/DASH 分片最多 8 路并行；关闭后统一单路。安全模式始终单路。
+- 直链大文件多连接分片下载（普通模式）：≥8MB 且服务器支持 Range 的直链视频分 2–4 段并行下载，失败自动回退单连接续传；安全模式不启用。
+- 直播首选流失败时自动降档重试：首选清晰度/协议录制失败时，依次尝试解析器给出的其它清晰度（最多 3 个备选；安全模式最多 1 个）。
+- 同时保存视频元数据与封面（普通模式）：额外保存 .info.json 与封面图；安全模式不保存。
+- 安全模式下载限速 1MB/s：yt-dlp 加 --limit-rate 1M，直链按 1MB/s 节流。
+- 安全模式任务间隔延迟 1.5 秒：每个任务完成后稍等再处理下一个。
+- 安全模式请求头消毒：只保留必要请求头并清除控制字符；被站点拒绝（400/403/416）时自动换回原始请求头重试一次。
+- 安全模式日志脱敏：诊断日志里的链接只留域名与路径，Cookie / auth_key / signature 等值抹成 ***。
+- 安全模式任务结束即删临时 Cookie：每个任务结束后删除临时导出的 cookies.txt。
+- 安全模式直播降档更保守：直播失败时最多只降档尝试 1 个备选流。
+- 安全模式不因切清晰度重复下载：安全模式下把同一视频切到更高清晰度时不再额外下载/替换已保存版本。
+- 开关生效方式：点「保存设置」后立即写入开关文件；正在进行的任务沿用开始时的设置，之后新建的任务按新开关执行，无需重启软件，也不会打断正在进行的下载或录制。反复开关不会产生重复任务或损坏配置。
+- HLS 广告分片过滤（v4.0.0 新增，默认开）：录制/下载 HLS 时剔除 CUE-OUT～CUE-IN 广告段分片与命中广告关键词的分片，过滤失败自动回退原始地址重试，不影响正常保存。
+- 站点专用提取器（v4.4.1，默认开）：按站点选择最强提取方案，只读取站点公开页面/接口本来就发送给普通播放器的媒体地址，不破解 DRM、不绕过付费墙/登录/验证码；未命中或原生直链下载失败会自动回退 yt-dlp 通用解析，原本能下的链接不会变差。
+  · 走 yt-dlp 上游完整提取器（v4.4.0 中全部海外注册站也保持 yt-dlp 第一优先）：哔哩哔哩（WBI、DASH 1080P+/4K、多 P、番剧、字幕，保留本软件 backupUrl 高速 CDN 补丁）、腾讯视频（cKey 多档 HLS/MP4 + 字幕）、AcFun（多清晰度 m3u8 + 番剧）、微博、小红书、西瓜视频、YouTube（多客户端/JS 挑战/字幕/直播）、TikTok（web/app API 多清晰度）、Twitch、Vimeo、Dailymotion、Reddit 等海外站点；虎牙视频也走 yt-dlp。
+  · 海外站点二级原生兜底（v4.4.0 移植）：yt-dlp 失败后自动调用海外适配层（移植自 lux / Douyin_TikTok_Download_API / DouyinLiveRecorder 的页面/接口解析）：17 个海外视频专属解析器（YouTube、X/Twitter、Facebook、Instagram、TikTok、Vimeo、Reddit、Pinterest、Tumblr、VK、Odysee、BitChute、Rumble、Threads、OK.ru、Kwai、Triller）+ 11 个海外直播处理器（YouTube、Twitch、TikTok、SOOP、CHZZK、Showroom、TwitCasting、17LIVE、LangLive、Picarto、Shopee Live）+ 全部海外注册站的通用页面兜底（JSON-LD VideoObject / og:video / video 标签 / m3u8 / mp4）；Threads、OK.ru、Kwai、Triller 以及 LangLive、Shopee Live 改原生优先。TikTok 签名模块 X-Dynosaur / X-Gnarly / X-Bogus 已与上游逐字节校验一致；海外直播保持 yt-dlp 优先、失败后再原生兜底。
+  · v4.4.0 全量上游移植（`src/extra_extractors.py`）：lux 剩余全部提取器（Eporner/XVideos/StreamTape/PH/UDN/Zing MP3/pixivision/半次元/极客时间/虎扑/糖豆/秒拍/新片场/喜马拉雅/音悦台 + B站/AcFun/微博/小红书/腾讯/爱奇艺/优酷/芒果/西瓜/斗鱼视频/虎牙视频/知乎/网易视频/网易云 MV 的二级原生兜底）与 DLR 剩余全部直播平台（YY/千度热播/猫耳FM/网易Look/酷狗/花椒/流星/畅聊/映客/音播/嗨秀/乐嗨/VV星球/漂漂/花猫/六间房/淘宝/京东/连接直播/来秀/Blued/百度直播/Bigo/PandaTV/WinkTV/FlexTV/PopkonTV/LiveMe/FACEIT + B站/斗鱼/微博/AcFun/网易CC/知乎/小红书/快手/咪咕/SOOP 本土站），覆盖注册表 160 站 / 海外 91 站；纯直播站点默认原生优先，B站/斗鱼/微博/AcFun 直播保持 yt-dlp 优先并加原生兜底。JS 签名全部改为纯 Python 标准库：海秀排序查询串+MD5、淘宝 mtop MD5、LiveMe MD5 链、来秀请求头 MD5、Look weapi 双 AES-128-CBC + RSA；Look AES 已与 Node crypto 标准向量对照通过。另补齐 Tab 页/标签页的直播主机识别与 `tb.cn`/`3.cn`/知乎 people 直播判定。咪咕直播的 ddCalcu 依赖上游在线 WASM 计算器，不做虚假复刻，取不到时由 yt-dlp 兜底。
+  · 抖音视频（移植 Douyin_TikTok_Download_API）：浏览器 Cookie 带 UIFID 时走官方 web 详情接口（ABogus + x-secsdk-web-signature 签名，多码率无水印）；没有 UIFID 时不发无谓请求，直接用分享页 _ROUTER_DATA 解析（无水印原片多码率，实测原画 1080）；接口失败自动回退分享页。
+  · 抖音直播（移植 Douyin_TikTok_Download_API + DouyinLiveRecorder）：web-enter 接口（ttwid + s_v_web_id + 假 msToken + ABogus，无需登录/UIFID，实测 12 路 HLS + 14 路 FLV）解析 SDK origin/uhd/hd/md/sd/ld 原画流；主播未开播直接判定；接口 403/异常才回退页面内嵌 stream_url 解析。
+  · 虎牙直播（DouyinLiveRecorder 思路）：mp.huya.com profileRoom 接口取已签名 hls/flv multiLine，按 webPriorityRate 排序；某 CDN 节点失败时自动降档到下一备选流。
+  · 快手（lux 思路）：先 GET 领 Cookie 再请求作品页、解析 photoUrl 与页面状态多流，支持短链与 /f/<id> 落地页；好看视频（lux + 页面状态）：curVideoMeta 多清晰度，兜底 video 标签/playurl/og；加密页（encrptedVideoMeta）如实回退 yt-dlp。
+  · 浏览器 Cookie 自动注入：链接下载会从浏览器抓取采集的 browser_cookies.json 里只挑该站关联域、未过期、路径/主机匹配的 Cookie，生成一次性临时 cookies.txt 交给 yt-dlp（任务结束即删，多任务并发互不覆盖）；原生提取器同样带该站 Cookie 头。B站高清/大会员、YouTube 年龄限制、微博/小红书登录可见内容等因此更可用。
+  · 直播链接（live.douyin.com、虎牙房间页）不会被当成普通视频下载，而是进入直播判定与录制；开关关闭后新任务直接走 yt-dlp 链路；日志只显示标题/清晰度/UP 主，不打印带签名的直链地址。
+【高级抓取选项（v4.0.0 新增，设置页「高级抓取选项」，全部可选、默认保持旧行为）】
+- 站点黑白名单：关闭 / 黑名单 / 白名单；名单一行一个，支持 youtube.com、*.twitch.tv、哔哩哔哩 或直接粘贴网址（自动取域名、去 www.）；自动保存与链接下载共用，被拦截的任务直接跳过不联网。改动需保存设置后重载 worker 生效。
+- 命名模板：可用 {title} {id} {site} {uploader} {date} 组合文件名；留空沿用旧默认命名；非法占位符或非法字符会保存失败并提示，运行时遇到非法模板自动回退默认命名。
+- 下载历史档案：自动保存、直播录制、链接下载完成后写入 下载历史档案（captureRoot\download_history.jsonl），自动裁剪只留最近约 3000 条；记录里的链接已去掉 ? 查询串和 # 锚点，不保存签名/token。
+- 多音轨与字幕：首选音轨语言（如 zh,en）按语言排序优先选音轨；字幕语言（如 zh,en）另存字幕文件，或选「内嵌进视频」（需要 ffmpeg，缺 ffmpeg 时自动改为另存）。
+- 只下载指定时间段：如 00:01:00-00:05:00 或多段 10:00-20:00, 30:00-inf；需要 ffmpeg，仅链接下载通道生效。
+- 直播从头下载：链接下载直播时从开头（而不是当前时刻）开始保存（yt-dlp --live-from-start）。
+- 合集 / 播放列表批量下载：勾选后链接下载会下载整个合集/播放列表，可在「合集范围」填 1-10 或 1,3,5-8（1–2000）；模板里没有 {id} 时自动补 _id 防止重名覆盖；部分条目失败时保留已成功的文件并提示成功数量。
+- 直播分段录制：设置每段时长（1–720 分钟，0=不分段）；每段录满即封装保存为 原名_part01.mp4、原名_part02.mp4… 并写入下载历史，直到直播结束或达到总时长上限。
+- 保存队列暂停 / 继续：首页「⏸ 暂停保存队列」暂停派发新的自动保存任务与开播监控（正在进行的任务不受影响），点「▶ 继续保存队列」恢复；状态保存在 captureRoot\queue_pause.json。
+- 开播监控：在设置页粘贴直播间或直播页网址点「添加监控」，后台默认每 60 秒检测一次，开播即自动录制，结束后冷却 5 分钟再检测下一次开播；最多 50 个监控项。
+- 生效方式：「站点黑白名单 / 命名模板 / 音轨字幕 / 时间段 / 直播从头 / 分段 / 广告关键词」在点「保存设置」后会自动重载下载进程生效；「暂停/继续保存队列」与「开播监控」即时生效。
+
 【常见问题】
 - 网页视频或 B站客户端没保存：确认「网页视频」页已勾选对应浏览器/客户端并已开启自动保存；手动重启模式下浏览器要点「重新打开所选浏览器」，客户端要点首页「重新打开所选客户端」（自动重启模式只重开开启时已经打开的，未打开的浏览器需自己打开后再点「重新打开所选浏览器」接入）；先开启软件，再打开视频并实际播放；查看保存记录里的失败原因。
 - 抖音没保存：自动重启模式会重开已打开的抖音，未打开时你打开抖音后会自动接管；手动重启模式下打开抖音后需点首页「重新打开所选客户端」；修改端口后要按上述方式重开抖音。
 - 提示登录/人机验证或「无法下载验证码内容」：站点返回的是验证码/风控页，不是视频文件；先在浏览器完成验证或登录，降低并发，或切换可用的外部网络出口（软件不改代理配置）。
 - YouTube/X 没保存：确认外部网络可用；YouTube 可能要求登录或更换节点；X 推文需公开且包含视频，部分推文需登录。
-- 百度好看/百度系没保存：需要在浏览器中实际点击播放，由通用媒体嗅探抓取。
+- 海外站点解析失败：软件会先用 yt-dlp 完整提取器（多清晰度 DASH/字幕/播放列表），失败后再走移植的海外原生兜底（YouTube、X、Facebook、Instagram、TikTok、Vimeo、Reddit、Twitch、Rumble、SOOP、CHZZK、Showroom、TwitCasting、17LIVE、LangLive、Picarto、Shopee Live 等）；两步都失败时日志会显示原始 yt-dlp 错误与兜底错误。先在 Edge/Chrome 登录对应站点并确保外部网络可用；大部分海外/国内站点均已纳入原生与兜底适配（含需登录 Cookie 的成人站与 JS 签名平台）；登录/验证码/地区限制需先在浏览器完成登录并保持外部网络可用。
+- 百度好看/百度系没保存：新版好看视频页面对视频信息做了加密，原生适配器会如实回退 yt-dlp；此时需要在浏览器中实际点击播放，由通用媒体嗅探或 yt-dlp 抓取。
+- 链接下载提示「原生适配未命中，改用 yt-dlp…」：说明该站点走原生方案（抖音/快手/好看）但这次没取到（如页面改版、需要登录），软件会自动继续走 yt-dlp，无需手动处理；想完全走 yt-dlp 链路可在设置页关闭「站点专用提取器（v4.4.1）」开关。
 - 抖音/浏览器打不开、黑屏或断网：打开「检查与日志」点「恢复正常网络」，或停止后重新开启自动保存。
 - 付费/DRM/加密直播：不支持保存。
 - 证书清理：在 certmgr.msc →「受信任的根证书颁发机构」中只删除本软件的 mitmproxy 证书。
@@ -93,13 +135,13 @@ English Guide
 - Switching videos: jumps, recommendations, collections, parts and episodes are saved separately; in-flight segments never mix into the new video and duplicates are avoided.
 - Live streams: HLS / DASH / FLV streams and supported live pages (YouTube, Twitch, Kick, Douyu, Huya, etc.). Default records until the live ends; or set a 1–180 minute limit / disable live recording. Stops on stream end, disconnect, or about 2 minutes without new data; saves MP4, falling back to playable .ts if remuxing fails. Paid DRM, encrypted live streams, captcha/login walls are unsupported.
 - Link download: Douyin share links save the watermark-free original; other sites use built-in yt-dlp + ffmpeg to merge H.264/AAC.
-- 109 sites are categorized and adapted (full list below); unlisted sites playing standard media streams are also captured by generic sniffing. Some sites require signing in to the browser; overseas sites need an available external network connection on this PC (the app never edits system proxy settings). DRM, paid content, logins and captchas are never bypassed.
+- 160 sites (91 overseas) are categorized and adapted (full list below); unlisted sites playing standard media streams are also captured by generic sniffing. Some sites require signing in to the browser; overseas sites need an available external network connection on this PC (the app never edits system proxy settings). DRM, paid content, logins and captchas are never bypassed.
 
-[Supported Sites by Category (109 total)]
-- China video platforms (22): Bilibili, Xigua Video, Tencent Video, iQIYI, Youku, Mango TV, AcFun, Huya Video, Douyu Video, CCTV, Yangshipin, Sohu Video, LeTV, PPTV, Migu Video, Phoenix Video, Sina Video, NetEase Video, 1905 Movie Network, Baidu Haokan, Baidu Video, Baidu Baike Video
-- China short video & social (12): Douyin, Kuaishou, Weibo, Xiaohongshu, Zhihu Video, Toutiao Video, Pear Video, Meipai, Weishi, Pipixia, Douban Videos, The Paper Video
-- Global video platforms (26): YouTube, X, Vimeo, Dailymotion, Twitch, Rumble, Odysee, BitChute, Newgrounds, Archive.org, Coub, Vevo, Niconico, ABEMA, TVer, Naver TV, Kick, iQIYI International, WeTV, Tubi, Pluto TV, Streamable, Imgur, 9GAG, Vidyard, Patreon
-- Global short video & social (12): TikTok, Instagram, Facebook, Reddit, VK, OK.ru, Pinterest, Tumblr, Snapchat, Likee, Triller, Kwai
+[Supported Sites by Category (160 total)]
+- China video platforms (32): Bilibili, Xigua Video, Tencent Video, iQIYI, Youku, Mango TV, AcFun, Huya Video, Douyu Video, CCTV, Yangshipin, Sohu Video, LeTV, PPTV, Migu Video, Phoenix Video, Sina Video, NetEase Video, 1905 Movie Network, Baidu Haokan, Baidu Video, Baidu Baike Video, YY Live, Baidu Live, NetEase Look Live, Geekbang, Hupu, Tangdou, Miaopai, Xinpianchang, Ximalaya, YinYueTai
+- China short video & social (30): Douyin, Kuaishou, Weibo, Xiaohongshu, Zhihu Video, Toutiao Video, Pear Video, Meipai, Weishi, Pipixia, Douban Videos, The Paper Video, Blued Live, Qiandurebo, MaoerFM Live, Kugou Live, Huajiao, Liuxing, Changliao, Inke Live, Yinbo, Haixiu/Lehai, VVXQIU, PPLive/Huamao, 6Room Live, Taobao Live, JD Live, Lailianjie, Laixiu, Bcy
+- Global video platforms (48): YouTube, X, Vimeo, Dailymotion, Twitch, Rumble, Odysee, BitChute, Newgrounds, Archive.org, Coub, Vevo, Niconico, ABEMA, TVer, Naver TV, Kick, iQIYI International, WeTV, Tubi, Pluto TV, Streamable, Imgur, 9GAG, Vidyard, SOOP Live, CHZZK, TwitCasting, SHOWROOM, 17LIVE, LangLive, Picarto, Shopee Live, Patreon, Eporner, XVideos, StreamTape, PH, UDN Video, Zing MP3, pixivision, Bigo Live, PandaTV, WinkTV, FlexTV / TTingLive, PopkonTV, LiveMe, FACEIT
+- Global short video & social (13): TikTok, Threads, Instagram, Facebook, Reddit, VK, OK.ru, Pinterest, Tumblr, Snapchat, Likee, Triller, Kwai
 - News & media video (26): BBC, CNN, NBC News, ABC News, CBS News, Fox News, Sky News, Reuters, The Guardian, The New York Times, The Washington Post, DW, Al Jazeera, France 24, Bloomberg, ESPN, TED, IMDb, NBA, CGTN, Tencent News Video, Huanqiu Video, Qilu Video, China Daily, People's Video, Xinhua Video
 - TV, courses & more (11): Arte, ARD Mediathek, ZDF, France.tv, RTVE, SVT Play, NRK TV, DR TV, Udemy, CBS, MTV
 

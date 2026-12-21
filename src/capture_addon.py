@@ -25,12 +25,18 @@ import json
 import mmap
 import os
 import re
+import ssl
 import threading
 import time
 import urllib.parse
 import urllib.request
 
 from mitmproxy import http
+
+try:
+    import download_confirm as _download_confirm
+except Exception:
+    _download_confirm = None
 
 
 def _desktop_dir():
@@ -60,7 +66,10 @@ for _d in (ROOT, OUT):
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 BASE_HDR = {"User-Agent": UA, "Referer": "https://www.douyin.com/", "Accept": "*/*",
-            "Accept-Language": "zh-CN,zh;q=0.9"}
+            "Accept-Language": "zh-CN,zh;q=0.9", "Accept-Encoding": "identity"}
+# 桌面端不再设固定文件大小上限：超过 1 GB 时由 download_confirm 跨进程询问用户是否继续，
+# 是否写得下由磁盘实际剩余空间决定（不足时给出明确中文提示并停止，避免无限重试）。
+# 旧 500MB / 4GB 上限会误杀 4K 长视频（如实测 35 分钟 4K 视频超过 500MB 被算作 file too large）。
 
 _lock = threading.RLock()
 _catalog = {}       # aweme_id -> info
@@ -240,7 +249,23 @@ def _ingest_feed_body(body):
 
 # ---------- HTTP 小工具 ----------
 # 抖音 CDN 为国内直连资源，显式禁用系统/环境代理，避免系统代理残留或外部代理拖慢/切断抓取。
-_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def _ssl_context():
+    """系统证书库 + certifi 补充（Windows 便携 runtime 缺部分公共根证书时仍可正常校验）。"""
+    try:
+        ctx = ssl.create_default_context()
+    except Exception:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.check_hostname = True
+    try:
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+    except Exception:
+        pass
+    return ctx
+
+
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=_ssl_context()))
 def _open(url, rng=None, timeout=30, headers=None):
     h = dict(BASE_HDR)
     if headers:
@@ -363,6 +388,34 @@ def _match_catalog(dur_ms, w, h):
     return best[2], why
 
 
+def _move_into_place(part, dest):
+    """把 .part 原子改名为最终文件；若目标文件正被播放器占用（Windows PermissionError），
+    自动改用带序号的新文件名，避免同一个视频因文件被占用而整次保存失败。"""
+    try:
+        os.replace(part, dest)
+        return dest
+    except PermissionError:
+        base, ext = os.path.splitext(dest)
+        for i in range(2, 100):
+            alt = "%s_%d%s" % (base, i, ext)
+            if os.path.exists(alt):
+                continue
+            try:
+                os.replace(part, alt)
+                return alt
+            except PermissionError:
+                continue
+        raise
+
+
+class _DownloadDeclined(Exception):
+    """用户在 >1GB 确认弹窗中选择取消；不重试其它候选地址。"""
+
+
+class _DiskSpaceStop(Exception):
+    """磁盘空间不足；换候选地址也无法解决，直接停止重试。"""
+
+
 def _download_h264(aweme, dur_ms, fid, why, live_url=None):
     aweme_id = aweme["aweme_id"]
     skip_file = None
@@ -396,26 +449,53 @@ def _download_h264(aweme, dur_ms, fid, why, live_url=None):
         if u not in urls:
             urls.append(u)
     last_err = ""
+    skipped_large = ""
     ok = False
+    confirm_checked = False
     try:
         for u in urls[:5]:
             try:
                 t0 = time.time()
                 total = 0
                 cl = 0
+                last_disk_check = 0
                 with _open(u, None, 180) as r, open(part, "wb") as f:
                     try:
                         cl = int(r.headers.get("Content-Length") or 0)
                     except Exception:
                         cl = 0
+                    if cl > 0 and _download_confirm is not None and not confirm_checked \
+                            and _download_confirm.needs_confirm(cl):
+                        confirm_checked = True
+                        allow, why_c = _download_confirm.request_confirmation(
+                            cl, title=desc, site="抖音", kind="capture")
+                        if not allow:
+                            skipped_large = _download_confirm.declined_message(cl, why_c)
+                            raise _DownloadDeclined(skipped_large)
+                    if _download_confirm is not None:
+                        _disk_err = _download_confirm.disk_space_problem(part, cl if cl > 0 else 0)
+                        if _disk_err:
+                            raise _DiskSpaceStop(_disk_err)
                     while True:
                         chunk = r.read(262144)
                         if not chunk:
                             break
                         f.write(chunk)
                         total += len(chunk)
-                        if total > 500 * 1024 * 1024:
-                            raise ValueError("file too large")
+                        if _download_confirm is not None:
+                            if not confirm_checked and _download_confirm.needs_confirm(total):
+                                confirm_checked = True
+                                allow, why_c = _download_confirm.request_confirmation(
+                                    total, title=desc, site="抖音", kind="capture")
+                                if not allow:
+                                    skipped_large = _download_confirm.declined_message(total, why_c)
+                                    raise _DownloadDeclined(skipped_large)
+                            if total - last_disk_check >= 32 * 1024 * 1024:
+                                last_disk_check = total
+                                _rem = max(0, cl - total) if cl > 0 else 0
+                                _disk_err = _download_confirm.disk_space_problem(part, _rem)
+                                if _disk_err:
+                                    raise _DiskSpaceStop(_disk_err)
                 if total < 50000:
                     last_err = "too-small %d" % total
                     continue
@@ -425,17 +505,27 @@ def _download_h264(aweme, dur_ms, fid, why, live_url=None):
                 if not _mp4_ok(part):
                     last_err = "not-h264-mp4"
                     continue
-                os.replace(part, dest)
+                final_dest = _move_into_place(part, dest)
                 secs = time.time() - t0
                 with _lock:
-                    _saved[aweme_id] = fname
+                    _saved[aweme_id] = os.path.basename(final_dest)
                 _persist_saved()
                 _log({"t": time.strftime("%H:%M:%S"), "event": "saved", "aweme_id": aweme_id, "title": desc,
                       "why": why, "dur_ms": dur_ms, "bytes": total, "secs": round(secs, 1),
-                      "file": dest, "fid": fid})
+                      "file": final_dest, "fid": fid})
                 ok = True
                 return
+            except _DownloadDeclined as e:
+                last_err = str(e)
+                skipped_large = last_err
+                break
+            except _DiskSpaceStop as e:
+                last_err = str(e)
+                break
             except Exception as e:
+                if getattr(e, "errno", None) == 28:  # ENOSPC
+                    last_err = "磁盘空间不足：写入失败（磁盘已满）"
+                    break
                 last_err = repr(e)[:200]
                 continue
     finally:
@@ -451,8 +541,12 @@ def _download_h264(aweme, dur_ms, fid, why, live_url=None):
                 _seen_fid.discard(fid)
                 _seen_aid.pop(fid, None)
         if not ok:
-            _log({"t": time.strftime("%H:%M:%S"), "event": "failed", "aweme_id": aweme_id,
-                  "err": last_err, "fid": fid})
+            if skipped_large:
+                _log({"t": time.strftime("%H:%M:%S"), "event": "skip-large", "aweme_id": aweme_id,
+                      "title": desc, "err": skipped_large, "fid": fid})
+            else:
+                _log({"t": time.strftime("%H:%M:%S"), "event": "failed", "aweme_id": aweme_id,
+                      "err": last_err, "fid": fid})
 
 
 # Made by Glum Ghost (666906) · GitHub: https://github.com/666906 · Follow for updates

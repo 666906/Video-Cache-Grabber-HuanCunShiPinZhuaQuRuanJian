@@ -25,6 +25,7 @@
 import ctypes
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -36,10 +37,11 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLayout, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QPushButton, QFrame, QTabWidget, QTreeWidget, QTreeWidgetItem, QHeaderView, QTextEdit,
     QLineEdit, QProgressBar, QCheckBox, QComboBox, QSpinBox, QFileDialog, QMessageBox,
-    QAbstractItemView, QScrollArea, QSizePolicy, QDialog,
+    QAbstractItemView, QScrollArea, QSizePolicy, QDialog, QListWidget, QListWidgetItem,
 )
 
 import app_core as core
+import download_confirm as _download_confirm
 import i18n as _i18n
 import site_registry as _sites
 from i18n import T, TF, get_language, set_language
@@ -171,6 +173,7 @@ QLabel#sitePanelTitle { color: #111827; font-size: 13px; font-weight: 700; }
 QLabel#siteCatTitle { color: #374151; font-size: 12px; font-weight: 700; }
 QLabel#siteChip { background: #eef2ff; color: #3730a3; border: 1px solid #dbe3ff; border-radius: 9px; padding: 2px 7px; font-size: 12px; }
 QLabel#siteChipSniff { background: #f3f4f6; color: #4b5563; border: 1px solid #e5e7eb; border-radius: 9px; padding: 2px 7px; font-size: 12px; }
+QLabel#siteChipOffline { background: #f8f9fa; color: #9ca3af; border: 1px dashed #d1d5db; border-radius: 9px; padding: 2px 7px; font-size: 12px; }
 QScrollArea#siteScroll { border: 1px solid #e5e7eb; border-radius: 8px; background: #fbfcfe; }
 QLabel#statusText { color: #4b5563; font-size: 15px; }
 QLabel#secTitle { font-size: 15px; font-weight: 700; color: #1f2937; }
@@ -593,6 +596,14 @@ class MainWindow(QMainWindow):
         self.btn_toggle.setProperty("state", "off")
         self.btn_toggle.clicked.connect(self.on_toggle)
         top.addWidget(self.btn_toggle, 0, Qt.AlignVCenter)
+        # 保存队列暂停/继续（v4.0.0）：暂停后不再处理新任务，正在下载的任务先完成
+        self.btn_queue_pause = QPushButton(T("⏸ 暂停保存队列", "⏸ Pause queue"))
+        self.btn_queue_pause.setCursor(Qt.PointingHandCursor)
+        self.btn_queue_pause.clicked.connect(self.on_toggle_queue_pause)
+        self.btn_queue_pause.setToolTip(T(
+            "暂停后不再处理新的保存任务（正在下载的任务会先完成），新任务留在队列里不丢失；点「继续保存队列」后按原顺序继续。",
+            "When paused, new save tasks are not processed (the task in progress finishes first) and stay queued; click Resume to continue in order."))
+        top.addWidget(self.btn_queue_pause, 0, Qt.AlignVCenter)
         cl.addLayout(top)
 
         infobox = QFrame()
@@ -612,13 +623,13 @@ class MainWindow(QMainWindow):
         client_row.addWidget(QLabel(T("客户端重启方式：", "Client reopen mode:")))
         self.cmb_client_reopen = QComboBox()
         self.cmb_client_reopen.addItem(
-            T("自动重启（默认）：开启自动保存时只重开已打开的抖音 / 哔哩哔哩客户端",
-              "Auto (default): reopen running Douyin / Bilibili apps when auto-save starts"), True)
+            T("自动重启（默认，仅重开已打开的）",
+              "Auto (default, running only)"), True)
         self.cmb_client_reopen.addItem(
-            T("手动重启：只在你点「重新打开所选客户端」时重开",
-              "Manual: reopen only when you click \"Reopen selected clients\""), False)
+            T("手动重启（点按钮才重开）",
+              "Manual (reopen button only)"), False)
         self.cmb_client_reopen.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.cmb_client_reopen.setMinimumContentsLength(44)
+        self.cmb_client_reopen.setMinimumContentsLength(24)
         self.cmb_client_reopen.currentIndexChanged.connect(self.on_client_reopen_changed)
         client_row.addWidget(self.cmb_client_reopen)
         self.btn_restart_clients = self._btn(
@@ -627,8 +638,8 @@ class MainWindow(QMainWindow):
         client_row.addStretch(1)
         cl.addLayout(client_row)
         client_hint = QLabel(T(
-            "自动重启只重开开启时已经打开的客户端，不会主动弹出未打开的抖音/哔哩哔哩；手动重启只在点「重新打开所选客户端」时重开。哔哩哔哩客户端保持普通联网。",
-            "Auto only restarts clients already running when auto-save starts and never launches closed apps; Manual reopens only via \"Reopen selected clients\". The Bilibili app keeps normal networking."))
+            "只重开开启时已打开的客户端，未打开的不会主动弹出；哔哩哔哩客户端保持普通联网。",
+            "Only clients already running are reopened; closed apps are never launched. The Bilibili app keeps normal networking."))
         client_hint.setObjectName("hint")
         client_hint.setWordWrap(True)
         cl.addWidget(client_hint)
@@ -671,7 +682,19 @@ class MainWindow(QMainWindow):
 
     # ================================================================== 网页视频页
     def _build_browser(self, page):
-        lay = QVBoxLayout(page)
+        # 网页视频页内容较多：放入纵向滚动区，窗口较矮时也不会挤压/重叠控件
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        inner = QWidget()
+        inner.setObjectName("settingsHolder")
+        scroll.setWidget(inner)
+        outer.addWidget(scroll)
+        lay = QVBoxLayout(inner)
         lay.setContentsMargins(20, 16, 20, 14)
         lay.setSpacing(10)
 
@@ -685,16 +708,12 @@ class MainWindow(QMainWindow):
         cl.addWidget(title)
 
         desc = QLabel(T(
-            "开启「自动保存」后，在 Edge 或 Chrome 里播放网页视频，软件会自动保存完整视频；不会修改系统代理。\n"
-            "浏览器重启方式可在下方选择：自动重启（默认）只重开开启时已经打开的所选浏览器，未打开的绝不会主动弹出；手动重启只在你点「重新打开所选浏览器」时才重开。\n"
-            "播放中切换清晰度：自动升级为更高清，默认替换旧文件（可在「设置」关闭替换，改为保留旧视频另存高清）；切换视频：自动识别新视频分别保存，不会混流或多存重复文件。\n"
-            "哔哩哔哩电脑客户端（桌面版）同样支持：在客户端里看视频会自动保存，支持分 P、合集、切集以及切换清晰度；客户端保持普通联网，不需要代理。\n"
-            "支持网站按类别列在下方：蓝色为专用适配/页面解析型，灰色为通用媒体嗅探型；部分视频需要先登录对应账号，付费 DRM 内容除外。",
-            "With Auto-save running, play web videos in Edge or Chrome and the app saves the complete video automatically; the system proxy is never changed.\n"
-            "Choose the browser reopen mode below: Auto (default) reopens only selected browsers already running when auto-save starts and never launches closed ones; Manual reopens them only when you click \"Reopen selected browsers\".\n"
-            "Quality changes while playing: automatically upgrades to higher quality and replaces the old file by default (turn replacement off in Settings to keep the old video and save the HD copy separately). Switching videos: each new video is detected and saved separately — no mixed streams or extra duplicate files.\n"
-            "The Bilibili desktop app is also supported: videos watched in the app are saved automatically, including parts, collections, episode switches and quality changes; the app keeps normal networking and needs no proxy.\n"
-            "Supported sites are listed by category below: blue = dedicated adapter / page parser, grey = generic media sniffing. Some videos require signing in first; paid DRM content is excluded."))
+            "播放 Edge/Chrome 网页视频或哔哩哔哩客户端视频时自动保存，不修改系统代理。\n"
+            "自动重启（默认）只重开已打开的所选浏览器，未打开的不弹出；手动模式点「重新打开所选浏览器」才重开（保留登录和标签页）。\n"
+            "播放中切换清晰度自动保留更高清版本，切换视频分别保存、不混流；部分内容需要先登录对应账号（付费 DRM 除外）。",
+            "Saves web videos played in Edge/Chrome and Bilibili desktop videos automatically; never changes the system proxy.\n"
+            "Auto (default) reopens only selected browsers already running (closed browsers are never launched); Manual reopens only via \"Reopen selected browsers\" (sign-ins and tabs kept).\n"
+            "Quality changes keep the higher-quality copy; switching videos saves each separately without mixing streams. Some content needs sign-in (paid DRM excluded)."))
         desc.setObjectName("infoText")
         desc.setTextFormat(Qt.PlainText)
         desc.setWordWrap(True)
@@ -706,23 +725,23 @@ class MainWindow(QMainWindow):
         spl = QVBoxLayout(site_panel)
         spl.setContentsMargins(12, 8, 12, 8)
         spl.setSpacing(5)
-        n_sites = _sites.count_sites()
-        spt = QLabel(TF("支持网站分类（共 {n} 个，每个网站单独列出）",
-                        "Supported sites by category ({n} sites, each listed separately)", n=n_sites))
+        n_sites = _sites.count_active_sites()
+        _n_off = len(_sites.offline_sites())
+        spt = QLabel(TF("支持网站分类（{n} 个可用站点，每个网站单独列出；另有 {off} 个已停运站点灰显标注）",
+                        "Supported sites by category ({n} available sites, each listed separately; {off} shut-down sites shown greyed out)",
+                        n=n_sites, off=_n_off))
         spt.setObjectName("sitePanelTitle")
         spl.addWidget(spt)
-        legend = QLabel(T("蓝色 = 专用适配/页面解析型；灰色 = 通用媒体嗅探型；未列出的普通网站，只要播放标准 MP4/WebM/FLV/HLS/DASH 媒体流也会自动抓取。"
-                          "付费 DRM 和需要登录/验证码但未登录的内容除外；检测到直播流时默认不限时录制，直到直播结束（也可在设置里改为限时录制 1–180 分钟或关闭）。",
-                          "Blue = dedicated adapter / page parser; grey = generic media sniffing. Unlisted ordinary sites are also captured when they play standard MP4/WebM/FLV/HLS/DASH streams. "
-                          "Paid DRM and login/captcha content (when not signed in) are excluded; live streams are recorded without a time limit by default, until the stream ends; you can also switch to a 1–180 minute limit or disable live recording in Settings."))
+        legend = QLabel(T("蓝色 = 专用适配/页面解析；灰色 = 通用媒体嗅探。未列出的普通网站播放标准 MP4/FLV/HLS/DASH 时也会抓取；直播默认录到结束。",
+                          "Blue = dedicated adapter/parser; grey = generic sniffing. Unlisted sites are also captured for standard MP4/FLV/HLS/DASH; live streams record until they end."))
         legend.setObjectName("hint")
         legend.setWordWrap(True)
         spl.addWidget(legend)
         site_scroll = FlowScrollArea()
         site_scroll.setObjectName("siteScroll")
         site_scroll.setWidgetResizable(True)
-        site_scroll.setMinimumHeight(132)
-        site_scroll.setMaximumHeight(190)
+        site_scroll.setMinimumHeight(112)
+        site_scroll.setMaximumHeight(150)
         site_holder = QWidget()
         site_holder.setObjectName("settingsHolder")
         svl = QVBoxLayout(site_holder)
@@ -746,10 +765,16 @@ class MainWindow(QMainWindow):
             sp.setHeightForWidth(True)
             flow_host.setSizePolicy(sp)
             for idx, site in enumerate(cat["sites"]):
-                chip = QLabel(T(site["zh"], site["en"]))
-                chip.setObjectName("siteChipSniff" if site.get("mode") == "sniff" else "siteChip")
+                chip = QLabel(T(site["zh"], site["en"]) + (T("（已停运）", " (offline)") if site.get("offline") else ""))
+                if site.get("offline"):
+                    chip.setObjectName("siteChipOffline")
+                else:
+                    chip.setObjectName("siteChipSniff" if site.get("mode") == "sniff" else "siteChip")
                 chip.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
-                if site.get("mode") == "sniff":
+                if site.get("offline"):
+                    chip.setToolTip(T("该站点已停服/域名失效，不再计入可用适配：" + str(site.get("offline_zh") or ""),
+                                      "This site is offline and no longer counted as supported: " + str(site.get("offline_en") or "")))
+                elif site.get("mode") == "sniff":
                     chip.setToolTip(T("通用媒体嗅探：播放时抓取 MP4/WebM/FLV/HLS/DASH",
                                       "Generic media sniffing: captures MP4/WebM/FLV/HLS/DASH during playback"))
                 elif site.get("mode") == "special":
@@ -786,12 +811,12 @@ class MainWindow(QMainWindow):
         reopen_row.setSpacing(10)
         reopen_row.addWidget(QLabel(T("浏览器重启方式：", "Browser reopen mode:")))
         self.cmb_browser_reopen = QComboBox()
-        self.cmb_browser_reopen.addItem(T("自动重启（默认）：开启自动保存时只重开已打开的所选浏览器",
-                                          "Auto (default): reopen only browsers already running when auto-save starts"), True)
-        self.cmb_browser_reopen.addItem(T("手动重启：只在你点「重新打开所选浏览器」时重开",
-                                          "Manual: reopen only when you click \"Reopen selected browsers\""), False)
+        self.cmb_browser_reopen.addItem(T("自动重启（默认，仅重开已打开的）",
+                                          "Auto (default, running only)"), True)
+        self.cmb_browser_reopen.addItem(T("手动重启（点按钮才重开）",
+                                          "Manual (reopen button)"), False)
         self.cmb_browser_reopen.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.cmb_browser_reopen.setMinimumContentsLength(42)
+        self.cmb_browser_reopen.setMinimumContentsLength(24)
         reopen_row.addWidget(self.cmb_browser_reopen)
         reopen_row.addStretch(1)
         cl.addLayout(reopen_row)
@@ -815,8 +840,8 @@ class MainWindow(QMainWindow):
         row.addWidget(self._btn(T("保存选项", "Save options"), self.save_browser_options, kind="green", bold=True))
         self.btn_restart_browsers = self._btn(T("重新打开所选浏览器", "Reopen selected browsers"), self.restart_browsers_now, kind="outline")
         row.addWidget(self.btn_restart_browsers)
-        hint = QLabel(T("自动重启：只重开已打开的所选浏览器（不会主动弹出未打开的）；手动重启：只点此按钮才重开（均保留登录和标签页）",
-                        "Auto: only selected browsers already running are reopened at start (closed browsers are never launched); Manual: reopen only via this button (sign-ins and tabs are kept)"))
+        hint = QLabel(T("重开时保留登录状态和标签页；有未保存的网页请先保存。",
+                        "Sign-ins and tabs are kept when reopening; save unsaved pages first."))
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         row.addWidget(hint, 1)
@@ -875,19 +900,17 @@ class MainWindow(QMainWindow):
             inst = core.detect_browsers()
             e = inst.get("edge") or ""
             c = inst.get("chrome") or ""
-            etxt = TF("✓ 已安装：{p}", "✓ Installed: {p}", p=e) if e else T("✖ 未安装", "✖ Not installed")
-            ctxt = TF("✓ 已安装：{p}", "✓ Installed: {p}", p=c) if c else T("✖ 未安装", "✖ Not installed")
             bexe = (self.cfg.get("bili_exe") if core._is_bili_exe(self.cfg.get("bili_exe") or "")
                     else core.detect_bili_exe(""))
-            btxt = (TF("✓ 已安装：{p}", "✓ Installed: {p}", p=bexe) if bexe
-                    else T("✖ 未检测到（可在「设置」手动选择）", "✖ Not detected (select manually in Settings)"))
-            self.lbl_browser_installed.setText(TF(
-                "本机浏览器  Edge：{e}    Chrome：{c}\n哔哩哔哩电脑客户端：{b}\n"
-                "提示：浏览器重启方式可在下方选择——自动重启（默认）只重开开启时已经打开的所选浏览器，未打开的绝不会主动弹出；手动重启只在点「重新打开所选浏览器」时重开"
-                "（两种方式都会保留登录状态和标签页，有未保存的网页内容请先保存）。哔哩哔哩客户端保持普通联网、不加代理；自动/手动重开由首页「客户端重启方式」控制。",
-                "Local browsers  Edge: {e}    Chrome: {c}\nBilibili desktop app: {b}\n"
-                "Tip: choose the browser reopen mode below — Auto (default) reopens only selected browsers already running when auto-save starts and never launches closed ones; Manual reopens them only when you click \"Reopen selected browsers\" (both keep sign-ins and tabs — save any unsaved web pages first). The Bilibili desktop app keeps normal networking and is never proxied; its Auto/Manual reopen mode is set on the Auto-save tab.",
-                e=etxt, c=ctxt, b=btxt))
+            parts = []
+            if e:
+                parts.append(TF("Edge：{p}", "Edge: {p}", p=e))
+            if c:
+                parts.append(TF("Chrome：{p}", "Chrome: {p}", p=c))
+            if bexe:
+                parts.append(TF("哔哩哔哩客户端：{p}", "Bilibili app: {p}", p=bexe))
+            self.lbl_browser_installed.setText("    ".join(parts))
+            self.lbl_browser_installed.setVisible(bool(parts))
         except Exception:
             pass
 
@@ -1148,6 +1171,7 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+        self._sync_queue_pause_btn()
         if self.busy:
             self.lbl_big.setText("● " + (self.busy_text or T("处理中…", "Working…")))
             self.lbl_big.setStyleSheet("color: #d97706;")
@@ -1315,6 +1339,32 @@ class MainWindow(QMainWindow):
                 self.set_msg(T("✔ 自动保存已开启：去抖音、哔哩哔哩客户端或浏览器里播放视频，保存完成的视频会出现在下方列表。",
                                "✔ Auto-save is on: play videos in Douyin, the Bilibili app or a browser; finished videos appear in the list below."), ok=True)
         self.prev_state = st
+
+    def _sync_queue_pause_btn(self):
+        try:
+            if not hasattr(self, "btn_queue_pause"):
+                return
+            paused = core.queue_paused()
+            self.btn_queue_pause.setText(T("▶ 继续保存队列", "▶ Resume queue") if paused else T("⏸ 暂停保存队列", "⏸ Pause queue"))
+            self.btn_queue_pause.setProperty("state", "on" if paused else "")
+            repolish(self.btn_queue_pause)
+        except Exception:
+            pass
+
+    def on_toggle_queue_pause(self):
+        new_state = not core.queue_paused()
+        ok = core.set_queue_paused(new_state)
+        if not ok:
+            self.set_msg(T("切换保存队列暂停状态失败（请检查数据目录是否可写）",
+                           "Failed to toggle the save queue (check that the data folder is writable)"), ok=False)
+            return
+        self._sync_queue_pause_btn()
+        if new_state:
+            self.set_msg(T("⏸ 已暂停保存队列：正在进行的任务会先完成，之后的新任务会留在队列里，点「继续保存队列」后按顺序继续。",
+                           "⏸ Save queue paused: the task in progress finishes first; new tasks stay queued until you click Resume."), ok=True)
+        else:
+            self.set_msg(T("▶ 已继续保存队列：排队中的任务会按原顺序继续保存。",
+                           "▶ Save queue resumed: queued tasks continue in order."), ok=True)
 
     def on_toggle(self):
         if self.busy:
@@ -1620,8 +1670,8 @@ class MainWindow(QMainWindow):
              T("点击首页「开启自动保存」，在抖音、哔哩哔哩客户端或浏览器里正常播放视频，完整视频会自动保存到电脑。再点一次即可停止，并自动恢复普通联网。",
                "Click \"Start auto-save\" on the home page and play videos normally in Douyin, the Bilibili desktop app or a browser — complete videos are saved to your PC automatically. Click again to stop and restore normal networking.")),
             (T("网页视频", "Web video"),
-             TF("自动保存 Edge 和 Chrome 里播放的网页视频，支持 B站、抖音网页版、百度好看、微博、小红书、快手、YouTube、X 等；「网页视频」页按类别单独列出全部支持网站（共 {n} 个，含国外视频、短视频、新闻媒体、电视课程等）；播放中切换清晰度会保留更高清的一份，默认替换低清旧文件，可在「设置」关闭替换以保留旧视频；切换视频会分别保存且不混流；部分视频需要先登录对应账号。",
-               "Automatically saves web videos played in Edge and Chrome, including Bilibili, Douyin web, Baidu Haokan, Weibo, Xiaohongshu, Kuaishou, YouTube, X and more. The Web video page lists every supported site by category ({n} sites in total, including global video, short-video, news, TV and courses). Changing quality while playing keeps the higher-quality copy and replaces the old file by default (turn replacement off in Settings to keep the old video). Switching videos saves each one separately without mixing streams. Some videos require signing in first.", n=_sites.count_sites())),
+             TF("自动保存 Edge 和 Chrome 里播放的网页视频，支持 B站、抖音网页版、百度好看、微博、小红书、快手、YouTube、X 等；「网页视频」页按类别单独列出全部支持网站（{n} 个可用站点，另灰显标注 {off} 个已停运站点；含国外视频、短视频、新闻媒体、电视课程等）；播放中切换清晰度会保留更高清的一份，默认替换低清旧文件，可在「设置」关闭替换以保留旧视频；切换视频会分别保存且不混流；部分视频需要先登录对应账号。",
+               "Automatically saves web videos played in Edge and Chrome, including Bilibili, Douyin web, Baidu Haokan, Weibo, Xiaohongshu, Kuaishou, YouTube, X and more. The Web video page lists every supported site by category ({n} available sites, plus {off} shut-down sites greyed out, including global video, short-video, news, TV and courses). Changing quality while playing keeps the higher-quality copy and replaces the old file by default (turn replacement off in Settings to keep the old video). Switching videos saves each one separately without mixing streams. Some videos require signing in first.", n=_sites.count_active_sites(), off=len(_sites.offline_sites()))),
             (T("哔哩哔哩电脑客户端", "Bilibili desktop app"),
              T("在哔哩哔哩电脑客户端里看视频时自动保存原画视频，支持分 P、合集、番剧切集以及播放中切换清晰度；客户端保持普通联网，不需要代理。开关在「网页视频」页，默认开启；是否随自动保存自动重开由首页「客户端重启方式」控制。",
                "Saves original-quality videos watched in the Bilibili desktop app, including parts, collections, episode switches and quality changes while playing. The app keeps normal networking and needs no proxy. The switch is on the Web video page and is on by default; automatic reopening follows the Auto-save tab's client reopen mode.")),
@@ -1634,6 +1684,9 @@ class MainWindow(QMainWindow):
             (T("抓取模式", "Capture mode"),
              T("普通模式（默认）方便抓取：等待更短、重试更多，B站解析失败时可用电脑上的上游代理兜底；安全模式更保守：等更久收齐清晰度、请求更少、退避更慢、B站始终直连。可在「设置」随时切换。",
                "Normal mode (default) favors convenience: shorter waits, more retries, and proxy fallback for Bilibili parsing failures. Safe mode is more conservative: longer waits to collect quality streams, fewer requests, slower backoff, and Bilibili always connects directly. Switch anytime in Settings.")),
+            (T("高级抓取选项（v4.0.0）", "Advanced grab options (v4.0.0)"),
+             T("设置页底部可选：站点黑白名单（拦截不想要的站点）、命名模板（{title} {id} {site} {uploader} {date}）、下载历史档案、多音轨/字幕选择（另存或内嵌）、只下载指定时间段、直播从头下载、合集/播放列表批量下载、HLS 广告分片过滤、直播分段录制、首页「暂停/继续保存队列」以及开播监控（直播间开播后自动录制）。全部可选，默认保持原有行为。",
+               "At the bottom of Settings: site allow/deny list, filename template ({title} {id} {site} {uploader} {date}), download history archive, audio/subtitle selection (sidecar or embedded), section download, live-from-start, playlist batch download, HLS ad-segment filtering, segmented live recording, the home-page Pause/Resume save queue button, and a streamer live monitor that records automatically when a watched room goes live. Everything is optional; default behavior is unchanged.")),
             (T("检查与日志", "Checks & Log"),
              T("查看程序组件、安全证书、服务端口、网络和保存位置是否正常；遇到网络异常时，点击「恢复正常网络」即可恢复。",
                "Check whether components, the security certificate, service port, network and save folder are healthy; if networking looks abnormal, click \"Recover network\".")),
@@ -1978,6 +2031,267 @@ class MainWindow(QMainWindow):
             g3.addWidget(box, r, 0, 1, 2)
             r += 1
         hl.addWidget(card3)
+
+        # ---- 卡片四：功能开关（默认全部开启，可逐项关闭；保存后热生效，不动正在进行的任务）
+        card4 = QFrame()
+        card4.setObjectName("card")
+        g4 = QGridLayout(card4)
+        g4.setContentsMargins(22, 12, 22, 12)
+        g4.setHorizontalSpacing(10)
+        g4.setVerticalSpacing(6)
+        g4.setColumnStretch(0, 0)
+        g4.setColumnStretch(1, 1)
+        t4 = QLabel(T("功能开关（默认全部开启，可按需逐项关闭）", "Feature switches (all on by default; turn off any you don't need)"))
+        t4.setObjectName("secTitle")
+        g4.addWidget(t4, 0, 0, 1, 2)
+        hint4 = QLabel(T("保存设置后立即写入开关文件：正在下载/录制的任务保持原设置不变，之后新建的任务按新开关执行，无需重启软件。",
+                         "Saving writes the switch file right away: tasks already downloading or recording keep their settings, and new tasks use the new switches. No restart needed."))
+        hint4.setObjectName("hint")
+        hint4.setWordWrap(True)
+        g4.addWidget(hint4, 1, 0, 1, 2)
+        self._flag_checks = {}
+        _cur_flags = core.feature_flags_from_cfg(self.cfg)
+        _flag_rows = [
+            ("concurrent_fragments",
+             T("分片并发下载（普通模式 8 路）", "Parallel fragment download (8 streams in Normal mode)"),
+             T("HLS/DASH 分片最多 8 路并行，速度更快；关闭后统一单路顺序下载。安全模式始终单路。",
+               "Download up to 8 HLS/DASH fragments in parallel for speed; turn off for a single sequential stream. Safe mode is always single-stream.")),
+            ("parallel_range",
+             T("直链大文件多连接分片下载（普通模式）", "Multi-connection range download for large direct files (Normal mode)"),
+             T("≥8MB 且服务器支持 Range 的直链视频分 2–4 段并行下载；仅普通模式生效，安全模式不启用。",
+               "Direct videos ≥8MB on Range-capable servers download in 2–4 parallel parts. Normal mode only; never used in Safe mode.")),
+            ("live_alternates",
+             T("直播首选流失败时自动降档重试", "Retry lower-quality stream when the live stream fails"),
+             T("直播首选清晰度/协议录制失败时，依次尝试解析器给出的其它清晰度（最多 3 个备选；安全模式最多 1 个）。",
+               "When the preferred live stream fails to record, try the other qualities reported by the extractor (up to 3 backups; 1 in Safe mode).")),
+            ("metadata_sidecar",
+             T("同时保存视频元数据与封面（普通模式）", "Also save video metadata and thumbnail (Normal mode)"),
+             T("yt-dlp 下载时额外保存 .info.json 元数据与封面图；安全模式不保存。",
+               "yt-dlp also writes the .info.json metadata and thumbnail file; not in Safe mode.")),
+            ("safe_limit_rate",
+             T("安全模式下载限速 1MB/s", "Safe mode speed limit: 1MB/s"),
+             T("安全模式下 yt-dlp 加 --limit-rate 1M、直链按 1MB/s 节流，流量更平滑，降低被站点风控的概率。",
+               "In Safe mode yt-dlp uses --limit-rate 1M and direct downloads are throttled to 1MB/s for smoother traffic and lower risk of site anti-bot triggers.")),
+            ("safe_task_delay",
+             T("安全模式任务间隔延迟 1.5 秒", "Safe mode delay between tasks: 1.5s"),
+             T("安全模式每个任务完成后稍等再处理下一个，降低短时间连续请求的密度。",
+               "In Safe mode wait briefly after each task before the next one to reduce the request burst rate.")),
+            ("safe_header_sanitize",
+             T("安全模式请求头消毒", "Safe mode request-header sanitizing"),
+             T("只保留必要请求头并清除控制字符；若站点因此拒绝（400/403/416），自动换回原始请求头重试一次。",
+               "Keep only the required headers and strip control characters; if the site rejects them (400/403/416), fall back to the original headers once.")),
+            ("safe_log_redaction",
+             T("安全模式日志脱敏", "Safe mode log redaction"),
+             T("诊断日志里的链接只保留域名与路径（省略查询参数），并抹掉 Cookie / auth_key / signature 等敏感值。",
+               "Links in diagnostics keep only scheme/host/path (query dropped) and cookie / auth_key / signature values are masked.")),
+            ("safe_cookie_ephemeral",
+             T("安全模式任务结束即删临时 Cookie", "Safe mode: delete temporary cookies after each task"),
+             T("每个任务结束后立即删除导出的临时 cookies.txt，不把登录凭据留在磁盘上。",
+               "Delete the exported temporary cookies.txt right after each task so credentials are not left on disk.")),
+            ("safe_live_conservative",
+             T("安全模式直播降档更保守", "Safe mode: stricter live-stream fallback"),
+             T("安全模式直播录制失败时最多只降档尝试 1 个备选流。",
+               "In Safe mode try at most 1 backup stream when live recording fails.")),
+            ("safe_no_upgrade",
+             T("安全模式不因切清晰度重复下载", "Safe mode: no re-download when switching quality"),
+             T("安全模式下在浏览器把同一视频切到更高清晰度时，不再额外下载/替换已保存版本（减少重复请求）。",
+               "In Safe mode switching the same video to a higher quality in the browser no longer re-downloads/replaces the saved copy.")),
+            ("hls_ad_filter",
+             T("HLS 广告分片过滤", "HLS ad-segment filter"),
+             T("下载 HLS(m3u8) 视频前先剔除广告分片（#EXT-X-CUE-OUT…IN 广告段与广告 URL 关键词），过滤后下载失败会自动回退原始地址。",
+               "Strip ad segments from HLS (m3u8) playlists before downloading (CUE-OUT…IN ad breaks and ad-URL keywords); falls back to the original URL if the filtered playlist fails.")),
+            ("native_site_adapters",
+             T("站点专用提取器（v4.4.1）", "Per-site extractors (v4.4.1)"),
+             T("共 160 个注册站点（海外 91 个）：B站/腾讯视频/AcFun/微博/小红书/西瓜/YouTube/TikTok 等综合视频站由 yt-dlp 上游完整提取器优先（多清晰度 DASH、字幕、分P/合集、站点签名），失败后自动走移植自 lux / Douyin_TikTok_Download_API / DouyinLiveRecorder 的原生兜底（全部剩余视频提取器与直播平台、JS 签名纯 Python 重写）；Threads/OK.ru/Kwai/Triller、抖音/快手/好看及纯直播站由原生方案直接接管；未命中或下载失败自动回退通用解析。",
+               "158 available sites (plus 2 shut-down sites greyed out; 91 overseas): Bilibili/Tencent/AcFun/Weibo/Xiaohongshu/Xigua/YouTube/TikTok and more keep yt-dlp's full upstream extractors first (multi-quality DASH, subtitles, parts/playlists, site signatures), then automatically fall back to native parsers ported from lux / Douyin_TikTok_Download_API / DouyinLiveRecorder (all remaining video extractors and live platforms, JS signatures rewritten in pure Python). Threads/OK.ru/Kwai/Triller, Douyin/Kuaishou/Haokan and live-only sites are native-first; misses and failures fall back to generic extraction.")),
+        ]
+        _rr = 2
+        for _fk, _flabel, _fdesc in _flag_rows:
+            _chk = QCheckBox(_flabel)
+            _chk.setChecked(bool(_cur_flags.get(_fk, True)))
+            _box = QWidget()
+            _vb = QVBoxLayout(_box)
+            _vb.setContentsMargins(0, 1, 0, 1)
+            _vb.setSpacing(0)
+            _vb.addWidget(_chk, 0, Qt.AlignLeft)
+            _dl = QLabel(_fdesc)
+            _dl.setObjectName("hint")
+            _dl.setWordWrap(True)
+            _dl.setMinimumHeight(16)
+            _dl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+            _vb.addWidget(_dl)
+            g4.addWidget(_box, _rr, 0, 1, 2)
+            self._flag_checks[_fk] = _chk
+            _rr += 1
+        hl.addWidget(card4)
+
+        # ---- 卡片五：高级抓取选项（v4.0.0）
+        card5 = QFrame()
+        card5.setObjectName("card")
+        g5 = QGridLayout(card5)
+        g5.setContentsMargins(22, 12, 22, 12)
+        g5.setHorizontalSpacing(10)
+        g5.setVerticalSpacing(6)
+        g5.setColumnStretch(0, 0)
+        g5.setColumnStretch(1, 1)
+        t5 = QLabel(T("高级抓取选项（保存设置后生效，默认值即可正常使用）", "Advanced capture options (apply after saving; defaults work out of the box)"))
+        t5.setObjectName("secTitle")
+        g5.addWidget(t5, 0, 0, 1, 2)
+
+        def _adv_hint(text):
+            _h = QLabel(text)
+            _h.setObjectName("hint")
+            _h.setWordWrap(True)
+            return _h
+
+        # 站点黑白名单
+        g5.addWidget(QLabel(T("站点黑白名单", "Site allow/deny list")), 1, 0, Qt.AlignTop)
+        row_sf = QVBoxLayout()
+        row_sf.setSpacing(4)
+        _sf_row = QHBoxLayout()
+        _sf_row.setSpacing(8)
+        self.cmb_site_filter = QComboBox()
+        self.cmb_site_filter.addItem(T("不限制（保存所有站点）", "No filter (capture all sites)"), "off")
+        self.cmb_site_filter.addItem(T("黑名单：跳过名单里的站点", "Blacklist: skip these sites"), "blacklist")
+        self.cmb_site_filter.addItem(T("白名单：只保存名单里的站点", "Whitelist: only these sites"), "whitelist")
+        self.cmb_site_filter.setFixedWidth(300)
+        _cur_sfm = core._norm_site_filter_mode(self.cfg.get("site_filter_mode", "off"))
+        self.cmb_site_filter.setCurrentIndex(max(0, self.cmb_site_filter.findData(_cur_sfm)))
+        _sf_row.addWidget(self.cmb_site_filter)
+        self.edt_site_list = QLineEdit(", ".join(core.normalize_site_list(self.cfg.get("site_filter_list"))))
+        self.edt_site_list.setPlaceholderText(T("例如：youtube.com, bilibili.com", "e.g. youtube.com, bilibili.com"))
+        _sf_row.addWidget(self.edt_site_list, 1)
+        row_sf.addLayout(_sf_row)
+        row_sf.addWidget(_adv_hint(T("填域名（含子域名，如 youtube.com）或站点名（如 哔哩哔哩 / Twitch），多个用逗号分隔。自动保存和链接下载都遵守此名单。",
+                                     "Use domains (subdomains included, e.g. youtube.com) or site names (e.g. Twitch), separated by commas. Applies to auto-save and link downloads.")))
+        g5.addLayout(row_sf, 1, 1)
+
+        # 命名模板
+        g5.addWidget(QLabel(T("文件命名模板", "Filename template")), 2, 0, Qt.AlignTop)
+        _nt_row = QVBoxLayout()
+        _nt_row.setSpacing(4)
+        self.edt_filename_template = QLineEdit(str(self.cfg.get("filename_template", "") or ""))
+        self.edt_filename_template.setPlaceholderText(T("留空 = 默认：标题_ID（例如：{title}_{id}）", "Empty = default: title_ID (e.g. {title}_{id})"))
+        _nt_row.addWidget(self.edt_filename_template)
+        _nt_row.addWidget(_adv_hint(T("可用占位符：{title} 标题、{id} 视频/任务 ID、{site} 站点、{uploader} 作者、{date} 日期（直播与直链用当天日期）。",
+                                      "Placeholders: {title}, {id} (video/task ID), {site}, {uploader}, {date} (today's date for live/direct downloads).")))
+        g5.addLayout(_nt_row, 2, 1)
+
+        # 音轨语言
+        g5.addWidget(QLabel(T("首选音轨语言", "Preferred audio language")), 3, 0, Qt.AlignTop)
+        self.edt_audio_langs = QLineEdit(str(self.cfg.get("audio_langs", "") or ""))
+        self.edt_audio_langs.setPlaceholderText(T("留空 = 站点默认；例如：zh,en", "Empty = site default; e.g. zh,en"))
+        self.edt_audio_langs.setMaximumWidth(320)
+        g5.addWidget(self.edt_audio_langs, 3, 1, Qt.AlignLeft)
+
+        # 字幕
+        g5.addWidget(QLabel(T("字幕语言 / 方式", "Subtitles")), 4, 0, Qt.AlignTop)
+        _sub_row = QHBoxLayout()
+        _sub_row.setSpacing(8)
+        self.edt_subtitle_langs = QLineEdit(str(self.cfg.get("subtitle_langs", "") or ""))
+        self.edt_subtitle_langs.setPlaceholderText(T("留空 = 不下载字幕；例如：zh,en", "Empty = no subtitles; e.g. zh,en"))
+        self.edt_subtitle_langs.setMaximumWidth(320)
+        _sub_row.addWidget(self.edt_subtitle_langs)
+        self.cmb_subtitle_mode = QComboBox()
+        self.cmb_subtitle_mode.addItem(T("字幕另存为文件（.srt/.vtt）", "Save subtitles as files (.srt/.vtt)"), "sidecar")
+        self.cmb_subtitle_mode.addItem(T("内嵌进视频（需要 ffmpeg）", "Embed into video (needs ffmpeg)"), "embed")
+        self.cmb_subtitle_mode.setCurrentIndex(0 if core._norm_subtitle_mode(self.cfg.get("subtitle_mode", "sidecar")) == "sidecar" else 1)
+        _sub_row.addWidget(self.cmb_subtitle_mode)
+        _sub_row.addStretch(1)
+        g5.addLayout(_sub_row, 4, 1)
+
+        # 时间段下载
+        g5.addWidget(QLabel(T("只下载指定时间段", "Download time ranges only")), 5, 0, Qt.AlignTop)
+        _sec_col = QVBoxLayout()
+        _sec_col.setSpacing(4)
+        self.edt_download_sections = QLineEdit(str(self.cfg.get("download_sections", "") or ""))
+        self.edt_download_sections.setPlaceholderText(T("留空 = 下载完整视频；例如：00:01:00-00:05:00 或 10:15-inf", "Empty = full video; e.g. 00:01:00-00:05:00 or 10:15-inf"))
+        self.edt_download_sections.setMaximumWidth(420)
+        _sec_col.addWidget(self.edt_download_sections)
+        _sec_col.addWidget(_adv_hint(T("只对 yt-dlp 下载的视频生效（链接下载需填 YouTube/B站等页面地址；自动保存的页面任务同样生效），需要 ffmpeg；多段用逗号分隔。",
+                                       "Applies to videos downloaded via yt-dlp (needs ffmpeg); separate multiple ranges with commas.")))
+        g5.addLayout(_sec_col, 5, 1)
+
+        # 直播选项
+        g5.addWidget(QLabel(T("直播选项", "Live options")), 6, 0, Qt.AlignTop)
+        _live_col = QVBoxLayout()
+        _live_col.setSpacing(4)
+        self.chk_live_from_start = QCheckBox(T("直播从头下载（--live-from-start，仅 yt-dlp 支持的站点/链接下载）",
+                                               "Download live streams from the start (--live-from-start, yt-dlp supported sites / link download)"))
+        self.chk_live_from_start.setChecked(bool(self.cfg.get("live_from_start", False)))
+        _live_col.addWidget(self.chk_live_from_start)
+        _seg_row = QHBoxLayout()
+        _seg_row.setSpacing(8)
+        _seg_row.addWidget(QLabel(T("直播分段录制：每", "Live segment recording: every")))
+        self.spn_live_segment = QSpinBox()
+        self.spn_live_segment.setRange(0, 720)
+        self.spn_live_segment.setSpecialValueText(T("不分段", "Off"))
+        try:
+            self.spn_live_segment.setValue(max(0, min(720, int(self.cfg.get("live_segment_minutes", 0)))))
+        except Exception:
+            self.spn_live_segment.setValue(0)
+        self.spn_live_segment.setSuffix(T(" 分钟", " min"))
+        self.spn_live_segment.setFixedWidth(160)
+        _seg_row.addWidget(self.spn_live_segment)
+        _seg_row.addWidget(QLabel(T("保存成一段（0 = 不分段，整场一个文件）", "save as one part (0 = single file)")))
+        _seg_row.addStretch(1)
+        _live_col.addLayout(_seg_row)
+        _live_col.addWidget(_adv_hint(T("分段录制：每录满设定的分钟数就自动封装保存一段（文件名带 _part01、_part02…），接着录下一段，直到直播结束或达到上面的录制时长上限。",
+                                         "Segmented recording saves a part every N minutes (_part01, _part02, …) and keeps recording until the stream ends or the duration limit above is reached.")))
+        g5.addLayout(_live_col, 6, 1)
+
+        # 开播监控
+        g5.addWidget(QLabel(T("开播监控", "Live monitor")), 7, 0, Qt.AlignTop)
+        _mw_col = QVBoxLayout()
+        _mw_col.setSpacing(4)
+        _mw_row = QHBoxLayout()
+        _mw_row.setSpacing(8)
+        self.edt_live_watch_url = QLineEdit()
+        self.edt_live_watch_url.setPlaceholderText(T("粘贴直播间/直播页地址，例如 https://live.bilibili.com/12345",
+                                                      "Paste a live room / live page URL, e.g. https://live.bilibili.com/12345"))
+        _mw_row.addWidget(self.edt_live_watch_url, 1)
+        _mw_row.addWidget(self._btn(T("加入监控", "Add"), self.add_live_watch_now, kind="outline"))
+        _mw_row.addWidget(self._btn(T("移除所选", "Remove selected"), self.remove_live_watch_selected, kind="outline"))
+        _mw_col.addLayout(_mw_row)
+        self.lst_live_watch = QListWidget()
+        self.lst_live_watch.setMaximumHeight(90)
+        _mw_col.addWidget(self.lst_live_watch)
+        _mw_col.addWidget(_adv_hint(T("开启自动保存后，每隔约 1 分钟检查一次名单里的直播间；检测到正在直播就自动录制（与播放器检测到的直播共用「录制时长」与分段设置），直播结束后自动冷却，再次开播会重新录制。",
+                                       "While auto-save is on, checks the listed rooms about once a minute and records automatically when a stream is live (uses the live duration & segment settings above); re-arms after the stream ends.")))
+        g5.addLayout(_mw_col, 7, 1)
+
+        # 合集批量下载
+        g5.addWidget(QLabel(T("合集批量下载（链接下载）", "Playlist download (link download)")), 8, 0, Qt.AlignTop)
+        _pl_col = QVBoxLayout()
+        _pl_col.setSpacing(4)
+        self.chk_link_playlist = QCheckBox(T("链接指向合集/播放列表时，整页批量下载", "Download the whole playlist when the link points to one"))
+        self.chk_link_playlist.setChecked(bool(self.cfg.get("link_playlist", False)))
+        _pl_col.addWidget(self.chk_link_playlist)
+        _pl_row = QHBoxLayout()
+        _pl_row.setSpacing(8)
+        _pl_row.addWidget(QLabel(T("只下第几项（留空 = 全部）：", "Items to download (empty = all):")))
+        self.edt_link_playlist_items = QLineEdit(str(self.cfg.get("link_playlist_items", "") or ""))
+        self.edt_link_playlist_items.setPlaceholderText("1-10 / 1,3,5-8")
+        self.edt_link_playlist_items.setMaximumWidth(220)
+        _pl_row.addWidget(self.edt_link_playlist_items)
+        _pl_row.addStretch(1)
+        _pl_col.addLayout(_pl_row)
+        g5.addLayout(_pl_col, 8, 1)
+
+        # 广告分片关键词
+        g5.addWidget(QLabel(T("HLS 广告分片追加关键词", "Extra HLS ad keywords")), 9, 0, Qt.AlignTop)
+        _ad_col = QVBoxLayout()
+        _ad_col.setSpacing(4)
+        self.edt_ad_keywords = QLineEdit(str(self.cfg.get("ad_filter_keywords", "") or ""))
+        self.edt_ad_keywords.setPlaceholderText(T("留空 = 仅用内置关键词（/ad/、/ads/、preroll、doubleclick 等）；多个用逗号分隔",
+                                                   "Empty = built-in keywords only (/ad/, /ads/, preroll, doubleclick …); comma separated"))
+        _ad_col.addWidget(self.edt_ad_keywords)
+        _ad_col.addWidget(_adv_hint(T("URL 命中关键词的 HLS 分片会被当作广告剔除（受「功能开关 → HLS 广告分片过滤」总开关控制）。",
+                                       "HLS segments whose URL matches these keywords are treated as ads and removed (controlled by the HLS ad-segment filter switch).")))
+        g5.addLayout(_ad_col, 9, 1)
+
+        hl.addWidget(card5)
+        self._refresh_live_watch_list()
         hl.addStretch(1)
 
         # ---- 底部保存栏
@@ -2109,6 +2423,53 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+    def _refresh_live_watch_list(self):
+        try:
+            if not hasattr(self, "lst_live_watch"):
+                return
+            self.lst_live_watch.clear()
+            for it in core.load_live_watch():
+                label = ((it.get("title") or "") + "  " + it["url"]).strip() if it.get("title") else it["url"]
+                item = QListWidgetItem(label)
+                item.setData(Qt.UserRole, it["key"])
+                self.lst_live_watch.addItem(item)
+        except Exception:
+            pass
+
+    def add_live_watch_now(self):
+        try:
+            url = self.edt_live_watch_url.text().strip()
+        except Exception:
+            url = ""
+        if not url.lower().startswith(("http://", "https://")):
+            self.set_msg(T("请粘贴完整的直播页/直播间地址（以 http:// 或 https:// 开头）",
+                           "Paste a full live page / room URL starting with http:// or https://"), ok=False)
+            return
+        ok, _ent = core.add_live_watch(url, title="")
+        if not ok:
+            self.set_msg(T("添加开播监控失败（最多 50 个，地址需以 http(s):// 开头）",
+                           "Could not add to the live monitor (up to 50 entries, URL must start with http(s)://)"), ok=False)
+            return
+        try:
+            self.edt_live_watch_url.clear()
+        except Exception:
+            pass
+        self._refresh_live_watch_list()
+        self.set_msg(T("已加入开播监控：开启自动保存后每隔约 1 分钟检查一次，开播即自动录制。",
+                       "Added to the live monitor: while auto-save is on it checks about once a minute and records when the stream starts."), ok=True)
+
+    def remove_live_watch_selected(self):
+        try:
+            item = self.lst_live_watch.currentItem()
+        except Exception:
+            item = None
+        if item is None:
+            self.set_msg(T("请先在列表里选中要移除的开播监控项", "Select a live monitor entry to remove first"), ok=False)
+            return
+        core.remove_live_watch(item.data(Qt.UserRole))
+        self._refresh_live_watch_list()
+        self.set_msg(T("已从开播监控移除", "Removed from the live monitor"), ok=True)
+
     def _rebuild_ui_for_language(self):
         """保存语言设置后原地重建界面（不重启进程、不影响正在运行的保存任务）。"""
         try:
@@ -2205,6 +2566,34 @@ class MainWindow(QMainWindow):
             "client_auto_reopen": (bool(self.cmb_client_reopen.currentData())
                                    if hasattr(self, "cmb_client_reopen")
                                    else bool(self.cfg.get("client_auto_reopen", True))),
+            "feature_flags": ({k: bool(c.isChecked()) for k, c in self._flag_checks.items()}
+                              if getattr(self, "_flag_checks", None)
+                              else core.feature_flags_from_cfg(self.cfg)),
+            # ---- v4.0.0 高级抓取选项 ----
+            "site_filter_mode": (self.cmb_site_filter.currentData()
+                                 if hasattr(self, "cmb_site_filter") else self.cfg.get("site_filter_mode", "off")),
+            "site_filter_list": ([x.strip() for x in re.split(r"[,;，；\n]+", self.edt_site_list.text()) if x.strip()]
+                                 if hasattr(self, "edt_site_list") else self.cfg.get("site_filter_list", [])),
+            "filename_template": (self.edt_filename_template.text().strip()
+                                  if hasattr(self, "edt_filename_template") else self.cfg.get("filename_template", "")),
+            "audio_langs": (self.edt_audio_langs.text().strip()
+                            if hasattr(self, "edt_audio_langs") else self.cfg.get("audio_langs", "")),
+            "subtitle_langs": (self.edt_subtitle_langs.text().strip()
+                               if hasattr(self, "edt_subtitle_langs") else self.cfg.get("subtitle_langs", "")),
+            "subtitle_mode": (self.cmb_subtitle_mode.currentData()
+                              if hasattr(self, "cmb_subtitle_mode") else self.cfg.get("subtitle_mode", "sidecar")),
+            "download_sections": (self.edt_download_sections.text().strip()
+                                  if hasattr(self, "edt_download_sections") else self.cfg.get("download_sections", "")),
+            "live_from_start": (bool(self.chk_live_from_start.isChecked())
+                                if hasattr(self, "chk_live_from_start") else bool(self.cfg.get("live_from_start", False))),
+            "live_segment_minutes": (int(self.spn_live_segment.value())
+                                     if hasattr(self, "spn_live_segment") else int(self.cfg.get("live_segment_minutes", 0) or 0)),
+            "link_playlist": (bool(self.chk_link_playlist.isChecked())
+                              if hasattr(self, "chk_link_playlist") else bool(self.cfg.get("link_playlist", False))),
+            "link_playlist_items": (self.edt_link_playlist_items.text().strip()
+                                    if hasattr(self, "edt_link_playlist_items") else self.cfg.get("link_playlist_items", "")),
+            "ad_filter_keywords": (self.edt_ad_keywords.text().strip()
+                                   if hasattr(self, "edt_ad_keywords") else self.cfg.get("ad_filter_keywords", "")),
         }
         # 「恢复默认设置」也重置了网页视频/哔哩哔哩开关；若用户随后点「保存设置」，
         # 需要把这些跨页签的默认值一并写入，否则界面勾选状态与配置会不一致。
@@ -2305,7 +2694,10 @@ class MainWindow(QMainWindow):
                      "client_auto_reopen", "bili_capture", "capture_mode")
         need_restart = any(old_cfg.get(k) != new_cfg.get(k) for k in hard_keys)
         need_worker_reload = any(old_cfg.get(k) != new_cfg.get(k)
-                                 for k in ("link_format", "replace_old_on_upgrade", "live_record_minutes"))
+                                 for k in ("link_format", "replace_old_on_upgrade", "live_record_minutes",
+                                           "filename_template", "audio_langs", "subtitle_langs", "subtitle_mode",
+                                           "download_sections", "live_from_start", "live_segment_minutes",
+                                           "ad_filter_keywords", "site_filter_mode", "site_filter_list"))
         if running and need_restart:
             self.set_msg(T("设置已保存，正在按新设置重新启动自动保存…", "Settings saved; restarting auto-save with the new settings…"), ok=True)
 
@@ -2363,6 +2755,37 @@ class MainWindow(QMainWindow):
             self.chk_close_douyin.setChecked(bool(d.get("close_douyin_on_exit", True)))
         if hasattr(self, "chk_replace_old"):
             self.chk_replace_old.setChecked(bool(d.get("replace_old_on_upgrade", True)))
+        # v4.0.0 高级抓取选项恢复默认
+        try:
+            if hasattr(self, "cmb_site_filter"):
+                self.cmb_site_filter.setCurrentIndex(max(0, self.cmb_site_filter.findData(core._norm_site_filter_mode(d.get("site_filter_mode", "off")))))
+            if hasattr(self, "edt_site_list"):
+                self.edt_site_list.setText(", ".join(core.normalize_site_list(d.get("site_filter_list"))))
+            if hasattr(self, "edt_filename_template"):
+                self.edt_filename_template.setText(str(d.get("filename_template", "") or ""))
+            if hasattr(self, "edt_audio_langs"):
+                self.edt_audio_langs.setText(str(d.get("audio_langs", "") or ""))
+            if hasattr(self, "edt_subtitle_langs"):
+                self.edt_subtitle_langs.setText(str(d.get("subtitle_langs", "") or ""))
+            if hasattr(self, "cmb_subtitle_mode"):
+                self.cmb_subtitle_mode.setCurrentIndex(0 if core._norm_subtitle_mode(d.get("subtitle_mode", "sidecar")) == "sidecar" else 1)
+            if hasattr(self, "edt_download_sections"):
+                self.edt_download_sections.setText(str(d.get("download_sections", "") or ""))
+            if hasattr(self, "chk_live_from_start"):
+                self.chk_live_from_start.setChecked(bool(d.get("live_from_start", False)))
+            if hasattr(self, "spn_live_segment"):
+                self.spn_live_segment.setValue(int(d.get("live_segment_minutes", 0) or 0))
+            if hasattr(self, "chk_link_playlist"):
+                self.chk_link_playlist.setChecked(bool(d.get("link_playlist", False)))
+            if hasattr(self, "edt_link_playlist_items"):
+                self.edt_link_playlist_items.setText(str(d.get("link_playlist_items", "") or ""))
+            if hasattr(self, "edt_ad_keywords"):
+                self.edt_ad_keywords.setText(str(d.get("ad_filter_keywords", "") or ""))
+        except Exception:
+            pass
+        if getattr(self, "_flag_checks", None):
+            for _c in self._flag_checks.values():
+                _c.setChecked(True)  # 功能开关默认全开
         if hasattr(self, "cmb_language"):
             self.cmb_language.setCurrentIndex(0)
         self.cmb_fmt.setCurrentIndex(0)
@@ -2570,9 +2993,100 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _service_large_confirm_requests(self):
+        """处理下载 worker 发来的大文件确认请求（>1GB 时弹窗询问是否继续下载）。"""
+        if getattr(self, "_large_confirm_busy", False):
+            return
+        try:
+            root = _download_confirm.confirm_dir()
+            _download_confirm.cleanup_stale_answers(root)
+            pending = _download_confirm.pending_requests(root)
+        except Exception:
+            return
+        if not pending:
+            return
+        self._large_confirm_busy = True
+        try:
+            seen = getattr(self, "_large_confirm_seen", None)
+            if seen is None:
+                seen = set()
+                self._large_confirm_seen = seen
+            for path, req in pending:
+                rid = str(req.get("id") or path)
+                if rid in seen:
+                    continue
+                seen.add(rid)
+                if len(seen) > 300:
+                    self._large_confirm_seen = set(list(seen)[-150:])
+                try:
+                    size = int(req.get("bytes") or 0)
+                except Exception:
+                    size = 0
+                size_text = str(req.get("size_text") or "") or _download_confirm.format_size(size)
+                title = str(req.get("title") or "").strip()
+                site = str(req.get("site") or "").strip()
+                body = TF("检测到下载文件约 {s}，超过 1 GB。\n\n是否继续下载？",
+                          "The download is about {s}, larger than 1 GB.\n\nContinue downloading?",
+                          s=size_text)
+                details = []
+                if title:
+                    details.append(TF("标题：{v}", "Title: {v}", v=title[:120]))
+                if site:
+                    details.append(TF("站点：{v}", "Site: {v}", v=site[:60]))
+                if details:
+                    body += "\n\n" + "\n".join(details)
+                msg = QMessageBox(self)
+                try:
+                    msg.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+                except Exception:
+                    pass
+                msg.setIcon(QMessageBox.Question)
+                msg.setWindowTitle(T("大文件下载确认", "Large Download Confirmation"))
+                msg.setText(body)
+                msg.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+                msg.setDefaultButton(QMessageBox.No)
+                try:
+                    msg.button(QMessageBox.Yes).setText(T("继续下载", "Download"))
+                    msg.button(QMessageBox.No).setText(T("取消下载", "Cancel"))
+                except Exception:
+                    pass
+                gone = {"v": False}
+                watch = QTimer(msg)
+                watch.setInterval(700)
+
+                def _close_if_request_gone(_msg=msg, _path=path, _gone=gone):
+                    try:
+                        if not os.path.exists(_path):
+                            _gone["v"] = True
+                            _msg.reject()
+                    except Exception:
+                        pass
+
+                watch.timeout.connect(_close_if_request_gone)
+                watch.start()
+                try:
+                    ret = msg.exec()
+                finally:
+                    watch.stop()
+                    try:
+                        watch.deleteLater()
+                    except Exception:
+                        pass
+                if gone["v"]:
+                    # worker 已超时/取消并收回请求：不要再写无效应答，避免留下无主 ans 文件
+                    break
+                _download_confirm.write_answer(root, path, ret == QMessageBox.Yes)
+                break  # 每次轮询处理一个请求；其余请求下一轮再问，避免连续弹窗卡住界面
+        finally:
+            self._large_confirm_busy = False
+
     def poll_status(self):
         if self.smoke:
             return
+        try:
+            self._service_large_confirm_requests()
+        except Exception:
+            pass
         if not self.busy:
             try:
                 snap = core.snapshot(self.cfg)

@@ -14,6 +14,7 @@
     统一交给 runtime\\python.exe 子进程执行。
   · 只下载把 playwm 换成 play 后的无水印地址；如果只有带水印地址，宁可放弃也不下载带水印版本。
 """
+import gzip
 import json
 import os
 import re
@@ -21,10 +22,34 @@ import ssl
 import threading
 import urllib.parse
 import urllib.request
+import zlib
+
+try:
+    import download_confirm as _download_confirm
+except Exception:
+    _download_confirm = None
+
+_DL_CTX = threading.local()
 
 DOUYIN_MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
                     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
                     "Mobile/15E148 Safari/604.1")
+
+
+def _ssl_context():
+    """系统证书库 + certifi 补充（Windows 便携 runtime 缺部分公共根证书时仍可正常校验）。"""
+    try:
+        ctx = ssl.create_default_context()
+    except Exception:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.check_hostname = True
+    try:
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+    except Exception:
+        pass
+    return ctx
 
 
 def sanitize_filename(s, n=60):
@@ -89,17 +114,48 @@ def douyin_aweme_id(u):
     return ""
 
 
+def _decode_body(raw, headers=None):
+    """解压 gzip/deflate 页面响应（抖音分享页/重定向页可能压缩）。"""
+    if not raw or headers is None:
+        return raw or b""
+    try:
+        ce = str(headers.get("Content-Encoding") or "").lower().strip()
+    except Exception:
+        ce = ""
+    if not ce or ce == "identity" or "br" in ce:
+        return raw
+    if "gzip" in ce or "x-gzip" in ce:
+        try:
+            return gzip.decompress(raw)
+        except Exception:
+            try:
+                d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                return d.decompress(raw) + d.flush()
+            except Exception:
+                return raw
+    if "deflate" in ce:
+        try:
+            return zlib.decompress(raw)
+        except Exception:
+            try:
+                return zlib.decompress(raw, -zlib.MAX_WBITS)
+            except Exception:
+                return raw
+    return raw
+
+
 def _http_get_text(url, log=None, limit=2_000_000, timeout=15):
     req = urllib.request.Request(url, headers={
         "User-Agent": DOUYIN_MOBILE_UA,
         "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9",
+        "Accept-Encoding": "gzip, deflate",
     })
-    ctx = ssl.create_default_context()
+    ctx = _ssl_context()
     openers = [urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx)]
     with urllib.request.build_opener(*openers).open(req, timeout=timeout) as r:
         final = r.geturl()
-        raw = r.read(limit)
+        raw = _decode_body(r.read(limit), r.headers)
         enc = "utf-8"
         try:
             enc = r.headers.get_content_charset() or "utf-8"
@@ -129,16 +185,33 @@ def _resolve_douyin_id(url, log=None):
     return m.group(1) if m else ""
 
 
-def _douyin_share_item(aweme_id, log=None, depth=0):
-    """请求 iesdouyin 手机分享页，返回包含 desc / video.play_addr 的作品 dict。"""
+def _douyin_share_item(aweme_id, log=None, depth=0, cookie=""):
+    """取抖音作品 dict（含 desc / video.play_addr）。
+
+    v4.2.0：浏览器 Cookie 里带 UIFID（打开过抖音就有）时，优先走 DTDA 移植的官方
+    web 详情接口（ABogus + x-secsdk-web-signature，返回多码率无水印流）；
+    没有 UIFID 或接口失败，自动回退 iesdouyin 分享页 _ROUTER_DATA 解析。
+    """
     log = log or (lambda s: None)
+    if cookie:
+        try:
+            import douyin_web as _dw
+            if _dw.cookie_has_uifid(cookie):
+                res = _dw.extract_video_item(aweme_id, cookie=cookie, log=log)
+                if res.get("ok") and isinstance(res.get("item"), dict):
+                    log("抖音视频：官方 web 详情接口命中（ABogus 签名）")
+                    return res["item"]
+                if not res.get("skipped"):
+                    log(f"抖音 web 详情接口未命中（{res.get('error') or '未知'}），回退分享页")
+        except Exception as e:
+            log(f"抖音 web 详情接口异常（{type(e).__name__}），回退分享页")
     share_url = f"https://www.iesdouyin.com/share/video/{aweme_id}/"
     final, html = _http_get_text(share_url, log, limit=2_500_000, timeout=15)
     m = re.search(r"window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*</script>", html, re.S)
     if not m:
         m2 = re.search(r"/(?:share/)?video/(\d{15,25})", final or "")
         if m2 and str(m2.group(1)) != str(aweme_id) and depth < 2:
-            return _douyin_share_item(m2.group(1), log, depth + 1)
+            return _douyin_share_item(m2.group(1), log, depth + 1, cookie=cookie)
         raise RuntimeError("分享页里没有找到视频数据（页面结构可能已变化）")
     obj = json.loads(m.group(1))
     found = []
@@ -207,19 +280,48 @@ def mp4_quick_ok(path):
         return False
 
 
-def _stream_download_url(url, part_path, total_hint, on_progress=None, cancel_event=None, timeout=30):
-    """流式下载到 .part；返回 (ok, err, total_bytes)。注意不要带 Referer（会触发 CDN 403）。"""
+def _stream_download_url(url, part_path, total_hint, on_progress=None, cancel_event=None, timeout=30,
+                         title="", site=""):
+    """流式下载到 .part；返回 (ok, err, total_bytes)。注意不要带 Referer（会触发 CDN 403）。
+    不设固定大小上限：超过 1 GB 时询问用户确认，磁盘空间不足时直接报错。"""
     on_progress = on_progress or (lambda p: None)
     cancel_event = cancel_event or threading.Event()
+    title = title or getattr(_DL_CTX, "title", "")
+    site = site or getattr(_DL_CTX, "site", "") or "抖音"
     req = urllib.request.Request(url, headers={
         "User-Agent": DOUYIN_MOBILE_UA,
         "Accept": "*/*",
+        "Accept-Encoding": "identity",
     })
-    ctx = ssl.create_default_context()
+    ctx = _ssl_context()
     total = int(total_hint or 0)
     got = 0
     cl = 0
     last_pct = -1.0
+    _ctx_active = bool(getattr(_DL_CTX, "active", False))
+    confirm_checked = bool(_ctx_active and getattr(_DL_CTX, "large_confirmed", False))
+    last_disk_check = 0
+
+    def _ask_large(n):
+        """返回 (allowed, err_msg)；同一视频多个候选地址只确认一次。"""
+        nonlocal confirm_checked
+        if _download_confirm is None or confirm_checked or not _download_confirm.needs_confirm(n):
+            return True, ""
+        confirm_checked = True
+        allow, why_c = _download_confirm.request_confirmation(
+            n, title=title, site=site, kind="douyin", cancel_event=cancel_event)
+        if allow:
+            if _ctx_active:
+                _DL_CTX.large_confirmed = True
+            return True, ""
+        if why_c == "cancelled":
+            return False, "已取消"
+        return False, _download_confirm.declined_message(n, why_c)
+
+    if total > 0:
+        _ok, _err = _ask_large(total)
+        if not _ok:
+            return False, _err, total
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
                                               urllib.request.HTTPSHandler(context=ctx))
@@ -230,6 +332,14 @@ def _stream_download_url(url, part_path, total_hint, on_progress=None, cancel_ev
                     total = cl
             except Exception:
                 cl = 0
+            if _download_confirm is not None:
+                if cl > 0:
+                    _ok, _err = _ask_large(cl)
+                    if not _ok:
+                        return False, _err, total
+                _disk_err = _download_confirm.disk_space_problem(part_path, max(0, total - got) if total > 0 else 0)
+                if _disk_err:
+                    return False, _disk_err, total
             with open(part_path, "wb") as f:
                 while True:
                     if cancel_event.is_set():
@@ -239,6 +349,17 @@ def _stream_download_url(url, part_path, total_hint, on_progress=None, cancel_ev
                         break
                     f.write(chunk)
                     got += len(chunk)
+                    if _download_confirm is not None:
+                        _ok, _err = _ask_large(got)
+                        if not _ok:
+                            return False, _err, total
+                        if got - last_disk_check >= 32 * 1024 * 1024:
+                            last_disk_check = got
+                            _known = cl if cl > 0 else total
+                            _rem = max(0, _known - got) if _known > 0 else 0
+                            _disk_err = _download_confirm.disk_space_problem(part_path, _rem)
+                            if _disk_err:
+                                return False, _disk_err, total
                     if total > 0:
                         pct = min(99.0, got * 100.0 / total)
                         if pct - last_pct >= 0.5 or (pct >= 99.0 and last_pct < 99.0):
@@ -254,11 +375,13 @@ def _stream_download_url(url, part_path, total_hint, on_progress=None, cancel_ev
             return False, f"下载不完整（{got} / {expected} 字节）", total
         return True, "", total
     except Exception as e:
+        if getattr(e, "errno", None) == 28:  # ENOSPC
+            return False, "磁盘空间不足：写入失败（磁盘已满）", total
         return False, f"{type(e).__name__}: {e}", total
 
 
 # [Author Watermark] Glum Ghost (666906) · GitHub: https://github.com/666906 · 欢迎关注 / Follow on GitHub
-def download_douyin_share(url, out_dir, on_line=None, on_progress=None, cancel_event=None):
+def download_douyin_share(url, out_dir, on_line=None, on_progress=None, cancel_event=None, cookie=""):
     """抖音链接原生下载。返回 (handled, ok, message, filepath)。
     handled=False 表示无法从分享页解析（可交给 yt-dlp 再试）。"""
     on_line = on_line or (lambda s: None)
@@ -273,7 +396,10 @@ def download_douyin_share(url, out_dir, on_line=None, on_progress=None, cancel_e
         return False, False, "", ""
     on_line(f"识别到抖音视频 ID：{aid}")
     try:
-        item = _douyin_share_item(aid, on_line)
+        if cookie:
+            item = _douyin_share_item(aid, on_line, cookie=cookie)
+        else:
+            item = _douyin_share_item(aid, on_line)
     except Exception as e:
         on_line(f"抖音分享页解析失败：{e}")
         return False, False, "", ""
@@ -314,7 +440,7 @@ def download_douyin_share(url, out_dir, on_line=None, on_progress=None, cancel_e
             cand_hints[u2] = raw_hints.get(u, 0)
     if not cands:
         return True, False, "分享页只给出了带水印地址，已放弃（不下载带水印版本）", ""
-    title = re.split(r"#", desc, 1)[0].strip() or desc or "抖音视频"
+    title = re.split(r"#", desc, maxsplit=1)[0].strip() or desc or "抖音视频"
     base = f"{sanitize_filename(title, 60)}_{str(aid)[-8:]}"
     dest = os.path.join(out_dir, base + ".mp4")
     n = 2
@@ -324,6 +450,9 @@ def download_douyin_share(url, out_dir, on_line=None, on_progress=None, cancel_e
     part = dest + ".part"
     on_line(f"找到原片直链（{len(cands)} 个候选），开始下载：{desc[:40]}")
     last_err = ""
+    _DL_CTX.title = desc[:90]
+    _DL_CTX.site = "抖音"
+    _DL_CTX.large_confirmed = False
     for idx, u in enumerate(cands):
         if cancel_event.is_set():
             try:
@@ -332,7 +461,11 @@ def download_douyin_share(url, out_dir, on_line=None, on_progress=None, cancel_e
                 pass
             return True, False, "已取消", ""
         on_line(f"尝试地址 {idx + 1}/{len(cands)}：{_url_host(u) or '未知主机'}")
-        ok, err, _total = _stream_download_url(u, part, cand_hints.get(u, 0), on_progress, cancel_event)
+        _DL_CTX.active = True
+        try:
+            ok, err, _total = _stream_download_url(u, part, cand_hints.get(u, 0), on_progress, cancel_event)
+        finally:
+            _DL_CTX.active = False
         if cancel_event.is_set():
             try:
                 os.remove(part)
@@ -358,6 +491,12 @@ def download_douyin_share(url, out_dir, on_line=None, on_progress=None, cancel_e
         else:
             last_err = err or "下载失败"
             on_line(f"该地址下载失败：{last_err}")
+            if any(tag in last_err for tag in ("用户取消下载", "等待用户确认", "已取消下载", "磁盘空间不足")):
+                try:
+                    os.remove(part)
+                except Exception:
+                    pass
+                break
         try:
             os.remove(part)
         except Exception:
