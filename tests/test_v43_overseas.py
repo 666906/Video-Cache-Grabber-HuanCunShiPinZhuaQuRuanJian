@@ -128,9 +128,9 @@ def _stream_urls(res):
 # 1. 注册表 / 引擎选型 / 站点识别
 # ----------------------------------------------------------------------
 def test_v43_registry_sites_and_engine_fallback_map():
-    assert core.APP_VERSION == "4.3.0"
+    assert core.APP_VERSION == "4.4.0"
     sites = {s["id"]: s for s in sr.all_sites()}
-    assert sr.count_sites() == 118
+    assert sr.count_sites() == 160
     for sid, host, path in (("threads", "www.threads.net", "/@user/post/ABC123"),
                             ("soop", "play.sooplive.co.kr", "/bj/12345"),
                             ("chzzk", "chzzk.naver.com", "/live/abc123")):
@@ -143,7 +143,7 @@ def test_v43_registry_sites_and_engine_fallback_map():
     assert sr.is_overseas_site("youtube") and sr.is_overseas_site("threads")
     assert sr.is_overseas_site("soop") and sr.is_overseas_site("bbc")
     assert not sr.is_overseas_site("bilibili") and not sr.is_overseas_site("cgtn")
-    assert len(sr.OVERSEAS_SITE_IDS) == 77
+    assert len(sr.OVERSEAS_SITE_IDS) == 91
 
     # 海外主引擎仍为 yt-dlp，native 为二级兜底
     for sid in ("youtube", "x", "facebook", "instagram", "tiktok", "vimeo", "reddit",
@@ -159,9 +159,10 @@ def test_v43_registry_sites_and_engine_fallback_map():
         assert sx.uses_native(sid, "video") is True, sid
         assert sx.uses_fallback(sid, "video") is False, sid
     assert set(sx.native_video_ids()) == {"douyin", "haokan", "kuaishou", "kwai", "ok", "threads", "triller"}
-    assert set(sx.native_live_ids()) == {"douyin", "huya", "langlive", "shopee_live"}
-    assert set(sx.fallback_live_ids()) == {"chzzk", "soop", "tiktok", "twitch", "youtube",
-                                           "twitcasting", "showroom", "17live", "picarto"}
+    assert {"douyin", "huya", "langlive", "shopee_live"}.issubset(set(sx.native_live_ids()))
+    assert {"bilibili", "douyu", "weibo", "acfun"} <= set(sx.fallback_live_ids())
+    assert {"chzzk", "soop", "tiktok", "twitch", "youtube",
+            "twitcasting", "showroom", "17live", "picarto"} <= set(sx.fallback_live_ids())
     for sid in ("youtube", "twitch", "tiktok", "soop", "chzzk",
                 "twitcasting", "showroom", "17live", "picarto"):
         assert sx.engine_for(sid, "live") == "yt-dlp", sid
@@ -171,8 +172,8 @@ def test_v43_registry_sites_and_engine_fallback_map():
     # 没有专属原生解析器的海外站点（BBC 等）也有通用页面兜底
     assert sx.uses_fallback("bbc", "video") is True
     assert sx.has_fallback_extractor("bbc", "video") is True
-    assert sx.uses_fallback("bilibili", "video") is False
-    assert sx.has_fallback_extractor("bilibili", "video") is False
+    assert sx.uses_fallback("sohu", "video") is False
+    assert sx.has_fallback_extractor("sohu", "video") is False
     info = {x["site_id"]: x for x in sx.adapter_info()}
     for sid, item in info.items():
         assert item.get("zh") and item.get("en") and item.get("source") and item.get("desc"), sid
@@ -235,8 +236,8 @@ def test_v43_fallback_unknown_and_domestic_handling(fake_http):
     assert r["entries"][0]["streams"][0]["quality"] == "1080P"
     assert any("ld1080.mp4" in u for u in _stream_urls(r))
     assert sx.summarize(r).startswith("原生兜底命中")
-    # 国内未知站不进入海外通用兜底
-    r2 = sx.extract_fallback("https://www.iqiyi.com/v_unknown.html")
+    # 国内无原生适配的站点不进入海外通用兜底
+    r2 = sx.extract_fallback("https://tv.cctv.com/2024/01/01/VIDEunknown.shtml")
     assert r2["ok"] is False and "没有原生兜底" in r2["error"]
     # 非 URL/异常输入永不抛出
     for bad in (None, "", "not a url", 123):
@@ -911,8 +912,9 @@ def test_v43_every_generic_overseas_site_has_generic_fallback(fake_http):
         '<html><head><title>Generic</title><script type="application/ld+json">'
         '{"@type":"VideoObject","name":"Generic Video",'
         '"contentUrl":"https://cdn.example.invalid/generic720.mp4"}</script></head></html>')
-    dedicated = set(ox.VIDEO_HANDLERS)
-    generic_ids = sorted(sr.OVERSEAS_SITE_IDS - dedicated)
+    dedicated = set(ox.VIDEO_HANDLERS) | set(getattr(sx._extra, "VIDEO_HANDLERS", {}))
+    generic_ids = sorted(sid for sid in sr.OVERSEAS_SITE_IDS
+                         if sid not in dedicated and sx.engine_for(sid, "video") == "yt-dlp")
     assert len(generic_ids) >= 50
     fake_http([(r".*", generic_page)])
     for sid in generic_ids:
@@ -1076,8 +1078,10 @@ def test_v43_runtime_missing_checks_overseas_modules(monkeypatch, tmp_path):
     monkeypatch.setattr(core, "WORKER_GUARD", str(eng / "worker_guard.py"))
     miss = core._runtime_missing()
     assert any("overseas_extractors.py" in m for m in miss)
+    assert any("extra_extractors.py" in m for m in miss)
     assert any("tiktok_sign.py" in m for m in miss)
     (eng / "overseas_extractors.py").write_text("# stub")
+    (eng / "extra_extractors.py").write_text("# stub")
     (eng / "tiktok_sign.py").write_text("# stub")
     assert core._runtime_missing() == []
 

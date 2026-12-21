@@ -2489,7 +2489,20 @@ _LIVE_CHANNEL_HOSTS = ("twitch.tv", "kick.com", "douyu.com", "huya.com",
                        "twitcasting.tv", "17.live", "lang.live", "picarto.tv",
                        "live.shopee.sg", "live.shopee.com.my", "live.shopee.co.th",
                        "live.shopee.ph", "live.shopee.vn", "live.shopee.tw",
-                       "live.shopee.co.id")
+                       "live.shopee.co.id",
+                       # v4.4.0：DLR 剩余直播平台主机
+                       "bigo.tv", "bigovideo.tv", "pandalive.co.kr", "winktv.co.kr",
+                       "flextv.co.kr", "ttinglive.com", "popkontv.com", "liveme.com",
+                       "faceit.com", "yy.com", "qiandurebo.com", "missevan.com",
+                       "fanxing.kugou.com", "fanxing2.kugou.com", "huajiao.com",
+                       "7u66.com", "tlclw.com", "inke.cn", "ybw1666.com",
+                       "haixiutv.com", "lehaitv.com", "vvxqiu.com", "wasaixiu.com",
+                       "weimipopo.com", "catshow168.com", "6.cn", "6rooms.com",
+                       "live.taobao.com", "huodong.m.taobao.com", "lives.jd.com",
+                       "live.baidu.com", "lailianjie.com", "imkktv.com", "blued.cn",
+                       "live.bilibili.com", "live.acfun.cn", "live.zhihu.com",
+                       "cc.163.com", "live.kuaishou.com", "live.weibo.com",
+                       "live.xiaohongshu.com", "tb.cn", "3.cn")
 
 
 def _page_has_live_hint(key):
@@ -2530,7 +2543,9 @@ def _page_live_candidate(job):
             host = (p.hostname or "").lower().rstrip(".")
         except Exception:
             path = host = ""
-        if "/live" in path or "/broadcasts/" in path or host.startswith("live."):
+        if ("/live" in path or "/livestream" in path or "/broadcasts/" in path
+                or "/wblive" in path or "/theater/" in path or "/people/" in path
+                or host.startswith("live.")):
             return True
         if host and any(host == d or host.endswith("." + d) for d in _LIVE_CHANNEL_HOSTS):
             return True
@@ -4153,7 +4168,7 @@ def _run_page_job(job):
         _fb_eligible = False
         try:
             if _final_sid:
-                _fb_eligible = bool(site_extractors.uses_fallback(_final_sid, "video")
+                _fb_eligible = bool(site_extractors.has_fallback_extractor(_final_sid, "video")
                                     and not site_extractors.is_live_url(url, _final_sid))
             else:
                 _fb_eligible = bool(site_extractors.is_overseas_url(url))

@@ -1,5 +1,71 @@
 # Changelog
 
+## v4.4.0（2026-12-21）
+
+> 对比基准：v4.3.0（commit `3531671`）。**核心改动：取消 v4.3.0 的移植边界，把 lux 剩余全部提取器与 DouyinLiveRecorder 剩余全部直播平台移植进 `src/extra_extractors.py`，JS 签名全部改为纯 Python 标准库实现**；注册站点 118 → 160（海外 77 → 91，新增 14 海外 + 28 国内 = 42 站）；回归测试 506 → 523 条全通过。
+
+### 中文
+
+#### 改动一：lux 剩余全部提取器（含成人站/流媒体/台越/国内及已有站二级兜底）
+
+- **新增模块 `src/extra_extractors.py`**：`VIDEO_HANDLERS` 新增 24 个处理器 + 为 B站/AcFun/微博/小红书补充 lux 方案：
+  - 海外/其他：Eporner（`dloaddivcol` 下载表质量+体积排序）、XVideos（html5player Low/High/HLS）、StreamTape（`norobotlink` JS 字符串拼接 + `stream=1`）、PH（`flashvars mediaDefinitions` + 列表接口）、UDN（embed `mp4`）、Zing MP3（`ctime + SHA256 + HMAC-SHA512` 签名 + 移动端 mp4 源合并）、pixivision（`am__work__illust` 图集）。
+  - 国内：半次元（`JSON.parse` 图集）、极客时间（article → `video_play_auth` → `play/info`）、虎扑、糖豆、秒拍（JSONP `_cb`）、新片场（mod-api progressive）、喜马拉雅（revision 音频接口，`.m4a`）、音悦台（get-h-mv-info）。
+  - 已有站点二级兜底：腾讯视频（getinfo/getkey 多档分片）、爱奇艺（VPS `vf` 校验 + `tkl`）、优酷（`utdid` 生成 + ups get.json）、芒果TV（player/video → getSource）、西瓜视频（`_SSR_HYDRATED_DATA` base64 多档）、斗鱼视频（vmobile getInfo）、虎牙视频、知乎（lens.zhihu.com FHD/HD/SD）、网易云 MV + v.163.com 视频页、B站（`__INITIAL_STATE__`/番剧 `playurlSSRData` → playurl durl/DASH）、AcFun（`bangumiData/pageInfo` → `ksPlayJson`）、微博（m.weibo.cn `urls` / tv api / video.h5 三种入口）、小红书（`backupUrls`/`masterUrl`）。
+- 媒体流扩展名白名单新增 `.mp3/.m4a/.aac/.wav/.ogg/.flac/.jpg/.png/.webp/.gif/.mpd`，音频/图集站点可正常下载。
+
+#### 改动二：DLR 剩余全部直播平台 + JS 签名纯 Python 重写
+
+- **36 个原生直播处理器**（`LIVE_HANDLERS`，含已有站覆盖/增强）：斗鱼（getH5Play）、YY、B站（room_init + playUrl + getRoomPlayInfo）、小红书（`__INITIAL_STATE__.liveStream`）、Bigo、Blued、Look（weapi）、网易 CC、千度热播、PandaTV、猫耳FM、WinkTV、FlexTV/TTingLive、PopkonTV、百度直播、微博、酷狗、LiveMe、花椒、流星、AcFun（访客登录 + startPlay）、畅聊、映客、音播、知乎（theater/people）、嗨秀/乐嗨、VV星球、漂漂/花猫、六间房、淘宝（需登录 Cookie `_m_h5_tk`）、京东、FACEIT（Twitch 绑定转交 Twitch 处理器）、咪咕、连接直播、来秀、快手、SOOP 本土站（`_live_soop_all`：全球站/本土站互兜底）。
+- **签名/加密全部纯 Python 标准库**：
+  - 海秀：`MD5(sorted_query + "1eha12h5")`（Node 上游固定向量 `2d61b7f6f203eb93c21afe9f171ab263` 一致）。
+  - 淘宝：`MD5(token&t&appKey&data)`（上游测试向量 `05748e8359cd3e6deaab02d15caafc11` 一致）。
+  - LiveMe：`lm_s_str=MD5(ts+"1")` → 参数排序拼接 + 固定 key → MD5；修正固定 key 为 base64 解码完整值 `dd46dbb442b6e4ba817d6347d2ddf493`。
+  - 来秀：`requestId=MD5("web"+imei+ms+"kk792f28d6ff1f34ec702c08626d454b39pro")`。
+  - Look：纯 Python AES-128-CBC（PKCS7）+ RSA 生成 `params`/`encSecKey`；AES 与 FIPS-197 及 Node `crypto` 输出逐字节一致。
+- **注册表**：`site_registry.py` 新增 42 站 + 160 行逐站适配（Cookie 域/登录 Cookie/Origin/Referer/媒体域）；`OVERSEAS_SITE_IDS` 91；`count_sites()` 160；新增 `yy/baidu_live/looklive/...` 路径规则并修正全量可匹配。
+
+#### 改动三：引擎/兜底/Worker 集成
+
+- `site_extractors.py` 合并 `extra_extractors` 的元数据与处理器；新增 `is_live_url` 规则覆盖所有新直播站（含首页防误判）及已有直播路径；`extract_fallback()` 直播分支允许原生主引擎站点再次尝试。
+- `app_core.py` 与 `browser_worker.py` 的兜底触发从 `uses_fallback` 改为 `has_fallback_extractor`，国内新站与 B站/AcFun/微博/小红书等也能走原生兜底；`browser_worker._LIVE_CHANNEL_HOSTS` 补齐新直播主机，`_page_live_candidate` 支持 `/livestream`、`/wblive`、`/theater/`、`/people/` 等；新增 `tb.cn`、`3.cn` 主机识别。
+- `app_core` 的 `_runtime_missing`、`_check_runtime_imports`、诊断项「网页视频组件」加入 `extra_extractors.py`（便携 runtime 引擎模块 18 → 19 个）。
+- 新增运行时 `extra_extractors.py` 要求 Enter；设置页开关文案更新为 v4.4.0；`APP_VERSION = "4.4.0"`。
+
+#### 自测发现并修复的缺陷
+
+1. 优酷 `_youku_generate_utdid()` 用 `struct.pack(">i", hc & 0xFFFFFFFF)` 在哈希值超过 2^31-1 时抛 `error: 'i' format requires ...`；改为无符号 `>I` 并做 20 次生成验证。
+2. EPorner 标签解析把 `1080p (200 MB)` 的 `200 MB` 当清晰度且 size=0；改为质量取括号前文本、括号内按大小正则解析，size 正确。
+3. Zing MP3 URL 正则捕获组错位（把 slug 当 `urlType`），接口路径为空；修正为捕获 `bai-hat|video-clip|embed` 类型，且按 lux 逻辑合并移动端 `source.mp4`。
+4. 纯 Python AES 有两处错误：ShiftRows 只移位 1 且错用行/列；第 10 轮重复执行 MixColumns；全部重写为列优先标准实现，通过 FIPS-197 与 Node `crypto` 向量。
+5. LiveMe 固定签名密钥少末尾 `93` 导致签名错误；修正为完整 32 字节 ASCII。
+6. 海外自动元数据给新纯直播站留下 `fallback_engine: native`，导致它们被当成视频兜底；`_new_live_meta` 显式清空并加测试锁定。
+7. 追加 `ADAPTER_INFO` 时用整字典覆盖导致已有站元数据丢 `zh/en/kind/live_engine`；改为逐键合并，并补齐斗鱼/知乎/网易/咪咕/爱奇艺/芒果/优酷/腾讯/西瓜的完整元数据。
+8. 咪咕元数据误标视频兜底但无视频处理器，导致 `has_fallback_extractor` 为真却无 handler；移除视频兜底标记。
+9. 百度直播/Look 站点 path 规则依赖查询串 `room_id=`/`live?id=`，但 `match_site()` 只匹配 path 导致永不命中；去掉路径限制并用真实链接测试。
+10. `is_live_url` 对纯直播站主页（空 path）返回 True；要求非空 path/query/fragment。
+11. `_page_live_candidate` 与 `_LIVE_CHANNEL_HOSTS` 漏掉新直播主机/路径，补全并测试。
+12. 旧兜底条件 `uses_fallback()` 排除了国内新增处理器；改 `has_fallback_extractor()` 后国内新站与 B站/AcFun/微博/小红书可正常兜底。
+13. 网易视频处理器只支持网易云 MV，不支持 `v.163.com` 视频页；增加页面 `og:video`/video 解析分支。
+14. 清理 `extra_extractors.py` 重复 `migu` 元数据键、未用导入/变量，`pyflakes src tests` 零输出。
+
+#### 测试与静态检查
+
+- 新增 `tests/test_v44_extra.py` 17 条：注册表/160 站/91 海外、引擎与兜底映射、直播 URL 识别与主机清单、JS 签名向量、AES/FIPS/Node 对照、utdid 20 次、LiveMe 签名重算、全部 24+4 个视频处理器夹具、全部 36 个直播处理器夹具、Faceit/SOOP 兜底、成人房/登录门禁、国内新站 `extract_fallback` 集成、知乎 people 直播。
+- 全量 `python3 -m pytest -q`：**523 passed**；`python3 -m pyflakes src tests` 零输出；`compileall` 通过。
+- 海外网络在开发机不可达，海外处理器以固定夹具验证；咪咕直播 `ddCalcu` 依赖上游在线 WASM，不伪造，缺少参数时可能失败并回退 yt-dlp。
+
+### English
+
+**v4.4.0 (2026-12-21)** — baseline v4.3.0 (`3531671`). Removes v4.3.0 port boundaries: ports all remaining lux extractors and all remaining DouyinLiveRecorder live platforms into `src/extra_extractors.py`, rewrites all JS signatures in pure Python stdlib, and grows the registry 118 → 160 sites (overseas 77 → 91; 14 overseas + 28 domestic additions). Tests 506 → 523 passed.
+
+- **lux remaining extractors**: Eporner, XVideos, StreamTape, PH, UDN, Zing MP3 (ctime + SHA256 + HMAC-SHA512 + mobile mp4 merge), pixivision, Bcy, Geekbang, Hupu, Tangdou, Miaopai, Xinpianchang, Ximalaya, YinYuetai; secondary native fallbacks for Bilibili (`__INITIAL_STATE__`/bangumi `playurlSSRData` → playurl durl/DASH), AcFun (`ksPlayJson`), Weibo (`m.weibo.cn` urls / tv api / video.h5), Xiaohongshu (`backupUrls`), Tencent, iQIYI, Youku, Mango TV, Xigua, Douyu Video, Huya Video, Zhihu, NetEase video/music MV. Media extension allow-list adds audio/image extensions.
+- **DLR remaining live platforms (36 native handlers)**: Douyu, YY, Bilibili, Xiaohongshu, Bigo, Blued, Look, NetEase CC, Qiandurebo, PandaTV, MaoerFM, WinkTV, FlexTV/TTingLive, PopkonTV, Baidu Live, Weibo, Kugou, LiveMe, Huajiao, Liuxing, AcFun, Changliao, Inke, Yinbo, Zhihu (theater/people), Haixiu/Lehai, VVXQIU, PPLive/Huamao, 6Room, Taobao, JD, FACEIT (Twitch delegation), Migu, Lailianjie, Laixiu, Kuaishou, SOOP local (`_live_soop_all` mutual fallback).
+- **Pure-Python signatures/crypto**: Haixiu sorted-query MD5 + salt (upstream Node vector validated), Taobao mtop MD5 (upstream vector validated), LiveMe MD5 chain (fixed full 32-byte base64 key), Laixiu request-header MD5, Look weapi double AES-128-CBC + RSA (validated against FIPS-197 and Node `crypto`).
+- **Integration**: merges `extra_extractors` handlers/metadata in `site_extractors.py`; expands `is_live_url`, `_LIVE_CHANNEL_HOSTS`, `_page_live_candidate` (incl. `tb.cn`, `3.cn`, Zhihu people); `app_core`/`browser_worker` fallback eligibility uses `has_fallback_extractor`; runtime missing/import checks and diagnostics include `extra_extractors.py` (runtime engine 18 → 19 files); `APP_VERSION = "4.4.0"`.
+- **Fixes found during self-testing**: Youku utdid signed pack overflow; EPorner label parser quality/size mix-up; Zing MP3 regex group mismatch and missing mp4 merge; pure-Python AES ShiftRows/duplicate MixColumns errors; LiveMe truncated signing key; live-only sites mislabeled as video fallback; overwritten existing-site metadata; Migu video wrongly marked as fallback-capable; Look/Baidu Live path regexes testing query strings against paths; `is_live_url` matching live-site homepages; `uses_fallback` missing new domestic handlers; NetEase handler missing v.163.com pages; duplicate `migu` metadata key; pyflakes cleanup.
+- **Tests**: new `tests/test_v44_extra.py` (17 tests: registry/engine/live detection/signature vectors/AES/utdid/all video + live handlers with fixtures/Faceit & SOOP fallback/login gates/integration); **523 passed**, pyflakes and compileall clean. Overseas sites are unreachable from the build VM and fixture-verified; Migu ddCalcu depends on an upstream online WASM calculator and is not faked (falls back to yt-dlp).
+
 ## v4.3.0（2026-12-21）
 
 > 对比基准：v4.2.0（commit `fc1c34d`）。**核心改动：把上游开源项目（lux、Douyin_TikTok_Download_API、DouyinLiveRecorder、yt-dlp）里的海外站点适配真正移植进 `video-cache-grabber`**——注册站点 109 → 118（海外 71 → 77），新增 17 个海外视频专属解析器 + 11 个海外直播处理器 + 全部海外站通用页面兜底；yt-dlp 继续作为所有海外站的第一提取引擎，原生移植层作为 yt-dlp 失败后的二级兜底（对 yt-dlp 没有提取器的 Threads / OK.ru / Kwai / Triller / LangLive / Shopee Live 改原生优先），不降级正常下载链路。新增 `src/overseas_extractors.py`、`src/tiktok_sign.py`、`tests/test_v43_overseas.py`；回归测试 476 → 506 条全通过。

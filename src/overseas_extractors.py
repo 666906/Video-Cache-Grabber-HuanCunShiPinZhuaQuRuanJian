@@ -97,7 +97,9 @@ def _ext_of(url):
         path = urllib.parse.urlsplit(str(url or "")).path.lower()
     except Exception:
         path = str(url or "").lower().split("?", 1)[0]
-    for ext in (".m3u8", ".mp4", ".webm", ".flv", ".mov", ".mkv"):
+    for ext in (".m3u8", ".mp4", ".webm", ".flv", ".mov", ".mkv", ".ts",
+                ".mp3", ".m4a", ".aac", ".wav", ".ogg", ".flac",
+                ".jpg", ".jpeg", ".png", ".webp", ".gif"):
         if path.endswith(ext):
             return ext
     return ".mp4"
@@ -131,7 +133,9 @@ def _mk_stream(url, quality="", height=0, ext="", size=0, backup=None, referer="
     ext_l = str(ext or "").lower()
     if not ext_l.startswith("."):
         ext_l = "." + ext_l if ext_l else _ext_of(u)
-    if ext_l not in (".mp4", ".m3u8", ".webm", ".flv", ".mov", ".mkv", ".ts"):
+    if ext_l not in (".mp4", ".m3u8", ".webm", ".flv", ".mov", ".mkv", ".ts",
+                     ".mp3", ".m4a", ".aac", ".wav", ".ogg", ".flac",
+                     ".jpg", ".jpeg", ".png", ".webp", ".gif", ".mpd"):
         ext_l = _ext_of(u)
     bks = []
     for item in (backup or []):

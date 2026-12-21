@@ -64,6 +64,11 @@ try:
 except Exception:  # pragma: no cover - 裁剪包/单测缺模块时不影响国内适配
     _overseas = None
 
+try:
+    import extra_extractors as _extra
+except Exception:  # pragma: no cover - 裁剪包/单测缺模块时不影响国内适配
+    _extra = None
+
 _DESKTOP_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 _MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
@@ -950,6 +955,16 @@ if _overseas is not None:
     _VIDEO_HANDLERS.update(getattr(_overseas, "VIDEO_HANDLERS", {}))
     _LIVE_HANDLERS.update(getattr(_overseas, "LIVE_HANDLERS", {}))
 
+if _extra is not None:
+    # v4.4.0：lux 剩余全部提取器 + DLR 剩余全部直播平台（含已有站点的二级兜底/直播增强）
+    for _esid, _emeta in getattr(_extra, "ADAPTER_INFO", {}).items():
+        if _esid in NATIVE_ADAPTER_INFO:
+            NATIVE_ADAPTER_INFO[_esid].update(dict(_emeta))
+        else:
+            NATIVE_ADAPTER_INFO[_esid] = dict(_emeta)
+    _VIDEO_HANDLERS.update(getattr(_extra, "VIDEO_HANDLERS", {}))
+    _LIVE_HANDLERS.update(getattr(_extra, "LIVE_HANDLERS", {}))
+
 
 def _norm_site_id(site_id):
     sid = str(site_id or "").strip()
@@ -1045,6 +1060,13 @@ _DOMESTIC_URL_SUFFIXES = (
     "huya.com", "miguvideo.com", "mgtv.com", "cntv.cn", "people.cn", "xinhuanet.com",
     "chinadaily.com.cn", "thepaper.cn", "pearvideo.com", "meipai.com", "pipix.com",
     "toutiao.com", "douban.com", "ifeng.com", "letv.com", "pptv.com", "1905.com",
+    "yy.com", "yy.com.cn", "huajiao.com", "inke.cn", "kugou.com", "taobao.com", "tb.cn",
+    "jd.com", "3.cn", "6.cn", "hupu.com", "ximalaya.com", "tangdou.com", "miaopai.com",
+    "bcy.net", "xinpianchang.com", "yinyuetai.com", "time.geekbang.org", "geekbang.org",
+    "lailianjie.com", "imkktv.com", "tlclw.com", "7u66.com", "ybw1666.com", "haixiutv.com",
+    "lehaitv.com", "vvxqiu.com", "wasaixiu.com", "weimipopo.com", "catshow168.com",
+    "blued.cn", "qiandurebo.com", "missevan.com", "missevan.cn", "lives.jd.com",
+    "look.163.com", "cc.163.com", "live.baidu.com",
 )
 
 
@@ -1198,6 +1220,41 @@ def is_live_url(url, site_id="", live_hint=False):
         if "shopee." not in host:
             return False
         return any(k in path for k in ("/share", "/live", "/session", "/product")) or "/uid" in path
+    # ---- v4.4.0：剩余 DLR 直播平台（站点属性为直播的站点直接认定为直播） ----
+    live_only = {
+        "bigo", "pandatv", "winktv", "flextv", "popkontv", "liveme", "faceit",
+        "blued", "qiandurebo", "maoerfm", "looklive", "kugou", "huajiao", "liuxing",
+        "changliao", "yingke", "yinbo", "haixiu", "vvxqiu", "pplive", "sixroom",
+        "taobao", "jd", "baidu_live", "lianjie", "laixiu",
+    }
+    if sid in live_only:
+        _sp = urllib.parse.urlsplit(str(url or ""))
+        return bool(path.strip("/") or _sp.query or _sp.fragment)
+    if sid == "yy":
+        seg = path.strip("/").split("/")[0] if path.strip("/") else ""
+        return bool(seg and not seg.startswith(("static", "download", "login", "help", "about", "channel", "ent", "category", "search", "index")))
+    if sid == "douyu":
+        if "/show/" in path or "/video/" in path or "/vod/" in path:
+            return False
+        return bool(re.search(r"/(?:room/)?\d{2,}", path))
+    if sid == "bilibili":
+        return host == "live.bilibili.com" or host.endswith(".live.bilibili.com") or path.startswith("/live/")
+    if sid == "xiaohongshu":
+        return host.startswith("live.") or "/livestream" in path or "/live" in path or (host == "xhslink.com" and bool(live_hint))
+    if sid == "weibo":
+        return (host.startswith("live.") or "/l/wblive" in path or "/live/" in path
+                or "live_id=" in str(urllib.parse.urlsplit(str(url or "")).query or ""))
+    if sid == "acfun":
+        return host.startswith("live.") or "/live/" in path
+    if sid == "zhihu":
+        return host.startswith("live.") or "/theater/" in path or "/people/" in path
+    if sid == "migu":
+        return ("/live/" in path or "/p/live" in path or "/channel/" in path or "/match/" in path
+                or "liveid=" in str(urllib.parse.urlsplit(str(url or "")).query or "").lower())
+    if sid == "netease":
+        return host == "cc.163.com" or host.endswith(".cc.163.com") or "/live/" in path
+    if sid == "kuaishou":
+        return host.startswith("live.") or path.startswith("/u/")
     return False
 
 
@@ -1257,7 +1314,7 @@ def extract_fallback(url, site_id="", headers=None, cookie="", log=None, timeout
         if not url:
             return _fail(sid, "不支持的链接")
         if is_live_url(url, sid):
-            if sid and has_fallback_extractor(sid, "live"):
+            if sid and (has_fallback_extractor(sid, "live") or uses_native(sid, "live")):
                 res = extract_live(url, site_id=sid, headers=headers, cookie=cookie,
                                    log=log, timeout=timeout, proxy=proxy)
                 if isinstance(res, dict) and res.get("ok"):

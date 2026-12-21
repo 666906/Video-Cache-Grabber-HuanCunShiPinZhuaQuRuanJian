@@ -72,7 +72,7 @@ def _reset_site_cookie_state():
 
 def test_all_109_sites_have_explicit_cookie_adapter():
     sites = sr.all_sites()
-    assert len(sites) == 118
+    assert len(sites) == 160
     for site in sites:
         sid = site["id"]
         assert sid in sr._ADAPTER_TABLE, sid
@@ -985,7 +985,7 @@ def test_probe_hls_live_recomputes_cookie_for_cross_host_sub_playlist(monkeypatc
 def test_site_label_prefix_does_not_false_match_single_char_x_alias():
     assert sr.site_id_from_label("X") == "x"
     assert sr.site_id_from_label("XHamster") == ""
-    assert sr.site_id_from_label("Xvideos") == ""
+    assert sr.site_id_from_label("Xvideos") == "xvideos"
     assert sr.site_id_from_label("B站直播") == "bilibili"
     assert sr.site_id_from_label("腾讯视频 1080P") == "tencent"
 

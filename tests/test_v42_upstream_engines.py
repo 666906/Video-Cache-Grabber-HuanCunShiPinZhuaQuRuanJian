@@ -135,14 +135,14 @@ def test_engine_selection_map_and_native_lists():
         assert sx.engine_for(sid, "video") == eng, sid
         assert sx.uses_native(sid, "video") is (eng == "native"), sid
     assert set(sx.native_video_ids()) == {"douyin", "haokan", "kuaishou", "kwai", "ok", "threads", "triller"}
-    assert set(sx.native_live_ids()) == {"douyin", "huya", "langlive", "shopee_live"}
+    assert {"douyin", "huya", "langlive", "shopee_live"}.issubset(set(sx.native_live_ids()))
     assert sx.engine_for("douyin", "live") == "native" and sx.engine_for("huya", "live") == "native"
-    assert sx.engine_for("bilibili", "live") == ""
+    assert sx.engine_for("bilibili", "live") == "yt-dlp"
     for sid in expected_video:
         assert sx.has_extractor(sid) is True
         assert sid in sx.supported_ids()
     assert sx.has_live_extractor("douyin") and sx.has_live_extractor("huya")
-    assert not sx.has_live_extractor("bilibili")
+    assert sx.has_live_extractor("bilibili")
     info = {x["site_id"]: x for x in sx.adapter_info()}
     assert info["bilibili"]["engine"] == "yt-dlp" and info["bilibili"]["video"] is True
     assert info["huya"]["engine"] == "yt-dlp" and info["huya"]["live_engine"] == "native"
@@ -152,8 +152,9 @@ def test_engine_selection_map_and_native_lists():
     sites = {s["id"]: s for s in sr.all_sites()}
     assert sites["bilibili"].get("native", {}).get("verified") == "live"
     assert sites["huya"].get("native", {}).get("live") is True
-    assert sr.has_native_extractor("acfun") is True and sr.has_native_extractor("iqiyi") is False
-    assert core.APP_VERSION == "4.3.0"
+    assert sr.has_native_extractor("acfun") is True and sr.has_native_extractor("iqiyi") is True
+    assert sr.has_native_extractor("sohu") is False
+    assert core.APP_VERSION == "4.4.0"
 
 
 def test_ytdlp_sites_never_run_native_extractor(monkeypatch):

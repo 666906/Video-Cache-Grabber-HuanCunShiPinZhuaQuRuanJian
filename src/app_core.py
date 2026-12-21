@@ -51,7 +51,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "4.3.0"
+APP_VERSION = "4.4.0"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -3307,7 +3307,7 @@ def _runtime_missing(cfg=None):
         miss.append("runtime\\engine\\browser_worker.py")
     if not os.path.isfile(WORKER_GUARD):
         miss.append("runtime\\engine\\worker_guard.py")
-    for _req in ("site_registry.py", "site_extractors.py", "overseas_extractors.py", "tiktok_sign.py"):
+    for _req in ("site_registry.py", "site_extractors.py", "overseas_extractors.py", "extra_extractors.py", "tiktok_sign.py"):
         if not os.path.isfile(os.path.join(ENGINE, _req)):
             miss.append("runtime\\engine\\" + _req)
     if not os.path.isfile(FFMPEG):
@@ -5831,14 +5831,14 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                                     "Native adapter missed ({e}); using yt-dlp…", e=str(_nx.get("error") or "")[:80]))
         except Exception:
             native_args = None
-    # v4.3.0：海外站点（yt-dlp 主引擎）在 yt-dlp 全部尝试都失败后，自动再跑一遍本软件的原生
-    # 兜底适配（lux / DTDA / DLR 移植 + 通用页面兜底），保留 yt-dlp 的完整能力优先权。
+    # v4.3.0/v4.4.0：yt-dlp 主引擎失败后，自动再跑一遍本软件的原生兜底适配（lux / DTDA /
+    # DLR 全量移植 + 国内新站点专属解析 + 通用页面兜底），保留 yt-dlp 的完整能力优先权。
     _overseas_fallback = False
     if (_site_extractors is not None and native_args is None
             and not bool(cfg.get("link_playlist", False))
             and feature_on(cfg, "native_site_adapters")):
         try:
-            if (_sid_video and _site_extractors.uses_fallback(_sid_video, "video")
+            if (_sid_video and _site_extractors.has_fallback_extractor(_sid_video, "video")
                     and not _site_extractors.is_live_url(url, _sid_video)):
                 _overseas_fallback = True
             elif not _sid_video and _site_extractors.is_overseas_url(url):
@@ -6073,14 +6073,14 @@ def _check_runtime_imports(lang=None):
         return False, _i18n.pick(lg, "缺少 runtime\\python.exe", "Missing runtime\\python.exe")
     try:
         _code = ("import sys; sys.path.insert(0, %s); "
-                 "import mitmproxy.tools.main, yt_dlp, psutil, site_extractors, overseas_extractors, tiktok_sign; "
+                 "import mitmproxy.tools.main, yt_dlp, psutil, site_extractors, overseas_extractors, extra_extractors, tiktok_sign; "
                  "print('OK')") % json.dumps(ENGINE)
         p = _run_capture([PYTHON, "-c", _code],
                          timeout=20, text=True, encoding="utf-8", errors="replace", env=_worker_env(""))
         out = (p.stdout or "").strip()
         if p.returncode == 0 and "OK" in out:
-            return True, _i18n.pick(lg, "便携 runtime 正常（mitmproxy / yt-dlp / psutil / 海外站点适配模块可用）",
-                                    "Portable runtime OK (mitmproxy / yt-dlp / psutil / overseas adapters available)")
+            return True, _i18n.pick(lg, "便携 runtime 正常（mitmproxy / yt-dlp / psutil / 站点适配模块可用）",
+                                    "Portable runtime OK (mitmproxy / yt-dlp / psutil / site adapters available)")
         err = ((p.stderr or "") + " " + out).strip().replace("\n", " ")[:180]
         return False, err or _i18n.pickf(lg, "Python 退出码 {rc}", "Python exit code {rc}", rc=p.returncode)
     except Exception as e:
@@ -6143,7 +6143,7 @@ def run_diagnostics(cfg, lang=None):
         os.path.isfile(ADDON) and os.path.isfile(WORKER_MITM),
         ADDON if os.path.isfile(ADDON)
         else P("缺少 runtime\\engine\\capture_addon.py", "Missing runtime\\engine\\capture_addon.py"))
-    _extra_engine = ("site_registry.py", "site_extractors.py", "overseas_extractors.py", "tiktok_sign.py")
+    _extra_engine = ("site_registry.py", "site_extractors.py", "overseas_extractors.py", "extra_extractors.py", "tiktok_sign.py")
     _extra_missing = [x for x in _extra_engine if not os.path.isfile(os.path.join(ENGINE, x))]
     add(P("网页视频组件", "Web video component"),
         os.path.isfile(BROWSER_ADDON) and os.path.isfile(WORKER_BROWSER) and not _extra_missing,
