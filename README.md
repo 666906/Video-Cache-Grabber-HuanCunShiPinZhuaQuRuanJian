@@ -9,12 +9,39 @@
 > This project is for personal, educational and non-commercial use only. **Any commercial use is strictly prohibited** without prior written permission, including resale, paid distribution, paid services, advertising or monetization, commercial deployment, and integration into commercial products.
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
-![Version](https://img.shields.io/badge/version-v3.9.1-green)
+![Version](https://img.shields.io/badge/version-v4.0.0-green)
 ![License](https://img.shields.io/badge/license-Non--Commercial-red)
 
 ---
 
 ## 中文
+
+### v4.0.0 更新摘要（对比 v3.9.1：第二波开源借鉴功能落地 —— 11 项高级抓取能力 + 自测修出的 11 处缺陷）
+
+**新增：设置页「高级抓取选项」（全部可选、默认保持旧行为，不影响原有使用习惯）**
+- **站点黑白名单**：关闭 / 黑名单 / 白名单三种模式；名单支持 `youtube.com`、`*.twitch.tv`、`哔哩哔哩`、或直接粘贴网址（自动取域名、去 `www.`）；自动保存与链接下载共用同一套规则，命中黑名单或不在白名单的任务直接跳过、不联网。
+- **命名模板**：可选 `{title}` `{id}` `{site}` `{uploader}` `{date}` 组合保存文件名（直链保存、直播录制、链接下载 yt-dlp 通道统一生效）；留空沿用旧默认命名，非法占位符/非法字符会校验提示并自动回退默认命名，不会产生非法文件名。
+- **下载历史档案**：自动保存、直播录制、链接下载完成后写入 `download_history.jsonl`（JSONL，自动裁剪只留最近约 3000 条）；记录里的链接去掉查询串与锚点（不落签名/token）。
+- **多音轨与字幕**：首选音轨语言排序（如 `zh,en` → yt-dlp `-S lang:zh:en`）；字幕语言（如 `zh,en`）另存为字幕文件，或选「内嵌进视频」（缺 ffmpeg 时自动降级为另存）。
+- **只下载指定时间段**：如 `00:01:00-00:05:00` 或多段 `10:00-20:00, 30:00-inf`（需 ffmpeg；链接下载通道）。
+- **直播从头下载**：链接下载开启 `--live-from-start`，直播从开头而不是当前时刻开始保存。
+- **合集 / 播放列表批量下载**：链接下载可下整个合集/播放列表，并可指定条目范围（如 `1-10` 或 `1,3,5-8`）；模板缺少 `{id}` 时自动补 `_id` 防止重名覆盖；部分条目失败时保留已成功文件并如实提示。
+- **HLS 广告分片过滤**（新增第 12 个功能开关，默认开）：录制/下载 HLS 时剔除 `#EXT-X-CUE-OUT … #EXT-X-CUE-IN` 广告段分片与命中广告关键词的分片，分片与密钥地址自动绝对化；过滤失败自动回退原始地址重试，不因过滤导致整段失败。
+- **直播分段录制**：设置每段时长（1–720 分钟，0=不分段），每段录满即封装保存为 `_part01`、`_part02`… 并写入下载历史，直到直播结束或达到总时长上限。
+- **保存队列暂停 / 继续**：首页「⏸ 暂停保存队列 / ▶ 继续保存队列」一键暂停/恢复自动保存任务派发与开播监控（正在进行的任务不受影响），状态存 `queue_pause.json`。
+- **开播监控**：在设置页添加直播间/直播页地址，后台定时（默认 60 秒）检测；开播后自动开始录制，结束后冷却 5 分钟再检测下一次开播，最多 50 个监控项。
+
+**同时修复（v4.0.0 自测中发现并修复）**
+- 修复下载历史 `load_download_history(limit=0)` 仍返回 1 条的边界问题（`limit≤0` 现直接返回空）。
+- 修复队列暂停状态文件里 `"paused": "0"` 这类字符串被当成「已暂停」的问题：只认 `true`/`1`/`"true"` 等明确真值。
+- 修复历史裁剪阈值过大导致小上限时长时间不裁剪的问题（触发阈值为 `上限 + max(20, 20%)`，裁剪后保留最近 `上限` 条）。
+- 修复命名模板非法时直链渲染没有回退默认命名的问题（与 yt-dlp 通道、worker 行为统一）。
+- 修复站点名单包含 `www.` 前缀时与根域名条目不能互相匹配的问题（规整时统一去掉 `www.`）。
+- 修复合集下载只记录最后一个 `FILE:` 文件、部分条目失败时整批成果被清理的问题。
+- 修复 HLS 广告过滤后 `CUE-IN` / 广告段 `DISCONTINUITY` 标签残留在正片清单里的问题。
+- 修复命名模板渲染出连续点号（如 `../../etc/passwd` → `....etcpasswd`）或 Windows 保留设备名（`CON`/`PRN`/`AUX`/`NUL`/`COM1-9`/`LPT1-9`）的问题：连续点号折叠、保留名自动加下划线前缀（core 与 worker 同步）。
+
+回归测试由 323 条增至 425 条（新增 102 条 v4.0.0 专项测试，覆盖上述全部新功能与修复点）。详单见 [CHANGELOG.md](CHANGELOG.md) 顶部 v4.0.0 条目。
 
 ### v3.9.1 更新摘要（对比 v3.9.0：12 轮回归压测 + 7 处缺陷修复，无新增功能）
 
@@ -134,7 +161,9 @@
 | nilaoda/N_m3u8DL-RE | MIT | HLS/DASH 多线程分片 → `--concurrent-fragments` |
 | Douyin_TikTok_Download_API | MIT | 请求头清理 / 消毒思路 → 安全模式 `_sanitize_headers` |
 | yt-dlp | Unlicense | 下载引擎（元数据/封面、分片并发、限速） |
-| BBDown | MIT | B站清晰度/通道切换思路 |
+| BBDown | MIT | B站清晰度/通道切换思路、音轨/字幕语言选择 |
+| iawia002/lux | MIT | 命名模板占位符、时间段下载（`--download-sections`）、播放列表条目范围思路 → 命名模板 / 分段下载 / 合集批量下载 |
+| N_m3u8DL-RE | MIT | HLS 广告分片剔除（CUE-OUT/CUE-IN、关键词匹配）与直播分段录制思路 → `_filter_m3u8_ads` / 分段录制 / 开播监控 |
 
 ### 贡献与许可
 
@@ -150,6 +179,33 @@
 ---
 
 ## English
+
+### What's New in v4.0.0 (vs v3.9.1: second wave of open-source-inspired features — 11 advanced capabilities + 11 defects found in self-testing)
+
+**New: "Advanced grab options" in Settings (all optional, legacy behavior by default)**
+- **Site allow/deny list**: off / blacklist / whitelist; entries like `youtube.com`, `*.twitch.tv`, `哔哩哔哩` or a pasted URL (host extracted, `www.` stripped); applies to both auto-save and link download — blocked tasks are skipped without any network request.
+- **Filename template**: combine `{title}` `{id}` `{site}` `{uploader}` `{date}` for saved filenames (direct saves, live recordings and yt-dlp link downloads); empty keeps the previous default naming; invalid placeholders/characters are rejected with a hint and fall back to the default.
+- **Download history archive**: every finished auto-save / live / link download appends a line to `download_history.jsonl` (auto-trimmed to ~3000 latest entries); URLs stored without query strings or fragments so tokens never hit disk.
+- **Audio tracks & subtitles**: preferred audio languages (e.g. `zh,en` → `-S lang:zh:en`); subtitle languages saved as sidecar files or embedded into the video (falls back to sidecar when ffmpeg is missing).
+- **Section download**: e.g. `00:01:00-00:05:00` or multiple ranges `10:00-20:00, 30:00-inf` (requires ffmpeg; link download).
+- **Live from start**: `--live-from-start` for link downloads.
+- **Playlist / collection batch download**: download a whole playlist with an optional item range (`1-10` or `1,3,5-8`); `_id` is appended automatically when the template lacks `{id}`; successful items are kept and reported when some items fail.
+- **HLS ad-segment filtering** (new 12th feature switch, on by default): removes `#EXT-X-CUE-OUT … #EXT-X-CUE-IN` ad segments and keyword-matched ad fragments, absolutizes segment/key URIs, and falls back to the original URL if filtering fails.
+- **Segmented live recording**: set a segment length (1–720 min, 0 = off); every full segment is finalized as `_part01`, `_part02`… and recorded in history until the stream ends or the total limit is reached.
+- **Save queue pause / resume**: one button on the home page pauses/resumes job dispatch and the live monitor (running tasks are unaffected); state lives in `queue_pause.json`.
+- **Streamer live monitor**: add live room/page URLs in Settings; checked periodically (60 s by default), recording starts automatically when live begins and cools down for 5 minutes after it ends; up to 50 entries.
+
+**Fixed (found during v4.0.0 self-testing)**
+- `load_download_history(limit=0)` no longer returns one entry.
+- A string `"paused": "0"` in the queue state file is no longer treated as paused.
+- History trimming threshold now scales (`cap + max(20, 20%)`), keeping the latest `cap` lines.
+- Invalid filename templates now fall back to default naming in direct saves as well.
+- `www.`-prefixed site entries now match their root-domain form.
+- Playlist downloads now collect every `FILE:` line and keep successful items on partial failure.
+- Leftover `CUE-IN` / ad-break `DISCONTINUITY` tags are no longer kept in filtered HLS playlists.
+- Filename rendering no longer produces repeated dots (`../../etc/passwd` → `....etcpasswd`) or Windows reserved device names (`CON`/`PRN`/`AUX`/`NUL`/`COM1-9`/`LPT1-9`); dots are collapsed and reserved names get a `_` prefix (core and worker alike).
+
+Regression tests: 323 → 425 (102 new v4.0.0 tests). Full list in [CHANGELOG.md](CHANGELOG.md).
 
 ### What's New in v3.9.1 (vs v3.9.0: 12 regression rounds, 7 defect fixes, no new features)
 

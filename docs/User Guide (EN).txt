@@ -1,4 +1,4 @@
-Cache Video Capture v3.7.8 — Portable Edition User Guide (English)
+Cache Video Capture v4.0.0 — Portable Edition User Guide (English)
 ==================================================================
 
 [Author Watermark] Author: Glum Ghost (666906) · GitHub: https://github.com/666906 (welcome to follow) · Email: 1909572420@qq.com
@@ -66,6 +66,19 @@ Copy the entire portable folder (do not copy the exe alone) to a writable folder
 - Safe mode stricter live fallback: at most 1 backup stream.
 - Safe mode: no re-download when switching to a higher quality.
 - How switches apply: clicking "Save settings" writes the switch file immediately; tasks already running keep their start-time settings and new tasks use the new switches, with no restart and no interrupted download. Repeated toggling creates no duplicate tasks and cannot corrupt the config.
+
+[Advanced Grab Options (v4.0.0, Settings -> Advanced grab options; all optional, legacy behavior by default)]
+- Site allow/deny list: off / blacklist / whitelist; one entry per line, e.g. youtube.com, *.twitch.tv, or a pasted URL (host extracted, www. stripped). Shared by auto-save and link download; blocked tasks are skipped without any network request. Reload the worker after saving.
+- Filename template: combine {title} {id} {site} {uploader} {date}; empty keeps the old default naming; invalid placeholders or characters are rejected on save, and invalid runtime templates fall back to the default.
+- Download history archive: every finished auto-save / live recording / link download appends a line to download_history.jsonl (trimmed to about 3000 latest entries); URLs are stored without query strings or fragments.
+- Audio tracks and subtitles: preferred audio languages (e.g. zh,en) sort matching tracks first; subtitle languages (e.g. zh,en) are saved as sidecar files or embedded into the video (needs ffmpeg, falls back to sidecar without it).
+- Section download: e.g. 00:01:00-00:05:00 or multiple ranges 10:00-20:00, 30:00-inf (needs ffmpeg; link download channel).
+- Live from start: link downloads of live streams start from the beginning (yt-dlp --live-from-start).
+- Playlist batch download: downloads the whole playlist/collection, optionally limited by an item range such as 1-10 or 1,3,5-8 (1-2000); _id is appended automatically if the template lacks {id}; successful files are kept and reported when some items fail.
+- Segmented live recording: set a segment length (1-720 minutes, 0 = off); each full segment is saved as name_part01.mp4, name_part02.mp4 ... and added to history until the stream ends or the total limit is reached.
+- Save queue pause / resume: "Pause save queue" on the home page stops dispatching new auto-save jobs and the live monitor (running tasks continue); "Resume save queue" restores it; state is kept in queue_pause.json.
+- Streamer live monitor: paste a live room or live page URL in Settings and click "Add watch"; checked every 60 seconds by default, recording starts automatically when live begins and cools down for 5 minutes after it ends; up to 50 entries.
+- HLS ad-segment filtering (new feature switch, on by default): removes CUE-OUT..CUE-IN ad segments and keyword-matched ad fragments; falls back to the original URL if filtering fails.
 
 [Troubleshooting]
 - Web video or Bilibili not saved: confirm the browser/client is ticked on Web video and auto-save is running; in Manual mode, click "Reopen selected browsers" for web video or "Reopen selected clients" on the Auto-save tab for clients (Auto mode reopens already-running apps). Start the app first, open the video and actually play it. Check the save record for detection/failure details. Large videos may take tens of seconds to minutes; keep the app running.

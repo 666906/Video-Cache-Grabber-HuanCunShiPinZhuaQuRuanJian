@@ -19,6 +19,7 @@ v2 设计要点：
 """
 import base64
 import ctypes
+import hashlib
 import ctypes.wintypes as _wt
 import ipaddress
 import itertools
@@ -45,7 +46,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "3.9.1"
+APP_VERSION = "4.0.0"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -299,6 +300,7 @@ DEFAULT_FEATURE_FLAGS = {
     "safe_cookie_ephemeral": True,   # 安全模式任务结束后立即删除临时 cookies.txt
     "safe_live_conservative": True,  # 安全模式直播：备选流最多试 1 个
     "safe_no_upgrade": True,         # 安全模式插件侧：切到更高清晰度时不重复下载/替换
+    "hls_ad_filter": True,           # HLS(m3u8) 广告分片过滤（按 #EXT-X-CUE-OUT/IN 与广告 URL 关键词剔除）
 }
 FEATURE_FLAG_ORDER = list(DEFAULT_FEATURE_FLAGS.keys())
 
@@ -355,7 +357,27 @@ DEFAULT_CONFIG = {
     "client_auto_reopen": True,    # True=开启自动保存时自动重开已打开的抖音/哔哩哔哩客户端（默认，不主动弹出未打开的）；False=只在点「重新打开所选客户端」时重开
     "close_douyin_on_exit": True,  # True=关闭软件（退出）时自动关闭抖音，而不是以普通模式重新打开；False=恢复为普通模式重启抖音
     "feature_flags": dict(DEFAULT_FEATURE_FLAGS),  # 功能开关（默认全部开启，可按项关闭）
+    # ---- v4.0.0 高级抓取选项 ----
+    "site_filter_mode": "off",        # off=不限制；blacklist=黑名单站点跳过；whitelist=只保存白名单站点
+    "site_filter_list": [],           # 站点名单：域名（youtube.com / *.bilibili.com）或站点名（YouTube / 哔哩哔哩）
+    "filename_template": "",          # 命名模板，空=内置默认；占位符：{title} {id} {site} {uploader} {date}
+    "audio_langs": "",                # 首选音轨语言（逗号分隔，如 zh,en）；空=站点默认
+    "subtitle_langs": "",             # 要下载的字幕语言（逗号分隔，如 zh,en）；空=不下载字幕
+    "subtitle_mode": "sidecar",       # sidecar=字幕另存文件；embed=内嵌进视频（需要 ffmpeg）
+    "download_sections": "",          # 只下载指定时间段，如 00:01:00-00:05:00（逗号分隔多段，需要 ffmpeg）
+    "live_from_start": False,         # 直播从中断点/开头开始下载（yt-dlp --live-from-start）
+    "live_segment_minutes": 0,        # 直播分段录制：0=不分段；1-720=每段多少分钟后自动切成新文件继续录
+    "link_playlist": False,           # 链接下载：把合集/播放列表整页批量下载
+    "link_playlist_items": "",        # 合集只下第几项，如 1-10 或 1,3,5-8；空=全部（最多 2000 项）
+    "ad_filter_keywords": "",         # 追加的 HLS 广告分片 URL 关键词（逗号分隔；默认关键词始终生效）
 }
+
+SITE_FILTER_MODES = ("off", "blacklist", "whitelist")
+FILENAME_TEMPLATE_FIELDS = ("title", "id", "site", "uploader", "date")
+DEFAULT_YTDLP_OUTTMPL = "%(title).80B_%(id)s.%(ext)s"
+AD_FILTER_DEFAULT_KEYWORDS = ("/ad/", "/ads/", "/advert", "preroll", "midroll", "postroll",
+                              "doubleclick", "googleads", "adservice", "adserver", "/commercial")
+
 
 
 def _norm_capture_mode(v):
@@ -368,6 +390,264 @@ def _norm_link_format(v):
 
 def _norm_language(v):
     return _i18n.normalize_language(v)
+
+
+def _norm_site_filter_mode(v):
+    s = str(v or "").strip().lower()
+    if s in ("blacklist", "black", "黑名单"):
+        return "blacklist"
+    if s in ("whitelist", "white", "白名单"):
+        return "whitelist"
+    return "off"
+
+
+def _norm_site_entry(it):
+    """规整一条站点名单：支持域名、*.域名、整条 URL（取主机名）、站点名（如 YouTube / 哔哩哔哩）；非法返回空串。"""
+    s = str(it or "").strip().lower()
+    if not s:
+        return ""
+    if "://" in s:
+        try:
+            s = (urllib.parse.urlparse(s).hostname or "").strip().lower()
+        except Exception:
+            return ""
+    s = s.strip().strip("/")
+    while s.startswith("*."):
+        s = s[2:]
+    if s.startswith("www."):
+        s = s[4:]
+    s = s.strip(".")
+    if not s or len(s) > 120 or " " in s or "/" in s:
+        return ""
+    if not re.match(r"^[0-9a-z\u4e00-\u9fff._\-]+$", s):
+        return ""
+    return s
+
+
+def normalize_site_list(items):
+    """规整站点名单（列表或逗号/分号/换行分隔的字符串）：去重、保序、最多 200 条。"""
+    if isinstance(items, (list, tuple, set)):
+        seq = list(items)
+    elif isinstance(items, str):
+        seq = re.split(r"[\n,;，；]+", items)
+    else:
+        seq = []
+    out = []
+    for it in seq:
+        e = _norm_site_entry(it)
+        if e and e not in out:
+            out.append(e)
+    return out[:200]
+
+
+def normalize_site_filter(mode, items):
+    """规整站点过滤配置，返回 (mode, list)。"""
+    return _norm_site_filter_mode(mode), normalize_site_list(items)
+
+
+def site_matches(entry, url="", site=""):
+    """站点名单条目是否匹配（站点名相等，或 URL 主机名等于该域名 / 为其子域名）。"""
+    e = _norm_site_entry(entry)
+    if not e:
+        return False
+    if site and str(site).strip().lower() == e:
+        return True
+    host = ""
+    try:
+        u = str(url or "")
+        if "://" in u:
+            host = (urllib.parse.urlparse(u).hostname or "").lower().strip(".")
+    except Exception:
+        host = ""
+    if not host:
+        return False
+    return host == e or host.endswith("." + e)
+
+
+def site_blocked(url, site="", cfg=None):
+    """站点黑白名单判定：被拦截时返回原因文本（中文，用于日志/提示），放行返回空串。"""
+    cfg = cfg or {}
+    mode = _norm_site_filter_mode(cfg.get("site_filter_mode"))
+    items = normalize_site_list(cfg.get("site_filter_list"))
+    if mode == "off" or not items:
+        return ""
+    hit = ""
+    for it in items:
+        if site_matches(it, url, site):
+            hit = it
+            break
+    if mode == "blacklist" and hit:
+        return "站点在黑名单中，已跳过（%s）" % hit
+    if mode == "whitelist" and not hit:
+        return "站点不在白名单中，已跳过"
+    return ""
+
+
+def normalize_lang_list(v):
+    """语言代码列表规整：'zh, en;ja' -> 'zh,en,ja'；非法字符丢弃、去重，最多 6 个。"""
+    if isinstance(v, (list, tuple)):
+        raw = ",".join(str(x) for x in v)
+    else:
+        raw = str(v or "")
+    out = []
+    for part in re.split(r"[,;\s]+", raw):
+        p = part.strip()
+        if not p or not re.match(r"^[A-Za-z0-9_\-.*]{1,24}$", p):
+            continue
+        if p not in out:
+            out.append(p)
+        if len(out) >= 6:
+            break
+    return ",".join(out)
+
+
+def lang_list_items(v):
+    return [x for x in normalize_lang_list(v).split(",") if x]
+
+
+def _norm_subtitle_mode(v):
+    return "embed" if str(v or "").strip().lower() in ("embed", "内嵌", "嵌入") else "sidecar"
+
+
+_SECTION_TIME = r"(?:\d{1,3}:)?\d{1,2}:\d{2}(?:\.\d{1,3})?"
+_SECTION_RE = re.compile(r"^\*?\s*(?P<a>inf|" + _SECTION_TIME + r")\s*-\s*(?P<b>inf|" + _SECTION_TIME + r")$", re.I)
+
+
+def normalize_download_sections(v):
+    """规整时间段下载表达式：'00:01:00-00:05:00, 10:00-inf' -> '*00:01:00-00:05:00,*10:00-inf'；非法返回 ''。"""
+    s = str(v or "").strip()
+    if not s or len(s) > 120:
+        return ""
+    parts = [p.strip() for p in re.split(r"[;,；，]+", s) if p.strip()]
+    if not parts or len(parts) > 4:
+        return ""
+    out = []
+    for p in parts:
+        m = _SECTION_RE.match(p)
+        if not m:
+            return ""
+        a, b = m.group("a").lower(), m.group("b").lower()
+        if a == "inf":
+            return ""
+        out.append("*%s-%s" % (a, b))
+    return ",".join(out)
+
+
+def download_sections_items(v):
+    s = normalize_download_sections(v)
+    return [x for x in s.split(",") if x]
+
+
+def normalize_filename_template(v):
+    return re.sub(r"\s+", " ", str(v or "").strip())[:120]
+
+
+def validate_filename_template(v, lang="zh"):
+    """校验命名模板；合法返回空串，否则返回错误提示。"""
+    s = normalize_filename_template(v)
+    if not s:
+        return ""
+    lg = _norm_language(lang)
+    if re.search(r'[\\/:*?"<>|\x00-\x1f]', s):
+        return _i18n.pick(lg, "命名模板不能包含 \\ / : * ? \" < > | 这些字符",
+                          "Filename template cannot contain \\ / : * ? \" < > |")
+    for m in re.finditer(r"\{([^{}]*)\}", s):
+        name = m.group(1).strip()
+        if name not in FILENAME_TEMPLATE_FIELDS:
+            return _i18n.pickf(lg, "命名模板里有不认识的占位符：{%s}（可用：{title} {id} {site} {uploader} {date}）",
+                               "Unknown placeholder in filename template: {%s} (available: {title} {id} {site} {uploader} {date})", s=name)
+    rest = re.sub(r"\{[^{}]*\}", "", s)
+    if "{" in rest or "}" in rest:
+        return _i18n.pick(lg, "命名模板里的花括号不成对", "Unbalanced braces in filename template")
+    return ""
+
+
+def render_filename(template, fields, ext=".mp4", fallback="视频", n=120):
+    """按命名模板渲染实际文件名（直链 / 直播等非 yt-dlp 路径用）：填占位符并清洗非法字符。"""
+    tpl = normalize_filename_template(template)
+    fields = fields or {}
+    _bad_tpl = False
+    if tpl:
+        _rest = re.sub(r"\{[^{}]*\}", "", tpl)
+        _bad_tpl = bool(re.search(r'[\\/:*?"<>|\x00-\x1f]', tpl) or "{" in _rest or "}" in _rest
+                        or any(m.group(1).strip() not in FILENAME_TEMPLATE_FIELDS for m in re.finditer(r"\{([^{}]*)\}", tpl)))
+    if not tpl or _bad_tpl:
+        base = str(fallback or "视频")
+    else:
+        def _sub(m):
+            val = fields.get(m.group(1).strip(), "")
+            return "" if val is None else str(val)
+        base = re.sub(r"\{([^{}]*)\}", _sub, tpl)
+    base = re.sub(r"[\x00-\x1f\x7f]", " ", base)
+    base = re.sub(r'[\\/:*?"<>|]', "", base)
+    base = re.sub(r"\.{2,}", ".", base)
+    base = re.sub(r"\s+", " ", base).strip(" .")
+    base = re.sub(r"_{2,}", "_", base).strip("_ .")
+    base = base[:n].strip(" .")
+    if not base:
+        base = sanitize_filename(fallback, n)
+    if re.match(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", base, re.I):
+        base = "_" + base
+    ext = str(ext or "")
+    if ext and not ext.startswith("."):
+        ext = "." + ext
+    if ext and base.lower().endswith(ext.lower()):
+        return base
+    return base + ext
+
+
+_YTDLP_FIELD_MAP = {
+    "title": "%(title).80B",
+    "id": "%(id)s",
+    "site": "%(extractor)s",
+    "uploader": "%(uploader).70B",
+    "date": "%(uploaddate)s",
+}
+
+
+def ytdlp_outtmpl(template):
+    """把命名模板转成 yt-dlp 的 -o 模板；空/非法时回退内置默认 %(title).80B_%(id)s.%(ext)s。"""
+    tpl = normalize_filename_template(template)
+    if not tpl or validate_filename_template(tpl, "en"):
+        return DEFAULT_YTDLP_OUTTMPL
+    s = tpl.replace("%", "%%")
+    s = re.sub(r"\{([^{}]*)\}", lambda m: _YTDLP_FIELD_MAP.get(m.group(1).strip(), ""), s)
+    s = s.strip(" .")
+    if not s:
+        return DEFAULT_YTDLP_OUTTMPL
+    return s + ".%(ext)s"
+
+
+def valid_playlist_items(s):
+    """合集下载范围（如 1-10 / 1,3,5-8）：合法返回 True（每项 1–2000，起止不颠倒）。"""
+    s = str(s or "").strip()
+    if not s:
+        return True
+    if not re.match(r"^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$", s):
+        return False
+    for part in s.split(","):
+        nums = [int(x) for x in part.split("-")]
+        if any(n < 1 or n > 2000 for n in nums):
+            return False
+        if len(nums) == 2 and nums[0] > nums[1]:
+            return False
+    return True
+
+
+def normalize_ad_keywords(v):
+    """追加的 HLS 广告分片关键词：列表或逗号/换行分隔字符串 → 去重列表（最多 30 个，每个 ≤48 字符）。"""
+    if isinstance(v, (list, tuple)):
+        raw = ",".join(str(x) for x in v)
+    else:
+        raw = str(v or "")
+    out = []
+    for p in re.split(r"[\n,;，；]+", raw):
+        p = p.strip()
+        if p and len(p) <= 48 and p not in out:
+            out.append(p)
+        if len(out) >= 30:
+            break
+    return out
 
 
 # ======================================================================
@@ -407,6 +687,8 @@ def load_config(path=None):
                         cfg[k] = int(v)
                     except Exception:
                         pass
+                elif isinstance(dv, list):
+                    cfg[k] = normalize_site_list(v)
                 elif isinstance(dv, str):
                     if isinstance(v, str):
                         if k == "capture_mode":
@@ -416,6 +698,18 @@ def load_config(path=None):
                         elif k == "language":
                             cfg[k] = _norm_language(v)
                         elif k in ("douyin_exe", "bili_exe"):
+                            cfg[k] = v.strip()
+                        elif k == "site_filter_mode":
+                            cfg[k] = _norm_site_filter_mode(v)
+                        elif k == "subtitle_mode":
+                            cfg[k] = _norm_subtitle_mode(v)
+                        elif k in ("audio_langs", "subtitle_langs"):
+                            cfg[k] = normalize_lang_list(v)
+                        elif k == "download_sections":
+                            cfg[k] = normalize_download_sections(v)
+                        elif k == "filename_template":
+                            cfg[k] = normalize_filename_template(v)
+                        elif k in ("link_playlist_items", "ad_filter_keywords"):
                             cfg[k] = v.strip()
                         else:
                             cfg[k] = v
@@ -449,6 +743,15 @@ def save_config(cfg, path=None):
     data["capture_mode"] = _norm_capture_mode(data.get("capture_mode"))
     data["link_format"] = _norm_link_format(data.get("link_format"))
     data["language"] = _norm_language(data.get("language"))
+    data["site_filter_mode"] = _norm_site_filter_mode(data.get("site_filter_mode"))
+    data["site_filter_list"] = normalize_site_list(data.get("site_filter_list"))
+    data["subtitle_mode"] = _norm_subtitle_mode(data.get("subtitle_mode"))
+    data["audio_langs"] = normalize_lang_list(data.get("audio_langs"))
+    data["subtitle_langs"] = normalize_lang_list(data.get("subtitle_langs"))
+    data["download_sections"] = normalize_download_sections(data.get("download_sections"))
+    data["filename_template"] = normalize_filename_template(data.get("filename_template"))
+    data["link_playlist_items"] = str(data.get("link_playlist_items") or "").strip()
+    data["ad_filter_keywords"] = str(data.get("ad_filter_keywords") or "").strip()
     tmp = _atomic_tmp_name(path)
     try:
         with open(tmp, "w", encoding="utf-8") as f:
@@ -513,6 +816,51 @@ def validate_config(cfg, require_douyin=False):
                                    "Live recording duration must be -1 (unlimited), 0 (disabled) or 1–180 minutes"))
     except Exception:
         errs.append(_i18n.pick(lg, "直播录制时长必须是数字", "Live recording duration must be a number"))
+    # ---- v4.0.0 高级选项校验 ----
+    if str(cfg.get("site_filter_mode", "off")) not in SITE_FILTER_MODES:
+        errs.append(_i18n.pick(lg, "站点过滤模式选项非法", "Invalid site filter mode"))
+    raw_list = cfg.get("site_filter_list")
+    items = normalize_site_list(raw_list)
+    if isinstance(raw_list, (list, tuple)):
+        for it in raw_list:
+            if str(it or "").strip() and not _norm_site_entry(it):
+                errs.append(_i18n.pickf(lg, "站点名单格式不正确：{v}（请填写域名，如 youtube.com）",
+                                        "Invalid site entry: {v} (use a domain such as youtube.com)", v=str(it)[:40]))
+                break
+    elif isinstance(raw_list, str) and raw_list.strip() and not items:
+        errs.append(_i18n.pick(lg, "站点名单格式不正确（请填写域名，如 youtube.com）",
+                               "Invalid site list (use domains such as youtube.com)"))
+    if _norm_site_filter_mode(cfg.get("site_filter_mode")) == "whitelist" and not items:
+        errs.append(_i18n.pick(lg, "白名单模式需要至少填写一个站点", "Whitelist mode needs at least one site"))
+    tpl_err = validate_filename_template(cfg.get("filename_template"), lg)
+    if tpl_err:
+        errs.append(tpl_err)
+    for key, label, en_label in (("audio_langs", "首选音轨语言", "Preferred audio languages"),
+                                 ("subtitle_langs", "字幕语言", "Subtitle languages")):
+        raw_v = cfg.get(key)
+        raw_s = ",".join(str(x) for x in raw_v) if isinstance(raw_v, (list, tuple)) else str(raw_v or "")
+        if raw_s.strip():
+            toks = [t for t in re.split(r"[,;\s]+", raw_s.strip()) if t]
+            if not toks or len(toks) > 6 or any(not re.match(r"^[A-Za-z0-9_\-.*]{1,24}$", t) for t in toks):
+                errs.append(_i18n.pickf(lg, "{label}格式不正确（示例：zh,en，最多 6 个）", "{label} has an invalid format (e.g. zh,en; up to 6)",
+                                        label=_i18n.pick(lg, label, en_label)))
+    if str(cfg.get("subtitle_mode", "sidecar")) not in ("sidecar", "embed"):
+        errs.append(_i18n.pick(lg, "字幕保存方式选项非法", "Invalid subtitle mode"))
+    sec_raw = str(cfg.get("download_sections") or "").strip()
+    if sec_raw and not normalize_download_sections(sec_raw):
+        errs.append(_i18n.pick(lg, "时间段格式不正确（示例：00:01:00-00:05:00，或 10:15-inf 表示到结尾）",
+                               "Invalid time range (e.g. 00:01:00-00:05:00, or 10:15-inf for until the end)"))
+    try:
+        seg_m = int(cfg.get("live_segment_minutes", 0))
+        if not (seg_m == 0 or 1 <= seg_m <= 720):
+            errs.append(_i18n.pick(lg, "直播分段录制时长必须为 0（不分段）或 1–720 分钟",
+                                   "Live segment duration must be 0 (off) or 1–720 minutes"))
+    except Exception:
+        errs.append(_i18n.pick(lg, "直播分段录制时长必须是数字", "Live segment duration must be a number"))
+    pl_items = str(cfg.get("link_playlist_items") or "").strip()
+    if pl_items and not valid_playlist_items(pl_items):
+        errs.append(_i18n.pick(lg, "合集下载范围格式不正确（示例：1-10 或 1,3,5-8，范围 1–2000）",
+                               "Invalid playlist items range (e.g. 1-10 or 1,3,5-8, within 1-2000)"))
     return errs
 
 
@@ -2719,6 +3067,26 @@ def _worker_env(out_dir, upstream="", cfg=None):
         live_m = -1
     env["DY_LIVE_MAX_SECONDS"] = "-1" if live_m < 0 else str(live_m * 60)
     env["DY_DOUYIN_CAPTURE"] = "1" if (cfg is None or _is_douyin_exe(cfg.get("douyin_exe") or "")) else "0"
+    # ---- v4.0.0 高级抓取选项（worker 按环境变量读取） ----
+    try:
+        _c = cfg or {}
+        env["DY_FILENAME_TEMPLATE"] = normalize_filename_template(_c.get("filename_template", ""))
+        env["DY_AUDIO_LANGS"] = normalize_lang_list(_c.get("audio_langs", ""))
+        env["DY_SUBTITLE_LANGS"] = normalize_lang_list(_c.get("subtitle_langs", ""))
+        env["DY_SUBTITLE_MODE"] = _norm_subtitle_mode(_c.get("subtitle_mode", "sidecar"))
+        env["DY_DOWNLOAD_SECTIONS"] = normalize_download_sections(_c.get("download_sections", ""))
+        env["DY_LIVE_FROM_START"] = "1" if bool(_c.get("live_from_start", False)) else "0"
+        try:
+            _seg_m = int(_c.get("live_segment_minutes", 0))
+            _seg_m = 0 if _seg_m <= 0 else min(720, _seg_m)
+        except Exception:
+            _seg_m = 0
+        env["DY_LIVE_SEGMENT_SECONDS"] = str(_seg_m * 60)
+        _sf_mode, _sf_list = normalize_site_filter(_c.get("site_filter_mode", "off"), _c.get("site_filter_list"))
+        env["DY_SITE_FILTER"] = json.dumps({"mode": _sf_mode, "items": _sf_list}, ensure_ascii=False, separators=(",", ":"))
+        env["DY_AD_FILTER_KEYWORDS"] = ",".join(normalize_ad_keywords(_c.get("ad_filter_keywords", "")))
+    except Exception:
+        pass
     try:
         env["DY_BILI_USER_DIR"] = bili_user_data_dir()
         md, rq = bili_log_paths()
@@ -4503,8 +4871,258 @@ def extract_douyin_url(text):
 def sanitize_filename(s, n=60):
     s = re.sub(r"[\x00-\x1f\x7f]", " ", s or "")
     s = re.sub(r'[\\/:*?"<>|]', "", s)
-    s = re.sub(r"\s+", " ", s).strip(" .")
-    return s[:n] or "视频"
+    s = re.sub(r"\.{2,}", ".", s)
+    s = re.sub(r"\s+", " ", s).strip(" .")[:n].strip(" .")
+    if not s:
+        return "视频"
+    if re.match(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", s, re.I):
+        s = "_" + s
+    return s
+
+
+# ======================================================================
+# v4.0.0 运行期文件：下载历史档案 / 保存队列暂停 / 开播监控名单
+# ======================================================================
+HISTORY_FILE = os.path.join(CAPTURE_ROOT, "download_history.jsonl")
+QUEUE_PAUSE_FILE = os.path.join(CAPTURE_ROOT, "queue_pause.json")
+LIVE_WATCH_FILE = os.path.join(CAPTURE_ROOT, "live_watch.json")
+HISTORY_MAX_ENTRIES = 3000
+_HISTORY_LOCK = threading.RLock()
+
+
+def history_path(path=None):
+    return path or HISTORY_FILE
+
+
+def redact_history_url(u, limit=300):
+    """历史档案里的链接只保留 协议://主机/路径（去掉查询串与锚点，避免签名/token 落盘）。"""
+    s = str(u or "").strip()
+    if not s:
+        return ""
+    try:
+        p = urllib.parse.urlsplit(s)
+        if p.scheme and p.netloc:
+            return urllib.parse.urlunsplit((p.scheme, p.netloc, p.path, "", ""))[:limit]
+    except Exception:
+        pass
+    return s.split("?", 1)[0].split("#", 1)[0][:limit]
+
+
+def append_download_history(rec, path=None):
+    """追加一条下载历史（JSONL，自动裁剪到最近 HISTORY_MAX_ENTRIES 条）。失败不抛异常，返回是否写入。"""
+    path = history_path(path)
+    if not isinstance(rec, dict):
+        return False
+    item = dict(rec)
+    item.setdefault("ts", time.time())
+    if "url" in item:
+        item["url"] = redact_history_url(item.get("url"))
+    try:
+        with _HISTORY_LOCK:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(item, ensure_ascii=False) + "\n")
+            _trim_history_locked(path)
+        return True
+    except Exception:
+        return False
+
+
+def _trim_history_locked(path, max_entries=None):
+    max_entries = HISTORY_MAX_ENTRIES if max_entries is None else int(max_entries)
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+        if len(lines) <= max_entries + max(20, int(max_entries * 0.2)):
+            return
+        keep = lines[-max_entries:]
+        tmp = _atomic_tmp_name(path)
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.writelines(keep)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def load_download_history(limit=200, path=None):
+    """读取下载历史（按时间倒序，最新在前）；文件缺失/损坏返回 []。"""
+    path = history_path(path)
+    out = []
+    try:
+        limit = int(limit)
+    except Exception:
+        limit = 200
+    if limit <= 0:
+        return []
+    try:
+        with _HISTORY_LOCK:
+            if not os.path.isfile(path):
+                return []
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+        for ln in reversed(lines):
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                obj = json.loads(ln)
+            except Exception:
+                continue
+            if isinstance(obj, dict):
+                out.append(obj)
+            if len(out) >= max(0, int(limit)):
+                break
+    except Exception:
+        return out
+    return out
+
+
+def clear_download_history(path=None):
+    path = history_path(path)
+    try:
+        with _HISTORY_LOCK:
+            if os.path.exists(path):
+                os.remove(path)
+        return True
+    except Exception:
+        return False
+
+
+def set_queue_paused(paused, path=None, reason=""):
+    """暂停/继续自动保存队列（worker 主循环每轮检查 queue_pause.json；已在进行中的任务不受影响）。"""
+    path = path or QUEUE_PAUSE_FILE
+    data = {"paused": bool(paused), "ts": time.time(), "reason": str(reason or "")}
+    tmp = ""
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = _atomic_tmp_name(path)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        try:
+            if tmp and os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        return False
+
+
+def queue_paused(path=None):
+    """查询保存队列是否处于暂停状态（文件缺失/损坏视为未暂停）。"""
+    path = path or QUEUE_PAUSE_FILE
+    try:
+        if not os.path.isfile(path):
+            return False
+        with open(path, "r", encoding="utf-8") as f:
+            j = json.load(f)
+        if not isinstance(j, dict):
+            return False
+        v = j.get("paused")
+        if v is True:
+            return True
+        if isinstance(v, str):
+            return v.strip().lower() in ("1", "true", "yes", "on")
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return v == 1
+        return False
+    except Exception:
+        return False
+
+
+def _live_watch_key(url):
+    return "lw:" + hashlib.sha1(str(url or "").encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def _clean_live_watch_items(items):
+    clean = []
+    seen = set()
+    for it in (items or []):
+        if not isinstance(it, dict):
+            continue
+        u = str(it.get("url") or "").strip()
+        if not u.lower().startswith(("http://", "https://")):
+            continue
+        k = str(it.get("key") or "") or _live_watch_key(u)
+        if k in seen:
+            continue
+        seen.add(k)
+        try:
+            added = float(it.get("added") or 0)
+        except Exception:
+            added = 0.0
+        clean.append({"key": k, "url": u, "title": str(it.get("title") or "")[:120],
+                      "site": str(it.get("site") or "")[:40], "added": added})
+    return clean[:50]
+
+
+def load_live_watch(path=None):
+    """读取开播监控名单：返回 list[dict]（每项含 key/url/title/site/added）；缺失/损坏返回 []。"""
+    path = path or LIVE_WATCH_FILE
+    try:
+        if not os.path.isfile(path):
+            return []
+        with open(path, "r", encoding="utf-8") as f:
+            j = json.load(f)
+        arr = j.get("items") if isinstance(j, dict) else j
+        return _clean_live_watch_items(arr if isinstance(arr, list) else [])
+    except Exception:
+        return []
+
+
+def save_live_watch(items, path=None):
+    path = path or LIVE_WATCH_FILE
+    clean = _clean_live_watch_items(items)
+    tmp = ""
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = _atomic_tmp_name(path)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"items": clean}, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        try:
+            if tmp and os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        return False
+
+
+def add_live_watch(url, title="", site="", path=None):
+    """把直播页/直播间地址加入开播监控（按 URL 去重）。返回 (ok, entry)。"""
+    u = str(url or "").strip()
+    if not u.lower().startswith(("http://", "https://")):
+        return False, None
+    items = load_live_watch(path)
+    k = _live_watch_key(u)
+    for it in items:
+        if it["key"] == k or it["url"] == u:
+            return True, it
+    if len(items) >= 50:
+        return False, None
+    ent = {"key": k, "url": u, "title": str(title or "")[:120], "site": str(site or "")[:40], "added": time.time()}
+    items.append(ent)
+    return (True, ent) if save_live_watch(items, path) else (False, None)
+
+
+def remove_live_watch(key_or_url, path=None):
+    """从开播监控名单移除一项（按 key 或 URL 匹配）。返回是否删除了内容。"""
+    items = load_live_watch(path)
+    k = str(key_or_url or "").strip()
+    keep = [it for it in items if it["key"] != k and it["url"] != k]
+    if len(keep) == len(items):
+        return False
+    return bool(save_live_watch(keep, path))
 
 
 # ======================================================================
@@ -4735,12 +5353,40 @@ def build_ytdlp_args(url, cfg, out_dir, proxy=""):
         frag_parallel = "1"
     else:
         frag_parallel = YTDLP_FRAGMENT_CONCURRENCY_NORMAL
-    args = [PYTHON, "-m", "yt_dlp", "--no-playlist", "--newline", "--progress", "--no-colors", "--no-warnings",
+    playlist = bool(cfg.get("link_playlist", False))
+    outtmpl = ytdlp_outtmpl(cfg.get("filename_template", ""))
+    if playlist and "%(id)s" not in outtmpl and outtmpl.endswith(".%(ext)s"):
+        # 合集批量下载：模板里没有 {id} 时强制补 %(id)s，避免同标题条目互相覆盖或被 yt-dlp 当作已存在而跳过
+        outtmpl = outtmpl[:-len(".%(ext)s")] + "_%(id)s.%(ext)s"
+    args = [PYTHON, "-m", "yt_dlp", "--yes-playlist" if playlist else "--no-playlist",
+            "--newline", "--progress", "--no-colors", "--no-warnings",
             "--encoding", "utf-8", "--windows-filenames", "--socket-timeout", "30",
             "--retries", retries, "--fragment-retries", frag_retries,
             "--concurrent-fragments", frag_parallel,
-            "-P", out_dir, "-o", "%(title).80B_%(id)s.%(ext)s",
+            "-P", out_dir, "-o", outtmpl,
             "-f", selector, "--print", "after_move:FILE:%(filepath)s"]
+    if playlist:
+        # 合集/播放列表批量下载：只下指定项（可选 1-10 / 1,3,5-8）
+        pl_items = str(cfg.get("link_playlist_items") or "").strip()
+        if pl_items and valid_playlist_items(pl_items):
+            args += ["--playlist-items", pl_items]
+    # 首选音轨语言：按 lang 字段做格式排序，匹配语言优先
+    audio_items = lang_list_items(cfg.get("audio_langs"))
+    if audio_items:
+        args += ["-S", "lang:" + ":".join(audio_items)]
+    # 字幕：sidecar=另存字幕文件；embed=内嵌进视频（需要 ffmpeg，缺 ffmpeg 时自动按 sidecar 另存）
+    sub_items = lang_list_items(cfg.get("subtitle_langs"))
+    if sub_items:
+        args += ["--write-subs", "--sub-langs", ",".join(sub_items), "--sub-format", "srt/vtt/best"]
+        if _norm_subtitle_mode(cfg.get("subtitle_mode")) == "embed" and has_ff:
+            args += ["--embed-subs"]
+    # 只下载指定时间段（需要 ffmpeg 在剪切点强制关键帧）
+    if has_ff:
+        for sec in download_sections_items(cfg.get("download_sections")):
+            args += ["--download-sections", sec, "--force-keyframes-at-cuts"]
+    # 直播从头/中断点开始下载
+    if cfg.get("live_from_start", False):
+        args += ["--live-from-start"]
     if safe_mode:
         args += ["--sleep-requests", "0.5"]
         if flags.get("safe_limit_rate", True):
@@ -4863,6 +5509,10 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
     if cancel_event.is_set() or shutdown_requested():
         _cleanup_partial_files(out_dir, before_files)
         return False, _i18n.pick(lg, "已取消", "Cancelled"), ""
+    # 站点黑白名单：被拦截时直接返回原因（自动保存与链接下载共用同一套名单）
+    _blocked_why = site_blocked(url, "", cfg)
+    if _blocked_why:
+        return False, (_i18n.pick(lg, "该站点被站点过滤规则拦截（设置 → 站点黑白名单）", "Blocked by the site filter (Settings → Site allow/deny list)")), ""
     # 抖音链接优先走原生无水印解析：不依赖 yt-dlp，只有原生解析不可用/失败时才回退到 yt-dlp
     if is_douyin_video_url(url):
         _line_cb = (lambda s: on_line(_link_text_en(s))) if lg == "en" else on_line
@@ -4871,6 +5521,12 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
         if handled:
             if ok and path:
                 on_line("FILE:" + path)
+                try:
+                    append_download_history({"site": "抖音", "title": os.path.basename(path), "file": path,
+                                             "bytes": os.path.getsize(path) if os.path.isfile(path) else 0,
+                                             "kind": "link", "url": url})
+                except Exception:
+                    pass
             else:
                 _cleanup_partial_files(out_dir, before_files)
             if lg == "en":
@@ -4914,6 +5570,7 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
                 return False, _i18n.pick(lg, "已取消", "Cancelled"), ""
             return False, _i18n.pickf(lg, "无法启动下载器：{e}", "Could not start downloader: {e}", e=e), ""
         filepath = ""
+        filepaths = []
         tail = []
         rc = None
         try:
@@ -4922,7 +5579,10 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
                 if not line:
                     continue
                 if line.startswith("FILE:"):
-                    filepath = line[5:].strip()
+                    _fp_line = line[5:].strip()
+                    filepath = _fp_line
+                    if _fp_line and _fp_line not in filepaths:
+                        filepaths.append(_fp_line)
                 m = pct_re.search(line)
                 if m:
                     try:
@@ -4947,10 +5607,14 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
         if cancel_event.is_set() or shutdown_requested():
             _cleanup_partial_files(out_dir, before_files)
             return False, _i18n.pick(lg, "已取消", "Cancelled"), ""
+        done_files = []
+        for _fp in (filepaths or ([filepath] if filepath else [])):
+            if _fp and not os.path.isabs(_fp):
+                _fp = os.path.join(out_dir, _fp)
+            if _fp and os.path.isfile(_fp) and _fp not in done_files:
+                done_files.append(_fp)
         if rc == 0:
-            if filepath and not os.path.isabs(filepath):
-                filepath = os.path.join(out_dir, filepath)
-            if not filepath or not os.path.isfile(filepath):
+            if not done_files:
                 # 只认本次新产生的视频文件，绝不把下载目录里以前存在的旧视频冒充成本次结果
                 new_items = []
                 try:
@@ -4959,16 +5623,39 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
                             new_items.append(it)
                 except Exception:
                     new_items = []
-                filepath = new_items[0]["path"] if new_items else ""
-            if filepath and os.path.isfile(filepath):
+                done_files = [it["path"] for it in new_items if it.get("path")]
+            if done_files:
                 try:
                     on_progress(100.0)
                 except Exception:
                     pass
-                return True, _i18n.pick(lg, "下载完成", "Download complete"), filepath
+                for _fp in done_files:
+                    try:
+                        append_download_history({"site": "", "title": os.path.basename(_fp), "file": _fp,
+                                                 "bytes": os.path.getsize(_fp) if os.path.isfile(_fp) else 0,
+                                                 "kind": "link", "url": url})
+                    except Exception:
+                        pass
+                if len(done_files) > 1:
+                    return True, _i18n.pickf(lg, "下载完成（合集共 {n} 个文件）", "Download complete ({n} files in playlist)", n=len(done_files)), done_files[0]
+                return True, _i18n.pick(lg, "下载完成", "Download complete"), done_files[0]
             _cleanup_partial_files(out_dir, before_files)
             return False, _i18n.pick(lg, "下载器正常退出但没有生成视频文件（可能链接不是视频或站点未返回可下载格式）",
                                      "Downloader exited normally but produced no video file (the link may not be a video or the site returned no downloadable format)"), ""
+        if done_files:
+            # 合集批量下载：部分条目失败时保留已成功下载的文件并如实报告（不因个别失败丢掉整批成果）
+            try:
+                on_progress(100.0)
+            except Exception:
+                pass
+            for _fp in done_files:
+                try:
+                    append_download_history({"site": "", "title": os.path.basename(_fp), "file": _fp,
+                                             "bytes": os.path.getsize(_fp) if os.path.isfile(_fp) else 0,
+                                             "kind": "link", "url": url})
+                except Exception:
+                    pass
+            return True, _i18n.pickf(lg, "合集部分下载完成：成功 {n} 个，其余条目失败", "Playlist partially downloaded: {n} succeeded, some items failed", n=len(done_files)), done_files[0]
         recent_text = "\n".join(tail[-20:])
         if attempt_i < len(attempts) - 1 and _is_youtube_bot_error(recent_text):
             _cleanup_partial_files(out_dir, before_files)

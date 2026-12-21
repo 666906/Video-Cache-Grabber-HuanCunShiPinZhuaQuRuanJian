@@ -1,5 +1,46 @@
 # Changelog
 
+## v4.0.0（2026-12-21）
+
+> 对比基准：v3.9.1（commit `1b0a4f5`）。第二波开源借鉴功能落地：11 项高级抓取能力（站点黑白名单 / 命名模板 / 下载历史档案 / 多音轨与字幕 / 时间段下载 / 直播从头下载 / 合集批量下载 / HLS 广告分片过滤 / 直播分段录制 / 保存队列暂停继续 / 开播监控），全部可选、默认保持旧行为；另修复自测中发现的 11 处缺陷。回归测试 323 → 425（新增 102 条 v4.0.0 专项测试）。
+
+### 中文
+
+#### 新增：高级抓取选项（设置页「高级抓取选项」）
+
+- **站点黑白名单**：`site_filter_mode`（off / blacklist / whitelist）+ `site_filter_list`。名单条目支持域名、通配前缀 `*.`、中文站点名或直接粘贴网址（自动取域名并去掉 `www.`），上限 200 条；`site_blocked()` / `_site_filter_hit()` 同时作用于链接下载（`run_link_download`）与自动保存 worker（`process_job`，命中直接 `skipped` 不联网）；白名单模式名单为空时校验报错且运行期不误杀全部（保守）。
+- **命名模板**：`filename_template`，占位符 `{title}` `{id}` `{site}` `{uploader}` `{date}`；`validate_filename_template` 校验未知占位符、花括号不成对、非法字符与长度（≤120）；core `render_filename` / `ytdlp_outtmpl` 与 worker `_render_save_name` / `_ytdlp_outtmpl_env` 双端一致，非法或留空回退旧默认命名；字面 `%` 在 yt-dlp 模板里转义为 `%%`；直链保存、直播录制（含分段）、yt-streams 合并输出、B站 yt-dlp 通道、链接下载均生效。
+- **下载历史档案**：`download_history.jsonl`（`append_download_history` / `load_download_history` / `clear_download_history`），自动取 URL 去查询串与锚点（`redact_history_url`），线程安全追加，超阈值（上限 + max(20, 20%)）时裁剪保留最近约 3000 条；core（链接下载 / 抖音链接）与 worker（process_job 保存、直播每段）均写入；`load_download_history(limit=0)` 返回空。
+- **多音轨与字幕**：`audio_langs` → `-S lang:zh:en`；`subtitle_langs` + `subtitle_mode`（sidecar / embed）→ `--write-subs --sub-langs … --sub-format srt/vtt/best`，embed 需 ffmpeg，缺 ffmpeg 自动降级 sidecar；语言列表规整为最多 6 个、仅 `[A-Za-z0-9_-.*]`。
+- **只下载指定时间段**：`download_sections`（如 `00:01:00-00:05:00` 或多段），`normalize_download_sections` 统一加 `*` 前缀并校验时间格式，最多 8 段；传给 yt-dlp `--download-sections <段> --force-keyframes-at-cuts`（需 ffmpeg，缺 ffmpeg 自动忽略）。
+- **直播从头下载**：`live_from_start` → yt-dlp `--live-from-start`。
+- **合集 / 播放列表批量下载**：`link_playlist`（`--yes-playlist` / `--no-playlist`）+ `link_playlist_items`（`1-10` / `1,3,5-8`，每项 1–2000 校验）；模板缺 `{id}` 时自动补 `_%(id)s` 防重名覆盖；`run_link_download` 收集全部 `FILE:` 输出，逐文件写历史，部分条目失败时保留已成功文件并提示「合集部分下载完成：成功 N 个」。
+- **HLS 广告分片过滤**（第 12 个功能开关 `hls_ad_filter`，默认开）：`_filter_m3u8_ads` 剔除 `#EXT-X-CUE-OUT … #EXT-X-CUE-IN` 广告段（含 CUE-OUT-CONT 进度标记与广告段内 DATERANGE/DISCONTINUITY/EXTINF）与命中广告关键词的分片（默认 `/ad/`、`/ads/`、`advert`、`preroll`、`midroll`、`postroll`、`sponsor`、`promo`、`doubleclick`、`cue-out` 等，可由 `ad_filter_keywords` 追加）；分片与 `URI="…"`（KEY/MAP）地址自动绝对化；主清单 / 无广告清单原样返回；`_ad_filtered_playlist` 写 `ROOT/adfree_<sha1>_<pid>.m3u8`，`_run_ytdlp` 以 `file://` + `--enable-file-urls` 交给 yt-dlp，失败自动回退原始 URL 重试一次，结束后清理临时清单。
+- **直播分段录制**：`live_segment_minutes`（0=不分段，1–720），worker 环境变量 `DY_LIVE_SEGMENT_SECONDS`；`_process_live_job` 每段录满即 `_finalize_live_named(..., suffix="_partNN")` 保存并写历史，循环直到直播结束或达到总时长上限（最后一段按剩余时长）；上限 ≤ 段长或分段关闭时走原单段路径。
+- **保存队列暂停 / 继续**：首页「⏸ 暂停保存队列 / ▶ 继续保存队列」按钮 → `core.set_queue_paused` 原子写 `queue_pause.json`；worker 主循环与开播监控线程检测到暂停时不再读取/派发新任务（已在进行中的任务不受影响）；状态判定严格只认明确真值。
+- **开播监控**：设置页添加直播间/直播页 URL（`live_watch.json`，最多 50 个，去重）；worker 后台 `live-monitor` 线程按 `DY_LIVE_MONITOR_INTERVAL`（默认 60 秒、最小 5 秒）轮询，`_classify_live_job` 判定在播即派发后台线程录制，结束后进入 300 秒冷却；暂停队列时不轮询。
+- **配置与校验**：`DEFAULT_CONFIG` 新增 12 个键，`load_config` / `save_config` / `validate_config` 全链路规整与校验，旧配置缺字段按默认补齐、非法值回退不抛异常；`_worker_env` 下发 `DY_FILENAME_TEMPLATE` / `DY_AUDIO_LANGS` / `DY_SUBTITLE_LANGS` / `DY_SUBTITLE_MODE` / `DY_DOWNLOAD_SECTIONS` / `DY_LIVE_FROM_START` / `DY_LIVE_SEGMENT_SECONDS` / `DY_SITE_FILTER` / `DY_AD_FILTER_KEYWORDS`；GUI 新增控件、保存、恢复默认、改后需重载 worker 的键集合全部同步。
+
+#### 修复（v4.0.0 自测中发现并修复）
+
+- 修复 `load_download_history(limit=0)` 仍返回 1 条：`limit<=0` 现直接返回空列表。
+- 修复 `queue_paused()` / `_queue_is_paused()` 把状态文件里的字符串 `"0"` 当作真值误判为暂停：现在只认 `True`、`1`、`"1"/"true"/"yes"/"on"`。
+- 修复历史裁剪阈值 `上限*1.2+50` 过大导致小上限长时间不裁剪：改为 `上限 + max(20, 20%)` 触发、裁剪保留最近 `上限` 条；core `_trim_history_locked` 默认参数改为运行时读取 `HISTORY_MAX_ENTRIES`（原默认参数在函数定义时绑定，无法被配置覆盖）。
+- 修复 `render_filename` 对非法模板（如 `{bad}/{title}`）未回退默认命名而是拼出半截名字：现在非法/未闭合/未知占位符模板一律回退 fallback，与 worker 行为一致。
+- 修复站点名单条目带 `www.` 前缀（如粘贴 `https://www.YouTube.com/...`）时规整为 `www.youtube.com`，与根域名条目互相匹配不上的问题：规整时统一去掉开头 `www.`。
+- 修复合集下载 `run_link_download` 只保留最后一个 `FILE:`、rc≠0 时把已成功条目连同临时文件一起清理的问题：现在收集全部文件、逐个写历史，部分成功如实返回成功文件与提示。
+- 修复 `_filter_m3u8_ads` 过滤广告段后 `#EXT-X-CUE-IN`、`#EXT-X-CUE-OUT-CONT` 与广告段内 `#EXT-X-DISCONTINUITY` / `#EXT-X-DATERANGE` 标签残留在正片清单的问题：这些标签现随广告段一并剔除，输出清单只剩正片分片所需标签。
+- 修复 `--playlist-items` 在 build_ytdlp_args 中未与配置校验共用范围校验（`0-3` 等非法值会被透传）的问题：新增 `valid_playlist_items()` 双端共用。
+- 修复 worker `_extra_ytdlp_args` 对未带 `*` 前缀的手工环境变量时间段不识别的问题：以数字开头的时间段自动补 `*`。
+- 修复 GUI 功能开关列表缺少 `hls_ad_filter` 与 `DEFAULT_FEATURE_FLAGS` 不一致的问题。
+- 修复命名模板渲染出连续点号（`../../etc/passwd` → `....etcpasswd`）与 Windows 保留设备名（`CON`/`PRN`/`AUX`/`NUL`/`COM1-9`/`LPT1-9`）的隐患：core `sanitize_filename`/`render_filename` 与 worker `_render_save_name` 统一折叠连续点号、去掉首尾点号、保留名自动加 `_` 前缀。
+
+### English
+
+- **New advanced grab options** (Settings → Advanced grab options): site allow/deny list (off / blacklist / whitelist, shared by link download and auto-save worker); filename template (`{title}` `{id}` `{site}` `{uploader}` `{date}`, validated, falls back to default); download history archive (`download_history.jsonl`, URLs stripped of query/fragment, auto-trimmed); audio language sorting (`-S lang:…`), subtitle languages (sidecar or embed, auto sidecar without ffmpeg); section download (`--download-sections … --force-keyframes-at-cuts`); `--live-from-start`; playlist batch download with item ranges and per-file history; HLS ad-segment filtering (new `hls_ad_filter` switch, CUE-OUT/CUE-IN and keyword matching, URI absolutization, `file://` + `--enable-file-urls` with automatic fallback); segmented live recording (`_part01`…); save queue pause/resume (`queue_pause.json`); streamer live monitor (60 s poll, 5 min cooldown, up to 50 entries).
+- **Fixed**: repeated dots and Windows reserved device names in filename rendering; `load_download_history(limit=0)`; string `"0"` misread as paused; history trim threshold / runtime cap; invalid template fallback in `render_filename`; `www.` prefix normalization in site list; playlist multi-`FILE:` collection and partial-success keep; leftover CUE-IN / ad-break DISCONTINUITY / DATERANGE tags in filtered playlists; shared playlist-range validation (`valid_playlist_items`); missing `*` prefix tolerance in worker section args; GUI flag list missing `hls_ad_filter`.
+- Regression tests: 323 → 425.
+
 ## v3.9.1（2026-12-21）
 
 > 对比基准：v3.9.0（commit `711976a`）。无新增功能，仅修复 12 轮回归压测（含 3 套探针脚本、随机分块断流续传、并发保存、线程异常为错误、200 次热加载泄漏检查）中查出的 7 处缺陷；回归测试 296 → 323。
