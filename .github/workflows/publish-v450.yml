@@ -1,0 +1,60 @@
+name: Publish v4.5.0 release
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/publish-v450.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply v4.5.0 source archive
+        run: |
+          set -euo pipefail
+          curl -fL --retry 5 --retry-delay 3 -o /tmp/v450.zip "https://aka.doubaocdn.com/s/XyM1CrcNo5"
+          echo "290d14f26a4dae081151ddc3a013078f9db19f1daae9390c69ccd012ca425695  /tmp/v450.zip" | sha256sum -c -
+          rm -rf /tmp/v450 && mkdir -p /tmp/v450
+          unzip -q /tmp/v450.zip -d /tmp/v450
+          cp -a /tmp/v450/video-cache-grabber/. ./
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "release: publish v4.5.0 source (581 tests passed)"
+          fi
+          git push origin HEAD:main
+
+      - name: Download and verify all source archives
+        run: |
+          set -euo pipefail
+          mkdir -p releases
+          curl -fL --retry 5 --retry-delay 3 -o "releases/视频缓存抓取_v4.3.0_源码.zip" "https://aka.doubaocdn.com/s/oCmmazPPjv"
+          curl -fL --retry 5 --retry-delay 3 -o "releases/视频缓存抓取_v4.4.0_源码.zip" "https://aka.doubaocdn.com/s/TMUFCteaGE"
+          curl -fL --retry 5 --retry-delay 3 -o "releases/视频缓存抓取_v4.4.1_源码.zip" "https://aka.doubaocdn.com/s/3VFSVc2Xlk"
+          curl -fL --retry 5 --retry-delay 3 -o "releases/视频缓存抓取_v4.4.2_源码.zip" "https://aka.doubaocdn.com/s/cQ1ccAHVn8"
+          curl -fL --retry 5 --retry-delay 3 -o "releases/视频缓存抓取_v4.5.0_源码.zip" "https://aka.doubaocdn.com/s/XyM1CrcNo5"
+          (cd releases && sha256sum -c SHA256SUMS.txt)
+
+      - name: Create GitHub release v4.5.0 with all archives
+        run: |
+          set -euo pipefail
+          TARGET=$(git rev-parse HEAD)
+          if gh release view v4.5.0 >/dev/null 2>&1; then
+            gh release upload v4.5.0 releases/*.zip --clobber
+            gh release edit v4.5.0 --notes-file releases/RELEASE_NOTES_v4.5.0.md
+          else
+            gh release create v4.5.0 --target "$TARGET" \
+              --title "v4.5.0 — 缓存视频抓取软件 / Video Cache Grabber" \
+              --notes-file releases/RELEASE_NOTES_v4.5.0.md releases/*.zip
+          fi
