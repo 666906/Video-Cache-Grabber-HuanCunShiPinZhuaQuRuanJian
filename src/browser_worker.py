@@ -44,6 +44,11 @@ try:
 except Exception:
     _site_registry = None
 
+try:
+    import site_extractors
+except Exception:
+    site_extractors = None
+
 ROOT = os.environ.get("DY_CAPTURE_ROOT") or os.path.join(
     os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "DouyinVideoHelper", "capture")
 OUT = os.environ.get("DY_OUT_DIR") or os.path.join(os.path.expanduser("~"), "Desktop", "缓存视频导出", "自动保存")
@@ -2195,7 +2200,7 @@ def _ad_filtered_playlist(url, hdr=None, proxy="", timeout=8.0):
 
 
 def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kind="page", ext_hint=".mp4", progress_key="",
-               site_id=""):
+               site_id="", out_base="", stream_headers=None):
     is_bili = _is_bili_page_url(url)
     if extra_kind == "page" and is_bili:
         try:
@@ -2243,15 +2248,26 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
             target_url = url
 
     def _build_args(for_url, use_file_urls=False):
+        _out_tmpl = _ytdlp_outtmpl_env()
+        if out_base:
+            _ob = str(out_base).replace("\r", "").replace("\n", "").replace("%", "%%").strip(" .")
+            if _ob:
+                _out_tmpl = _ob + ".%(ext)s"
         a = _ytdlp_cmd(ytdlp, for_url, {}) + [
             "--no-playlist", "--newline", "--no-colors", "--no-warnings", "--encoding", "utf-8",
             "--windows-filenames", "--socket-timeout", "30", "--retries", retries,
             "--fragment-retries", frag_retries,
             "--concurrent-fragments", frag_parallel,
-            "-P", out_dir, "-o", _ytdlp_outtmpl_env(),
+            "-P", out_dir, "-o", _out_tmpl,
             "-f", selector, "--merge-output-format", "mp4",
             "--print", "after_move:FILE:%(filepath)s",
         ]
+        if stream_headers:
+            for _tok in stream_headers:
+                _v = str(_tok).replace("\r", "").replace("\n", "")
+                if _sanitize_active() and _v not in ("--user-agent", "--referer", "--add-header"):
+                    _v = _sanitize_header_value(_v)
+                a.append(_v)
         if use_file_urls:
             a += ["--enable-file-urls"]
         if ffmpeg:
@@ -2267,18 +2283,20 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
             # 普通模式：顺带保存视频元数据与封面
             a += ["--write-info-json", "--write-thumbnail"]
         a += _extra_ytdlp_args(ffmpeg)
+        _sh = list(stream_headers or [])
         if jar:
             a += ["--cookies", jar]
-        if user_agent:
+        if user_agent and "--user-agent" not in _sh:
             a += ["--user-agent", user_agent]
         _ad = _site_adapter_for(url=url, site_id=site_id, site=site)
         ref = referer
         if not ref and _ad:
             ref = str(_ad.get("referer") or "")
-        if ref:
+        if ref and "--referer" not in _sh:
             a += ["--referer", ref]
         # 直链 HLS/DASH 的流媒体请求补本站 Origin（很多 CDN 校验 Origin；普通页面任务交给 yt-dlp 提取器自行处理）
-        if extra_kind != "page" and _ad and _ad.get("origin"):
+        _has_origin_hdr = any(str(t).startswith("Origin:") for t in _sh)
+        if extra_kind != "page" and _ad and _ad.get("origin") and not _has_origin_hdr:
             _origin = _sanitize_header_value(_ad["origin"]) if _sanitize_active() else str(_ad["origin"])
             if _origin:
                 a += ["--add-header", "Origin:%s" % _origin]
@@ -2713,6 +2731,75 @@ def _live_alternate_urls(info, primary_urls):
         return []
 
 
+def _native_live_info(job):
+    """v4.1.0：原生直播适配器（虎牙 / 抖音直播）取 HLS/FLV 流；未命中返回 None 交给 yt-dlp。
+    只读直播页公开内嵌数据，不登录、不破解签名；失败不影响原有 yt-dlp 直播判定链路。"""
+    if site_extractors is None or not _flag("native_site_adapters"):
+        return None
+    url = job.get("url") or ""
+    if not url:
+        return None
+    sid = job.get("site_id") or ""
+    try:
+        if not sid:
+            sid = site_extractors.detect_site(url)
+        if not sid or not site_extractors.has_live_extractor(sid):
+            return None
+        if not site_extractors.is_live_url(url, sid):
+            return None
+        hdr = job.get("headers") or {}
+        if _sanitize_active():
+            hdr = _sanitize_headers(hdr)
+        cookie = ""
+        try:
+            cookie = _cookie_header_for_url(url, page_url=url, site_id=sid, site=job.get("site") or "")
+        except Exception:
+            cookie = ""
+        proxy = ""
+        try:
+            proxy = _proxy_for_request(url)
+        except Exception:
+            proxy = ""
+        res = site_extractors.extract_live(url, site_id=sid, cookie=cookie, timeout=10.0, proxy=proxy)
+        if not isinstance(res, dict) or not res.get("ok"):
+            if isinstance(res, dict) and res.get("error"):
+                _log({"t": _now_t(), "event": "native-live-miss", "key": job.get("key") or "",
+                      "site": sid, "err": str(res.get("error"))[:120]})
+            return None
+        hls = [str(u) for u in (res.get("hls") or []) if u]
+        flv = [str(u) for u in (res.get("flv") or []) if u]
+        urls = ([hls[0]] if hls else ([flv[0]] if flv else []))
+        if not urls:
+            return None
+        rest = list(hls[1:]) + list(flv)
+        if not _flag("live_alternates"):
+            rest = []
+        if _SAFE_MODE and _flag("safe_live_conservative"):
+            rest = rest[:1]
+        alternates = []
+        for u in rest:
+            if u not in urls and u not in alternates:
+                alternates.append(u)
+            if len(alternates) >= 5:
+                break
+        rh = res.get("headers") or {}
+        merged = {
+            "referer": str(rh.get("referer") or hdr.get("referer") or url),
+            "user_agent": str(rh.get("user_agent") or hdr.get("user_agent") or ""),
+            "cookie": "",
+            "origin": str(rh.get("origin") or hdr.get("origin") or ""),
+        }
+        _log({"t": _now_t(), "event": "native-live-hit", "key": job.get("key") or "", "site": sid,
+              "hls": len(hls), "flv": len(flv), "title": str(res.get("title") or "")[:60]})
+        return {"urls": urls, "headers": merged, "stream_cookie_explicit": False,
+                "alternates": alternates,
+                "title": str(res.get("title") or job.get("title") or "")[:160]}
+    except Exception as e:
+        _log({"t": _now_t(), "event": "native-live-error", "key": job.get("key") or "",
+              "site": sid, "err": repr(e)[:120]})
+        return None
+
+
 def _classify_live_job(job):
     """判断任务是否为直播流；不是返回 None。探测失败按非直播处理，保留原有下载路径。"""
     kind = job.get("kind") or ""
@@ -2751,7 +2838,13 @@ def _classify_live_job(job):
                 return {"type": "direct", "live_kind": "flv"}
         return None
     if kind == "page" and _page_live_candidate(job):
-        info = _ytdlp_live_info(job)
+        info = None
+        try:
+            info = _native_live_info(job)
+        except Exception:
+            info = None
+        if not info:
+            info = _ytdlp_live_info(job)
         if info:
             out = {"type": "page", "live_kind": "page"}
             out.update(info)
@@ -3945,6 +4038,61 @@ def _run_page_job(job):
         except Exception as e:
             _event("browser-progress", key=job.get("key"), site=site, title=(title or url)[:60],
                    msg="原生解析异常，改用 yt-dlp：" + repr(e)[:80])
+    # v4.1.0：逐站原生提取适配器（B站仍走专属 _run_bili_ytdlp 快速通道，保留 backupUrl 加速与合并）
+    if site_extractors is not None and _flag("native_site_adapters") and not _is_bili_page_url(url):
+        _nx_sid = job.get("site_id") or ""
+        try:
+            if not _nx_sid:
+                _nx_sid = site_extractors.detect_site(url)
+            if (_nx_sid and site_extractors.has_extractor(_nx_sid)
+                    and not site_extractors.is_live_url(url, _nx_sid)):
+                _nx_hdr = dict(hdr or {})
+                if _sanitize_active():
+                    _nx_hdr = _sanitize_headers(_nx_hdr)
+                _nx_cookie = ""
+                try:
+                    _nx_cookie = _cookie_header_for_url(url, page_url=url, site_id=_nx_sid, site=site)
+                except Exception:
+                    _nx_cookie = ""
+                _nx_proxy = ""
+                try:
+                    _nx_proxy = _proxy_for_request(url)
+                except Exception:
+                    _nx_proxy = ""
+                _nx = site_extractors.extract(url, site_id=_nx_sid, cookie=_nx_cookie,
+                                              timeout=10.0, proxy=_nx_proxy)
+                _nx_st = site_extractors.best_stream(_nx) if isinstance(_nx, dict) and _nx.get("ok") else None
+                if _nx_st:
+                    _nx_title = str(_nx.get("title") or title or "")
+                    _nx_id = str(_nx.get("id") or "")
+                    _nx_author = str(_nx.get("author") or "")
+                    _event("browser-progress", key=job.get("key"), site=site or _nx_sid,
+                           title=(title or _nx_title or url)[:60],
+                           msg=site_extractors.summarize(_nx)[:90])
+                    # 输出命名：沿用文件名模板（若设置）否则默认「标题_站点ID」
+                    _nx_default = "_".join([x for x in (_nx_title, _nx_id) if x])[:100] or "视频"
+                    _nx_base = _render_save_name(
+                        {"title": _nx_title, "id": _nx_id, "site": site or _nx_sid,
+                         "uploader": _nx_author, "date": time.strftime("%Y%m%d")},
+                        "", _nx_default)
+                    _nx_out = _nx_base or ""   # % 转义统一由 _run_ytdlp 的 out_base 处理一次
+                    fp, err = _run_ytdlp(
+                        _nx_st["url"], title_hint=_nx_title or title, site=site,
+                        referer=_nx_st.get("referer") or _nx_hdr.get("referer") or "",
+                        user_agent=_nx_st.get("user_agent") or _nx_hdr.get("user_agent") or "",
+                        extra_kind="page", progress_key=job.get("key"), site_id=_nx_sid,
+                        out_base=_nx_out, stream_headers=site_extractors.ytdlp_header_args(_nx_st))
+                    if fp and _repair_file(fp):
+                        return fp, ""
+                    _event("browser-progress", key=job.get("key"), site=site or _nx_sid,
+                           title=(title or _nx_title or url)[:60],
+                           msg="原生适配直链下载失败，回退 yt-dlp 通用解析…")
+                elif isinstance(_nx, dict) and _nx.get("error"):
+                    _log({"t": _now_t(), "event": "native-adapter-miss", "site": _nx_sid,
+                          "key": job.get("key") or "", "err": str(_nx.get("error"))[:120]})
+        except Exception as e:
+            _log({"t": _now_t(), "event": "native-adapter-error", "site": _nx_sid,
+                  "key": job.get("key") or "", "err": repr(e)[:120]})
     # 百度好看等已知 yt-dlp 不支持的页面（addon 不会再入队 page，这里兜底）
     fp, err = _run_ytdlp(url, title_hint=title, site=site, referer=hdr.get("referer") or url,
                          user_agent=hdr.get("user_agent") or "", extra_kind="page",

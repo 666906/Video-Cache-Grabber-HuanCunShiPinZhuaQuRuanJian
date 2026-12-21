@@ -9,12 +9,39 @@
 > This project is for personal, educational and non-commercial use only. **Any commercial use is strictly prohibited** without prior written permission, including resale, paid distribution, paid services, advertising or monetization, commercial deployment, and integration into commercial products.
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
-![Version](https://img.shields.io/badge/version-v4.0.0-green)
+![Version](https://img.shields.io/badge/version-v4.1.0-green)
 ![License](https://img.shields.io/badge/license-Non--Commercial-red)
 
 ---
 
 ## 中文
+
+### v4.1.0 更新摘要（对比 v4.0.0：逐站原生提取适配器 —— 12 站独立适配 + 第 13 个开关 + 9 处自测修复）
+
+**新增：12 站原生提取适配器（新模块 `src/site_extractors.py`，开源借鉴思路重写，不破解 DRM/付费/验证码）**
+
+| 站点 | 借鉴来源 | 做法 | 状态 |
+|---|---|---|---|
+| 哔哩哔哩 | BBDown / yt-dlp / bilibili-API-collect | 匿名指纹 → view → playurl html5 通道取 720P 单文件 MP4 | 实测 ✓ |
+| 腾讯视频 | yt-dlp TencentPlay / lux | getinfo 取 fn+fvkey+ul 拼直链；封面页 float_vinfo2 取 vid | 实测 ✓ |
+| AcFun | lux acfun | pageInfo → ksPlayJson 多清晰度 m3u8 + 备用 CDN | 实测 ✓ |
+| 好看视频 | lux haokan（旧版结构） | curVideoMeta；新版加密页自动回退 yt-dlp | 实测 ✓（回退） |
+| 抖音视频 | Douyin_TikTok_Download_API | 已有 douyin_share 无水印分享页解析，统一登记 | 实测 ✓ |
+| 抖音直播 | DouyinLiveRecorder | 直播页 stream_url：HLS/FLV 多清晰度映射 | 实测 ✓ |
+| 虎牙直播 | DouyinLiveRecorder | profileRoom multiLine 签名流，按优先级排序 | 实测 ✓ |
+| YouTube | yt-dlp / youtubei | InnerTube（ANDROID→IOS→WEB）渐进式 MP4 | 夹具（回退 yt-dlp） |
+| TikTok | Douyin_TikTok_Download_API | embed v2 / 页面结构化数据 + 短链跳转 | 夹具（回退 yt-dlp） |
+| 微博 | yt-dlp weibo | m.weibo.cn 状态接口 + tv component 兜底 | 夹具（回退 yt-dlp） |
+| 快手 | yt-dlp / lux | __APOLLO_STATE__ / __NEXT_DATA__ / 正则兜底 | 夹具（回退 yt-dlp） |
+| 小红书 | 页面 __INITIAL_STATE__ | noteDetailMap 视频流 h264/h265/av1 | 夹具（回退 yt-dlp） |
+| 西瓜视频 | lux xigua | video_list（base64 地址自动解码） | 夹具（回退 yt-dlp） |
+
+- **第 13 个功能开关 `native_site_adapters`**（设置页最下方，默认开）：关闭后新任务直接走原有 yt-dlp 链路；下载中改开关不影响进行中的任务。
+- **三处接入**：链接下载（`run_link_download`）、自动保存页面任务（`_run_page_job`，B站保留专属快速通道）、直播判定（`_classify_live_job` 优先原生，失败再走 yt-dlp）。
+- **回退保障**：原生未命中或原生直链下载失败（无法启动/非零退出/无文件）→ 自动回退原链接 yt-dlp 通用解析；日志只显示标题/清晰度/UP 主，不打印带签名直链。
+- **命名与请求头**：自动保存命中后按命名模板或默认「标题_站点ID」保存；提取器给的 Referer/UA/Origin 透传 yt-dlp 且不再被站点默认值重复覆盖。
+- **修复（v4.1.0 自测）**：`_Ctx.http()` 缺 cookie 参数导致好看/直播提取器 TypeError；B站单页视频标题误拼「正片」；TikTok 短链/embed 页识别不到；快手转义斜杠 URL 正则截断；重复 `--referer/--user-agent/Origin` 覆盖提取器头；原生直链失败未回退原链接；小红书 backupUrls 取值优先级与未使用变量清理；自动保存命名中 `%` 被双重转义；抖音直播首个 `stream_url:null` 占位导致提前放弃；另补充 b23.tv 短链跟随跳转解析。
+- 回归测试由 425 条增至 478 条（新增 53 条 v4.1.0 专项测试，新增文件 `tests/test_v41_native_adapters.py`）。详单见 [CHANGELOG.md](CHANGELOG.md) 顶部 v4.1.0 条目。
 
 ### v4.0.0 更新摘要（对比 v3.9.1：第二波开源借鉴功能落地 —— 11 项高级抓取能力 + 自测修出的 11 处缺陷）
 
@@ -88,7 +115,7 @@
 - **清晰度升级**：播放中切换到更高清晰度时自动用高清新版替换低清版本；可在设置中关闭替换并保留旧版。
 - **切换视频跟踪**：站内跳转、推荐流、合集、分 P、剧集切换时分别保存，旧视频的分片不会混入新视频。
 - **直播流录制**：默认不限时录制到直播结束；也可设为限时录制（1–180 分钟）或不录制直播。
-- **多站点适配**：按分类列出 109 个网站，每个网站单独适配 Cookie 域、登录态 Cookie 优先级、Origin / Referer 与媒体 CDN 域；未列出的普通网站只要播放标准媒体流也可通过通用嗅探保存。
+- **多站点适配**：按分类列出 109 个网站，每个网站单独适配 Cookie 域、登录态 Cookie 优先级、Origin / Referer 与媒体 CDN 域；其中 12 个站点另有 v4.1.0 逐站原生提取适配器（见上表，B站 / 腾讯视频 / AcFun / 好看 / 抖音视频与直播 / 虎牙直播已现场实测，其余为离线夹具验证并自动回退 yt-dlp）；未列出的普通网站只要播放标准媒体流也可通过通用嗅探保存。
 - **退出清理**：默认关闭窗口时停止后台自动保存、结束本软件子进程并释放本软件端口，恢复普通联网；只清理本软件自己的进程和端口，不修改系统代理，也不影响其他代理软件。
 - **中英文界面**：设置页可在简体中文与 English 之间即时切换。
 - **下载稳定性**：断点续传、429/5xx 退避重试、超时子进程树清理、视频完整性校验、YouTube 人机验证自动切换解析通道重试；普通模式分片并发 8 路、大文件多连接 Range 分片、直播备选流降档重试。
@@ -179,6 +206,17 @@
 ---
 
 ## English
+
+### What's New in v4.1.0 (vs v4.0.0: per-site native extractors — 12 sites + 13th feature switch + 9 self-test fixes)
+
+**New: 12 per-site native extractors (`src/site_extractors.py`, rewritten from open-source ideas; no DRM/paywall/captcha circumvention)**
+- **Verified live on the dev machine (2026-12-21)**: Bilibili (buvid fingerprint → view → playurl html5 720P single-file MP4), Tencent Video (getinfo fn/fvkey/ul; float_vinfo2 for cover pages), AcFun (pageInfo → ksPlayJson m3u8 with backup CDNs), Douyin video (existing douyin_share, registered), Douyin live (room page embedded stream_url → HLS/FLV maps), Huya live (profileRoom signed multiLine streams sorted by priority). Haokan legacy `curVideoMeta` supported; its new encrypted page falls back to yt-dlp cleanly.
+- **Fixture-tested (public page/API structures, dev machine network unavailable; automatic yt-dlp fallback)**: YouTube (InnerTube ANDROID→IOS→WEB progressive MP4), TikTok (embed v2 / `__UNIVERSAL_DATA_FOR_REHYDRATION__`, short links), Weibo (m.weibo.cn statuses/show + tv component fallback), Kuaishou (`__APOLLO_STATE__`/`__NEXT_DATA__` + regex fallback), Xiaohongshu (`__INITIAL_STATE__` stream h264/h265/av1), Xigua (`video_list`, base64 URLs decoded).
+- **13th feature switch `native_site_adapters`** (bottom of Settings, ON by default): turning it off sends new tasks straight to the existing yt-dlp path; toggling mid-download never affects running tasks.
+- **Three integration points**: link downloads (`run_link_download`), auto-save page jobs (`_run_page_job`, Bilibili keeps its dedicated fast path) and live classification (`_classify_live_job` prefers native live detection, falls back to yt-dlp). If a native stream fails to download (spawn error / non-zero exit / no file), the original URL is retried with generic yt-dlp.
+- **Naming & headers**: auto-save uses the filename template or default `title_siteID`; extractor-provided Referer/UA/Origin are passed to yt-dlp without duplicate overrides. Log summaries never print signed stream URLs.
+- **Fixed during v4.1.0 self-testing**: missing `cookie` kwarg in `_Ctx.http()` (TypeError on Haokan/live extractors); Bilibili single-page part title appended to title; TikTok short links / embed pages not recognised; Kuaishou escaped-slash URL regex truncation; duplicate `--referer`/`--user-agent`/Origin headers; native stream failure not falling back to the original URL; Xiaohongshu backupUrls precedence and unused-variable cleanup; `%` double-escaped in native auto-save names; Douyin live page giving up on a leading `stream_url:null`; b23.tv short-link redirect resolution added for Bilibili.
+- Regression tests: 425 → 478 (53 new in `tests/test_v41_native_adapters.py`). Full list in [CHANGELOG.md](CHANGELOG.md).
 
 ### What's New in v4.0.0 (vs v3.9.1: second wave of open-source-inspired features — 11 advanced capabilities + 11 defects found in self-testing)
 

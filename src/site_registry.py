@@ -325,14 +325,36 @@ def match_site(host, path=None):
     return None
 
 
+def native_adapter_map():
+    """v4.1.0：站点 id → 原生提取适配器信息（来自 site_extractors.NATIVE_ADAPTER_INFO）。
+    延迟导入避免循环依赖；模块缺失时返回空表（老版本/裁剪包不受影响）。"""
+    try:
+        import site_extractors as _se
+        return {str(x.get("site_id")): dict(x) for x in _se.adapter_info() if x.get("site_id")}
+    except Exception:
+        return {}
+
+
+def has_native_extractor(site_id):
+    """该站点是否有内置原生提取适配器（视频或直播）。"""
+    try:
+        import site_extractors as _se
+        return bool(_se.has_extractor(site_id))
+    except Exception:
+        return False
+
+
 def all_sites():
     out = []
+    native_map = native_adapter_map()
     for cat in CATEGORIES:
         for site in cat["sites"]:
             item = dict(site)
             item["category"] = cat["id"]
             item["category_zh"] = cat["zh"]
             item["category_en"] = cat["en"]
+            if site.get("id") in native_map:
+                item["native"] = native_map[site["id"]]
             out.append(item)
     return out
 

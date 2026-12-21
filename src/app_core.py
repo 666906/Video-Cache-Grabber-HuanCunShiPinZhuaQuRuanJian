@@ -39,6 +39,10 @@ import winreg
 import douyin_share as _douyin_share
 import i18n as _i18n
 import site_registry as _site_registry
+try:
+    import site_extractors as _site_extractors
+except Exception:
+    _site_extractors = None
 
 try:
     import psutil
@@ -46,7 +50,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "4.0.0"
+APP_VERSION = "4.1.0"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -301,6 +305,7 @@ DEFAULT_FEATURE_FLAGS = {
     "safe_live_conservative": True,  # 安全模式直播：备选流最多试 1 个
     "safe_no_upgrade": True,         # 安全模式插件侧：切到更高清晰度时不重复下载/替换
     "hls_ad_filter": True,           # HLS(m3u8) 广告分片过滤（按 #EXT-X-CUE-OUT/IN 与广告 URL 关键词剔除）
+    "native_site_adapters": True,    # v4.1.0：逐站原生提取适配器（B站/腾讯/AcFun/抖音直播/虎牙直播等，失败自动回退 yt-dlp）
 }
 FEATURE_FLAG_ORDER = list(DEFAULT_FEATURE_FLAGS.keys())
 
@@ -5546,85 +5551,153 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
         if link_proxy:
             on_line(_i18n.pickf(lg, "检测到可用网络代理，国外站点将通过它下载：{p}", "Network proxy detected; overseas sites will download through it: {p}", p=link_proxy))
     base_args = build_ytdlp_args(url, cfg, out_dir, proxy=link_proxy)
+    # v4.1.0：逐站原生提取适配器（设置开关 native_site_adapters，默认开；合集下载不启用）
+    # 原生提取拿到的是站点公开接口发给普通播放器的媒体直链；下载失败会自动回退原链接走 yt-dlp 通用解析。
+    native_args = None
+    if (_site_extractors is not None and not bool(cfg.get("link_playlist", False))
+            and feature_on(cfg, "native_site_adapters")):
+        try:
+            _nx = _site_extractors.extract(url, timeout=10.0, proxy=link_proxy)
+            _nx_stream = _site_extractors.best_stream(_nx) if isinstance(_nx, dict) and _nx.get("ok") else None
+            if _nx_stream and _nx_stream.get("url"):
+                on_line(_i18n.pickf(lg, "站点原生适配：{s}", "Native site adapter: {s}",
+                                    s=_site_extractors.summarize(_nx)))
+                _nargs = build_ytdlp_args(_nx_stream["url"], cfg, out_dir, proxy=link_proxy)
+                _hdr_args = _site_extractors.ytdlp_header_args(_nx_stream)
+                if _hdr_args:
+                    _nargs = list(_nargs[:-1]) + list(_hdr_args) + [_nargs[-1]]
+                native_args = _nargs
+            elif (isinstance(_nx, dict) and _nx.get("error")
+                  and _site_extractors.has_extractor(_site_extractors.detect_site(url))
+                  and _site_extractors.detect_site(url) != "douyin"):
+                # 只在“本站有原生适配器但本次未命中”时提示；没有适配器的站点保持安静走 yt-dlp
+                on_line(_i18n.pickf(lg, "原生适配未命中（{e}），改用 yt-dlp…",
+                                    "Native adapter missed ({e}); using yt-dlp…", e=str(_nx.get("error") or "")[:80]))
+        except Exception:
+            native_args = None
+    _plans = [p for p in (native_args, base_args) if p is not None]
     env = _worker_env("")
     attempts = [[]] + _youtube_link_fallback_arg_sets(url)
     pct_re = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
     rc = None
-    for attempt_i, extra_args in enumerate(attempts):
-        if cancel_event.is_set() or shutdown_requested():
-            _cleanup_partial_files(out_dir, before_files)
-            return False, _i18n.pick(lg, "已取消", "Cancelled"), ""
-        if attempt_i > 0:
-            on_line(_i18n.pickf(lg, "YouTube 检测到人机验证，自动切换解析通道重试（第 %d 次）…",
-                                "YouTube bot check detected; retrying with fallback parser %d…", n=attempt_i))
-        # 重试参数必须插在 URL 之前
-        args = list(base_args[:-1]) + list(extra_args) + [base_args[-1]] if extra_args else list(base_args)
-        try:
-            proc = _spawn_process(args, track=proc_holder, kind="download", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
-                                  errors="replace", bufsize=1, env=env,
-                                  creationflags=CREATE_NO_WINDOW)
-        except Exception as e:
+    for _plan_i, _plan_base in enumerate(_plans):
+        _plan_native = bool(native_args is not None and _plan_i == 0 and len(_plans) > 1)
+        _plan_fallback = bool(native_args is not None and _plan_i > 0)
+        if _plan_fallback:
+            on_line(_i18n.pick(lg, "原生适配直链下载失败，回退 yt-dlp 通用解析…",
+                               "Native stream download failed; falling back to generic yt-dlp…"))
+            try:
+                before_files = set(os.listdir(out_dir))
+            except Exception:
+                pass
+        base_args = _plan_base
+        _switch_plan = False
+        for attempt_i, extra_args in enumerate(attempts):
             if cancel_event.is_set() or shutdown_requested():
                 _cleanup_partial_files(out_dir, before_files)
                 return False, _i18n.pick(lg, "已取消", "Cancelled"), ""
-            return False, _i18n.pickf(lg, "无法启动下载器：{e}", "Could not start downloader: {e}", e=e), ""
-        filepath = ""
-        filepaths = []
-        tail = []
-        rc = None
-        try:
-            for line in proc.stdout:
-                line = line.rstrip("\r\n")
-                if not line:
-                    continue
-                if line.startswith("FILE:"):
-                    _fp_line = line[5:].strip()
-                    filepath = _fp_line
-                    if _fp_line and _fp_line not in filepaths:
-                        filepaths.append(_fp_line)
-                m = pct_re.search(line)
-                if m:
+            if attempt_i > 0:
+                on_line(_i18n.pickf(lg, "YouTube 检测到人机验证，自动切换解析通道重试（第 %d 次）…",
+                                    "YouTube bot check detected; retrying with fallback parser %d…", n=attempt_i))
+            # 重试参数必须插在 URL 之前
+            args = list(base_args[:-1]) + list(extra_args) + [base_args[-1]] if extra_args else list(base_args)
+            try:
+                proc = _spawn_process(args, track=proc_holder, kind="download", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+                                      errors="replace", bufsize=1, env=env,
+                                      creationflags=CREATE_NO_WINDOW)
+            except Exception as e:
+                if cancel_event.is_set() or shutdown_requested():
+                    _cleanup_partial_files(out_dir, before_files)
+                    return False, _i18n.pick(lg, "已取消", "Cancelled"), ""
+                if _plan_native:
+                    _cleanup_partial_files(out_dir, before_files)
+                    _switch_plan = True
+                    break
+                return False, _i18n.pickf(lg, "无法启动下载器：{e}", "Could not start downloader: {e}", e=e), ""
+            filepath = ""
+            filepaths = []
+            tail = []
+            rc = None
+            try:
+                for line in proc.stdout:
+                    line = line.rstrip("\r\n")
+                    if not line:
+                        continue
+                    if line.startswith("FILE:"):
+                        _fp_line = line[5:].strip()
+                        filepath = _fp_line
+                        if _fp_line and _fp_line not in filepaths:
+                            filepaths.append(_fp_line)
+                    m = pct_re.search(line)
+                    if m:
+                        try:
+                            on_progress(min(100.0, float(m.group(1))))
+                        except Exception:
+                            pass
+                    tail.append(line)
+                    if len(tail) > 60:
+                        tail = tail[-60:]
+                    on_line(line)
+                    if cancel_event.is_set() or shutdown_requested():
+                        terminate_process_tree(proc, timeout=5.0)
+                        break
+                try:
+                    rc = proc.wait(timeout=10)
+                except Exception:
+                    proc.kill()
+                    rc = proc.wait()
+            finally:
+                if proc_holder is not None:
+                    proc_holder.pop("proc", None)
+            if cancel_event.is_set() or shutdown_requested():
+                _cleanup_partial_files(out_dir, before_files)
+                return False, _i18n.pick(lg, "已取消", "Cancelled"), ""
+            done_files = []
+            for _fp in (filepaths or ([filepath] if filepath else [])):
+                if _fp and not os.path.isabs(_fp):
+                    _fp = os.path.join(out_dir, _fp)
+                if _fp and os.path.isfile(_fp) and _fp not in done_files:
+                    done_files.append(_fp)
+            if rc != 0 and not done_files and _plan_native:
+                _cleanup_partial_files(out_dir, before_files)
+                _switch_plan = True
+                break
+            if rc == 0:
+                if not done_files:
+                    # 只认本次新产生的视频文件，绝不把下载目录里以前存在的旧视频冒充成本次结果
+                    new_items = []
                     try:
-                        on_progress(min(100.0, float(m.group(1))))
+                        for it in list_saved_videos(out_dir):
+                            if it["name"] not in before_files:
+                                new_items.append(it)
+                    except Exception:
+                        new_items = []
+                    done_files = [it["path"] for it in new_items if it.get("path")]
+                if not done_files and _plan_native:
+                    _cleanup_partial_files(out_dir, before_files)
+                    _switch_plan = True
+                    break
+                if done_files:
+                    try:
+                        on_progress(100.0)
                     except Exception:
                         pass
-                tail.append(line)
-                if len(tail) > 60:
-                    tail = tail[-60:]
-                on_line(line)
-                if cancel_event.is_set() or shutdown_requested():
-                    terminate_process_tree(proc, timeout=5.0)
-                    break
-            try:
-                rc = proc.wait(timeout=10)
-            except Exception:
-                proc.kill()
-                rc = proc.wait()
-        finally:
-            if proc_holder is not None:
-                proc_holder.pop("proc", None)
-        if cancel_event.is_set() or shutdown_requested():
-            _cleanup_partial_files(out_dir, before_files)
-            return False, _i18n.pick(lg, "已取消", "Cancelled"), ""
-        done_files = []
-        for _fp in (filepaths or ([filepath] if filepath else [])):
-            if _fp and not os.path.isabs(_fp):
-                _fp = os.path.join(out_dir, _fp)
-            if _fp and os.path.isfile(_fp) and _fp not in done_files:
-                done_files.append(_fp)
-        if rc == 0:
-            if not done_files:
-                # 只认本次新产生的视频文件，绝不把下载目录里以前存在的旧视频冒充成本次结果
-                new_items = []
-                try:
-                    for it in list_saved_videos(out_dir):
-                        if it["name"] not in before_files:
-                            new_items.append(it)
-                except Exception:
-                    new_items = []
-                done_files = [it["path"] for it in new_items if it.get("path")]
+                    for _fp in done_files:
+                        try:
+                            append_download_history({"site": "", "title": os.path.basename(_fp), "file": _fp,
+                                                     "bytes": os.path.getsize(_fp) if os.path.isfile(_fp) else 0,
+                                                     "kind": "link", "url": url})
+                        except Exception:
+                            pass
+                    if len(done_files) > 1:
+                        return True, _i18n.pickf(lg, "下载完成（合集共 {n} 个文件）", "Download complete ({n} files in playlist)", n=len(done_files)), done_files[0]
+                    return True, _i18n.pick(lg, "下载完成", "Download complete"), done_files[0]
+                _cleanup_partial_files(out_dir, before_files)
+                return False, _i18n.pick(lg, "下载器正常退出但没有生成视频文件（可能链接不是视频或站点未返回可下载格式）",
+                                         "Downloader exited normally but produced no video file (the link may not be a video or the site returned no downloadable format)"), ""
             if done_files:
+                # 合集批量下载：部分条目失败时保留已成功下载的文件并如实报告（不因个别失败丢掉整批成果）
                 try:
                     on_progress(100.0)
                 except Exception:
@@ -5636,33 +5709,21 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
                                                  "kind": "link", "url": url})
                     except Exception:
                         pass
-                if len(done_files) > 1:
-                    return True, _i18n.pickf(lg, "下载完成（合集共 {n} 个文件）", "Download complete ({n} files in playlist)", n=len(done_files)), done_files[0]
-                return True, _i18n.pick(lg, "下载完成", "Download complete"), done_files[0]
+                return True, _i18n.pickf(lg, "合集部分下载完成：成功 {n} 个，其余条目失败", "Playlist partially downloaded: {n} succeeded, some items failed", n=len(done_files)), done_files[0]
+            recent_text = "\n".join(tail[-20:])
+            if attempt_i < len(attempts) - 1 and _is_youtube_bot_error(recent_text):
+                _cleanup_partial_files(out_dir, before_files)
+                continue
+            if _plan_native and not _is_youtube_bot_error(recent_text):
+                # 原生直链失败：回退原链接走 yt-dlp 通用解析，绝不让原本能下载的链接因原生适配而失败
+                _cleanup_partial_files(out_dir, before_files)
+                _switch_plan = True
+                break
+            err = "\n".join(tail[-8:]) if tail else _i18n.pickf(lg, "yt-dlp 退出码 {rc}", "yt-dlp exit code {rc}", rc=rc)
             _cleanup_partial_files(out_dir, before_files)
-            return False, _i18n.pick(lg, "下载器正常退出但没有生成视频文件（可能链接不是视频或站点未返回可下载格式）",
-                                     "Downloader exited normally but produced no video file (the link may not be a video or the site returned no downloadable format)"), ""
-        if done_files:
-            # 合集批量下载：部分条目失败时保留已成功下载的文件并如实报告（不因个别失败丢掉整批成果）
-            try:
-                on_progress(100.0)
-            except Exception:
-                pass
-            for _fp in done_files:
-                try:
-                    append_download_history({"site": "", "title": os.path.basename(_fp), "file": _fp,
-                                             "bytes": os.path.getsize(_fp) if os.path.isfile(_fp) else 0,
-                                             "kind": "link", "url": url})
-                except Exception:
-                    pass
-            return True, _i18n.pickf(lg, "合集部分下载完成：成功 {n} 个，其余条目失败", "Playlist partially downloaded: {n} succeeded, some items failed", n=len(done_files)), done_files[0]
-        recent_text = "\n".join(tail[-20:])
-        if attempt_i < len(attempts) - 1 and _is_youtube_bot_error(recent_text):
-            _cleanup_partial_files(out_dir, before_files)
+            return False, err, ""
+        if _switch_plan:
             continue
-        err = "\n".join(tail[-8:]) if tail else _i18n.pickf(lg, "yt-dlp 退出码 {rc}", "yt-dlp exit code {rc}", rc=rc)
-        _cleanup_partial_files(out_dir, before_files)
-        return False, err, ""
     return False, _i18n.pick(lg, "下载失败", "Download failed"), ""
 
 # ======================================================================

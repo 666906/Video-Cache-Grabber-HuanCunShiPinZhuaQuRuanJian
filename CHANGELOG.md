@@ -1,5 +1,62 @@
 # Changelog
 
+## v4.1.0（2026-12-21）
+
+> 对比基准：v4.0.0（commit `13803c1`）。逐站原生提取适配器落地：把开源下载器（BBDown / yt-dlp / lux / Douyin_TikTok_Download_API / DouyinLiveRecorder / bilibili-API-collect）对各大站点的适配思路，重写为 12 站独立原生适配器（新模块 `src/site_extractors.py`），接入链接下载、自动保存页面任务、直播判定三条链路；新增第 13 个功能开关 `native_site_adapters`（默认开）。只读取站点公开页面/公开接口本就发给普通播放器的媒体地址，不破解 DRM、不绕过付费墙/登录/验证码；未命中或原生直链下载失败一律自动回退 yt-dlp / 嗅探，不改变原本可下载性。回归测试 425 → 478（新增 53 条 v4.1.0 专项测试）。
+
+### 中文
+
+#### 新增：逐站原生提取适配器（`src/site_extractors.py`）
+
+| 站点 | 借鉴来源 | 原生适配做法 | 实测状态（2026-12-21） |
+|---|---|---|---|
+| 哔哩哔哩 | BBDown / yt-dlp BiliBili / bilibili-API-collect | 匿名指纹 spi → view 接口取 cid/分P → playurl html5 通道（`fnval=1&platform=html5&qn=64&high_quality=1`）取 720P 单文件 MP4，带 `Referer`/`Origin`；多段 durl 与 DASH 高清仍交 yt-dlp | **live 实测**：BV1GJ411x7h7 → 720P mp4（51MB），0.7s |
+| 腾讯视频 | yt-dlp TencentPlay / lux | `vv.video.qq.com/getinfo`（`defn=fhd`）取 `fn+fvkey+ul.ui[0]` 拼直链，其余 `ui` 作备用；封面页 `/x/cover/{cid}.html` 经 `node.video.qq.com/x/api/float_vinfo2` 取首个 vid | **live 实测**：u4103uim003 → 720P mp4，直链 206，0.4s |
+| AcFun | lux acfun / yt-dlp acfun | 页面 `window.pageInfo` → `currentVideoInfo.ksPlayJson`（H.264 m3u8 多清晰度 + `backupUrl` 备用 CDN） | **live 实测**：ac49083582 → 720P/540P/360P m3u8，0.5s |
+| 好看视频 | lux haokan（旧版结构） | `__PRELOADED_STATE__.curVideoMeta` 未加密时取 `playurl`/`clarityUrl`；新版加密页（`encrptedVideoMeta`）直接放弃并回退 yt-dlp，不做解密 | **live 实测**：新版加密页 → 正确回退 yt-dlp |
+| 抖音视频 | Douyin_TikTok_Download_API | 沿用已有内置 `douyin_share.py` 分享页解析（无水印原片），统一登记进原生适配表 | **live 实测**（已有功能，本次回归） |
+| 抖音直播 | ihmily/DouyinLiveRecorder | `GET live.douyin.com/{web_rid}` 页面内嵌 `stream_url`：`hls_pull_url_map`（FULL_HD1>HD1>SD1>SD2）+ `hls_pull_url` + `flv_pull_url`，昵称作标题 | **live 实测**：80017709309 → 5 路 HLS + 4 路 FLV，0.8s |
+| 虎牙直播 | ihmily/DouyinLiveRecorder | `mp.huya.com/cache.php?m=Live&do=profileRoom&roomid=` → `stream.hls/flv.multiLine`（已带签名，按 `webPriorityRate` 排序；实测 AL 节点 403、TX/HS 200，运行期由直播备选流自动降档） | **live 实测**：660000 → 5 HLS + 5 FLV，0.5s |
+| YouTube | yt-dlp / youtubei 公开协议 | InnerTube `player` 接口（ANDROID→IOS→WEB 依次尝试）取渐进式 MP4（音视频合一） | fixture（开发机 503 不可达，离线夹具测试，失败回退 yt-dlp） |
+| TikTok | Douyin_TikTok_Download_API | embed v2 页 `playAddr` / 完整页 `__UNIVERSAL_DATA_FOR_REHYDRATION__` → `itemStruct.video.playAddr/downloadAddr/bitrateInfo`；支持 vm/vt 短链跟随跳转 | fixture（开发机无数据，离线夹具测试，失败回退 yt-dlp） |
+| 微博 | yt-dlp weibo | `m.weibo.cn/statuses/show` → `page_info.media_info`（`stream_url_hd`/`stream_url`/`urls`）；失败再试 `weibo.com/tv/api/component` | fixture（开发机 403/302，离线夹具测试） |
+| 快手 | yt-dlp Kuaishou / lux | 页面 `__APOLLO_STATE__` / `__NEXT_DATA__` / `__INITIAL_STATE__` 遍历取 mp4/m3u8 地址，兜底正则提取（支持 `\/` 转义） | fixture（开发机 302，离线夹具测试） |
+| 小红书 | 页面 `__INITIAL_STATE__` 公开结构 | `noteDetailMap[*].note.video.media.stream` 的 h264/h265/av1 列表（`masterUrl` + `backupUrls`），按高度排序；图文笔记返回明确失败 | fixture（开发机 302，离线夹具测试） |
+| 西瓜视频 | lux xigua / yt-dlp | `_SSR_HYDRATED_DATA` / `__INITIAL_STATE__` / `_ROUTER_DATA` 里 `video_list`（`main_url`/`backup_url` 自动 base64 解码） | fixture（离线夹具测试） |
+
+- **统一入口 API**：`has_extractor / has_live_extractor / supported_ids / adapter_info / detect_site / is_live_url / extract / extract_live / best_stream / ytdlp_header_args / summarize`。只依赖标准库（urllib + http.cookiejar），国内站点直连不走代理，海外站点才用传入的上游代理；单次请求限制读取体积与 10 秒超时；任何异常都在入口吞掉返回 `ok=False`，绝不向主流程抛异常。
+- **直播识别**：直播链接（`live.douyin.com/*`、虎牙房间页）不会被当作普通视频下载——`extract()` 对直播链接返回「请使用直播录制」，`extract_live()` 返回 `hls/flv` 列表、标题、请求头；直播判定 `_classify_live_job` 优先 `_native_live_info`，失败再走 `_ytdlp_live_info`。
+- **第 13 个功能开关 `native_site_adapters`**（默认开）：设置页最下方功能开关列表新增一行（中英文文案与说明）；`feature_flags.json` 热加载、任务开始快照生效（下载中改开关不影响当前任务；关闭后新任务直接走原有 yt-dlp 链路）；`DEFAULT_FEATURE_FLAGS` / GUI `_flag_rows` 顺序一致。
+- **链接下载接入（`app_core.run_link_download`）**：开通且非合集下载时先试原生提取，命中则用流直链 + `--referer/--user-agent/--add-header Origin:` 替换下载地址（提示行只显示标题/清晰度/UP 主，不打印带签名直链）；原生直链下载失败（无法启动/rc≠0/无文件）自动回退原链接走 yt-dlp 通用解析；未命中只在站点有原生适配器时提示一行，其余站点静默。
+- **自动保存页面任务接入（`browser_worker._run_page_job`）**：抖音分支之后、`_run_ytdlp` 之前尝试原生提取（B站仍走专属 `_run_bili_ytdlp`，保留 backupUrl 加速与合并）；命中后按 `filename_template` 或默认「标题_站点ID」命名（`_run_ytdlp` 新增 `out_base` 参数），把提取器给的流请求头经 `stream_headers` 透传给 yt-dlp；原生直链下载失败自动用原页面 URL 再走一次 yt-dlp。
+- **站点注册表标注**：`site_registry.all_sites()` 给有原生适配器的站点附加 `native` 元数据，新增 `native_adapter_map()`、`has_native_extractor(site_id)` 供 GUI/文档使用。
+
+#### 修复（v4.1.0 开发自测中发现并修复）
+
+- 修复 `_Ctx.http()` 不接受 `cookie` 参数导致好看、抖音直播、虎牙直播一调用即 `TypeError` 的问题。
+- 修复 B 站单页视频把「正片」等分 P 标题拼进视频标题的问题：仅多分 P（`pages > 1`）与番剧剧集才追加分集标题。
+- 修复 TikTok 短链（`vm.tiktok.com` / `vt.tiktok.com`）与 `/embed/v2/` 嵌入页被站点注册表 path 规则过滤导致识别不到站点的问题：`detect_site` 对 TikTok 短链/嵌入页单独识别。
+- 修复快手页面里转义斜杠视频地址（`https:\/\/...\/raw.mp4`）被正则截断取不到的问题：正则允许路径中出现 `\/` 转义序列并统一反转义。
+- 修复原生适配传入的流请求头（`--referer` 等）被 `_run_ytdlp` 末尾追加的站点默认值覆盖、产生重复参数的问题：`stream_headers` 已包含的 `--referer` / `--user-agent` / `Origin` 不再重复追加。
+- 修复原生直链下载失败时链接下载/页面任务直接报错、没有回退原链接的问题：现在会自动回到原链接走 yt-dlp 通用解析重试。
+- 修复小红书 `backupUrls` 取值表达式优先级隐患（`masterUrl` 为主、空时取首个备用地址），并清理 `site_extractors.py` 未使用变量（pyflakes 零告警）。
+- 修复自动保存原生适配命名时 `%` 被 `_run_page_job` 与 `_run_ytdlp` 各转义一次、标题含 `%` 时文件名多出 `%` 的问题：现在只在 `_run_ytdlp` 统一转义一次。
+- 修复抖音直播页第一个 `"stream_url":null` 占位导致提前放弃的问题：现在依次尝试最多 4 处 `stream_url` 直到取到有效对象；另为 b23.tv 短链补充了跟随跳转解析 BV/av/番剧号的支持（解析不到仍回退 yt-dlp）。
+
+#### 测试与静态检查
+
+- 新增 `tests/test_v41_native_adapters.py` 53 条：注册表/开关/检测、12 站真实结构与离线夹具、异常边界（加密页/未开播/图文笔记/多段 durl/坏输入/坏 JSON）、`run_link_download` 命中与回退与开关关闭、worker 页面任务/直播判定/安全模式备选上限/参数去重。
+- 全量 `python3 -m pytest -q`：**478 passed**；`python3 -m pyflakes src tests` 零告警；`python3 -m compileall -q src tests` 通过。
+- 开发机真实网络复测（2026-12-21）：B站、腾讯视频、AcFun、抖音直播、虎牙直播原生命中；好看加密页正确回退；`run_link_download` 端到端生成含真实直链与 `--referer` / `Origin` 的正确下载参数。
+
+### English
+
+- **New per-site native extractors** (`src/site_extractors.py`, feature switch `native_site_adapters`, 13th switch, on by default): 12 sites — Bilibili (buvid fingerprint → view → playurl html5 720P MP4), Tencent Video (getinfo fn/fvkey/ul, float_vinfo2 for cover pages), AcFun (pageInfo → ksPlayJson H.264 m3u8 + backup CDNs), Haokan (legacy curVideoMeta only; encrypted pages fall back to yt-dlp), Douyin video (existing douyin_share, registered), Douyin live (room page embedded stream_url → HLS/FLV map), Huya live (profileRoom multiLine sorted by priority), YouTube (InnerTube ANDROID→IOS→WEB progressive MP4), TikTok (embed v2 / __UNIVERSAL_DATA_FOR_REHYDRATION__, short links), Weibo (m.weibo.cn statuses/show + tv component fallback), Kuaishou (__APOLLO_STATE__/__NEXT_DATA__ + regex fallback), Xiaohongshu (__INITIAL_STATE__ stream h264/h265/av1), Xigua (video_list with base64 URLs).
+- **Integrated** into `run_link_download` (stream URL + `--referer`/`--user-agent`/`Origin` headers; automatic fallback to the original URL via generic yt-dlp if the native stream fails), `browser_worker._run_page_job` (custom `out_base` naming via filename template, `stream_headers` passthrough with de-duplication, fallback to original page), and `_classify_live_job` → `_native_live_info` (native live detection first, yt-dlp fallback; safe mode caps alternates at 1). Site registry now annotates native-capable sites (`native_adapter_map`, `has_native_extractor`).
+- Only public page/API media URLs that sites already serve to ordinary players are read — no DRM circumvention, no paywall/login/captcha bypass; anything unexpected returns failure and falls back to yt-dlp. Live verification on the dev machine: Bilibili, Tencent, AcFun, Douyin live, Huya live hit; Haokan encrypted page falls back cleanly. YouTube/TikTok/Weibo/Kuaishou/Xiaohongshu/Xigua are implemented against public structures and covered by offline fixture tests (marked `fixture`), with automatic yt-dlp fallback.
+- **Fixed**: `_Ctx.http()` missing `cookie` kwarg (TypeError on Haokan/live extractors); Bilibili single-page part title appended to title; TikTok short links / embed URLs not detected; Kuaishou escaped-slash URL regex truncation; duplicate `--referer`/`--user-agent`/Origin overriding extractor headers; native stream failure not falling back to the original URL; Xiaohongshu backupUrls precedence; unused imports; `%` in native titles double-escaped in auto-save naming; Douyin live page with a leading `"stream_url":null` giving up early. Also added b23.tv short-link redirect resolution for Bilibili (falls back to yt-dlp if no ID found).
+- Tests: 425 → 478 (53 new in `tests/test_v41_native_adapters.py`), pyflakes clean, compileall OK.
+
 ## v4.0.0（2026-12-21）
 
 > 对比基准：v3.9.1（commit `1b0a4f5`）。第二波开源借鉴功能落地：11 项高级抓取能力（站点黑白名单 / 命名模板 / 下载历史档案 / 多音轨与字幕 / 时间段下载 / 直播从头下载 / 合集批量下载 / HLS 广告分片过滤 / 直播分段录制 / 保存队列暂停继续 / 开播监控），全部可选、默认保持旧行为；另修复自测中发现的 11 处缺陷。回归测试 323 → 425（新增 102 条 v4.0.0 专项测试）。
