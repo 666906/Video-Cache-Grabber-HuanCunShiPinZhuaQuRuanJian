@@ -612,7 +612,7 @@ class MainWindow(QMainWindow):
         client_row.addWidget(QLabel(T("客户端重启方式：", "Client reopen mode:")))
         self.cmb_client_reopen = QComboBox()
         self.cmb_client_reopen.addItem(
-            T("自动重启（默认）：开启自动保存时重开已打开的抖音 / 哔哩哔哩客户端",
+            T("自动重启（默认）：开启自动保存时只重开已打开的抖音 / 哔哩哔哩客户端",
               "Auto (default): reopen running Douyin / Bilibili apps when auto-save starts"), True)
         self.cmb_client_reopen.addItem(
             T("手动重启：只在你点「重新打开所选客户端」时重开",
@@ -686,12 +686,12 @@ class MainWindow(QMainWindow):
 
         desc = QLabel(T(
             "开启「自动保存」后，在 Edge 或 Chrome 里播放网页视频，软件会自动保存完整视频；不会修改系统代理。\n"
-            "浏览器重启方式可在下方选择：自动重启（默认）会在开启自动保存时自动重开所选浏览器；手动重启只在你点「重新打开所选浏览器」时才重开。\n"
+            "浏览器重启方式可在下方选择：自动重启（默认）只重开开启时已经打开的所选浏览器，未打开的绝不会主动弹出；手动重启只在你点「重新打开所选浏览器」时才重开。\n"
             "播放中切换清晰度：自动升级为更高清，默认替换旧文件（可在「设置」关闭替换，改为保留旧视频另存高清）；切换视频：自动识别新视频分别保存，不会混流或多存重复文件。\n"
             "哔哩哔哩电脑客户端（桌面版）同样支持：在客户端里看视频会自动保存，支持分 P、合集、切集以及切换清晰度；客户端保持普通联网，不需要代理。\n"
             "支持网站按类别列在下方：蓝色为专用适配/页面解析型，灰色为通用媒体嗅探型；部分视频需要先登录对应账号，付费 DRM 内容除外。",
             "With Auto-save running, play web videos in Edge or Chrome and the app saves the complete video automatically; the system proxy is never changed.\n"
-            "Choose the browser reopen mode below: Auto (default) reopens the selected browsers when auto-save starts; Manual reopens them only when you click \"Reopen selected browsers\".\n"
+            "Choose the browser reopen mode below: Auto (default) reopens only selected browsers already running when auto-save starts and never launches closed ones; Manual reopens them only when you click \"Reopen selected browsers\".\n"
             "Quality changes while playing: automatically upgrades to higher quality and replaces the old file by default (turn replacement off in Settings to keep the old video and save the HD copy separately). Switching videos: each new video is detected and saved separately — no mixed streams or extra duplicate files.\n"
             "The Bilibili desktop app is also supported: videos watched in the app are saved automatically, including parts, collections, episode switches and quality changes; the app keeps normal networking and needs no proxy.\n"
             "Supported sites are listed by category below: blue = dedicated adapter / page parser, grey = generic media sniffing. Some videos require signing in first; paid DRM content is excluded."))
@@ -786,8 +786,8 @@ class MainWindow(QMainWindow):
         reopen_row.setSpacing(10)
         reopen_row.addWidget(QLabel(T("浏览器重启方式：", "Browser reopen mode:")))
         self.cmb_browser_reopen = QComboBox()
-        self.cmb_browser_reopen.addItem(T("自动重启（默认）：开启自动保存时自动重开所选浏览器",
-                                          "Auto (default): reopen selected browsers when auto-save starts"), True)
+        self.cmb_browser_reopen.addItem(T("自动重启（默认）：开启自动保存时只重开已打开的所选浏览器",
+                                          "Auto (default): reopen only browsers already running when auto-save starts"), True)
         self.cmb_browser_reopen.addItem(T("手动重启：只在你点「重新打开所选浏览器」时重开",
                                           "Manual: reopen only when you click \"Reopen selected browsers\""), False)
         self.cmb_browser_reopen.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -815,8 +815,8 @@ class MainWindow(QMainWindow):
         row.addWidget(self._btn(T("保存选项", "Save options"), self.save_browser_options, kind="green", bold=True))
         self.btn_restart_browsers = self._btn(T("重新打开所选浏览器", "Reopen selected browsers"), self.restart_browsers_now, kind="outline")
         row.addWidget(self.btn_restart_browsers)
-        hint = QLabel(T("自动重启：开启自动保存时自动重开所选浏览器；手动重启：只点此按钮才重开（均保留登录和标签页）",
-                        "Auto: selected browsers reopen when auto-save starts; Manual: reopen only via this button (sign-ins and tabs are kept)"))
+        hint = QLabel(T("自动重启：只重开已打开的所选浏览器（不会主动弹出未打开的）；手动重启：只点此按钮才重开（均保留登录和标签页）",
+                        "Auto: only selected browsers already running are reopened at start (closed browsers are never launched); Manual: reopen only via this button (sign-ins and tabs are kept)"))
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         row.addWidget(hint, 1)
@@ -836,8 +836,8 @@ class MainWindow(QMainWindow):
         self.txt_browser_log.setObjectName("console")
         self.txt_browser_log.setReadOnly(True)
         self.txt_browser_log.setPlaceholderText(T(
-            "开启自动保存后（手动重启模式再点「重新打开所选浏览器」），在 Edge/Chrome 里播放网页视频，或在哔哩哔哩电脑客户端里看视频，这里会显示识别、保存进度和结果…",
-            "After auto-save starts (in Manual mode, click \"Reopen selected browsers\" first), play web videos in Edge/Chrome or videos in the Bilibili desktop app — detection, progress and results appear here…"))
+            "开启自动保存后（手动重启模式，或自动模式下浏览器当时未打开时，再点「重新打开所选浏览器」），在 Edge/Chrome 里播放网页视频，或在哔哩哔哩电脑客户端里看视频，这里会显示识别、保存进度和结果…",
+            "After auto-save starts (click \"Reopen selected browsers\" first in Manual mode, or in Auto mode when the browser was not open at start), play web videos in Edge/Chrome or videos in the Bilibili desktop app — detection, progress and results appear here…"))
         self._style_console_placeholder(self.txt_browser_log)
         lay.addWidget(self.txt_browser_log, 1)
 
@@ -883,10 +883,10 @@ class MainWindow(QMainWindow):
                     else T("✖ 未检测到（可在「设置」手动选择）", "✖ Not detected (select manually in Settings)"))
             self.lbl_browser_installed.setText(TF(
                 "本机浏览器  Edge：{e}    Chrome：{c}\n哔哩哔哩电脑客户端：{b}\n"
-                "提示：浏览器重启方式可在下方选择——自动重启（默认）会在开启自动保存时自动重开所选浏览器；手动重启只在点「重新打开所选浏览器」时重开"
+                "提示：浏览器重启方式可在下方选择——自动重启（默认）只重开开启时已经打开的所选浏览器，未打开的绝不会主动弹出；手动重启只在点「重新打开所选浏览器」时重开"
                 "（两种方式都会保留登录状态和标签页，有未保存的网页内容请先保存）。哔哩哔哩客户端保持普通联网、不加代理；自动/手动重开由首页「客户端重启方式」控制。",
                 "Local browsers  Edge: {e}    Chrome: {c}\nBilibili desktop app: {b}\n"
-                "Tip: choose the browser reopen mode below — Auto (default) reopens selected browsers when auto-save starts; Manual reopens them only when you click \"Reopen selected browsers\" (both keep sign-ins and tabs — save any unsaved web pages first). The Bilibili desktop app keeps normal networking and is never proxied; its Auto/Manual reopen mode is set on the Auto-save tab.",
+                "Tip: choose the browser reopen mode below — Auto (default) reopens only selected browsers already running when auto-save starts and never launches closed ones; Manual reopens them only when you click \"Reopen selected browsers\" (both keep sign-ins and tabs — save any unsaved web pages first). The Bilibili desktop app keeps normal networking and is never proxied; its Auto/Manual reopen mode is set on the Auto-save tab.",
                 e=etxt, c=ctxt, b=btxt))
         except Exception:
             pass
@@ -924,11 +924,11 @@ class MainWindow(QMainWindow):
                                         "○ Not connected (manual mode; click Reopen)"))
             elif snap.get("running"):
                 if self.cfg.get("browser_auto_reopen", True):
-                    state = _off_span(T("○ 待连接（点「重新打开所选浏览器」打开）",
-                                        "○ Not connected (click Reopen)"))
+                    state = _off_span(T("○ 未运行（不会主动打开；打开后点「重新打开所选浏览器」接入）",
+                                        "○ Not running (never launched automatically; open it, then click Reopen)"))
                 else:
-                    state = _off_span(T("○ 待连接（手动重启模式，点「重新打开所选浏览器」打开）",
-                                        "○ Not connected (manual mode; click Reopen)"))
+                    state = _off_span(T("○ 未运行（手动重启模式；需要时点「重新打开所选浏览器」）",
+                                        "○ Not running (manual mode; click Reopen when needed)"))
             elif bi.get("running"):
                 state = _off_span(T("○ 普通模式", "○ Normal mode"))
             else:

@@ -34,6 +34,96 @@ def _fake_cfg(tmp_path, **kw):
     return cfg
 
 
+def _patch_fresh_start_common(monkeypatch, tmp_path, restart_fn, open_keys=()):
+    """Stub the full start_capture fresh-start path; return (fake_edge, cleanup_calls, aux_calls)."""
+    fake_edge = tmp_path / "msedge.exe"
+    fake_edge.write_bytes(b"")
+    cleanup_calls = []
+    aux_calls = []
+
+    def fake_snapshot(c):
+        return {
+            "running": False, "listening": False, "mitm_pids": [], "mitm_worker_ports": [],
+            "watchdog_pids": [], "douyin_watcher_pids": [], "browser_worker_pids": [],
+            "douyin_all": 0, "douyin_main": 0, "douyin_proxied": 0, "douyin_proxy_ports": [],
+            "browser_proxied": 0, "browser_worker": False, "proxy_risky": False,
+            "bili": {"installed": False, "watching": False},
+        }
+
+    monkeypatch.setattr(core, "snapshot", fake_snapshot)
+    monkeypatch.setattr(core, "ensure_douyin_exe", lambda c: "")
+    monkeypatch.setattr(core, "detect_browsers", lambda: {"edge": str(fake_edge), "chrome": ""})
+    monkeypatch.setattr(core, "selected_browsers",
+                        lambda c: [{"key": "edge", "name": "Edge", "exe": str(fake_edge)}])
+    monkeypatch.setattr(core, "_runtime_missing", lambda cfg=None: [])
+    monkeypatch.setattr(core, "ensure_dirs", lambda c: None)
+    monkeypatch.setattr(core, "save_runtime_settings", lambda c: None)
+    monkeypatch.setattr(core, "port_listening", lambda p: False)
+    monkeypatch.setattr(core, "_port_free", lambda p: True)
+    monkeypatch.setattr(core, "kill_aux", lambda *a, **k: None)
+    monkeypatch.setattr(core, "_clear_bili_hb", lambda: None)
+    monkeypatch.setattr(core, "clean_system_proxy", lambda p, log=None: (False, []))
+    monkeypatch.setattr(core, "detect_upstream_proxy",
+                        lambda p=None: {"url": "", "stale": False, "source": "", "desc": "直连"})
+    monkeypatch.setattr(core, "_launch_mitm_worker", lambda c, up, log=None: (True, "", _FakeProc()))
+    monkeypatch.setattr(core, "ensure_ca_trusted", lambda log=None: (True, "证书测试"))
+    monkeypatch.setattr(core, "test_proxy_https", lambda p: (True, "HTTPS 自检通过 (200)"))
+    monkeypatch.setattr(core, "clear_upstream_fallback", lambda: None)
+    monkeypatch.setattr(core, "douyin_proxied_on_port", lambda c: False)
+    monkeypatch.setattr(core, "browser_proxied_on_port", lambda k, p: False)
+    monkeypatch.setattr(core, "browser_is_open", lambda k: k in open_keys)
+    monkeypatch.setattr(core, "count_estab", lambda p: 0)
+    monkeypatch.setattr(core, "start_browser_worker", lambda c, up, log=None: (True, ""))
+    monkeypatch.setattr(core, "ensure_bili_watcher", lambda c, up, log=None: (False, ""))
+    monkeypatch.setattr(core, "_ensure_aux",
+                        lambda c, log=None, start_ts=None: aux_calls.append(start_ts) or True)
+    monkeypatch.setattr(core, "restart_browser", restart_fn)
+    monkeypatch.setattr(core, "_cleanup_proxy",
+                        lambda c, log=None: cleanup_calls.append(dict(c)) or (True, ""))
+    return fake_edge, cleanup_calls, aux_calls
+
+
+def _patch_reuse_start_common(monkeypatch, tmp_path, restart_fn, open_keys=()):
+    """Stub the reuse-running-service start_capture path; return (fake_edge, cleanup_calls, aux_calls)."""
+    fake_edge = tmp_path / "msedge.exe"
+    fake_edge.write_bytes(b"")
+    cleanup_calls = []
+    aux_calls = []
+
+    def fake_snapshot(c):
+        return {
+            "running": True, "listening": True, "mitm_pids": [7],
+            "mitm_worker_ports": [{"pid": 7, "port": 18080}],
+            "watchdog_pids": [], "douyin_watcher_pids": [], "browser_worker_pids": [],
+            "douyin_all": 0, "douyin_main": 0, "douyin_proxied": 0, "douyin_proxy_ports": [],
+            "browser_proxied": 0, "browser_worker": False, "proxy_risky": False,
+            "bili": {"installed": False, "watching": False},
+        }
+
+    monkeypatch.setattr(core, "snapshot", fake_snapshot)
+    monkeypatch.setattr(core, "_pid_listening_on", lambda p: 7)
+    monkeypatch.setattr(core, "detect_browsers", lambda: {"edge": str(fake_edge), "chrome": ""})
+    monkeypatch.setattr(core, "selected_browsers",
+                        lambda c: [{"key": "edge", "name": "Edge", "exe": str(fake_edge)}])
+    monkeypatch.setattr(core, "_runtime_missing", lambda cfg=None: [])
+    monkeypatch.setattr(core, "ensure_dirs", lambda c: None)
+    monkeypatch.setattr(core, "save_runtime_settings", lambda c: None)
+    monkeypatch.setattr(core, "clean_system_proxy", lambda p, log=None: (False, []))
+    monkeypatch.setattr(core, "upstream_needs_refresh", lambda c, s: False)
+    monkeypatch.setattr(core, "ensure_ca_trusted", lambda log=None: (True, "证书测试"))
+    monkeypatch.setattr(core, "ensure_browser_worker", lambda c, up, log=None: (True, ""))
+    monkeypatch.setattr(core, "browser_proxied_on_port", lambda k, p: False)
+    monkeypatch.setattr(core, "browser_is_open", lambda k: k in open_keys)
+    monkeypatch.setattr(core, "worker_upstream_now", lambda p: {"url": "", "source": "", "desc": ""})
+    monkeypatch.setattr(core, "_ensure_aux",
+                        lambda c, log=None, start_ts=None: aux_calls.append(start_ts) or True)
+    monkeypatch.setattr(core, "restart_browser", restart_fn)
+    monkeypatch.setattr(core, "_stale_mitm_pids", lambda s, p: [])
+    monkeypatch.setattr(core, "_cleanup_proxy",
+                        lambda c, log=None: cleanup_calls.append(dict(c)) or (True, ""))
+    return fake_edge, cleanup_calls, aux_calls
+
+
 def test_snapshot_running_requires_own_worker_on_current_port(tmp_path, monkeypatch):
     """其它端口的残留 worker + 当前端口被外部程序占用时，不能误判为正在运行。"""
     class FakeProc:
@@ -248,61 +338,166 @@ def test_browser_auto_reopen_defaults_true_and_loads_false(tmp_path):
     assert core.load_config(str(p))["browser_auto_reopen"] is False
 
 
-def test_start_capture_auto_mode_reopens_browsers_by_default(tmp_path, monkeypatch):
+def test_start_capture_auto_mode_never_launches_closed_browser(tmp_path, monkeypatch):
     cfg = _fake_cfg(tmp_path, douyin_exe="", browser_capture=True, browser_edge=True,
                     browser_chrome=False)
     assert cfg["browser_auto_reopen"] is True
-    fake_edge = tmp_path / "msedge.exe"
-    fake_edge.write_bytes(b"")
     logs = []
     restart_calls = []
 
-    def fake_snapshot(c):
-        return {
-            "running": False, "listening": False, "mitm_pids": [], "mitm_worker_ports": [],
-            "watchdog_pids": [], "douyin_watcher_pids": [], "browser_worker_pids": [],
-            "douyin_all": 0, "douyin_main": 0, "douyin_proxied": 0, "douyin_proxy_ports": [],
-            "browser_proxied": 0, "browser_worker": False, "proxy_risky": False,
-            "bili": {"installed": False, "watching": False},
-        }
-
-    def fake_restart_browser(c, key, with_proxy, log=None, exe=None):
-        restart_calls.append((key, bool(with_proxy), exe))
+    def fake_restart(*a, **k):
+        restart_calls.append((a, k))
         return True, ""
 
-    monkeypatch.setattr(core, "snapshot", fake_snapshot)
-    monkeypatch.setattr(core, "ensure_douyin_exe", lambda c: "")
-    monkeypatch.setattr(core, "detect_browsers", lambda: {"edge": str(fake_edge), "chrome": ""})
-    monkeypatch.setattr(core, "selected_browsers",
-                        lambda c: [{"key": "edge", "name": "Edge", "exe": str(fake_edge)}])
-    monkeypatch.setattr(core, "_runtime_missing", lambda cfg=None: [])
-    monkeypatch.setattr(core, "ensure_dirs", lambda c: None)
-    monkeypatch.setattr(core, "save_runtime_settings", lambda c: None)
-    monkeypatch.setattr(core, "port_listening", lambda p: False)
-    monkeypatch.setattr(core, "_port_free", lambda p: True)
-    monkeypatch.setattr(core, "kill_aux", lambda *a, **k: None)
-    monkeypatch.setattr(core, "_clear_bili_hb", lambda: None)
-    monkeypatch.setattr(core, "clean_system_proxy", lambda p, log=None: (False, []))
-    monkeypatch.setattr(core, "detect_upstream_proxy",
-                        lambda p=None: {"url": "", "stale": False, "source": "", "desc": "直连"})
-    monkeypatch.setattr(core, "_launch_mitm_worker", lambda c, up, log=None: (True, "", _FakeProc()))
-    monkeypatch.setattr(core, "ensure_ca_trusted", lambda log=None: (True, "证书测试"))
-    monkeypatch.setattr(core, "test_proxy_https", lambda p: (True, "HTTPS 自检通过 (200)"))
-    monkeypatch.setattr(core, "clear_upstream_fallback", lambda: None)
-    monkeypatch.setattr(core, "douyin_proxied_on_port", lambda c: False)
-    monkeypatch.setattr(core, "browser_proxied_on_port", lambda k, p: False)
-    monkeypatch.setattr(core, "count_estab", lambda p: 0)
-    monkeypatch.setattr(core, "start_browser_worker", lambda c, up, log=None: (True, ""))
-    monkeypatch.setattr(core, "ensure_bili_watcher", lambda c, up, log=None: (False, ""))
-    monkeypatch.setattr(core, "_ensure_aux", lambda c, log=None, start_ts=None: True)
-    monkeypatch.setattr(core, "restart_browser", fake_restart_browser)
+    _fake_edge, cleanup_calls, aux_calls = _patch_fresh_start_common(
+        monkeypatch, tmp_path, fake_restart, open_keys=())
+    ok, msg = core.start_capture(cfg, logs.append)
+    assert ok is True  # 未打开浏览器不能算启动失败，自动保存服务照常启动
+    assert restart_calls == []  # 关键：开启自动保存绝不主动弹出未打开的浏览器
+    assert cleanup_calls == []
+    assert aux_calls and aux_calls[0] is not None
+    assert "浏览器当前未打开" in msg and "不会主动弹出" in msg
+    assert "重新打开所选浏览器" in msg
+    assert "自动重启失败" not in msg
+    assert any("当前未打开" in x and "不会主动弹出" in x for x in logs)
+    assert not any("已连接" in x for x in logs)
 
+
+def test_start_capture_auto_mode_reopens_only_open_browser(tmp_path, monkeypatch):
+    cfg = _fake_cfg(tmp_path, douyin_exe="", browser_capture=True, browser_edge=True,
+                    browser_chrome=False)
+    logs = []
+    restart_calls = []
+    proxied = [False]
+
+    def fake_restart(c, key, with_proxy, log=None, exe=None, launch_if_missing=True):
+        restart_calls.append((key, bool(with_proxy), exe, launch_if_missing))
+        proxied[0] = True
+        return True, ""
+
+    fake_edge, cleanup_calls, aux_calls = _patch_fresh_start_common(
+        monkeypatch, tmp_path, fake_restart, open_keys=("edge",))
+    monkeypatch.setattr(core, "browser_proxied_on_port", lambda k, p: proxied[0])
     ok, msg = core.start_capture(cfg, logs.append)
     assert ok is True
-    assert restart_calls == [("edge", True, str(fake_edge))]
-    assert "自动保存已开启" in msg and "Edge" in msg
-    assert "重新打开所选浏览器" not in msg
+    assert restart_calls == [("edge", True, str(fake_edge), False)]
+    assert cleanup_calls == []
+    assert aux_calls and aux_calls[0] is not None
+    assert "自动保存已开启：Edge" in msg
+    assert "当前未打开" not in msg
+    assert any("检测到 Edge 已打开" in x for x in logs)
     assert any("网页视频保存已连接：Edge" in x for x in logs)
+
+
+def test_start_capture_reuse_auto_mode_closed_browser_never_launches(tmp_path, monkeypatch):
+    cfg = _fake_cfg(tmp_path, douyin_exe="", browser_capture=True, browser_edge=True,
+                    browser_chrome=False, port=18080)
+    logs = []
+    restart_calls = []
+
+    def fake_restart(*a, **k):
+        restart_calls.append((a, k))
+        return True, ""
+
+    _fake_edge, cleanup_calls, aux_calls = _patch_reuse_start_common(
+        monkeypatch, tmp_path, fake_restart, open_keys=())
+    ok, msg = core.start_capture(cfg, logs.append)
+    assert ok is True
+    assert restart_calls == []
+    assert cleanup_calls == []
+    assert aux_calls and aux_calls[0] is not None
+    assert "浏览器当前未打开" in msg and "不会主动弹出" in msg
+    assert "自动重启失败" not in msg
+    assert any("当前未打开" in x and "不会主动弹出" in x for x in logs)
+
+
+def test_start_capture_reuse_auto_mode_reopens_only_open_browser(tmp_path, monkeypatch):
+    cfg = _fake_cfg(tmp_path, douyin_exe="", browser_capture=True, browser_edge=True,
+                    browser_chrome=False, port=18080)
+    logs = []
+    restart_calls = []
+    proxied = [False]
+
+    def fake_restart(c, key, with_proxy, log=None, exe=None, launch_if_missing=True):
+        restart_calls.append((key, bool(with_proxy), exe, launch_if_missing))
+        proxied[0] = True
+        return True, ""
+
+    fake_edge, cleanup_calls, _aux = _patch_reuse_start_common(
+        monkeypatch, tmp_path, fake_restart, open_keys=("edge",))
+    monkeypatch.setattr(core, "browser_proxied_on_port", lambda k, p: proxied[0])
+    ok, msg = core.start_capture(cfg, logs.append)
+    assert ok is True
+    assert restart_calls == [("edge", True, str(fake_edge), False)]
+    assert cleanup_calls == []
+    assert "自动保存已在运行" in msg
+    assert "当前未打开" not in msg
+    assert any("检测到 Edge 已打开" in x for x in logs)
+    assert any("网页视频保存已在运行：Edge" in x for x in logs)
+
+
+def test_restart_browser_launch_if_missing_false_never_spawns(tmp_path, monkeypatch):
+    cfg = _fake_cfg(tmp_path, port=18080)
+    fake_edge = tmp_path / "msedge.exe"
+    fake_edge.write_bytes(b"")
+    spawned = []
+    monkeypatch.setattr(core, "browser_is_open", lambda key: False)
+    monkeypatch.setattr(core, "get_browser_procs", lambda key: [])
+    monkeypatch.setattr(core, "_spawn_process", lambda *a, **k: spawned.append((a, k)))
+    ok, msg = core.restart_browser(cfg, "edge", True, exe=str(fake_edge), launch_if_missing=False)
+    assert ok is True
+    assert "未自动启动" in msg
+    assert spawned == []
+
+
+def test_browser_is_open_ignores_windowless_background_processes(monkeypatch):
+    class FakeP:
+        def __init__(self, cmd):
+            self._cmd = cmd
+
+        def cmdline(self):
+            return self._cmd
+
+    monkeypatch.setattr(core, "get_browser_procs", lambda key: [
+        FakeP(["msedge.exe", "--no-startup-window"]),
+        FakeP(["msedge.exe", "--type=renderer"]),
+    ])
+    assert core.browser_is_open("edge") is False
+    monkeypatch.setattr(core, "get_browser_procs", lambda key: [
+        FakeP(["msedge.exe", "--no-startup-window"]),
+        FakeP(["msedge.exe", "--profile-directory=Default"]),
+    ])
+    assert core.browser_is_open("edge") is True
+    monkeypatch.setattr(core, "get_browser_procs", lambda key: [
+        FakeP(["msedge.exe", "--headless=new"]),
+    ])
+    assert core.browser_is_open("edge") is False
+
+
+def test_snapshot_ignores_windowless_background_browser(tmp_path, monkeypatch):
+    class FakeProc:
+        def __init__(self, pid, name, cmd):
+            self.pid = pid
+            self.info = {"pid": pid, "name": name, "cmdline": cmd}
+
+    proc_list = [FakeProc(501, "msedge.exe", ["msedge.exe", "--no-startup-window"])]
+    monkeypatch.setattr(core.psutil, "process_iter", lambda *a, **k: iter(proc_list))
+    monkeypatch.setattr(core, "port_listening", lambda port: False)
+    monkeypatch.setattr(core, "_pid_listening_on", lambda port: 0)
+    _snapshot_stubs(monkeypatch)
+    cfg = _fake_cfg(tmp_path, port=18080)
+    snap = core.snapshot(cfg)
+    assert snap["browsers"]["edge"]["running"] is False
+    proc_list[:] = [FakeProc(502, "msedge.exe", ["msedge.exe", "--profile-directory=Default"])]
+    snap2 = core.snapshot(cfg)
+    assert snap2["browsers"]["edge"]["running"] is True
+
+
+def test_closed_browser_waiting_message_is_localized():
+    zh = "自动保存已开启；浏览器当前未打开，不会主动弹出；打开后请点「网页视频」里的「重新打开所选浏览器」接入保存"
+    en = core.localize_ui_message(zh, lang="en")
+    assert "not running and was not launched automatically" in en
+    assert "Reopen selected browsers" in en
 
 
 def test_restart_capture_for_settings_never_restarts_user_apps(tmp_path, monkeypatch):

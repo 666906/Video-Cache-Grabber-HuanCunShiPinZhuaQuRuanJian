@@ -9,29 +9,24 @@
 > This project is for personal, educational and non-commercial use only. **Any commercial use is strictly prohibited** without prior written permission, including resale, paid distribution, paid services, advertising or monetization, commercial deployment, and integration into commercial products.
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
-![Version](https://img.shields.io/badge/version-v3.7.7-green)
+![Version](https://img.shields.io/badge/version-v3.7.8-green)
 ![License](https://img.shields.io/badge/license-Non--Commercial-red)
 
 ---
 
 ## 中文
 
-### v3.7.7 更新摘要（对比上一版 v3.7.6）
+### v3.7.8 更新摘要（对比上一版 v3.7.7）
 
 **修复的 Bug**
-- 修复点击「开启自动保存」时自动弹出抖音窗口：自动重启模式只重开开启时**已经打开**的抖音 / 哔哩哔哩客户端，未打开的绝不主动弹出；抖音未打开时会等你之后自己打开再自动接管；手动重启模式完全不自动重开，按「重新打开所选客户端」按钮才执行。
-- 修复「抖音没有成功启动」误报和无论换哪个端口都提示端口被占用：只把当前数据目录下本软件 worker 真正监听的端口判定为运行中，外部程序占用时自动选择空闲端口，并校验监听者 PID，绝不误把外部程序当成保存服务。
-- 修复退出后后台进程 / 端口残留：新增关停闸门、本软件子进程树追踪与清理、旧端口残留回收和丢失快照兜底；只清理本软件自己的进程和端口，不结束用户客户端，也不影响其他代理软件或外部程序。
-- 修复 Cookie 采集不完整、过期旧值复活、并发写盘损坏、跨主机重定向 Cookie 越权、页面 Cookie 误发给媒体 CDN 的问题。
-- 修复直播下一场被旧录像跳过、开播前失败任务无法重试、YouTube 直播漏判；修复 MP4/WebM 截断文件校验、抖音分享链接 `playwm` 签名损坏、feed JSON 伪造条目、YouTube 下载重试误用旧文件、设置保存重复重启 B 站客户端及界面状态不同步等问题。
+- 修复「浏览器重启方式」设为自动重启时，点击「开启自动保存」会在 Edge / Chrome 尚未打开的情况下主动弹出浏览器窗口的问题：自动重启现在只重开开启时**已经打开**的浏览器，未打开的绝不主动启动。
+- 修复浏览器未打开时被误判为「浏览器自动重启失败 / 网页视频保存没有成功启动」并触发清理的问题；现在服务会正常启动并提示：打开浏览器后点「重新打开所选浏览器」即可接入保存。
+- 修复运行中修改设置 / 切换端口时同样误弹未打开浏览器的问题：复用运行中服务与全新启动两条路径都按同一规则处理。
+- 修复 Edge「启动增强」等无窗口后台进程被误判为浏览器已打开、导致自动重启弹出窗口的问题；快照与自动重启判断都会排除 `--no-startup-window` / `--headless` 后台进程。
 
-**改进与新增功能**
-- **109 个网站逐站适配**：每个站点独立配置关联 Cookie 域、登录态 Cookie 优先级、Origin / Referer、媒体 CDN 域匹配，并贯通浏览器插件、Cookie 持久化、直链下载、yt-dlp 与 ffmpeg 请求头。
-- **客户端重启方式（自动 / 手动）**：首页「自动保存」页选择，默认「自动重启」；手动模式通过「重新打开所选客户端」重启抖音 / 哔哩哔哩客户端（哔哩哔哩始终不加代理）。
-- **浏览器重启方式（自动 / 手动）**：「网页视频」页单独设置，默认「自动重启」；仅重开勾选的 Edge / Chrome，保留登录和标签页；运行中改设置、改端口、取消勾选会自动按规则处理。
-- **退出清理完善**：默认退出时停止自动保存并恢复普通联网，结束后台守卫、保存 worker、网页 / B 站任务及 yt-dlp / ffmpeg 子进程并释放本软件端口；不修改 Windows 系统代理，不写开机自启或系统服务。
-- **直播与抓取稳定性**：直播录制支持不限时（默认）/ 限时 1–180 分钟 / 关闭，完善直播提示、HLS 探测与 MP4 封装；新增 MP4/MOV 结构校验、DASH H.264 优先、原子状态写盘与子进程超时清理。
-- **测试与 CI**：新增 `tests/` 自动化测试套件（14 个文件、248 项 pytest），CI 扩展为 `compileall` + `pyflakes` + `pytest`；中英双语说明同步补充重启方式、退出清理与常见问题。
+**改进**
+- 同步更新中英文界面、使用说明与日志文案：明确自动重启只重开已打开的浏览器；未打开时不会主动弹出，打开后点「重新打开所选浏览器」接入。
+- 新增与更新回归测试：未打开不弹窗、已打开才重开、复用运行中服务、运行中改设置、Edge 后台常驻进程等场景；全量 255 项 pytest 全部通过。
 
 完整逐项清单见 [`CHANGELOG.md`](CHANGELOG.md)。
 
@@ -46,7 +41,7 @@
 ### 主要功能
 
 - **自动保存**：在抖音电脑客户端、哔哩哔哩电脑客户端和 Edge / Chrome 中正常播放视频时自动保存。
-- **客户端 / 浏览器重启方式**：客户端与浏览器分别支持「自动重启 / 手动重启」（均默认自动）；自动模式只重开开启时已运行的所选应用，不会主动弹出未打开的抖音；浏览器保留配置、登录和标签页。
+- **客户端 / 浏览器重启方式**：客户端与浏览器分别支持「自动重启 / 手动重启」（均默认自动）；自动模式只重开开启时已运行的所选应用，不会主动弹出未打开的抖音或浏览器；未打开的浏览器在你之后打开时点「重新打开所选浏览器」接入保存；浏览器保留配置、登录和标签页。
 - **链接下载**：支持抖音分享链接无水印原片，以及其他网站的视频链接解析下载。
 - **清晰度升级**：播放中切换到更高清晰度时自动用高清新版替换低清版本；可在设置中关闭替换并保留旧版。
 - **切换视频跟踪**：站内跳转、推荐流、合集、分 P、剧集切换时分别保存，旧视频的分片不会混入新视频。
@@ -126,22 +121,17 @@
 
 ## English
 
-### What's New in v3.7.7 (compared with v3.7.6)
+### What's New in v3.7.8 (compared with v3.7.7)
 
 **Bug Fixes**
-- Fixed Douyin popping up automatically when clicking "Start auto-save": Auto reopen mode now reopens only Douyin / Bilibili clients that were **already running** when auto-save starts and never launches closed apps; if Douyin is closed, open it yourself later and the background guard takes over automatically. Manual mode never reopens automatically and waits for "Reopen selected clients".
-- Fixed false "Douyin failed to start" errors and "port in use" reports on every port: the service is considered running only when a worker in the current app data directory actually listens on the current port; an occupied port automatically picks a free port; the listener PID is verified so unrelated programs are never treated as the capture service.
-- Fixed leftover background processes / ports after exit: added a shutdown gate, tracked process-tree cleanup, stale old-port worker cleanup and snapshot-failure fallback. Only this app's own processes and ports are cleaned; user clients and other proxy tools are untouched.
-- Fixed incomplete cookie capture, expired duplicate revival, corrupted concurrent writes, cookie leaks on cross-host redirects, and page cookies being sent to media CDNs.
-- Fixed skipped next live streams due to old recordings, failed pre-start jobs not retrying, missed YouTube live detection; fixed truncated MP4/WebM validation, Douyin `playwm` signature corruption, forged feed JSON entries, YouTube download retries reusing old files, redundant Bilibili restarts on settings save, and UI/config desync.
+- Fixed Auto browser reopen launching Edge / Chrome when clicking "Start auto-save" even though the browser was not open: Auto mode now reopens only browsers that are **already running** at start and never launches a closed browser.
+- Fixed closed browsers being treated as "browser auto-reopen failed / web video capture did not start" and triggering cleanup; the service now starts normally and tells you to open the browser yourself and click "Reopen selected browsers" to connect.
+- Fixed the same unwanted browser launch when changing settings or switching ports while auto-save is running: both the reuse-service and fresh-start paths now follow the same rule.
+- Fixed Edge Startup Boost / background windowless processes (`--no-startup-window` / `--headless`) being mistaken for an open browser and causing a window to pop up on auto-reopen; both UI snapshots and the auto-reopen check ignore those background processes.
 
-**Improvements & New Features**
-- **Per-site adapters for all 109 sites**: each site has its own related cookie domains, priority auth-cookie names, Origin / Referer and media CDN mappings, wired through the browser add-on, cookie persistence, direct downloads, yt-dlp and ffmpeg headers.
-- **Client reopen mode (Auto / Manual)**: selected on the Auto-save tab, default "Auto"; Manual mode reopens Douyin / Bilibili via "Reopen selected clients" (Bilibili is never proxied).
-- **Browser reopen mode (Auto / Manual)**: configured separately on the Web video tab, default "Auto"; only ticked Edge / Chrome instances are reopened with profiles, sign-ins and tabs preserved; settings changes, port changes and unticking are handled according to the mode.
-- **Complete exit cleanup**: by default exiting stops auto-save and restores normal networking, terminating the background guard, capture worker, web / Bilibili tasks plus yt-dlp / ffmpeg child processes and releasing app ports; Windows system proxy, startup entries and services are never modified.
-- **Live capture and stability**: live recording supports unlimited (default), timed 1–180 minutes or disabled, with improved live hints, HLS probing and MP4 remuxing; added MP4/MOV structure validation, DASH H.264 preference, atomic state writes and child process-tree timeout cleanup.
-- **Tests & CI**: added `tests/` suite (14 files, 248 pytest tests) and expanded CI to `compileall` + `pyflakes` + `pytest`; bilingual guides now cover reopen modes, exit cleanup and troubleshooting.
+**Improvements**
+- Updated Chinese / English UI, user guides and log messages to state clearly that Auto mode only reopens already-open browsers, never launches a closed one, and that a browser opened later connects via "Reopen selected browsers".
+- Added and updated regression tests for closed-browser no-launch, already-open restart, reuse-service, settings restart and Edge background processes; all 255 pytest tests pass.
 
 See [`CHANGELOG.md`](CHANGELOG.md) for the full itemized list.
 
@@ -156,7 +146,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the full itemized list.
 ### Features
 
 - **Auto-save**: saves videos while they play in Douyin, the Bilibili desktop app, or Edge / Chrome.
-- **Client / browser reopen modes**: separate Auto / Manual reopen modes for clients and browsers (both Auto by default). Auto mode only reopens selected apps already running at start and never launches a closed Douyin; browser profiles, sign-ins and tabs are preserved.
+- **Client / browser reopen modes**: separate Auto / Manual reopen modes for clients and browsers (both Auto by default). Auto mode only reopens selected apps already running at start and never launches a closed Douyin or browser; if you open a browser later, click "Reopen selected browsers" to connect; browser profiles, sign-ins and tabs are preserved.
 - **Link download**: watermark-free originals from Douyin share links and parsed downloads for other sites.
 - **Quality upgrade**: automatically replaces a lower-quality copy when a higher quality is detected; can be disabled to keep both versions.
 - **Video-switch tracking**: separate saves for in-site navigation, recommendations, collections, parts, and episodes without mixing segments.

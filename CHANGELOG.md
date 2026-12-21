@@ -1,5 +1,37 @@
 # Changelog
 
+## v3.7.8（2026-12-21）
+
+> 对比基准：GitHub 上一版 **v3.7.7**（commit `ac2e371`）/ Baseline: previous GitHub **v3.7.7** (commit `ac2e371`).
+
+### 中文
+
+#### 修复的 Bug
+
+- **修复开启自动保存时自动弹出未打开的浏览器**：浏览器「自动重启」模式现在只重开开启时**已经打开**的 Edge / Chrome；如果浏览器当时没有打开，绝不会主动启动或弹出窗口。之后你自己打开浏览器，再点「网页视频」页的「重新打开所选浏览器」即可接入保存（手动重启模式行为不变，只在你点按钮时重开）。
+- **修复未打开浏览器被误判为启动失败**：浏览器未打开且自动重启模式下，不再把“没有打开浏览器”当成“浏览器自动重启失败 / 网页视频保存没有成功启动”，不会误触发清理并中止自动保存；服务会正常启动等待，并给出明确提示。
+- **修复复用运行中服务与运行中改设置 / 换端口时同样误弹浏览器**：`start_capture` 的复用服务分支和全新启动分支统一检查浏览器是否已打开；运行中修改设置或端口时只重开当时已打开的浏览器，未打开的不弹窗、不误报。
+- **修复 Edge 启动增强等后台进程导致误判与误弹窗**：状态快照和自动重启判断会排除带 `--no-startup-window` / `--headless` 的 Edge / Chrome 无窗口后台常驻进程，不再把后台进程当成用户已打开浏览器而主动弹出窗口。
+
+#### 改进
+
+- 同步更新中英文界面文案、网页视频页说明、使用说明（中英双语与英文独立版）、日志提示和 README，统一表述为“自动重启只重开已打开的所选浏览器，未打开的绝不主动弹出；之后打开浏览器再点「重新打开所选浏览器」接入”。
+- 补充/更新自动化回归测试：未打开浏览器不调用重启且自动保存仍成功、已打开浏览器才重开、复用运行中服务不弹窗、运行中改设置不弹窗、后台常驻进程判定等；全量 255 项 pytest、`compileall`、`pyflakes` 全部通过。
+
+### English
+
+#### Bug Fixes
+
+- **Fixed closed browsers popping up when auto-save starts**: browser "Auto reopen" mode now only reopens selected Edge / Chrome browsers that are **already running** when auto-save starts; a browser that is closed is never launched. Open the browser yourself later and click "Reopen selected browsers" on the Web video tab to connect (Manual mode is unchanged and reopens only via that button).
+- **Fixed closed browsers being misreported as startup failure**: in Auto mode, a browser that is not open is no longer treated as "browser auto-reopen failed / web video capture did not start", so cleanup is not triggered and auto-save starts normally with clear guidance.
+- **Fixed unwanted launches when reusing a running service or changing settings / ports while running**: both the reuse-service path and fresh-start path in `start_capture` now check whether each browser is actually open; settings/port changes only reopen already-open browsers and never launch closed ones.
+- **Fixed Edge Startup Boost / background processes causing false "running" detection and popups**: snapshots and the auto-reopen check ignore windowless background browser processes carrying `--no-startup-window` / `--headless`, so they are no longer mistaken for an open browser.
+
+#### Improvements
+
+- Updated Chinese / English UI labels, Web video tab descriptions, bilingual and English user guides, log messages and README to consistently state that Auto mode only reopens already-open browsers, never launches a closed one, and that a later-opened browser connects via "Reopen selected browsers".
+- Added / updated automated regression tests for: closed browser never restarted while auto-save still starts, already-open browser restarted, reuse-service path never launching, settings restart never launching, and background-process detection; all 255 pytest tests, `compileall` and `pyflakes` pass.
+
 ## v3.7.7（2026-12-21）
 
 > 对比基准：GitHub 上一版 **v3.7.6**（commit `03fd59d`）/ Baseline: previous GitHub **v3.7.6** (commit `03fd59d`).

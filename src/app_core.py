@@ -44,7 +44,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "3.7.7"
+APP_VERSION = "3.7.8"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -1451,7 +1451,9 @@ def snapshot(cfg):
             bkey = proc_to_key.get(name)
             if bkey:
                 out["browser_proc_counts"][bkey] += 1
-                if "--type=" not in cmd:
+                # 启动增强/无窗口后台进程（--no-startup-window / --headless）不算用户已打开浏览器
+                if ("--type=" not in cmd and "--no-startup-window" not in low
+                        and "--headless" not in low):
                     out["browser_main_counts"][bkey] += 1
                     m = _BROWSER_PROXY_RE.search(cmd)
                     if m:
@@ -2115,11 +2117,24 @@ def get_browser_procs(key):
 
 
 def get_browser_main_procs(key):
+    """浏览器主进程（排除渲染/GPU/网络等 --type= 子进程）。"""
     res = []
     for p in get_browser_procs(key):
         if "--type=" not in _cmdline_of(p):
             res.append(p)
     return res
+
+
+def browser_is_open(key):
+    """浏览器当前是否有用户窗口在运行。
+    自动重启模式用它判断“已经打开才重开”：Edge 启动增强等无窗口后台进程
+    （--no-startup-window / --headless）不算打开，避免未打开浏览器却被主动弹出窗口。"""
+    for p in get_browser_main_procs(key):
+        low = _cmdline_of(p).lower()
+        if "--no-startup-window" in low or "--headless" in low:
+            continue
+        return True
+    return False
 
 
 def browser_proxied_on_port(key, port):
@@ -2199,9 +2214,10 @@ def _close_browser(key, log=None):
     return not get_browser_procs(key)
 
 
-def restart_browser(cfg, key, with_proxy, log=None, exe=None):
+def restart_browser(cfg, key, with_proxy, log=None, exe=None, launch_if_missing=True):
     """关闭并用默认用户配置重新打开浏览器（保留登录态与标签页）。
     with_proxy=True 时只给浏览器加 --proxy-server 和 --disable-quic，不改系统代理。
+    launch_if_missing=False 时只重开已经打开的浏览器，未打开时绝不主动启动（自动重启模式用）。
     """
     log = log or (lambda s: None)
     key = (key or "").lower()
@@ -2209,6 +2225,8 @@ def restart_browser(cfg, key, with_proxy, log=None, exe=None):
     exe = exe or detect_browser_exe(key)
     if not exe or not os.path.isfile(exe):
         return False, f"未找到 {name} 浏览器"
+    if not launch_if_missing and not browser_is_open(key):
+        return True, f"{name} 当前未运行，未自动启动"
     if get_browser_procs(key):
         _close_browser(key, log)
         time.sleep(0.55)
@@ -2955,27 +2973,44 @@ def start_capture(cfg, log=None, restart_bili_on_start=True):
                 log("⚠ " + bmsg)
                 browser_errs.append(bmsg)
         names = []
+        browser_waiting = []
+        browser_restart_errs = []
         if browser_setting_on:
             for key in bkeys:
                 if browser_proxied_on_port(key, port):
                     names.append(BROWSER_NAMES[key])
                     continue
                 if browser_auto_reopen:
-                    ok_b, msg_b = restart_browser(cfg, key, True, log, exe=installed.get(key))
-                    if ok_b:
+                    if not browser_is_open(key):
+                        browser_waiting.append(BROWSER_NAMES[key])
+                        log(f"{BROWSER_NAMES[key]} 当前未打开；自动重启不会主动弹出浏览器，"
+                            "你自己打开后可点「网页视频」页的「重新打开所选浏览器」接入保存")
+                        continue
+                    log(f"检测到 {BROWSER_NAMES[key]} 已打开，正在按自动重启设置重开并接入保存…")
+                    ok_b, msg_b = restart_browser(cfg, key, True, log, exe=installed.get(key),
+                                                  launch_if_missing=False)
+                    if ok_b and browser_proxied_on_port(key, port):
                         names.append(BROWSER_NAMES[key])
+                    elif ok_b:
+                        browser_waiting.append(BROWSER_NAMES[key])
+                        log(f"{BROWSER_NAMES[key]} 当前未打开；未主动弹出浏览器")
                     else:
                         log("⚠ " + msg_b)
                         browser_errs.append(msg_b)
+                        browser_restart_errs.append(msg_b)
             if names:
                 log("网页视频保存已在运行：" + "、".join(names))
-            elif bkeys:
-                if browser_auto_reopen:
+            if not names:
+                if browser_waiting:
+                    log("浏览器当前未打开（" + "、".join(browser_waiting) + "）；自动重启不会主动弹出，"
+                        "打开后请点「网页视频」页的「重新打开所选浏览器」接入保存")
+                elif browser_restart_errs:
                     log("浏览器自动重启没有成功；请点「网页视频」页的「重新打开所选浏览器」重试")
-                else:
+                elif bkeys and not browser_auto_reopen:
                     log("手动重启模式：浏览器不会自动打开或重启；需要保存网页视频时，请点「网页视频」页的「重新打开所选浏览器」")
         browser_target_ok = bool(browser_setting_on and bkeys and worker_ok and
-                                 (names or not browser_auto_reopen))
+                                 (not browser_auto_reopen or names or
+                                  (browser_waiting and not browser_restart_errs)))
         if not worker_ok and not has_douyin:
             _cleanup_proxy(cfg, log)
             return False, ("视频保存任务没有成功启动：" + ("；".join(browser_errs[:2]) or "未知原因") +
@@ -2999,10 +3034,13 @@ def start_capture(cfg, log=None, restart_bili_on_start=True):
                         base_msg += "；打开抖音时会自动启用保存"
                     else:
                         base_msg += "；手动重启模式：打开抖音后请点首页「重新打开所选客户端」接入保存"
-        if browser_setting_on and bkeys and not names:
-            if browser_auto_reopen:
+        if browser_setting_on and bkeys:
+            if browser_restart_errs:
                 base_msg += "；浏览器自动重启失败，请点「网页视频」里的「重新打开所选浏览器」重试"
-            else:
+            elif browser_auto_reopen and browser_waiting and not names:
+                base_msg += ("；浏览器当前未打开，不会主动弹出；打开后请点「网页视频」里的"
+                             "「重新打开所选浏览器」接入保存")
+            if not browser_auto_reopen and not names:
                 base_msg += ("；手动重启模式：浏览器不会自动打开，需要保存网页视频时，请点「网页视频」里的"
                              "「重新打开所选浏览器」")
         if not aux_ok and (has_douyin or cfg.get("use_watchdog", True)):
@@ -3165,6 +3203,8 @@ def start_capture(cfg, log=None, restart_bili_on_start=True):
         else:
             log("哔哩哔哩客户端当前未打开；不会主动弹出，打开后日志监听会自动保存视频")
     browser_names = []
+    browser_waiting = []
+    browser_restart_errs = []
     browser_errs = []
     worker_ok = True
     if browser_setting_on or has_bili:
@@ -3181,19 +3221,33 @@ def start_capture(cfg, log=None, restart_bili_on_start=True):
                 browser_names.append(BROWSER_NAMES[key])
                 continue
             if browser_auto_reopen:
-                ok_b, msg_b = restart_browser(cfg, key, True, log, exe=installed.get(key))
-                if ok_b:
+                if not browser_is_open(key):
+                    browser_waiting.append(BROWSER_NAMES[key])
+                    log(f"{BROWSER_NAMES[key]} 当前未打开；自动重启不会主动弹出浏览器，"
+                        "你自己打开后可点「网页视频」页的「重新打开所选浏览器」接入保存")
+                    continue
+                log(f"检测到 {BROWSER_NAMES[key]} 已打开，正在按自动重启设置重开并接入保存…")
+                ok_b, msg_b = restart_browser(cfg, key, True, log, exe=installed.get(key),
+                                              launch_if_missing=False)
+                if ok_b and browser_proxied_on_port(key, port):
                     browser_names.append(BROWSER_NAMES[key])
+                elif ok_b:
+                    browser_waiting.append(BROWSER_NAMES[key])
+                    log(f"{BROWSER_NAMES[key]} 当前未打开；未主动弹出浏览器")
                 else:
                     log("⚠ " + msg_b)
                     browser_errs.append(msg_b)
+                    browser_restart_errs.append(msg_b)
         if browser_names:
             note = "（已保留原登录状态和标签页）" if browser_auto_reopen else ""
             log("网页视频保存已连接：" + "、".join(browser_names) + note)
-        elif bkeys:
-            if browser_auto_reopen:
+        if not browser_names:
+            if browser_waiting:
+                log("浏览器当前未打开（" + "、".join(browser_waiting) + "）；自动重启不会主动弹出，"
+                    "打开后请点「网页视频」页的「重新打开所选浏览器」接入保存")
+            elif browser_restart_errs:
                 log("浏览器自动重启没有成功；请点「网页视频」页的「重新打开所选浏览器」重试")
-            else:
+            elif bkeys and not browser_auto_reopen:
                 log("手动重启模式：浏览器不会自动打开或重启；需要保存网页视频时，请点「网页视频」页的「重新打开所选浏览器」")
     else:
         log("网页视频保存已在设置中关闭" + ("，仅启用客户端自动保存" if (has_douyin or has_bili) else ""))
@@ -3208,7 +3262,8 @@ def start_capture(cfg, log=None, restart_bili_on_start=True):
             browser_errs.append(bmsg)
 
     browser_target_ok = bool(browser_setting_on and bkeys and worker_ok and
-                             (browser_names or not browser_auto_reopen))
+                             (not browser_auto_reopen or browser_names or
+                              (browser_waiting and not browser_restart_errs)))
     if not worker_ok and not has_douyin:
         # 浏览器 / B站在没有下载 worker 时即使日志监听起来了也存不下视频，不能误报成功
         _cleanup_proxy(cfg, log)
@@ -3267,10 +3322,13 @@ def start_capture(cfg, log=None, restart_bili_on_start=True):
                 final += "；手动重启模式：抖音未打开；打开后请点首页「重新打开所选客户端」接入保存"
     if bili_restart_errs:
         final += "；哔哩哔哩客户端自动重启没有成功，请点首页「重新打开所选客户端」重试"
-    if browser_setting_on and bkeys and not browser_names:
-        if browser_auto_reopen:
+    if browser_setting_on and bkeys:
+        if browser_restart_errs:
             final += "；浏览器自动重启失败，请点「网页视频」里的「重新打开所选浏览器」重试"
-        else:
+        elif browser_auto_reopen and browser_waiting and not browser_names:
+            final += ("；浏览器当前未打开，不会主动弹出；打开后请点「网页视频」里的"
+                      "「重新打开所选浏览器」接入保存")
+        if not browser_auto_reopen and not browser_names:
             final += ("；手动重启模式：浏览器不会自动打开，需要保存网页视频时，请点「网页视频」里的"
                       "「重新打开所选浏览器」")
     if not aux_ok and (has_douyin or cfg.get("use_watchdog", True)):
@@ -4106,6 +4164,8 @@ _UI_MSG_EN_SUBS = (
      "; browser auto-reopen failed; click \"Reopen selected browsers\" on the Web video tab to retry"),
     ("；手动重启模式：浏览器不会自动打开，需要保存网页视频时，请点「网页视频」里的「重新打开所选浏览器」",
      "; manual reopen mode: browsers are not opened automatically; to capture web video, click \"Reopen selected browsers\" on the Web video tab"),
+    ("；浏览器当前未打开，不会主动弹出；打开后请点「网页视频」里的「重新打开所选浏览器」接入保存",
+     "; browser is not running and was not launched automatically; open it yourself, then click \"Reopen selected browsers\" on the Web video tab to connect"),
     ("手动重启模式：浏览器不会自动打开或重启；需要保存网页视频时，请点「网页视频」页的「重新打开所选浏览器」",
      "Manual reopen mode: browsers are not opened or restarted automatically; to capture web video, click \"Reopen selected browsers\" on the Web video tab"),
     ("浏览器自动重启没有成功；请点「网页视频」页的「重新打开所选浏览器」重试",
