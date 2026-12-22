@@ -355,6 +355,8 @@ def test_run_link_download_youtube_bot_error_retries_and_succeeds(tmp_path, monk
 
     monkeypatch.setattr(core, "has_ytdlp", lambda: True)
     monkeypatch.setattr(core, "detect_upstream_proxy", lambda port=None: {"url": ""})
+    monkeypatch.setattr(core, "browser_cookie_sources", lambda cfg: [])
+    monkeypatch.setattr(core, "_link_cookie_jar_for", lambda url: "")
     monkeypatch.setattr(core.subprocess, "Popen", fake_popen)
     lines = []
     ok, msg, path = core.run_link_download("https://www.youtube.com/watch?v=dQw4w9WgXcQ", cfg,
@@ -379,6 +381,8 @@ def test_run_link_download_non_youtube_error_does_not_retry(tmp_path, monkeypatc
 
     monkeypatch.setattr(core, "has_ytdlp", lambda: True)
     monkeypatch.setattr(core, "detect_upstream_proxy", lambda port=None: {"url": ""})
+    monkeypatch.setattr(core, "browser_cookie_sources", lambda cfg: [])
+    monkeypatch.setattr(core, "_link_cookie_jar_for", lambda url: "")
     monkeypatch.setattr(core.subprocess, "Popen", fake_popen)
     ok, msg, path = core.run_link_download("https://example.com/video/1", cfg)
     assert ok is False and path == "" and len(calls) == 1

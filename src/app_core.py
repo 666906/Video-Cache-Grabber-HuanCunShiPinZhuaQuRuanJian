@@ -5382,6 +5382,14 @@ def _is_youtube_bot_error(text):
             or "confirm you're not a bot" in low or "confirm you are not a bot" in low)
 
 
+def _is_cookie_decrypt_error(text):
+    """yt-dlp 读取浏览器 Cookie 时 Windows DPAPI/钥匙串解密失败（不应覆盖原始解析错误）。"""
+    low = str(text or "").lower()
+    return ("failed to decrypt with dpapi" in low or "cannot decrypt" in low
+            or "could not decrypt" in low or "failed to decrypt" in low
+            or "unable to decrypt" in low)
+
+
 def _youtube_link_fallback_arg_sets(url):
     """YouTube 出现“Sign in to confirm you're not a bot”时的自动重试参数组（与网页抓取 worker 保持一致）。"""
     if not _is_youtube_link(url):
@@ -5452,6 +5460,14 @@ def build_ytdlp_args(url, cfg, out_dir, proxy="", cookie_jar="", unique_names=Fa
                         "b[ext=mp4][acodec!=none][vcodec^=avc1]/"
                         "b[ext=mp4][acodec!=none]/b[vcodec^=avc1][acodec!=none]/"
                         "b[ext=mp4][vcodec!=none]/b[ext=mp4]/b[acodec!=none]/b")
+    try:
+        _is_live_sel = bool(_site_extractors is not None
+                            and _site_extractors.is_live_url(url, _site_extractors.detect_site(url)))
+    except Exception:
+        _is_live_sel = False
+    if _is_live_sel:
+        # 直播流优先 FLV/MP4/TS，避开 yt-dlp 会因扩展名 fmp4 而整条跳过的高清 HLS 格式
+        selector = "b[ext=flv]/b[ext=mp4]/b[ext=ts]/b[ext!=fmp4]/b"
     safe_mode = _norm_capture_mode(cfg.get("capture_mode", "normal")) == "safe"
     flags = feature_flags_from_cfg(cfg)
     retries = "2" if safe_mode else "4"
@@ -5468,7 +5484,7 @@ def build_ytdlp_args(url, cfg, out_dir, proxy="", cookie_jar="", unique_names=Fa
         outtmpl = outtmpl[:-len(".%(ext)s")] + "_%(id)s.%(ext)s"
     args = [PYTHON, "-m", "yt_dlp", "--yes-playlist" if playlist else "--no-playlist",
             "--newline", "--progress", "--no-colors", "--no-warnings",
-            "--encoding", "utf-8", "--windows-filenames", "--socket-timeout", "30",
+            "--encoding", "utf-8", "--windows-filenames", "--trim-filenames", "100", "--socket-timeout", "30",
             "--retries", retries, "--fragment-retries", frag_retries,
             "--concurrent-fragments", frag_parallel,
             "-P", out_dir, "-o", outtmpl,
@@ -5557,6 +5573,32 @@ def _cleanup_partial_files(out_dir, before):
         if left == 0:
             return
         time.sleep(0.15)
+
+
+def _is_non_media_payload(path):
+    """识别把 JSON/HTML/XML 等接口响应误当视频保存下来的假成功文件。"""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(512)
+    except Exception:
+        return False
+    h = (head or b"").lstrip(b"\xef\xbb\xbf \t\r\n")
+    if not h:
+        return True
+    if h[:1] in (b"{", b"["):
+        return True
+    if h.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a")):
+        return True
+    if h[:4] == b"RIFF" and h[8:12] == b"WEBP":
+        return True
+    if b"ftypavif" in h[:32] or b"ftypheic" in h[:32] or b"ftypheix" in h[:32]:
+        return True
+    low = h[:256].lower()
+    if low.startswith((b"<!doctype", b"<html", b"<head", b"<body", b"<?xml", b"<svg")):
+        return True
+    if b"<html" in low[:160] or b"<!doctype html" in low[:160]:
+        return True
+    return False
 
 
 _LINK_TEXT_EN = {
@@ -5687,6 +5729,17 @@ def _link_cookie_allowed_domains(url):
     return host, allowed
 
 
+def _cookie_value_ascii(value):
+    """保证 Cookie 值可安全写入 HTTP 头（requests/yt-dlp 只接受 latin-1，中文值会直接崩溃）。"""
+    s = str(value or "").replace("\t", " ").replace("\r", " ").replace("\n", " ")
+    if all(ord(ch) < 128 for ch in s):
+        return s
+    try:
+        return urllib.parse.quote(s, safe="!#$%&'()*+-./:<=>?@[]^_`{|}~")
+    except Exception:
+        return "".join(ch if ord(ch) < 128 else "" for ch in s)
+
+
 def _link_cookie_records(url):
     """读取 browser_cookies.json 中与 url 关联域匹配的 Cookie；只返回属于本 URL 站点的记录。
     返回 [(domain_col, include_sub, path, secure, expires, name, value, ts)]，按 cookie 名去重取最新。"""
@@ -5740,7 +5793,7 @@ def _link_cookie_records(url):
                 dom_col = eff if host_only else "." + eff.lstrip(".")
                 include = "FALSE" if host_only else "TRUE"
                 secure = "TRUE" if rec.get("secure") else "FALSE"
-                val = str(rec.get("value") or "").replace("\t", " ").replace("\r", " ").replace("\n", " ")
+                val = _cookie_value_ascii(rec.get("value"))
                 rts = 0.0
                 try:
                     rts = float(rec.get("ts") or ts or 0.0)
@@ -5759,7 +5812,7 @@ def _link_cookie_records(url):
                     name = str(k or "").strip()
                     if not name or (dom, name) in covered:
                         continue
-                    val = str(v or "").replace("\t", " ").replace("\r", " ").replace("\n", " ")
+                    val = _cookie_value_ascii(v)
                     key = ("." + dom, "/", name)
                     old = recs.get(key)
                     cand = ["." + dom, "TRUE", "/", "TRUE", 0, name, val, ts]
@@ -5859,6 +5912,145 @@ def _extract_result_streams(res):
         return []
 
 
+def _safe_live_title(name):
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(name or "直播")).strip(" .")
+    return (s or "直播")[:60]
+
+
+def _record_native_live_link(stream_url, headers, out_dir, title, max_sec, proxy,
+                             on_line, cancel_event, proc_holder, lg="zh"):
+    """录制原生直播提取器解析出的直播流（限时或录到结束/空闲超时），返回 (ok, msg, path)。
+    v4.5.0：链接下载新增直播原生通道，修复 B站直播 yt-dlp 选中 fmp4 被安全跳过、
+    斗鱼直播 yt-dlp 房间号解析失效导致直播链接无法录制的问题。"""
+    if not os.path.isfile(FFMPEG):
+        return False, "缺少 ffmpeg，无法录制直播流", ""
+    hdr = {str(k).lower(): str(v) for k, v in (headers or {}).items() if v}
+    ua = hdr.get("user_agent") or ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                   "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+    hlines = []
+    for _nm in ("referer", "origin", "cookie"):
+        _v = hdr.get(_nm)
+        if _v:
+            _v = _v.replace("\r", "").replace("\n", "")
+            if _v:
+                hlines.append("%s: %s" % (_nm.title(), _v))
+    ts = os.path.join(out_dir, "__live_%d.ts" % int(time.time() * 1000))
+    cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-nostdin"]
+    if proxy:
+        cmd += ["-http_proxy", proxy]
+    if hlines:
+        cmd += ["-headers", "\r\n".join(hlines) + "\r\n"]
+    cmd += ["-user_agent", ua, "-i", stream_url]
+    if max_sec and int(max_sec) > 0:
+        cmd += ["-t", str(int(max_sec))]
+    cmd += ["-c", "copy", "-flush_packets", "1", "-f", "mpegts", ts]
+    env = dict(os.environ)
+    for _k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"):
+        env.pop(_k, None)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    _no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                text=True, encoding="utf-8", errors="replace",
+                                creationflags=_no_win, env=env)
+    except Exception as e:
+        return False, _i18n.pickf(lg, "无法启动 ffmpeg：{e}", "Could not start ffmpeg: {e}", e=e), ""
+    if isinstance(proc_holder, dict):
+        proc_holder["proc"] = proc
+    err_box = []
+    def _drain():
+        try:
+            err_box.append(proc.stderr.read() if proc.stderr is not None else "")
+        except Exception:
+            pass
+    rt = threading.Thread(target=_drain, daemon=True)
+    rt.start()
+    timed_out = False
+    cancelled = False
+    try:
+        if max_sec and int(max_sec) > 0:
+            try:
+                proc.wait(timeout=float(max_sec) + 75.0)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                terminate_process_tree(proc)
+        else:
+            last_size, last_growth = -1, time.monotonic()
+            while proc.poll() is None:
+                time.sleep(0.25)
+                if cancel_event.is_set() or shutdown_requested():
+                    cancelled = True
+                    terminate_process_tree(proc)
+                    break
+                try:
+                    cur = os.path.getsize(ts) if os.path.isfile(ts) else 0
+                except Exception:
+                    cur = 0
+                now = time.monotonic()
+                if cur > last_size:
+                    last_size, last_growth = cur, now
+                elif now - last_growth >= 120.0:
+                    timed_out = True
+                    terminate_process_tree(proc)
+                    break
+    finally:
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            terminate_process_tree(proc)
+        rt.join(timeout=2)
+        if isinstance(proc_holder, dict) and proc_holder.get("proc") is proc:
+            proc_holder.pop("proc", None)
+    ferr = "".join(err_box).strip()
+    try:
+        fsize = os.path.getsize(ts) if os.path.isfile(ts) else 0
+    except Exception:
+        fsize = 0
+    if cancelled:
+        try:
+            os.remove(ts)
+        except Exception:
+            pass
+        return False, _i18n.pick(lg, "已取消", "Cancelled"), ""
+    if fsize < 1024:
+        try:
+            os.remove(ts)
+        except Exception:
+            pass
+        why = ferr.splitlines()[-1][:160] if ferr else ("直播流录制超时" if timed_out else "未收到直播媒体数据")
+        return False, (why or "直播流录制失败"), ""
+    base = "%s_%d" % (_safe_live_title(title), int(time.time()))
+    mp4 = os.path.join(out_dir, base + ".mp4")
+    try:
+        rr = subprocess.run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                             "-i", ts, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", mp4],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                            encoding="utf-8", errors="replace", creationflags=_no_win, timeout=300)
+        if rr.returncode == 0 and os.path.isfile(mp4) and os.path.getsize(mp4) > 0:
+            try:
+                os.remove(ts)
+            except Exception:
+                pass
+            return True, "下载完成", mp4
+    except Exception:
+        pass
+    try:
+        os.remove(mp4)
+    except Exception:
+        pass
+    ts_out = os.path.join(out_dir, base + ".ts")
+    try:
+        os.replace(ts, ts_out)
+        return True, "下载完成", ts_out
+    except Exception:
+        try:
+            os.remove(ts)
+        except Exception:
+            pass
+    return False, (ferr.splitlines()[-1][:160] if ferr else "直播流封装失败"), ""
+
+
 def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_event=None,
                             proc_holder=None, cookie_jar=""):
     """下载一个链接（阻塞，必须在后台线程调用）。返回 (ok, message, filepath)。"""
@@ -5899,9 +6091,6 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                 msg = _link_text_en(msg)
             return ok, msg, path
         on_line(_i18n.pick(lg, "分享页解析不可用，改用 yt-dlp 再试…", "Share-page parser unavailable; retrying with yt-dlp…"))
-    if not has_ytdlp():
-        return False, _i18n.pickf(lg, "缺少 yt-dlp（便携 runtime 不完整）：{p}",
-                                  "yt-dlp is missing (incomplete portable runtime): {p}", p=SITE_PACKAGES), ""
     link_proxy = ""
     if _url_should_use_upstream(url):
         try:
@@ -5911,6 +6100,55 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
             link_proxy = ""
         if link_proxy:
             on_line(_i18n.pickf(lg, "检测到可用网络代理，国外站点将通过它下载：{p}", "Network proxy detected; overseas sites will download through it: {p}", p=link_proxy))
+    # v4.5.0：直播链接优先走站点原生直播提取 + ffmpeg 录制（B站/斗鱼/虎牙等），
+    # 失败或未命中再回退 yt-dlp，避免 B站 fmp4 被跳过、斗鱼房间号提取失败。
+    try:
+        _sid_live = _site_extractors.detect_site(url) if _site_extractors is not None else ""
+        _is_live_link = bool(_sid_live and _site_extractors.is_live_url(url, _sid_live))
+    except Exception:
+        _sid_live, _is_live_link = "", False
+    if (_is_live_link and feature_on(cfg, "native_site_adapters")
+            and _site_extractors.has_live_extractor(_sid_live)
+            and int(cfg.get("live_record_minutes", -1)) != 0):
+        try:
+            _lc = _link_cookie_header(url)
+        except Exception:
+            _lc = ""
+        try:
+            _lr = _site_extractors.extract_live(url, site_id=_sid_live, cookie=_lc,
+                                                 timeout=10.0, proxy=link_proxy)
+        except Exception as _le:
+            _lr = {"ok": False, "error": repr(_le)}
+        if isinstance(_lr, dict) and _lr.get("ok"):
+            _lurls = [str(u) for u in ((_lr.get("flv") or []) + (_lr.get("hls") or [])) if u]
+            if _lurls:
+                _ltitle = str(_lr.get("title") or _sid_live or "直播")
+                _lmin = int(cfg.get("live_record_minutes", -1))
+                _lsec = (_lmin * 60) if _lmin > 0 else 0
+                on_line(_i18n.pickf(lg, "站点原生直播适配：{s}", "Native live adapter: {s}",
+                                    s=_ltitle[:60]))
+                _lok, _lmsg, _lpath = _record_native_live_link(
+                    _lurls[0], _lr.get("headers") or {}, out_dir, _ltitle, _lsec,
+                    link_proxy, on_line, cancel_event, proc_holder, lg=lg)
+                if _lok and _lpath:
+                    on_line("FILE:" + _lpath)
+                    try:
+                        append_download_history({"site": _ltitle[:40], "title": os.path.basename(_lpath),
+                                                 "file": _lpath, "bytes": os.path.getsize(_lpath),
+                                                 "kind": "live", "url": url})
+                    except Exception:
+                        pass
+                    return True, _lmsg, _lpath
+                on_line(_i18n.pickf(lg, "原生直播录制失败（{e}），回退 yt-dlp…",
+                                    "Native live recording failed ({e}); retrying with yt-dlp…",
+                                    e=str(_lmsg or "")[:100]))
+        elif isinstance(_lr, dict) and _lr.get("error"):
+            on_line(_i18n.pickf(lg, "原生直播适配未命中（{e}），改用 yt-dlp…",
+                                "Native live adapter missed ({e}); using yt-dlp…",
+                                e=str(_lr.get("error") or "")[:100]))
+    if not has_ytdlp():
+        return False, _i18n.pickf(lg, "缺少 yt-dlp（便携 runtime 不完整）：{p}",
+                                  "yt-dlp is missing (incomplete portable runtime): {p}", p=SITE_PACKAGES), ""
     base_args = build_ytdlp_args(url, cfg, out_dir, proxy=link_proxy, cookie_jar=cookie_jar)
     # v4.3.0：只有 yt-dlp 未覆盖/更弱的站点（抖音、快手、好看、Threads/OK/Kwai/Triller 等）
     # 才原生优先；B站/腾讯/AcFun/微博/小红书/西瓜/YouTube/TikTok 等继续由 yt-dlp 上游完整提取器
@@ -6059,7 +6297,11 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                 attempts.append({"args": list(_ea) + ["--cookies-from-browser", _src],
                                  "kind": "cookie", "cookie": True, "browser": _src})
         _switch_plan = False
+        _skip_cookie_attempts = False
+        _plan_base_err = ""
         for attempt_i, _att in enumerate(attempts):
+            if _skip_cookie_attempts and (_att or {}).get("kind") == "cookie":
+                continue
             extra_args = list((_att or {}).get("args") or [])
             if cancel_event.is_set() or shutdown_requested():
                 _cleanup_partial_files(out_dir, before_files)
@@ -6181,6 +6423,17 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                     _fp = os.path.join(out_dir, _fp)
                 if _fp and os.path.isfile(_fp) and _fp not in done_files:
                     done_files.append(_fp)
+            _bad_media = [fp for fp in done_files if _is_non_media_payload(fp)]
+            if _bad_media:
+                for fp in _bad_media:
+                    try:
+                        os.remove(fp)
+                    except Exception:
+                        pass
+                done_files = [fp for fp in done_files if fp not in _bad_media]
+                on_line(_i18n.pick(
+                    lg, "检测到接口/网页响应而不是视频文件，已忽略该无效结果并清理…",
+                    "Detected an API/webpage response instead of a video file; ignored and removed the invalid result…"))
             if rc != 0 and not done_files and _plan_native:
                 _cleanup_partial_files(out_dir, before_files)
                 _switch_plan = True
@@ -6205,6 +6458,8 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                     _no_file_err = _i18n.pick(
                         lg, "下载器正常退出但没有生成视频文件（可能链接不是视频或站点未返回可下载格式）",
                         "Downloader exited normally but produced no video file (the link may not be a video or the site returned no downloadable format)")
+                    if (_att or {}).get("kind") == "base" and not _plan_base_err:
+                        _plan_base_err = _no_file_err
                     _next_att = attempts[attempt_i + 1] if attempt_i + 1 < len(attempts) else None
                     if _next_att and _next_att.get("cookie"):
                         # 某些站点未返回可下载格式其实是未登录导致，尝试浏览器登录态重试
@@ -6248,6 +6503,18 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                         pass
                 return True, _i18n.pickf(lg, "合集部分下载完成：成功 {n} 个，其余条目失败", "Playlist partially downloaded: {n} succeeded, some items failed", n=len(done_files)), done_files[0]
             recent_text = "\n".join(tail[-20:])
+            _cookie_decrypt_failed = bool(
+                _is_cookie_decrypt_error(recent_text) and (_att or {}).get("kind") == "cookie")
+            if _cookie_decrypt_failed:
+                _bname = "Edge" if str((_att or {}).get("browser") or "") == "edge" else "Chrome"
+                on_line(_i18n.pickf(
+                    lg, "读取 {b} 浏览器登录 Cookie 失败（系统加密数据无法解密），跳过后续浏览器 Cookie 重试…",
+                    "Failed to read {b} browser cookies (system-encrypted data could not be decrypted); skipping further browser-cookie retries…",
+                    b=_bname))
+                _skip_cookie_attempts = True
+            if (_att or {}).get("kind") == "base" and not _plan_base_err:
+                _plan_base_err = ("\n".join(tail[-8:]) if tail
+                                  else _i18n.pickf(lg, "yt-dlp 退出码 {rc}", "yt-dlp exit code {rc}", rc=rc))
             _next_att = attempts[attempt_i + 1] if attempt_i + 1 < len(attempts) else None
             _retry_next = False
             if _next_att:
@@ -6266,6 +6533,8 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                 _switch_plan = True
                 break
             err = "\n".join(tail[-8:]) if tail else _i18n.pickf(lg, "yt-dlp 退出码 {rc}", "yt-dlp exit code {rc}", rc=rc)
+            if _cookie_decrypt_failed and _plan_base_err:
+                err = _plan_base_err
             _cleanup_partial_files(out_dir, before_files)
             if _overseas_fallback and not _plan_overseas_fallback and not _plan_fallback:
                 _last_err = err
@@ -6274,6 +6543,12 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
             if _plan_overseas_fallback and _last_err:
                 return False, ((_last_err + "\n" + err).strip()), ""
             return False, err, ""
+        if not _switch_plan and _plan_base_err:
+            if _overseas_fallback and not _plan_overseas_fallback and not _plan_fallback:
+                _last_err = _plan_base_err
+                _switch_plan = True
+            else:
+                return False, _plan_base_err, ""
         if _switch_plan:
             continue
     return False, _i18n.pick(lg, "下载失败", "Download failed"), ""

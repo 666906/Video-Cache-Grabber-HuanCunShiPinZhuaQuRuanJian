@@ -16,7 +16,7 @@
 
 ## 中文
 
-### v4.5.0 更新摘要（对比 v4.4.2：全站点通用兜底、浏览器登录态重试、已停运站点标注与界面排版修复）
+### v4.5.0 更新摘要（对比 v4.4.2：全站点通用兜底、浏览器登录态重试、已停运站点标注、直播链接录制与界面排版修复）
 
 - **通用页面兜底覆盖全部可用站点**：不再只限海外站点，所有可用且非纯直播的注册站点（含国内无专属解析器的页面型/嗅探型站点）在 yt-dlp 失败后都会自动尝试一次通用解析；纯直播站（如 Bigo/PandaTV）与已停运站点不伪造兜底；修复 `_norm_site_id` 不识别无原生适配器的注册站 ID（sohu/cctv 等）导致显式 site_id 兜底失效的问题。
 - **专属解析失败后再兜一次**：专属原生解析器失败时继续用通用页面解析重试一次（JSON-LD / 内嵌 JSON / video 标签 / 媒体直链），仍失败才合并错误返回。
@@ -24,7 +24,15 @@
 - **链接下载登录态重试**：主通道无 Cookie jar 且 yt-dlp 默认参数失败后（包括 YouTube 人机验证、年龄限制/403 等非人机验证失败），Windows 下自动依次尝试已启用且已安装、存在 User Data 目录的 Edge/Chrome 浏览器登录 Cookie（`--cookies-from-browser`；Edge 无登录态时会继续试 Chrome），之后仍会尝试 YouTube 人机验证参数组；原生直链计划与已有 Cookie jar 不重复读取；不导出/持久化浏览器 Cookie。
 - **已停运站点标注**：半次元（2023 年 7 月停服）、连接直播（域名无 A 记录）在注册表和「网页视频」页灰显标注「已停运」，可用站点计数改为 158（总表仍保留 160 条历史收录）。
 - **界面简化与排版修复**：网页视频页加入外层纵向滚动区，修复默认窗口尺寸下顶部说明、站点列表、按钮和状态区互相挤压/重叠的布局 bug；精简重复说明与未安装提示，缩短重启模式下拉项，站点列表高度合理收缩，保留全部功能开关与站点明细；自动保存页重复提示同步精简。
-- **验证**：新增 `tests/test_v45_site_reliability.py` 11 条（停运标注/计数、浏览器 Cookie 来源判定、yt-dlp 参数互斥、失败后 Edge Cookie 重试、已有 jar 不重复读取、内嵌 JSON/data-src 通用解析过滤、国内通用兜底与纯直播边界、专属解析失败后的通用二次兜底、Edge/Chrome 双浏览器依次重试、YouTube 非人机验证失败也先试登录态、Cookie 读取失败后继续 YouTube 参数组）；全量 **581 passed**，`pyflakes`/`compileall` 零告警；Linux 离屏渲染逐页检查（1240×820/1120×780）确认网页视频页无重叠。
+- **Windows 真机 Edge 全站实测补充修复**：
+  - **西瓜视频假直链过滤**：JSON-LD 的 `embedUrl` / `contentUrl` 指向视频详情页（`m.ixigua.com/video/...`）时不再误当媒体流，避免假命中后 yt-dlp 仍报 `Failed to get SSR_HYDRATED_DATA`；`_streams_from_html()` 对 JSON-LD/meta/video/source 统一过滤页面 URL。
+  - **接口/网页/图片假成功清理**：yt-dlp 把 API JSON、HTML 错误页、封面图片保存成 `.mp4` / `.unknown_video` 时，下载成功分支会校验文件头并删除无效文件，不再误报「下载完成」。
+  - **非 ASCII Cookie 清洗**：浏览器 Cookie 含中文（如新浪 `NowDate`）时对值做 percent-encode，修复 requests/yt-dlp 的 `latin-1 codec can't encode` 崩溃。
+  - **斗鱼错误响应容错**：斗鱼接口 `data` 为字符串（如「视频已删除」）时不再在原生兜底里抛 `'str' object has no attribute 'get'`，而是返回真实原因。
+  - **Windows 超长文件名保护**：yt-dlp 统一加 `--trim-filenames 100`，修复直链 URL 作为 id 时 `.info.json` 元数据文件名超过 Windows 路径上限导致整次下载失败。
+  - **新浪视频 2026 JS 页面原生适配**：从页面 `$SCOPE['video'].video_id` 调公开接口 `api.ivideo.sina.com.cn/public/video/play` 解析多清晰度 mp4，实测 `video.sina.com.cn/p/news/2026-12-22/detail-inkeypit7230556.d.html` 下载成功（3,060,030 bytes）。
+  - **直播链接原生录制**：链接下载遇到直播页先走站点原生直播提取器（B站/斗鱼/虎牙等）取 FLV/HLS 直链，再由 ffmpeg 按 `live_record_minutes` 限时或不限时录制并封装 MP4；修复 yt-dlp 下载 B站直播选中 fmp4 被跳过、斗鱼直播房间号解析失败的问题；yt-dlp 直播格式也改为优先 FLV/MP4/TS。真机实测 B站直播 3,486,275 bytes、斗鱼直播 19,877,681 bytes、虎牙直播 707,794 bytes 均成功落盘。
+- **验证**：新增 `tests/test_v45_site_reliability.py` 20 条（停运标注/计数、浏览器 Cookie 来源判定、yt-dlp 参数互斥与长文件名保护、失败后 Edge Cookie 重试、已有 jar 不重复读取、内嵌 JSON/data-src 通用解析过滤、国内通用兜底与纯直播边界、专属解析失败后的通用二次兜底、Edge/Chrome 双浏览器依次重试、YouTube 非人机验证失败也先试登录态、Cookie 读取失败后继续 YouTube 参数组、西瓜页面 URL 过滤、非媒体响应清理、非 ASCII Cookie、斗鱼错误响应、新浪原生解析、直播格式选择、直播原生录制通道）；全量 **590 passed**，`pyflakes`/`compileall` 零告警；Windows 真机用 Edge + 代理实测链接下载，B站/YouTube/抖音/微博/AcFun/搜狐/芒果/虎牙/央视/凤凰/好看/网易/今日头条/知乎/西瓜（失败已定位为候选页无 SSR 流，不再误报）/新浪等已通过，直播录制通过 B站/斗鱼/虎牙，其余失败按停服、地区限制、DRM/付费、需登录、候选页失效分类记录。
 
 ### v4.4.2 更新摘要（对比 v4.4.1：取消 4GB 固定上限，超 1GB 询问确认 + 磁盘空间保护）
 
@@ -291,14 +299,16 @@
 
 ## English
 
-### What's New in v4.5.0 (vs v4.4.2: universal page fallback, browser-login retry, offline-site labels and UI layout fix)
+### What's New in v4.5.0 (vs v4.4.2: universal page fallback, browser-login retry, offline-site labels, native live-link recording and UI layout fix)
 
 - **Generic page fallback for every available site**: no longer limited to overseas sites; every available registered site that is not live-only tries generic page extraction after yt-dlp fails. Live-only sites (e.g. Bigo/PandaTV) and offline sites are not given fake fallbacks; `_norm_site_id` now recognises registered site IDs without native adapters (sohu/cctv/etc.) so explicit-ID fallback works.
 - **Stronger generic extraction**: recursively reads embedded `application/json` (`__NEXT_DATA__` / `__NUXT__` / page state) for video URLs by media extension and video/play/stream/hls key hints, filtering images/analytics hosts; supports `<video data-src>`/`<source data-src>`, `meta contentUrl/videoUrl` and `.mpd`; caps JSON block size and total visited nodes to avoid slow failure paths.
-- **Browser-login retry for link downloads**: when no Cookie jar is available and yt-dlp fails, Windows retries with the enabled Edge/Chrome login cookies (`--cookies-from-browser`, only when the browser is installed and its User Data directory exists), after the YouTube bot-check parser variants. Native direct-stream plans and existing Cookie jars are skipped; browser cookies are never exported or persisted.
+- **Browser-login retry for link downloads**: when no Cookie jar is available and yt-dlp fails, Windows retries with the enabled Edge/Chrome login cookies (`--cookies-from-browser`, only when the browser is installed and its User Data directory exists), after the YouTube bot-check parser variants. Native direct-stream plans and existing Cookie jars are skipped; browser cookies are never exported or persisted. Browser cookie values that contain non-ASCII text are percent-encoded, fixing `latin-1 codec can't encode` crashes (e.g. Sina `NowDate`); DPAPI cookie-decryption failures keep the original error and skip the remaining browser retries instead of reporting DPAPI as the final reason.
 - **Offline-site labels**: Bcy (shut down July 2023) and Lailianjie (domain no longer resolves) are greyed out as offline in the registry and Web video page; available-site count is 158 (160 historical registry entries remain).
+- **Native live-link recording**: link downloads from live pages first use the site's native live extractor (Bilibili/Douyu/Huya/etc.) to obtain an FLV/HLS stream URL, then record with ffmpeg according to `live_record_minutes` (-1 unlimited, 1-180 limited) and remux to MP4. Fixes yt-dlp skipping Bilibili live because its default format used the `fmp4` extension and Douyu live failing with `Unable to extract room id`; yt-dlp live format selection now also prefers FLV/MP4/TS and excludes fmp4. Real tests: Bilibili live 60.8s / 3,486,275 bytes, Douyu live 64.5s / 19,877,681 bytes and Huya live 707,794 bytes all saved successfully.
+- **Windows real-machine Edge fixes**: JSON-LD `embedUrl`/`contentUrl` page URLs (Xigua) are filtered out as fake streams; API JSON/HTML/image payloads saved as `.mp4` are detected, deleted and no longer reported as successful downloads; Douyu error payloads where `data` is a string no longer crash native fallback; `--trim-filenames 100` prevents over-long `.info.json` names on Windows; added native Sina video extraction (`$SCOPE['video'].video_id` → `api.ivideo.sina.com.cn/public/video/play`, real download 3,060,030 bytes).
 - **UI simplification and layout fix**: wrapped the Web video page in an outer vertical scroll area, fixing clipped/overlapping description, site list, buttons and status text at default window size; trimmed duplicate instructions and not-installed text, shortened reopen-mode labels, balanced site-list height, kept all controls and site details; trimmed duplicate hints on Auto-save.
-- **Verification**: added 11 tests in `tests/test_v45_site_reliability.py`; full suite **581 passed**, pyflakes/compileall clean; Linux offscreen rendering checked at 1240×820 and 1120×780.
+- **Verification**: added 20 tests in `tests/test_v45_site_reliability.py`; full suite **590 passed**, pyflakes/compileall clean; Windows real-machine Edge tests passed for Bilibili/YouTube/Douyin/Weibo/AcFun/Sohu/Mango/Huya/CCTV/iFeng/Haokan/NetEase/Toutiao/Zhihu/Xigua (no longer false-positive)/Sina and live recording passed for Bilibili/Douyu/Huya; remaining failures are categorized as offline, region-restricted, DRM/paywall, login-required or stale candidate pages.
 
 ### What's New in v4.4.2 (vs v4.4.1: remove fixed 4GB cap, ask before downloads over 1GB, disk-space protection)
 

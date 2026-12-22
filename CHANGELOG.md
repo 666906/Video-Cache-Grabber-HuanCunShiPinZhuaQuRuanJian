@@ -2,7 +2,7 @@
 
 ## v4.5.0（2026-12-22）
 
-> 对比基准：v4.4.2。全站点通用兜底、浏览器登录态重试、停运站点标注与网页视频页布局修复；测试 570 → 581 条全通过。
+> 对比基准：v4.4.2。全站点通用兜底、浏览器登录态重试、停运站点标注、直播链接原生录制与界面排版修复；Windows 真机 Edge 全站实测补充修复；测试 570 → 590 条全通过。
 
 - **通用页面兜底覆盖全部可用站点**：`site_extractors.has_fallback_extractor()` / `extract_fallback()` 不再只允许海外站点使用通用解析；所有可用、非纯直播、非停运的注册站点在 yt-dlp 失败后都能尝试通用页面兜底（国内无专属解析器的页面型/嗅探型站点同样生效）。`_norm_site_id()` 先识别注册表全部站点 ID，修复显式传入 `sohu` / `cctv` 等 id 时返回空导致兜底失效的问题；纯直播站（Bigo/PandaTV 等）仍不伪造视频兜底能力；已停运站点返回 false。
 - **专属解析失败后再兜一次**：`extract_fallback()` 调用专属原生处理器失败时，若站点允许通用页面兜底，会继续用通用页面解析重试一次（页面改版/接口风控时仍可从 JSON-LD、内嵌 JSON、video 标签或媒体直链拿到流）；仍失败则在错误信息中合并两段原因。
@@ -13,7 +13,15 @@
   - 修复「网页视频」页在默认 1120×780 窗口下卡片高度不足导致标题、说明、站点面板、复选框和状态文字相互挤压/截断的 bug：page 改为外层 `QScrollArea` + 内部内容容器，任何窗口高度都能完整滚动查看，不再重叠。
   - 精简顶部说明/图例/按钮旁提示/已安装信息（仅在已安装时显示路径，避免重复「未安装」），缩短浏览器与客户端重启方式下拉框文案和最小字符宽度。
   - 站点滚动区 min/max 高度调整为 112/150；新增 `siteChipOffline` 灰显虚线样式与「已停运」后缀/tooltip；标题显示 158 可用 + 2 已停运；功能介绍页同步。
-- **版本与验证**：`APP_VERSION = "4.5.0"`；新增 `tests/test_v45_site_reliability.py` 11 条，全量 **581 passed**，`pyflakes`/`compileall` 零告警；Linux 离屏渲染逐页截图检查（1240×820、1120×780）确认网页视频页排版正常。Windows 真机全站点联网测试与打包因设备离线未能在本机完成（前台设备唤醒后需补跑）。
+- **Windows 真机 Edge 实测补充修复**：
+  - 西瓜视频 JSON-LD `embedUrl`/`contentUrl` 页面 URL 过滤，避免假流命中；`_streams_from_html()` 对 meta/video/source 同样过滤页面地址。
+  - 链接下载成功后校验落盘内容，API JSON/HTML/图片等非媒体 payload 删除并过滤，不再误报成功。
+  - 浏览器 Cookie 非 ASCII 值（如新浪 `NowDate`）percent-encode，修复 `latin-1 codec can't encode`。
+  - 斗鱼接口错误 `data` 为字符串时不再 `.get` 崩溃，返回真实错误原因。
+  - yt-dlp 增加 `--trim-filenames 100`，防止直链 URL 作为 id 时 `.info.json` 超过 Windows 路径上限。
+  - 新增新浪视频原生适配（`$SCOPE['video'].video_id` → `api.ivideo.sina.com.cn/public/video/play`），真实下载 3,060,030 bytes 成功。
+  - **直播链接原生录制通道**：链接下载遇到直播页时优先调用站点原生直播提取器（B站/斗鱼/虎牙等），取 FLV/HLS 直链后用 ffmpeg 按 `live_record_minutes`（-1 不限时、1-180 限时）录制并封装 MP4；修复 B站直播 yt-dlp 默认选中 `fmp4` 扩展名整条跳过、斗鱼直播 yt-dlp `Unable to extract room id` 的问题；yt-dlp 直播格式选择也改为优先 FLV/MP4/TS、排除 fmp4。真机实测 B站直播 60.8s 3,486,275 bytes、斗鱼直播 64.5s 19,877,681 bytes、虎牙直播 707,794 bytes 均下载成功。
+- **版本与验证**：`APP_VERSION = "4.5.0"`；`tests/test_v45_site_reliability.py` 20 条，全量 **590 passed**，`pyflakes`/`compileall` 零告警；Windows 真机 Edge 实测链接下载通过 B站/YouTube/抖音/微博/AcFun/搜狐/芒果/虎牙/央视/凤凰/好看/网易/今日头条/知乎/新浪等，直播录制通过 B站/斗鱼/虎牙，失败项按停服、地区限制、DRM/付费、需登录、候选失效分类记录（详见 README）。
 
 ## v4.4.2（2026-12-21）
 

@@ -82,6 +82,52 @@ def _title_from(html, default=""):
     return default
 
 
+_PAGE_URL_RE = re.compile(
+    r"/(?:video|watch|v|play|episode|movie|film|detail|news|article|post|status|"
+    r"clip|shorts?|embed|bangumi|anime|drama)/([^/?#]+)/?$", re.I)
+_MEDIA_EXT_RE = re.compile(r"\.(?:mp4|m3u8|flv|webm|mov|mkv|ts|mpd|mp3|m4a|aac|wav|ogg|flac)(?:$|[?#])", re.I)
+_STREAM_HINT_RE = re.compile(
+    r"(?:m3u8|\.mp4|\.flv|\.webm|videoplay|playurl|play_url|video_url|main_url|"
+    r"mime_type=video|format=mp4|quality=|stream=)", re.I)
+
+
+def _is_direct_media_candidate(u, base_url="", referer=""):
+    """过滤「看起来像视频页面而不是媒体文件」的地址。
+
+    JSON-LD 的 embedUrl / contentUrl 经常直接填视频详情页（例如西瓜移动页的
+    ``https://m.ixigua.com/video/<id>``）。把它当直链交给 yt-dlp，会再次套用页面
+    提取器并报同样的解析错误。这里拒绝与当前页面同址、以及明显是详情页/播放页
+    且不带媒体后缀或流参数的 URL；真正的 CDN 直链（含签名参数、无后缀 API 流）
+    仍然保留。
+    """
+    u = str(u or "").strip()
+    if not u:
+        return False
+    try:
+        pu = urllib.parse.urlsplit(u)
+    except Exception:
+        return False
+    if pu.scheme not in ("http", "https") or not pu.netloc:
+        return False
+    path = pu.path or "/"
+    for ref in (base_url, referer):
+        if not ref:
+            continue
+        try:
+            pr = urllib.parse.urlsplit(ref)
+        except Exception:
+            continue
+        if pu.netloc.lower() == pr.netloc.lower() and path.rstrip("/") == (pr.path or "/").rstrip("/"):
+            return False
+    if _MEDIA_EXT_RE.search(path + ("?" + pu.query if pu.query else "")):
+        return True
+    if _STREAM_HINT_RE.search(u):
+        return True
+    if _PAGE_URL_RE.search(path):
+        return False
+    return True
+
+
 def _streams_from_html(html, base_url, referer="", origin="", quality="", ext="",
                        ua="", limit=12):
     """通用页面/JSON 媒体地址提取（供无专属解析细节的站点回退）。"""
@@ -89,10 +135,13 @@ def _streams_from_html(html, base_url, referer="", origin="", quality="", ext=""
     h = html or ""
     ref = referer or base_url
     for obj in _json_ld_video_objects(h):
-        for key in ("contentUrl", "embedUrl"):
+        for key in ("contentUrl", "videoUrl"):
             u = obj.get(key)
             if isinstance(u, str) and u:
-                s = _mk_stream(u, quality=quality or str(obj.get("name") or ""), ext=ext,
+                u_abs = _abs(base_url, _esc(u))
+                if not _is_direct_media_candidate(u_abs, base_url, ref):
+                    continue
+                s = _mk_stream(u_abs, quality=quality or str(obj.get("name") or ""), ext=ext,
                                referer=ref, origin=origin, user_agent=ua)
                 if s:
                     out.append(s)
@@ -103,7 +152,10 @@ def _streams_from_html(html, base_url, referer="", origin="", quality="", ext=""
         r'<source[^>]+src=["\']([^"\']+)["\']',
     ):
         for m in re.finditer(pat, h, re.I):
-            s = _mk_stream(_abs(base_url, m.group(1)), quality=quality, ext=ext,
+            u = _abs(base_url, _esc(m.group(1)))
+            if not _is_direct_media_candidate(u, base_url, ref):
+                continue
+            s = _mk_stream(u, quality=quality, ext=ext,
                            referer=ref, origin=origin, user_agent=ua)
             if s:
                 out.append(s)
@@ -836,7 +888,15 @@ def _ex_douyu_video(url, ctx):
         return _fail(site, "斗鱼视频页面请求失败 HTTP %s" % st)
     title = _pick_title_author(html, "斗鱼视频")
     st2, j = _get_json(http, "http://vmobile.douyu.com/video/getInfo?vid=" + vid, max_bytes=300_000)
-    video_url = str((((j or {}).get("data") or {}).get("video_url")) or "") if isinstance(j, dict) else ""
+    # 斗鱼接口出错时 data 可能是字符串（如「视频已删除」），不能直接 .get 否则原生兜底会抛异常
+    # 把真正的失败原因吞掉并变成「原生兜底异常：'str' object has no attribute 'get'」。
+    _dj_data = j.get("data") if isinstance(j, dict) else None
+    video_url = str(_dj_data.get("video_url") or "") if isinstance(_dj_data, dict) else ""
+    if not video_url and isinstance(j, dict) and j.get("error"):
+        _emsg = str(j.get("data") or j.get("msg") or ("错误码 %s" % j.get("error")))[:80]
+        streams = _streams_from_html(html, url, referer=url, origin="https://v.douyu.com")
+        if not streams:
+            return _fail(site, "斗鱼视频接口未返回播放地址（%s）" % _emsg)
     streams = []
     if video_url:
         s = _mk_stream(video_url, quality="default", ext=".m3u8", referer=url,
@@ -848,6 +908,69 @@ def _ex_douyu_video(url, ctx):
     if not streams:
         return _fail(site, "斗鱼视频接口未返回播放地址")
     return _ok(site, title=title, vid=vid, streams=streams, extra={"engine": "douyu_video_lux"})
+
+
+def _ex_sina(url, ctx):
+    """新浪视频原生适配：页面内嵌 $SCOPE['video'].video_id → api.ivideo.sina.com.cn 播放接口。
+
+    2026 年新浪新闻/视频页改为 JS 渲染，yt-dlp 上游 Sina 提取器无法识别 video_id；
+    页面 HTML 仍保留 `$SCOPE['video'] = {..., video_id: 数字, ...}`，播放器前端也是调用
+    公开接口 `/public/video/play` 取各清晰度 mp4，这里按同样链路解析，不依赖登录。
+    """
+    site = "sina"
+    if "sina.com.cn" not in url and "sina.cn" not in url:
+        return _fail(site, "不是新浪视频链接")
+    http = ctx.http(referer=url, cookie=ctx.cookie)
+    st, _f, html = http.get_text(url, max_bytes=2_500_000)
+    if st >= 400 or not html:
+        return _fail(site, "新浪视频页面请求失败 HTTP %s" % st)
+    title = _pick_title_author(html, "新浪视频")
+    m = re.search(r"\bvideo_id\s*[:=]\s*['\"]?(\d{5,})", html or "")
+    if not m:
+        # 分享页/播放器页可能直接带 ?video_id= 参数
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            cand = str((qs.get("video_id") or qs.get("vid") or [""])[0])
+            m = re.match(r"^(\d{5,})$", cand)
+        except Exception:
+            m = None
+    if not m:
+        return _fail(site, "新浪视频页面未找到 video_id")
+    vid = m.group(1)
+    api = ("https://api.ivideo.sina.com.cn/public/video/play?"
+           "appver=1.1&appname=h5VideoLog&applt=mobile&tags=video&player=all&video_id=%s&pageUrl=%s"
+           % (vid, urllib.parse.quote(url, safe="")))
+    st2, j = _get_json(http, api, max_bytes=600_000)
+    if st2 >= 400 or not isinstance(j, dict):
+        return _fail(site, "新浪视频播放接口请求失败 HTTP %s" % st2)
+    data = j.get("data") if isinstance(j.get("data"), dict) else {}
+    if str(j.get("code")) != "1" and not data:
+        return _fail(site, "新浪视频播放接口未返回数据")
+    title = str(data.get("title") or title or "新浪视频")
+    q_map = {"fhd": "1080p", "hd": "720p", "sd": "480p", "mp4_720p": "720p", "mp4_480p": "480p"}
+    streams = []
+    for v in data.get("videos") or []:
+        if not isinstance(v, dict):
+            continue
+        disp = v.get("dispatch_result") if isinstance(v.get("dispatch_result"), dict) else {}
+        media_url = str(disp.get("url") or v.get("url") or v.get("file") or "").strip()
+        if not media_url or not media_url.startswith(("http://", "https://")):
+            continue
+        definition = str(v.get("definition") or "default")
+        quality = q_map.get(definition, definition)
+        size = _to_int(v.get("size"))
+        height = _to_int(v.get("height"))
+        s = _mk_stream(media_url, quality=quality, size=size or None,
+                       height=height or None, ext=".mp4", referer=url,
+                       origin="https://video.sina.com.cn", user_agent=_DESKTOP_UA)
+        if s:
+            streams.append(s)
+    if not streams:
+        streams = _streams_from_html(html, url, referer=url, origin="https://video.sina.com.cn")
+    if not streams:
+        return _fail(site, "新浪视频接口未返回可播放地址")
+    streams = _sort_streams(streams)
+    return _ok(site, title=title, vid=vid, streams=streams, extra={"engine": "sina_ivideo"})
 
 
 def _ex_ixigua(url, ctx):
@@ -3493,6 +3616,7 @@ VIDEO_HANDLERS = {
     "netease": _ex_netease_music,
     "zhihu": _ex_zhihu,
     "douyu": _ex_douyu_video,
+    "sina": _ex_sina,
     "xigua": _ex_ixigua,
     "mgtv": _ex_mgtv,
     "tencent": _ex_qq,
