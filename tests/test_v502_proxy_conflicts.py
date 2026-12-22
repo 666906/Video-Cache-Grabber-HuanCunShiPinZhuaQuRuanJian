@@ -8,7 +8,6 @@
   · 全部走上游模式启动/热切换绝不回退直连，失效时停服并恢复普通联网
   · 智能分流保留原有“回退直连 + 不反复刷新”行为
 """
-import json
 import subprocess
 import threading
 import urllib.request

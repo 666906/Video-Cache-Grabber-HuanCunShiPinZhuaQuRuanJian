@@ -7,9 +7,7 @@
 - 大文件确认等待可被取消及时打断；阈值提示动态显示
 - CLI 不对用户取消/拒绝/磁盘不足做无意义重试
 """
-import os
 import threading
-import time
 
 import pytest
 

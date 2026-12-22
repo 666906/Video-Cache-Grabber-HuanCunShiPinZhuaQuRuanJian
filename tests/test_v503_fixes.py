@@ -12,8 +12,6 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
-import pytest
-
 import app_core as core
 import browser_worker as bw
 import proxy_policy as pp
@@ -331,7 +329,7 @@ class _Socks5Server:
             methods = _recv_exact(c, head[1])
             if 2 in methods:
                 c.sendall(b"\x05\x02")
-                ver = _recv_exact(c, 1)
+                _recv_exact(c, 1)
                 ul = _recv_exact(c, 1)[0]
                 u = _recv_exact(c, ul).decode("utf-8")
                 pl = _recv_exact(c, 1)[0]
