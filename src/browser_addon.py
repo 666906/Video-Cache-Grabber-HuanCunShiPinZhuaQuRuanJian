@@ -24,6 +24,7 @@
 """
 import copy
 import email.utils
+import fnmatch
 import html as _html
 import hashlib
 import json
@@ -39,6 +40,16 @@ try:
     import site_registry as _site_registry
 except Exception:  # pragma: no cover - 极端环境下退回旧行为
     _site_registry = None
+
+try:
+    import task_store as _task_store
+except Exception:  # pragma: no cover
+    _task_store = None
+
+try:
+    import resource_filter as _resource_filter
+except Exception:  # pragma: no cover
+    _resource_filter = None
 
 
 def _desktop_dir():
@@ -60,6 +71,11 @@ COOKIES = os.path.join(ROOT, "browser_cookies.json")
 STREAMS = os.path.join(ROOT, "browser_streams.json")
 LIVE_HINTS = os.path.join(ROOT, "live_hints.json")
 AUTOLOG = os.path.join(ROOT, "auto_log.jsonl")
+DEEP_SNIFF_ONCE_FILE = os.path.join(ROOT, "deep_sniff_once.json")
+M3U8_CACHE_DIR = os.path.join(ROOT, "m3u8_cache")
+M3U8_CACHE_INDEX = os.path.join(ROOT, "m3u8_cache_index.jsonl")
+_M3U8_INDEX_CACHE = {"sig": "init", "map": {}}
+_DEEP_ONCE_CACHE = {"sig": "init", "map": {}}
 
 try:
     os.makedirs(ROOT, exist_ok=True)
@@ -108,7 +124,7 @@ def _feature_flags():
             if isinstance(j, dict):
                 if isinstance(j.get("feature_flags"), dict):
                     data = j["feature_flags"]
-                elif any(k in j for k in ("safe_no_upgrade", "safe_limit_rate", "concurrent_fragments")):
+                elif any(k in j for k in ("safe_no_upgrade", "safe_limit_rate", "concurrent_fragments", "advanced_features")):
                     data = j
         except Exception:
             data = None
@@ -133,6 +149,1001 @@ def _feature_flags():
 
 def _flag(name):
     return bool(_feature_flags().get(name, True))
+
+
+# ----------------------------------------------------------------------
+# v4.6.0 选择性 TLS 解密（借鉴 res-downloader 的选择性 MITM 思路，代码自行实现）
+#   · 证书固定、系统更新、登录/支付类域名默认不拆 TLS，直接透明隧道转发，避免站点/软件断网；
+#   · 用户可在高级设置追加规则：example.com（含子域名）、*.example.com、!host（强制解密，覆盖先前规则）；
+#   · 内置规则在前、用户规则在后，最后一条命中的规则生效；localhost/回环地址永远不拦截。
+# ----------------------------------------------------------------------
+_DEFAULT_TLS_PASSTHROUGH = (
+    "accounts.google.com", "accounts.youtube.com", "myaccount.google.com",
+    "*.googleapis.com", "*.gstatic.com", "*.googleusercontent.com",
+    "*.apple.com", "*.icloud.com", "*.mzstatic.com",
+    "*.microsoft.com", "*.windowsupdate.com", "*.live.com", "*.office.com",
+    "*.mozilla.org", "*.mozilla.net", "*.firefox.com",
+    "*.doubleclick.net", "*.googlesyndication.com", "*.googleadservices.com",
+    "*.google-analytics.com", "*.googletagmanager.com",
+)
+TLS_RULES_FILE = os.path.join(ROOT, "tls_passthrough.txt")
+_TLS_RULES_CACHE = {"key": "init", "rules": None, "logged": {}}
+
+
+def _parse_tls_rule_tokens(raw):
+    out = []
+    if isinstance(raw, (list, tuple)):
+        parts = [str(x or "") for x in raw]
+    else:
+        parts = re.split(r"[\n,;，；\s]+", str(raw or ""))
+    for tok in parts:
+        s = str(tok or "").strip()
+        if not s:
+            continue
+        neg = s.startswith("!")
+        if neg:
+            s = s[1:].strip()
+        if "://" in s:
+            try:
+                s = urllib.parse.urlparse(s).hostname or ""
+            except Exception:
+                s = ""
+        if s.count(":") == 1 and s.rsplit(":", 1)[1].isdigit():
+            s = s.rsplit(":", 1)[0]
+        s = s.rstrip(".").lower()
+        if not s or len(s) > 120 or not re.fullmatch(r"[a-z0-9*._-]+", s):
+            continue
+        out.append((neg, s))
+    return out
+
+
+def _load_tls_rules():
+    """返回 [(neg, pattern), ...]：内置安全透传 + 用户规则（文件按 mtime 热加载，其次环境变量）。
+    v4.9.0：高级功能总开关关闭时忽略用户追加规则（保留内置安全透传），缓存键纳入开关状态以支持热切换。"""
+    adv_on = bool(_flag("advanced_features"))
+    try:
+        st = os.stat(TLS_RULES_FILE) if os.path.isfile(TLS_RULES_FILE) else None
+        key = ((st.st_mtime_ns, st.st_size) if st is not None else ("env", os.environ.get("DY_TLS_PASSTHROUGH", "")), adv_on)
+    except Exception:
+        st, key = None, (("env", ""), adv_on)
+    if _TLS_RULES_CACHE.get("key") == key:
+        return _TLS_RULES_CACHE.get("rules") or []
+    user_raw = ""
+    if adv_on and st is not None:
+        try:
+            with open(TLS_RULES_FILE, "r", encoding="utf-8") as f:
+                user_raw = f.read(20000)
+        except Exception:
+            user_raw = ""
+    elif adv_on:
+        user_raw = os.environ.get("DY_TLS_PASSTHROUGH", "")
+    rules = [(False, p) for p in _DEFAULT_TLS_PASSTHROUGH] + _parse_tls_rule_tokens(user_raw)
+    _TLS_RULES_CACHE["key"] = key
+    _TLS_RULES_CACHE["rules"] = rules
+    return rules
+
+
+def _tls_host_match(host, pattern):
+    h = str(host or "").lower().rstrip(".")
+    p = str(pattern or "").lower().rstrip(".")
+    if not h or not p:
+        return False
+    if p.startswith("*."):
+        base = p[2:]
+        return h == base or h.endswith("." + base)
+    if "*" in p or "?" in p:
+        return fnmatch.fnmatchcase(h, p)
+    return h == p or h.endswith("." + p)
+
+
+def _tls_should_bypass(host):
+    if not _flag("selective_mitm"):
+        return False
+    h = str(host or "").lower().rstrip(".")
+    if not h or h in ("localhost", "127.0.0.1", "::1"):
+        return False
+    decision = False
+    for neg, pat in _load_tls_rules():
+        if _tls_host_match(h, pat):
+            decision = not neg
+    return decision
+
+
+# ----------------------------------------------------------------------
+# v4.7.0 页面级深度嗅探 POC（功能启发自猫抓 / res-downloader 等页面嗅探思路，代码独立编写）
+#   · 仅对白名单站点 HTML 注入同源只读脚本：不拦截/不改写站点自身请求与播放逻辑；
+#   · 采集 DOM video/source、Resource Timing、fetch/XHR 媒体链接，并通过已有任务队列保存；
+#   · 诊断 MSE / MediaRecorder / WebRTC 线索；MediaRecorder 停止时小体积 Blob（≤48MB）可回传保存；
+#   · WebRTC 仅上报诊断，不尝试重编码录制（不兼容且资源占用不可控）。
+# ----------------------------------------------------------------------
+_DEFAULT_DEEP_SNIFF_HOSTS = (
+    "ixigua.com", "iqiyi.com", "v.qq.com", "youku.com", "mgtv.com", "yangshipin.cn",
+    "france24.com", "news.qq.com", "xiaohongshu.com", "weibo.com",
+)
+DEEP_SNIFF_RULES_FILE = os.path.join(ROOT, "deep_sniff_hosts.txt")
+_DEEP_SNIFF_CACHE = {"key": "init", "rules": None, "logged": {}, "diag": {}}
+_DEEP_SNIFF_MAX_UPLOAD = 48 * 1024 * 1024
+_DEEP_SNIFF_MAX_REPORT = 128 * 1024
+
+
+def _load_deep_sniff_rules():
+    try:
+        st = os.stat(DEEP_SNIFF_RULES_FILE) if os.path.isfile(DEEP_SNIFF_RULES_FILE) else None
+        key = (st.st_mtime_ns, st.st_size) if st is not None else ("env", os.environ.get("DY_DEEP_SNIFF_HOSTS", ""))
+    except Exception:
+        st, key = None, ("env", "")
+    if _DEEP_SNIFF_CACHE.get("key") == key:
+        return _DEEP_SNIFF_CACHE.get("rules") or []
+    if st is not None:
+        try:
+            with open(DEEP_SNIFF_RULES_FILE, "r", encoding="utf-8") as f:
+                user_raw = f.read(20000)
+        except Exception:
+            user_raw = ""
+    else:
+        user_raw = os.environ.get("DY_DEEP_SNIFF_HOSTS", "")
+    rules = [(False, p) for p in _DEFAULT_DEEP_SNIFF_HOSTS] + _parse_tls_rule_tokens(user_raw)
+    _DEEP_SNIFF_CACHE["key"] = key
+    _DEEP_SNIFF_CACHE["rules"] = rules
+    return rules
+
+
+def _deep_sniff_once_allowed(host):
+    """v4.8.0：GUI 手动触发的一次性域名授权（CAPTURE_ROOT/deep_sniff_once.json，带过期时间）。"""
+    h = str(host or "").strip().lower().rstrip(".")
+    if not h:
+        return False
+    try:
+        st = os.stat(DEEP_SNIFF_ONCE_FILE) if os.path.isfile(DEEP_SNIFF_ONCE_FILE) else None
+        sig = (st.st_mtime_ns, st.st_size) if st is not None else None
+    except Exception:
+        st, sig = None, None
+    if _DEEP_ONCE_CACHE.get("sig") != sig:
+        mp = {}
+        if st is not None:
+            try:
+                with open(DEEP_SNIFF_ONCE_FILE, "r", encoding="utf-8") as f:
+                    j = json.load(f)
+                now = time.time()
+                if isinstance(j, dict):
+                    for k, v in j.items():
+                        try:
+                            exp = float(v)
+                        except Exception:
+                            continue
+                        if exp > now:
+                            mp[str(k).strip().lower().rstrip(".")] = exp
+            except Exception:
+                mp = {}
+        _DEEP_ONCE_CACHE["sig"] = sig
+        _DEEP_ONCE_CACHE["map"] = mp
+    mp = _DEEP_ONCE_CACHE.get("map") or {}
+    now = time.time()
+    for pat, exp in mp.items():
+        if exp and exp <= now:
+            continue
+        if h == pat or h.endswith("." + pat):
+            return True
+    return False
+
+
+def _deep_sniff_allowed(host):
+    if not _flag("page_deep_sniff") or not _flag("advanced_features"):
+        return False
+    h = str(host or "").strip().lower().rstrip(".")
+    if not h or h in ("localhost", "127.0.0.1", "::1") or re.fullmatch(r"[0-9.]+", h):
+        return False
+    decision = False
+    for neg, pat in _load_deep_sniff_rules():
+        if _tls_host_match(h, pat):
+            decision = not neg
+    if _flag("deep_sniff_cache"):
+        try:
+            if _deep_sniff_once_allowed(h):
+                decision = True
+        except Exception:
+            pass
+    return decision
+
+
+def _deep_sniff_log_injected(host):
+    try:
+        now = time.time()
+        with _LOCK:
+            logged = _DEEP_SNIFF_CACHE.setdefault("logged", {})
+            if now - float(logged.get(host) or 0) < 600.0:
+                return
+            logged[host] = now
+            if len(logged) > 300:
+                _DEEP_SNIFF_CACHE["logged"] = {k: v for k, v in logged.items() if now - float(v) < 600.0}
+        _log({"t": time.strftime("%H:%M:%S"), "event": "deep-sniff-injected", "host": host})
+    except Exception:
+        pass
+
+
+def _deep_sniff_extract_nonce(csp, body):
+    nonce = ""
+    for m in re.finditer(r"'nonce-([A-Za-z0-9+/=_-]{4,128})'", str(csp or ""), re.I):
+        nonce = m.group(1)
+        break
+    if not nonce and body:
+        m = re.search(rb"<script[^>]+nonce=[\"']([A-Za-z0-9+/=_-]{4,128})[\"']", body[:200000], re.I)
+        if m:
+            try:
+                nonce = m.group(1).decode("ascii", "ignore")
+            except Exception:
+                nonce = ""
+    return nonce
+
+
+def _deep_sniff_inject(flow, url):
+    """向命中白名单的 HTML 页面注入同源只读深度嗅探脚本（字节级插入，兼容 GBK 等编码）。"""
+    try:
+        if flow.metadata.get("dy_synth"):
+            return False
+        if not _deep_sniff_allowed(flow.request.host):
+            return False
+        resp = flow.response
+        if resp is None or resp.status_code not in (200, 206) or getattr(resp, "stream", False):
+            return False
+        try:
+            dest = (flow.request.headers.get("sec-fetch-dest") or "").lower()
+            if dest and dest not in ("document", "iframe", "frame"):
+                return False
+        except Exception:
+            pass
+        ce = (resp.headers.get("content-encoding") or "").strip().lower()
+        if ce and ce != "identity":
+            return False
+        body = resp.content or b""
+        if not body or len(body) > 12 * 1024 * 1024 or b"__dy_deep_sniff.js" in body:
+            return False
+        csp = resp.headers.get("content-security-policy") or ""
+        nonce = _deep_sniff_extract_nonce(csp, body)
+        if csp and not nonce:
+            cl = csp.lower()
+            if re.search(r"(?:script-src|script-src-elem|default-src)[^;]*'strict-dynamic'", cl) \
+                    or re.search(r"(?:script-src|script-src-elem|default-src)\s+'none'", cl):
+                return False
+        tag = '<script src="/__dy_deep_sniff.js?v=1" data-dy-deep-sniff="1"'
+        if nonce:
+            tag += ' nonce="%s"' % nonce.replace('"', "")
+        tag += "></script>"
+        tag_b = tag.encode("utf-8")
+        low = body.lower()
+        pos = low.rfind(b"</body>")
+        if pos < 0:
+            pos = low.rfind(b"</html>")
+        if pos >= 0:
+            new_body = body[:pos] + tag_b + body[pos:]
+        else:
+            new_body = body + tag_b
+        if len(new_body) > 14 * 1024 * 1024:
+            return False
+        try:
+            resp.headers.pop("content-encoding", None)
+        except Exception:
+            pass
+        resp.content = new_body
+        try:
+            resp.headers["content-length"] = str(len(new_body))
+        except Exception:
+            pass
+        try:
+            flow.metadata["dy_deep_sniff_injected"] = True
+        except Exception:
+            pass
+        _deep_sniff_log_injected((flow.request.host or "").lower())
+        return True
+    except Exception as e:
+        _log({"t": time.strftime("%H:%M:%S"), "event": "addon-error", "err": "deep-inject:" + repr(e)[:180]})
+        return False
+
+
+_DEEP_SNIFF_JS = r"""(function () {
+  if (window.__dyDeepSniffLoaded) return;
+  window.__dyDeepSniffLoaded = true;
+  var REPORT = "/__dy_deep_report";
+  var UPLOAD = "/__dy_deep_upload";
+  var MAX_UPLOAD = 48 * 1024 * 1024;
+  var nativeFetch = (typeof window.fetch === "function") ? window.fetch.bind(window) : null;
+  var seen = {};
+  var pending = [];
+  var allFound = {};
+  var dirty = false;
+  var lastSig = "";
+  var signals = { mse: false, mseMime: "", mseBuffers: 0, mseBytes: 0, mediaRecorder: false, rtc: false, rtcInfo: "" };
+
+  function looks(u) {
+    if (!u || typeof u !== "string") return false;
+    if (u.indexOf("blob:") === 0 || u.indexOf("data:") === 0) return false;
+    return /\.(m3u8|mpd|mp4|m4v|webm|flv|mov|mkv)([?#]|$)/i.test(u);
+  }
+  function abs(u) {
+    try { return new URL(u, location.href).href; } catch (e) { return ""; }
+  }
+  function markDirty() { dirty = true; }
+  function markRtc(detail) {
+    if (!signals.rtc) signals.rtc = true;
+    if (!signals.rtcInfo) signals.rtcInfo = String(detail || "");
+    markDirty();
+  }
+  function add(u, via) {
+    var s = String(u || "").trim();
+    if (!s) return;
+    if (s.indexOf("//") === 0) s = location.protocol + s;
+    s = abs(s);
+    if (!looks(s) || s.length > 4000) return;
+    if (!allFound[s]) allFound[s] = via || "";
+    if (seen[s]) return;
+    seen[s] = 1;
+    if (pending.length < 30) pending.push({ url: s, via: via || "", mime: "" });
+    markDirty();
+  }
+  function postJson(obj) {
+    if (!nativeFetch) return;
+    try {
+      nativeFetch(REPORT, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(obj),
+        credentials: "same-origin",
+        keepalive: true
+      }).catch(function () {});
+    } catch (e) {}
+  }
+  function flush(force) {
+    var sig = JSON.stringify(signals);
+    var urls = pending.slice(0, 30);
+    pending = [];
+    if (!urls.length && sig === lastSig && !force) { dirty = false; return; }
+    lastSig = sig;
+    dirty = false;
+    postJson({ page: location.href, title: document.title || "", urls: urls, signals: signals });
+  }
+  function uploadBlob(blob, ext) {
+    if (!nativeFetch || !blob || blob.size < 1024 || blob.size > MAX_UPLOAD) return;
+    try {
+      var qs = "ext=" + encodeURIComponent(ext || "webm") +
+        "&page=" + encodeURIComponent(location.href) +
+        "&title=" + encodeURIComponent(String(document.title || "").slice(0, 120));
+      nativeFetch(UPLOAD + "?" + qs, {
+        method: "POST",
+        headers: { "Content-Type": blob.type || "video/webm" },
+        body: blob,
+        credentials: "same-origin"
+      }).catch(function () {});
+    } catch (e) {}
+  }
+  function scanDom() {
+    try {
+      var els = document.querySelectorAll("video, audio, source");
+      for (var i = 0; i < els.length && i < 60; i++) {
+        var el = els[i];
+        var u = el.currentSrc || el.src || el.getAttribute("src") || "";
+        if (u) add(u, el.tagName.toLowerCase());
+        if (el.srcObject) markRtc("srcObject");
+        if (el.tagName && el.tagName.toLowerCase() !== "source" && el.querySelectorAll) {
+          var ss = el.querySelectorAll("source");
+          for (var j = 0; j < ss.length && j < 10; j++) {
+            var su = ss[j].src || ss[j].getAttribute("src") || "";
+            if (su) add(su, "source");
+          }
+        }
+      }
+      if (window.performance && performance.getEntriesByType) {
+        var ents = performance.getEntriesByType("resource") || [];
+        for (var k = 0; k < ents.length && k < 500; k++) {
+          var e = ents[k];
+          var n = String(e.name || "");
+          if (e.initiatorType === "video" || e.initiatorType === "audio" || looks(n)) {
+            add(n, "res:" + (e.initiatorType || ""));
+          }
+        }
+      }
+    } catch (e) {}
+  }
+
+  try {
+    var origFetch = window.fetch;
+    if (typeof origFetch === "function") {
+      window.fetch = function (input, init) {
+        try {
+          var fu = (typeof input === "string") ? input : ((input && input.url) || "");
+          if (fu && fu.indexOf(REPORT) < 0 && fu.indexOf(UPLOAD) < 0) add(fu, "fetch");
+        } catch (e) {}
+        return origFetch.apply(this, arguments);
+      };
+    }
+  } catch (e) {}
+  try {
+    if (window.XMLHttpRequest && XMLHttpRequest.prototype && XMLHttpRequest.prototype.open) {
+      var origOpen = XMLHttpRequest.prototype.open;
+      XMLHttpRequest.prototype.open = function (method, url) {
+        try { if (url) add(url, "xhr"); } catch (e) {}
+        return origOpen.apply(this, arguments);
+      };
+    }
+  } catch (e) {}
+  try {
+    var MS = window.MediaSource;
+    if (MS && MS.prototype && MS.prototype.addSourceBuffer) {
+      var origAddSB = MS.prototype.addSourceBuffer;
+      MS.prototype.addSourceBuffer = function (mime) {
+        try {
+          signals.mse = true;
+          signals.mseBuffers = (signals.mseBuffers || 0) + 1;
+          if (!signals.mseMime) signals.mseMime = String(mime || "");
+          markDirty();
+        } catch (e) {}
+        var sb = origAddSB.apply(this, arguments);
+        try {
+          if (sb && typeof sb.appendBuffer === "function" && !sb.__dyAppendWrapped) {
+            var origAppend = sb.appendBuffer.bind(sb);
+            sb.appendBuffer = function (buf) {
+              try {
+                var n = (buf && (buf.byteLength || buf.length)) || 0;
+                if (n > 0) {
+                  signals.mseBytes = (signals.mseBytes || 0) + n;
+                  if ((signals.mseBuffers + (signals.mseBytes % 4 === 0 ? 1 : 0)) && !sb.__dyTick) {
+                    sb.__dyTick = Date.now();
+                    markDirty();
+                  }
+                }
+              } catch (e) {}
+              return origAppend.apply(sb, arguments);
+            };
+            sb.__dyAppendWrapped = true;
+          }
+        } catch (e) {}
+        return sb;
+      };
+    }
+  } catch (e) {}
+  try {
+    var OrigMR = window.MediaRecorder;
+    if (OrigMR && typeof OrigMR === "function" && !OrigMR.__dyDeepWrapped) {
+      var DyMR = function (stream, opts) {
+        signals.mediaRecorder = true;
+        markDirty();
+        var rec = opts ? new OrigMR(stream, opts) : new OrigMR(stream);
+        try {
+          var chunks = [];
+          var total = 0;
+          var uploaded = false;
+          rec.addEventListener("dataavailable", function (ev) {
+            try {
+              var b = ev && ev.data;
+              if (b && b.size) {
+                if (total + b.size <= MAX_UPLOAD) { chunks.push(b); total += b.size; }
+              }
+            } catch (e) {}
+          });
+          rec.addEventListener("stop", function () {
+            try {
+              if (uploaded || !chunks.length) return;
+              uploaded = true;
+              var type = (chunks[0] && chunks[0].type) || "video/webm";
+              if (!/^(video|audio)\//i.test(type)) type = "video/webm";
+              var ext = type.indexOf("mp4") >= 0 ? "mp4" : (type.indexOf("webm") >= 0 ? "webm" : "webm");
+              var blob = new Blob(chunks, { type: type });
+              chunks = [];
+              if (blob.size >= 1024 && blob.size <= MAX_UPLOAD) uploadBlob(blob, ext);
+            } catch (e) {}
+          });
+        } catch (e) {}
+        return rec;
+      };
+      DyMR.prototype = OrigMR.prototype;
+      try { DyMR.isTypeSupported = OrigMR.isTypeSupported ? OrigMR.isTypeSupported.bind(OrigMR) : function () { return false; }; } catch (e) {}
+      try { DyMR.__dyDeepWrapped = true; window.MediaRecorder = DyMR; } catch (e) {}
+    }
+  } catch (e) {}
+  try {
+    var RTC = window.RTCPeerConnection;
+    if (RTC && RTC.prototype) {
+      var names = ["createOffer", "createAnswer", "setRemoteDescription"];
+      for (var ri = 0; ri < names.length; ri++) {
+        (function (fn) {
+          var orig = RTC.prototype[fn];
+          if (typeof orig !== "function" || orig.__dyDeepWrapped) return;
+          var wrapped = function () { markRtc(fn); return orig.apply(this, arguments); };
+          wrapped.__dyDeepWrapped = true;
+          RTC.prototype[fn] = wrapped;
+        })(names[ri]);
+      }
+    }
+  } catch (e) {}
+  try {
+    if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
+      var origGUM = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      navigator.mediaDevices.getUserMedia = function (c) { markRtc("getUserMedia"); return origGUM(c); };
+    }
+  } catch (e) {}
+  try {
+    var mo = new MutationObserver(function (muts) {
+      for (var i = 0; i < muts.length && i < 40; i++) {
+        var m = muts[i];
+        if (m.type === "attributes" && m.target && (m.target.tagName === "VIDEO" || m.target.tagName === "AUDIO" || m.target.tagName === "SOURCE")) {
+          markDirty(); break;
+        }
+        if (m.addedNodes && m.addedNodes.length) { markDirty(); break; }
+      }
+    });
+    if (document.documentElement) mo.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src"] });
+  } catch (e) {}
+
+  setTimeout(scanDom, 500);
+  setTimeout(scanDom, 2200);
+  setInterval(function () { scanDom(); if (dirty) flush(false); }, 2500);
+  setTimeout(function () {
+    scanDom();
+    var extra = [];
+    for (var u in allFound) {
+      if (extra.length >= 30) break;
+      extra.push({ url: u, via: allFound[u] || "deep" });
+    }
+    if (extra.length) postJson({ page: location.href, title: document.title || "", urls: extra, signals: signals, resend: true });
+  }, 12000);
+})();"""
+
+
+def _deep_synth_response(flow, status, body, content_type, extra_headers=None):
+    try:
+        hdrs = {
+            "Content-Type": content_type,
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if extra_headers:
+            hdrs.update(extra_headers)
+        flow.response = http.Response.make(status, body, hdrs)
+        try:
+            flow.metadata["dy_synth"] = True
+        except Exception:
+            pass
+    except Exception as e:
+        _log({"t": time.strftime("%H:%M:%S"), "event": "addon-error", "err": "deep-synth:" + repr(e)[:180]})
+
+
+def _deep_sniff_host_for_request(flow):
+    h = (flow.request.host or "").strip().lower().rstrip(".")
+    if not h:
+        try:
+            h = (urllib.parse.urlparse(flow.request.pretty_url).hostname or "").lower()
+        except Exception:
+            h = ""
+    return h
+
+
+def _deep_sniff_handle_js(flow):
+    try:
+        hdrs = {"Content-Type": "application/javascript; charset=utf-8", "Cache-Control": "public, max-age=300"}
+        flow.response = http.Response.make(200, _DEEP_SNIFF_JS.encode("utf-8"), hdrs)
+        try:
+            flow.metadata["dy_synth"] = True
+        except Exception:
+            pass
+    except Exception as e:
+        _log({"t": time.strftime("%H:%M:%S"), "event": "addon-error", "err": "deep-js:" + repr(e)[:180]})
+
+
+def _deep_sniff_enqueue_url(flow, page_url, title, host, item):
+    try:
+        if not isinstance(item, dict):
+            item = {"url": str(item or "")}
+        cand = str(item.get("url") or "").strip()
+        if not (8 <= len(cand) <= 4096):
+            return False
+        if cand.startswith("//"):
+            cand = "https:" + cand
+        if not re.match(r"^https?://", cand, re.I):
+            return False
+        if not _looks_like_media_url(cand):
+            return False
+        low = cand.lower()
+        if any(x in low for x in ("/ad/", "/ads/", "doubleclick", "googleads", "pagead", "tracking", "beacon")):
+            return False
+        info = _media_url_kind(cand)
+        if not info:
+            return False
+        kind, ext = info
+        try:
+            if _page_job_handles(page_url):
+                return False
+        except Exception:
+            pass
+        u = urllib.parse.urlparse(cand)
+        key_src = "deep|" + (u.hostname or "").lower() + (u.path or "")
+        qpairs = urllib.parse.parse_qs(u.query, keep_blank_values=True)
+        qbits = []
+        for k in _QUALITY_QUERY_KEYS:
+            for v in qpairs.get(k, [])[:2]:
+                qbits.append((k, v))
+        if kind == "hls" or kind == "dash":
+            if qbits:
+                key_src += "|q=" + "&".join("%s=%s" % (k, v) for k, v in sorted(qbits))
+        key_src += "|ext=" + ext
+        key = "deep:" + hashlib.sha1(key_src.encode("utf-8", "replace")).hexdigest()[:16]
+        hdr = {
+            "referer": page_url or ("https://" + host + "/"),
+            "origin": (urllib.parse.urlparse(page_url).scheme or "https") + "://" + host if host else "",
+            "cookie": flow.request.headers.get("cookie") or "",
+            "user_agent": flow.request.headers.get("user-agent") or "",
+        }
+        site_label = _site_label(host)
+        page_key = hashlib.sha1(_norm_page_url(page_url or host).encode("utf-8", "replace")).hexdigest()[:16]
+        mime = str(item.get("mime") or "")
+        ct = ("application/vnd.apple.mpegurl" if kind == "hls" else
+              "application/dash+xml" if kind == "dash" else "video/mp4")
+        _extra = {"ext": ext, "content_type": mime or ct, "referer_url": page_url,
+                  "group": "deep:" + page_key, "page_url": page_url,
+                  "media_type": kind, "live_hint": False, "via": "deep-sniff"}
+        if kind == "hls":
+            _cm = _m3u8_cache_lookup(cand)
+            if _cm:
+                _extra["cached_m3u8"] = str(_cm.get("file") or "")
+                _extra["key_clues"] = list(_cm.get("keys") or [])
+        ok = _enqueue_job(key, "direct", cand, site_label, title or _get_title_for(page_url, cand),
+                          headers=hdr, extra=_extra)
+        if ok:
+            _log({"t": time.strftime("%H:%M:%S"), "event": "deep-sniff-hit", "host": host,
+                  "site": site_label, "kind": kind, "title": title or cand[:80],
+                  "url": cand[:200], "via": str(item.get("via") or "")})
+        return bool(ok)
+    except Exception:
+        return False
+
+
+def _deep_sniff_page_host_ok(page_url, host):
+    """校验 page 字段归属：必须是当前请求域名本身或父子域，防止第三方页面伪造记录。"""
+    try:
+        ph = (urllib.parse.urlparse(str(page_url or "")).hostname or "").lower()
+    except Exception:
+        ph = ""
+    if not ph or not host:
+        return False
+    return ph == host or ph.endswith("." + host) or host.endswith("." + ph)
+
+
+def _deep_sniff_handle_report(flow):
+    host = _deep_sniff_host_for_request(flow)
+    try:
+        raw = flow.request.content or b""
+        if len(raw) > _DEEP_SNIFF_MAX_REPORT:
+            _deep_synth_response(flow, 413, b'{"ok":false,"error":"too_large"}', "application/json; charset=utf-8")
+            return
+        data = json.loads(raw.decode("utf-8", "replace") or "{}")
+        if not isinstance(data, dict):
+            data = {}
+        page_url = str(data.get("page") or "").strip()[:2000]
+        if page_url and not re.match(r"^https?://", page_url, re.I):
+            page_url = ""
+        title = _clean_title(data.get("title") or "")
+        # 校验页面归属：page 字段必须是当前请求域名或其子域（防止脚本被第三方页面滥用）
+        if page_url and not _deep_sniff_page_host_ok(page_url, host):
+            page_url = ""
+        if not page_url:
+            page_url = "https://" + host + "/"
+        sig = data.get("signals") if isinstance(data.get("signals"), dict) else {}
+        urls = data.get("urls") if isinstance(data.get("urls"), list) else []
+        accepted = 0
+        seen = set()
+        for item in urls[:40]:
+            if isinstance(item, dict):
+                u = str(item.get("url") or "")
+            else:
+                u = str(item or "")
+            if not u or u in seen:
+                continue
+            seen.add(u)
+            if _deep_sniff_enqueue_url(flow, page_url, title, host, item):
+                accepted += 1
+        # 诊断日志：同一页面 20 秒内只记一次，避免脚本定时上报刷屏
+        try:
+            now = time.time()
+            dkey = (host, _norm_page_url(page_url))
+            with _LOCK:
+                diag = _DEEP_SNIFF_CACHE.setdefault("diag", {})
+                last = float(diag.get(dkey) or 0)
+                if now - last >= 20.0:
+                    diag[dkey] = now
+                    if len(diag) > 400:
+                        _DEEP_SNIFF_CACHE["diag"] = {k: v for k, v in diag.items() if now - float(v) < 120.0}
+                    should_log = True
+                else:
+                    should_log = False
+            if should_log and (sig or urls or data.get("resend")):
+                _log({"t": time.strftime("%H:%M:%S"), "event": "deep-sniff-diag",
+                      "host": host, "site": _site_label(host), "title": title or "",
+                      "mse": bool(sig.get("mse")), "mse_mime": str(sig.get("mseMime") or "")[:80],
+                      "mse_bytes": int(sig.get("mseBytes") or 0),
+                      "recorder": bool(sig.get("mediaRecorder")),
+                      "rtc": bool(sig.get("rtc")), "rtc_info": str(sig.get("rtcInfo") or "")[:80],
+                      "urls": len(urls), "resend": bool(data.get("resend"))})
+        except Exception:
+            pass
+        body = json.dumps({"ok": True, "accepted": accepted}, ensure_ascii=False).encode("utf-8")
+        _deep_synth_response(flow, 200, body, "application/json; charset=utf-8")
+    except Exception as e:
+        _log({"t": time.strftime("%H:%M:%S"), "event": "addon-error", "err": "deep-report:" + repr(e)[:180]})
+        try:
+            _deep_synth_response(flow, 400, b'{"ok":false}', "application/json; charset=utf-8")
+        except Exception:
+            pass
+
+
+def _deep_sniff_append_history(rec):
+    try:
+        if not _flag("capture_history"):
+            return
+        path = os.path.join(ROOT, "download_history.jsonl")
+        line = json.dumps(rec, ensure_ascii=False) + "\n"
+        with _LOCK:
+            need_nl = False
+            try:
+                if os.path.isfile(path) and os.path.getsize(path) > 0:
+                    with open(path, "rb") as rf:
+                        rf.seek(-1, os.SEEK_END)
+                        need_nl = rf.read(1) != b"\n"
+            except Exception:
+                need_nl = False
+            with open(path, "a", encoding="utf-8") as f:
+                if need_nl:
+                    f.write("\n")
+                f.write(line)
+    except Exception:
+        pass
+
+
+def _deep_sniff_handle_upload(flow):
+    host = _deep_sniff_host_for_request(flow)
+    tmp = ""
+    try:
+        try:
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(flow.request.pretty_url).query)
+        except Exception:
+            q = {}
+        def q1(k, default=""):
+            vals = q.get(k) or []
+            return str(vals[0] if vals else default)
+
+        raw = flow.request.content or b""
+        size = len(raw)
+        if size < 1024:
+            _deep_synth_response(flow, 400, b'{"ok":false,"error":"empty"}', "application/json; charset=utf-8")
+            return
+        if size > _DEEP_SNIFF_MAX_UPLOAD:
+            _deep_synth_response(flow, 413, b'{"ok":false,"error":"too_large"}', "application/json; charset=utf-8")
+            return
+        ct = (flow.request.headers.get("content-type") or "").split(";")[0].strip().lower()
+        if not ct.startswith(("video/", "audio/")):
+            _deep_synth_response(flow, 415, b'{"ok":false,"error":"bad_type"}', "application/json; charset=utf-8")
+            return
+        ext = re.sub(r"[^a-z0-9]", "", q1("ext", "webm").lower())
+        if ext not in ("webm", "mp4", "mkv", "mov", "flv", "ts", "m4a", "mp3", "ogg", "wav"):
+            ext = "webm"
+        page_url = q1("page", "")
+        if page_url and not re.match(r"^https?://", page_url, re.I):
+            page_url = ""
+        if page_url and not _deep_sniff_page_host_ok(page_url, host):
+            page_url = ""
+        title = _clean_title(q1("title", "")) or (time.strftime("%Y%m%d_%H%M%S") + "_" + ("录屏" if get_language_zh() else "recording"))
+        site_label = _site_label(host)
+        try:
+            os.makedirs(OUT, exist_ok=True)
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            safe_site = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff-]", "_", site_label or "web")[:20]
+            fname = "deep_%s_%s_%s.%s" % (safe_site, stamp, hashlib.sha1((page_url + str(time.time())).encode("utf-8", "replace")).hexdigest()[:6], ext)
+            fp = os.path.join(OUT, fname)
+            tmp = fp + ".part"
+            with open(tmp, "wb") as wf:
+                wf.write(raw)
+            os.replace(tmp, fp)
+            tmp = ""
+        except Exception as e:
+            _log({"t": time.strftime("%H:%M:%S"), "event": "deep-sniff-failed", "host": host,
+                  "title": title, "err": "保存失败：" + repr(e)[:160]})
+            _deep_synth_response(flow, 500, b'{"ok":false,"error":"write_failed"}', "application/json; charset=utf-8")
+            return
+        rec = {"ts": time.time(), "title": title, "file": fp, "bytes": size, "site": site_label,
+               "kind": "web", "url": page_url, "status": "saved", "via": "deep-sniff-recorder"}
+        _deep_sniff_append_history(rec)
+        _log({"t": time.strftime("%H:%M:%S"), "event": "deep-sniff-saved", "host": host,
+              "site": site_label, "title": title, "file": fp, "bytes": size})
+        _deep_synth_response(flow, 200, b'{"ok":true}', "application/json; charset=utf-8")
+    except Exception as e:
+        try:
+            if tmp and os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        _log({"t": time.strftime("%H:%M:%S"), "event": "addon-error", "err": "deep-upload:" + repr(e)[:180]})
+        try:
+            _deep_synth_response(flow, 500, b'{"ok":false}', "application/json; charset=utf-8")
+        except Exception:
+            pass
+
+
+def get_language_zh():
+    """深度嗅探上传默认文件名用：跟随界面语言配置（默认中文）。"""
+    try:
+        cfgp = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+                            "DouyinVideoHelper", "config.json")
+        with open(cfgp, "r", encoding="utf-8") as f:
+            j = json.load(f)
+        return str(j.get("language") or "zh").lower() != "en"
+    except Exception:
+        return True
+
+
+# ----------------------------------------------------------------------
+# v4.6.0 媒体正文有限嗅探（功能启发自猫抓 / res-downloader 的响应分类方向，非代码出处，代码独立编写）
+# ----------------------------------------------------------------------
+_MEDIA_URL_LONG_RE = re.compile(r"\.(?:mp4|m4v|webm|flv|mov|mkv|m3u8|mpd)(?:[?#]|$)", re.I)
+_SNIFF_MAX_BODY = 16 * 1024 * 1024
+_SNIFF_JSON_MAX_BODY = 2 * 1024 * 1024
+
+
+def _media_url_kind(u):
+    try:
+        path_low = (urllib.parse.urlparse(str(u or "")).path or "").lower()
+    except Exception:
+        return None
+    if path_low.endswith(".m3u8"):
+        return "hls", ".m3u8"
+    if path_low.endswith(".mpd"):
+        return "dash", ".mpd"
+    for ext in (".mp4", ".m4v", ".webm", ".flv", ".mov", ".mkv"):
+        if path_low.endswith(ext):
+            return "progressive", (".mp4" if ext == ".m4v" else ext)
+    return None
+
+
+def _looks_like_media_url(u):
+    s = str(u or "").strip()
+    if not (8 <= len(s) <= 4096):
+        return False
+    if not re.match(r"^https?://", s, re.I):
+        return False
+    try:
+        p = urllib.parse.urlparse(s)
+        if not p.hostname:
+            return False
+    except Exception:
+        return False
+    return bool(_MEDIA_URL_LONG_RE.search(s.split("#", 1)[0]))
+
+
+def _sniff_json_media_urls(data, base_url=""):
+    """从 JSON 响应体里有限挖掘媒体直链（最多 4 条，去重，跳过明显广告）；返回 [(url, kind, ext)]。"""
+    if not data or len(data) > _SNIFF_JSON_MAX_BODY:
+        return []
+    try:
+        text = data.decode("utf-8-sig", "replace").strip()
+    except Exception:
+        return []
+    if not text or text[0] not in "{[":
+        return []
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return []
+    out = []
+    seen = set()
+    nodes = [0]
+
+    def walk(v, depth=0):
+        if len(out) >= 4 or depth > 10 or nodes[0] > 6000:
+            return
+        nodes[0] += 1
+        if isinstance(v, dict):
+            for val in v.values():
+                if len(out) >= 4:
+                    break
+                walk(val, depth + 1)
+        elif isinstance(v, list):
+            for val in v[:300]:
+                if len(out) >= 4:
+                    break
+                walk(val, depth + 1)
+        elif isinstance(v, str):
+            s = v.strip()
+            if not (8 <= len(s) <= 4096):
+                return
+            cand = ""
+            if re.match(r"^https?://", s, re.I):
+                cand = s
+            elif s.startswith("//"):
+                scheme = urllib.parse.urlparse(base_url).scheme or "https"
+                cand = scheme + ":" + s
+            elif s.startswith("/") and _MEDIA_URL_LONG_RE.search(s.split("#", 1)[0]):
+                try:
+                    cand = urllib.parse.urljoin(base_url, s)
+                except Exception:
+                    cand = ""
+            if not cand or cand in seen or not _looks_like_media_url(cand):
+                return
+            low = cand.lower()
+            if any(x in low for x in ("/ad/", "/ads/", "doubleclick", "googleads", "pagead", "tracking")):
+                return
+            info = _media_url_kind(cand)
+            if not info:
+                return
+            seen.add(cand)
+            out.append((cand, info[0], info[1]))
+
+    try:
+        walk(obj)
+    except Exception:
+        return []
+    return out
+
+
+def _sniff_media_bytes(data, ct="", url=""):
+    """依据有限正文前缀识别媒体类型（返回 {kind, ext, live_hint} 或 None；JSON 另行处理）。"""
+    if not data:
+        return None
+    head = data[:8192]
+    stripped = head.lstrip(b"\xef\xbb\xbf \t\r\n")
+    if stripped.startswith(b"#EXTM3U"):
+        # 媒体清单末尾没有 ENDLIST 且不是主清单 → 很可能是直播
+        sample = data[:300000]
+        is_master = b"#EXT-X-STREAM-INF" in sample
+        live_hint = (not is_master) and (b"#EXT-X-ENDLIST" not in sample)
+        return {"kind": "hls", "ext": ".m3u8", "live_hint": live_hint}
+    if b"<MPD" in head or (stripped.startswith(b"<?xml") and b"<MPD" in data[:65536]):
+        return {"kind": "dash", "ext": ".mpd", "live_hint": False}
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        brand = data[8:12]
+        return {"kind": "progressive", "ext": ".mov" if brand == b"qt  " else ".mp4", "live_hint": False}
+    if data[:4] == b"\x1a\x45\xdf\xa3":
+        return {"kind": "progressive", "ext": ".webm", "live_hint": False}
+    if data[:3] == b"FLV":
+        return {"kind": "progressive", "ext": ".flv", "live_hint": False}
+    return None
+
+
+def _sniff_response_body(flow, ct, url):
+    """对响应体做有限嗅探；流式响应、超大响应、非 200/206、已知媒体类型直接跳过，绝不读取视频大文件。"""
+    try:
+        if not _flag("media_body_sniff"):
+            return None
+        resp = flow.response
+        if resp is None or getattr(resp, "status_code", 0) not in (200, 206):
+            return None
+        if getattr(flow, "metadata", None) and flow.metadata.get("dy_streamed"):
+            return None
+        # 地址后缀或 Content-Type 已经明确是媒体/清单：无需再读正文做魔数嗅探（避免把整段视频读进内存）
+        try:
+            _path_low = (urllib.parse.urlparse(str(url or "")).path or "/").lower()
+        except Exception:
+            _path_low = ""
+        if (_MEDIA_EXT_RE.search(_path_low) or "mpegurl" in ct or "dash+xml" in ct
+                or ct.startswith(("video/", "audio/"))):
+            return None
+        clen = 0
+        try:
+            clen = int(resp.headers.get("content-length") or 0)
+        except Exception:
+            clen = 0
+        if clen > _SNIFF_MAX_BODY:
+            return None
+        body = resp.content or b""
+        if not body or len(body) > _SNIFF_MAX_BODY:
+            return None
+        info = _sniff_media_bytes(body, ct, url)
+        if info:
+            return info
+        # JSON 接口/文本直链：只有可能承载 JSON 时才解析，避免对随机二进制做无意义工作
+        if (ct in ("application/json", "text/plain", "application/octet-stream", "")
+                or body[:1] in (b"{", b"[")):
+            items = _sniff_json_media_urls(body, url)
+            if items:
+                return {"kind": "json", "items": items}
+        return None
+    except Exception:
+        return None
 
 
 _LOCK = threading.Lock()
@@ -204,7 +1215,7 @@ _IGNORE_MEDIA_HOSTS = (
     "adsystem.com", "adservice.google", "pagead2", "pangle", "pangolin",
     "scorecardresearch", "branch.io", "app-measurement", "analytics",
 )
-_MEDIA_EXT_RE = re.compile(r"\.(mp4|m3u8|mpd|webm|flv)$", re.I)
+_MEDIA_EXT_RE = re.compile(r"\.(mp4|m4v|m3u8|mpd|webm|flv|mov|mkv)$", re.I)
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 
 
@@ -1057,6 +2068,25 @@ def _recent_site_page(site_id, max_age=21600.0):
 def _enqueue_job(key, kind, url, site="", title="", headers=None, extra=None):
     if not key or not url:
         return False
+    extra = dict(extra or {})
+    # v4.8.0：资源过滤规则（只作用于直接嗅探到的媒体；页面任务/手动链接不拦）
+    if kind == "direct" and _flag("resource_filter") and _resource_filter is not None:
+        try:
+            _mime = str(extra.get("content_type") or "")
+            try:
+                _sz = int(extra.get("clen") or 0)
+            except Exception:
+                _sz = 0
+            _ok_f, _why_f = _resource_filter.check_extension_hint(
+                url, ext_hint=str(extra.get("ext") or ""), mime=_mime,
+                size=(_sz if _sz > 0 else None))
+            if not _ok_f:
+                _log({"t": time.strftime("%H:%M:%S"), "event": "browser-filtered",
+                      "key": key, "kind": kind, "site": site or "", "title": _clean_title(title) or url[:60],
+                      "why": _why_f})
+                return False
+        except Exception:
+            pass
     now = time.time()
     with _LOCK:
         if key in _QUEUED:
@@ -1097,6 +2127,9 @@ def _enqueue_job(key, kind, url, site="", title="", headers=None, extra=None):
                     _note_site_page(hdrs.get("referer") or url)
     except Exception:
         pass
+    manual_hold = (_runtime_sniff_queue_mode() == "manual")
+    if manual_hold:
+        extra["manual_hold"] = True
     job = {
         "key": key,
         "kind": kind,
@@ -1131,6 +2164,24 @@ def _enqueue_job(key, kind, url, site="", title="", headers=None, extra=None):
                 if need_nl:
                     f.write("\n")
                 f.write(line + "\n")
+        # v4.8.0：统一任务中心入库（等待/排队 → worker 开始后更新为下载中/完成/失败）
+        if _flag("task_center"):
+            _via = str(job.get("via") or "")
+            _src = "deep" if _via == "deep-sniff" else "auto"
+            _kind = ("live" if job.get("live_hint") else
+                     ("hls" if job.get("media_type") == "hls" else
+                      ("dash" if job.get("media_type") == "dash" else kind)))
+            _task_upsert(
+                key, source=_src, kind=_kind, url=url,
+                page_url=str(job.get("page_url") or job.get("referer_url") or hdrs.get("referer") or ""),
+                site=job.get("site") or "", title=job.get("title") or url[:80],
+                status=("waiting" if manual_hold else "queued"), progress=0, bytes=0,
+                file="", err="", why="", live=bool(job.get("live_hint") or _kind == "live"),
+                ext=str(job.get("ext") or ""), media_type=str(job.get("media_type") or ""),
+                via=_via, key_clues=list(job.get("key_clues") or []),
+                cached_m3u8=str(job.get("cached_m3u8") or ""),
+                ts=job["ts"], updated=job["ts"], attempt=0, parent="",
+            )
         _log({"t": time.strftime("%H:%M:%S"), "event": "browser-queued",
               "key": key, "kind": kind, "site": job["site"], "title": job["title"] or url[:60]})
         return True
@@ -1578,6 +2629,95 @@ def _page_job_handles(ref_url):
         return False
 
 
+def _enqueue_direct_media_job(flow, media_url, ct, is_hls, is_dash, is_video, path_low, host,
+                              ext_hint="", sniff_live=False, sniffed_size=None, cache_meta=None):
+    """把一条已识别的媒体地址写入任务队列（原地址或 JSON 响应里嗅探出的候选直链共用）。"""
+    try:
+        if not media_url:
+            return
+        resp = flow.response
+        clen = 0
+        total = 0
+        if sniffed_size is None:
+            try:
+                cl = resp.headers.get("content-length") or "0"
+                clen = int(cl)
+            except Exception:
+                clen = 0
+            try:
+                mcr = re.search(r"bytes\s+\d+-\d+/(\d+)", resp.headers.get("content-range") or "")
+                if mcr:
+                    total = int(mcr.group(1))
+            except Exception:
+                total = 0
+            effective_size = total or clen
+        else:
+            effective_size = max(0, int(sniffed_size or 0))
+        if not is_hls and not is_dash and effective_size and effective_size < _MIN_MEDIA_BYTES:
+            return
+        lowurl = media_url.lower()
+        if any(k in lowurl for k in ("/ad/", "advert", "doubleclick", "pagead", "tracking", "beacon")):
+            return
+        hdr = _headers_for_media(flow)
+        ref_url = (hdr.get("referer") or "").split("#")[0]
+        if ref_url:
+            _note_site_page(ref_url)
+        if _page_job_handles(ref_url):
+            return
+        title = _get_title_for(ref_url, media_url)
+        if not title:
+            base = os.path.basename(urllib.parse.urlparse(media_url).path) or "视频"
+            title = os.path.splitext(base)[0][:60] or "视频"
+        ref_pid = _spa_ref_from_url(ref_url) if ref_url else None
+        if ref_pid and ref_pid.get("key"):
+            group = "page:" + str(ref_pid["key"])
+        elif ref_url:
+            group = "ref:" + hashlib.sha1(_norm_page_url(ref_url).encode("utf-8", "replace")).hexdigest()[:16]
+        else:
+            group = "media:" + host + urllib.parse.urlparse(media_url).path
+        u = urllib.parse.urlparse(media_url)
+        host_key = (u.hostname or host or "").lower()
+        key_src = host_key + u.path
+        qpairs = [(k, v) for k, vals in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()
+                  for v in vals]
+        qbits = sorted((k, v) for k, v in qpairs if k.lower() in _QUALITY_QUERY_KEYS)
+        if not (is_hls or is_dash) and effective_size > 0:
+            key_src += "|sz=" + str(effective_size)
+        elif qbits:
+            key_src += "|q=" + "&".join("%s=%s" % (k, v) for k, v in qbits)
+        else:
+            stable_qs = sorted((k, v) for k, v in qpairs if k.lower() not in _VOLATILE_QUERY_KEYS)
+            if stable_qs:
+                key_src += "|qs=" + "&".join("%s=%s" % (k, v) for k, v in stable_qs)
+        key = "direct:" + hashlib.sha1(key_src.encode("utf-8", "replace")).hexdigest()[:16]
+        ext = ext_hint or (".m3u8" if is_hls else ".mpd" if is_dash else
+                           ".webm" if (ct.startswith("video/webm") or path_low.endswith(".webm")) else
+                           ".flv" if (ct.startswith("video/x-flv") or path_low.endswith(".flv")) else
+                           ".mov" if (ct.startswith("video/quicktime") or path_low.endswith(".mov")) else
+                           ".mkv" if path_low.endswith(".mkv") else ".mp4")
+        site_label = _site_label(host_key)
+        if ref_url:
+            try:
+                ref_label = _site_label(urllib.parse.urlparse(ref_url).hostname or "")
+                if ref_label and ref_label != "网页视频":
+                    site_label = ref_label
+            except Exception:
+                pass
+        live_hint = bool(sniff_live or (ext == ".flv" and not effective_size))
+        _extra = {"ext": ext, "content_type": ct, "referer_url": ref_url,
+                  "clen": int(effective_size or clen or 0), "group": group,
+                  "page_url": ref_url, "media_type": ("hls" if is_hls else "dash" if is_dash else "progressive"),
+                  "live_hint": live_hint}
+        if is_hls:
+            _cm = cache_meta or _m3u8_cache_lookup(media_url)
+            if _cm:
+                _extra["cached_m3u8"] = str(_cm.get("file") or "")
+                _extra["key_clues"] = list(_cm.get("keys") or [])
+        _enqueue_job(key, "direct", media_url, site_label, title, headers=hdr, extra=_extra)
+    except Exception as e:
+        _log({"t": time.strftime("%H:%M:%S"), "event": "addon-error", "err": "direct:" + repr(e)[:200]})
+
+
 def _handle_direct_media(flow, url, ct, path_low):
     try:
         host = (flow.request.host or "").lower()
@@ -1588,94 +2728,60 @@ def _handle_direct_media(flow, url, ct, path_low):
         # 路径 m4s / ts 分片不直接处理（B站等由页面任务处理）
         if path_low.endswith((".m4s", ".ts", ".m4a", ".mp3", ".aac", ".vtt", ".srt")):
             return
-        is_hls = ("mpegurl" in ct) or path_low.endswith(".m3u8")
-        is_dash = ("dash+xml" in ct) or path_low.endswith(".mpd")
-        is_video = ct.startswith(("video/mp4", "video/webm", "video/x-flv", "video/quicktime")) or bool(_MEDIA_EXT_RE.search(path_low))
-        if not (is_hls or is_dash or is_video):
-            return
-        # 路径像视频但实际是网页/接口（登录页、错误页、播放统计 JSON）时不入队
-        if ct.startswith(("text/html", "application/xhtml", "application/json", "text/plain")):
-            return
         resp = flow.response
         status = resp.status_code if resp is not None else 0
         if status not in (200, 206):
             return
-        clen = 0
-        total = 0
-        try:
-            cl = resp.headers.get("content-length") or "0"
-            clen = int(cl)
-        except Exception:
-            clen = 0
-        try:
-            mcr = re.search(r"bytes\s+\d+-\d+/(\d+)", resp.headers.get("content-range") or "")
-            if mcr:
-                total = int(mcr.group(1))
-        except Exception:
-            total = 0
-        effective_size = total or clen
-        if not is_hls and not is_dash and effective_size and effective_size < _MIN_MEDIA_BYTES:
-            return
-        # 去掉明显的广告/追踪
-        lowurl = url.lower()
-        if any(k in lowurl for k in ("/ad/", "advert", "doubleclick", "pagead", "tracking", "beacon")):
-            return
-        hdr = _headers_for_media(flow)
-        ref_url = (hdr.get("referer") or "").split("#")[0]
-        if ref_url:
-            _note_site_page(ref_url)
-        if _page_job_handles(ref_url):
-            return
-        title = _get_title_for(ref_url, url)
-        if not title:
-            # 从 referer 域名或媒体文件名取一个
-            base = os.path.basename(urllib.parse.urlparse(url).path) or "视频"
-            title = os.path.splitext(base)[0][:60] or "视频"
-        # 同一观看页（同一视频）的媒体归到一个组：切清晰度后由 worker 只保留更清晰的一份
-        ref_pid = _spa_ref_from_url(ref_url) if ref_url else None
-        if ref_pid and ref_pid.get("key"):
-            group = "page:" + str(ref_pid["key"])
-        elif ref_url:
-            group = "ref:" + hashlib.sha1(_norm_page_url(ref_url).encode("utf-8", "replace")).hexdigest()[:16]
-        else:
-            group = "media:" + host + urllib.parse.urlparse(url).path
-        # key 原为 host+path，切换清晰度若同一路径靠 query 区分（如 itag/quality）会被去重挡住；
-        # 把总大小纳入 key：同清晰度重试仍去重，不同清晰度（体积不同）可正常入队。
-        # 体积未知或 HLS/DASH 清单没有体积可比时，退而用 query 里明确的清晰度参数区分。
-        u = urllib.parse.urlparse(url)
-        key_src = host + u.path
-        qpairs = [(k, v) for k, vals in urllib.parse.parse_qs(u.query, keep_blank_values=True).items()
-                  for v in vals]
-        qbits = sorted((k, v) for k, v in qpairs if k.lower() in _QUALITY_QUERY_KEYS)
-        if not (is_hls or is_dash) and effective_size > 0:
-            key_src += "|sz=" + str(effective_size)
-        elif qbits:
-            key_src += "|q=" + "&".join("%s=%s" % (k, v) for k, v in qbits)
-        else:
-            # 体积未知且没有明确清晰度参数：用去掉易变 token 后的 query 区分不同视频（同一路径不同 id）
-            stable_qs = sorted((k, v) for k, v in qpairs if k.lower() not in _VOLATILE_QUERY_KEYS)
-            if stable_qs:
-                key_src += "|qs=" + "&".join("%s=%s" % (k, v) for k, v in stable_qs)
-        key = "direct:" + hashlib.sha1(key_src.encode("utf-8", "replace")).hexdigest()[:16]
-        ext = (".m3u8" if is_hls else ".mpd" if is_dash else
-               ".webm" if (ct.startswith("video/webm") or path_low.endswith(".webm")) else
-               ".flv" if (ct.startswith("video/x-flv") or path_low.endswith(".flv")) else
-               ".mov" if (ct.startswith("video/quicktime") or path_low.endswith(".mov")) else ".mp4")
-        # 站点标签优先取观看页 Referer 所属站点：共享父域媒体 CDN（如 qq.com 同时被腾讯视频/微视使用）
-        # 仅凭媒体域名会误判为腾讯视频，导致 Cookie/请求头归属错误。
-        site_label = _site_label(host)
-        if ref_url:
+        is_hls = ("mpegurl" in ct) or path_low.endswith(".m3u8")
+        is_dash = ("dash+xml" in ct) or path_low.endswith(".mpd")
+        is_video = ct.startswith(("video/mp4", "video/webm", "video/x-flv", "video/quicktime")) or bool(_MEDIA_EXT_RE.search(path_low))
+        recognized = bool(is_hls or is_dash or is_video)
+        ct_blocks = ct.startswith(("text/html", "application/xhtml", "application/json", "text/plain"))
+
+        # 有限正文嗅探：识别伪装成 text/plain、application/json、octet-stream 或无后缀的媒体
+        sniff = _sniff_response_body(flow, ct, url) if _flag("media_body_sniff") else None
+        sniff_kind = (sniff or {}).get("kind") or ""
+        ext_hint = ""
+        sniff_live = False
+        sniffed_size = None
+        if sniff_kind in ("hls", "dash", "progressive"):
+            is_hls = sniff_kind == "hls"
+            is_dash = sniff_kind == "dash"
+            is_video = sniff_kind == "progressive"
+            ext_hint = str(sniff.get("ext") or "")
+            sniff_live = bool(sniff.get("live_hint"))
+            recognized = True
             try:
-                ref_label = _site_label(urllib.parse.urlparse(ref_url).hostname or "")
-                if ref_label and ref_label != "网页视频":
-                    site_label = ref_label
+                _cl = int(resp.headers.get("content-length") or 0)
             except Exception:
-                pass
-        _enqueue_job(key, "direct", url, site_label, title, headers=hdr,
-                     extra={"ext": ext, "content_type": ct, "referer_url": ref_url,
-                            "clen": int(effective_size or clen or 0), "group": group,
-                            "page_url": ref_url, "media_type": ("hls" if is_hls else "dash" if is_dash else "progressive"),
-                            "live_hint": bool(ext == ".flv" and not effective_size)})
+                _cl = 0
+            if not _cl:
+                sniffed_size = len(resp.content or b"")
+        elif sniff_kind == "json":
+            for cand, k, cext in (sniff.get("items") or []):
+                try:
+                    cp = (urllib.parse.urlparse(cand).path or "/").lower()
+                    ch = (urllib.parse.urlparse(cand).hostname or host or "").lower()
+                except Exception:
+                    cp, ch = "/", host
+                _enqueue_direct_media_job(flow, cand, "", k == "hls", k == "dash", k == "progressive",
+                                          cp, ch, ext_hint=cext, sniff_live=False,
+                                          sniffed_size=0)
+            return
+        elif recognized and ct_blocks:
+            # 路径像视频但实际是网页/接口错误页/播放统计文本：不入队
+            return
+        if not recognized:
+            return
+        cache_meta = None
+        if is_hls and _flag("deep_sniff_cache"):
+            try:
+                cache_meta = _cache_m3u8_response(flow, url, resp.content, (flow.request.headers.get("referer") or ""))
+            except Exception:
+                cache_meta = None
+        _enqueue_direct_media_job(flow, url, ct, is_hls, is_dash, is_video, path_low, host,
+                                  ext_hint=ext_hint, sniff_live=sniff_live, sniffed_size=sniffed_size,
+                                  cache_meta=cache_meta)
     except Exception as e:
         _log({"t": time.strftime("%H:%M:%S"), "event": "addon-error", "err": "direct:" + repr(e)[:200]})
 
@@ -1858,6 +2964,164 @@ def _runtime_link_format():
     except Exception:
         pass
     return str(os.environ.get("DY_LINK_FORMAT", "h264") or "h264").strip().lower()
+
+
+def _runtime_sniff_queue_mode():
+    """auto=嗅探到就自动保存（默认）；manual=先进入任务中心等待手动开始。支持 runtime_settings 热更新。
+    高级功能总开关关闭时强制 auto。"""
+    if not _flag("advanced_features"):
+        return "auto"
+    try:
+        rp = os.path.join(ROOT, "runtime_settings.json")
+        if os.path.isfile(rp):
+            with open(rp, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            v = str((d or {}).get("sniff_queue_mode") or "").strip().lower() if isinstance(d, dict) else ""
+            if v in ("auto", "manual"):
+                return v
+    except Exception:
+        pass
+    v = str(os.environ.get("DY_SNIFF_QUEUE_MODE", "auto") or "auto").strip().lower()
+    return "manual" if v in ("manual", "list", "queue") else "auto"
+
+
+def _extract_m3u8_key_clues(text):
+    """从 m3u8 正文收集 #EXT-X-KEY / #EXT-X-SESSION-KEY 的 URI（绝对化后去重）。"""
+    keys = []
+    try:
+        for ln in str(text or "").splitlines():
+            s = ln.strip()
+            if not s.upper().startswith(("#EXT-X-KEY", "#EXT-X-SESSION-KEY")):
+                continue
+            for m in re.finditer(r'URI="([^"]+)"', s, re.I):
+                u = m.group(1).strip()
+                if u and u not in keys:
+                    keys.append(u[:500])
+            if len(keys) >= 12:
+                break
+    except Exception:
+        pass
+    return keys
+
+
+def _absolutize_m3u8_text(text, base_url):
+    """把 m3u8 内相对 URI（KEY/MAP/分片/变体）全部转成绝对地址，方便离线缓存后继续下载。"""
+    out = []
+    keys = []
+    try:
+        for raw in str(text or "").splitlines():
+            line = raw.strip()
+            if not line:
+                out.append("")
+                continue
+            if line.startswith("#"):
+                if "URI=" in line.upper():
+                    def _rep(m):
+                        u = m.group(1).strip()
+                        return 'URI="%s"' % urllib.parse.urljoin(base_url, u)
+                    line2 = re.sub(r'URI="([^"]*)"', _rep, line, flags=re.I)
+                    if line.upper().startswith(("#EXT-X-KEY", "#EXT-X-SESSION-KEY")):
+                        for m in re.finditer(r'URI="([^"]+)"', line2, re.I):
+                            if m.group(1) not in keys:
+                                keys.append(m.group(1)[:500])
+                    out.append(line2)
+                else:
+                    out.append(line)
+            else:
+                out.append(urllib.parse.urljoin(base_url, line))
+    except Exception:
+        return text, []
+    return "\n".join(out) + "\n", keys[:12]
+
+
+def _cache_m3u8_response(flow, media_url, body, page_url=""):
+    """v4.8.0：缓存经过代理的 m3u8 正文（已绝对化），供一次性/过期 URL 的修复通道离线复用。"""
+    if not _flag("deep_sniff_cache"):
+        return None
+    try:
+        if isinstance(body, str):
+            raw = body.encode("utf-8", "replace")
+        else:
+            raw = bytes(body or b"")
+        if not raw or len(raw) > 768 * 1024:
+            return None
+        try:
+            text = raw.decode("utf-8-sig")
+        except Exception:
+            text = raw.decode("utf-8", "replace")
+        if "#EXTM3U" not in text[:4096]:
+            return None
+        abs_text, keys = _absolutize_m3u8_text(text, media_url)
+        sha = hashlib.sha1(media_url.encode("utf-8", "replace")).hexdigest()[:24]
+        os.makedirs(M3U8_CACHE_DIR, exist_ok=True)
+        fp = os.path.join(M3U8_CACHE_DIR, sha + ".m3u8")
+        tmp = "%s.%d.%d.tmp" % (fp, os.getpid(), threading.get_ident())
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(abs_text)
+        os.replace(tmp, fp)
+        ref = str(page_url or flow.request.headers.get("referer") or "").strip()
+        rec = {
+            "ts": time.time(), "url": media_url, "page_url": ref,
+            "host": (urllib.parse.urlparse(media_url).hostname or "").lower(),
+            "file": fp, "sha": sha, "keys": keys,
+            "live": "#EXT-X-ENDLIST" not in abs_text,
+        }
+        try:
+            with _LOCK:
+                with open(M3U8_CACHE_INDEX, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            _M3U8_INDEX_CACHE["sig"] = "dirty"
+        except Exception:
+            pass
+        return rec
+    except Exception:
+        return None
+
+
+def _m3u8_cache_lookup(media_url):
+    """按 URL 查找最近一次缓存的 m3u8 正文记录；返回 dict 或 None。"""
+    if not media_url:
+        return None
+    try:
+        st = os.stat(M3U8_CACHE_INDEX) if os.path.isfile(M3U8_CACHE_INDEX) else None
+        sig = (st.st_mtime_ns, st.st_size) if st is not None else None
+    except Exception:
+        st, sig = None, None
+    if _M3U8_INDEX_CACHE.get("sig") != sig:
+        mp = {}
+        if st is not None:
+            try:
+                with open(M3U8_CACHE_INDEX, "r", encoding="utf-8", errors="replace") as f:
+                    lines = f.readlines()[-800:]
+                for ln in lines:
+                    try:
+                        rec = json.loads(ln)
+                    except Exception:
+                        continue
+                    if isinstance(rec, dict) and rec.get("url"):
+                        mp[str(rec["url"])] = rec
+            except Exception:
+                mp = {}
+        _M3U8_INDEX_CACHE["sig"] = sig
+        _M3U8_INDEX_CACHE["map"] = mp
+    rec = (_M3U8_INDEX_CACHE.get("map") or {}).get(str(media_url))
+    if isinstance(rec, dict):
+        try:
+            if rec.get("file") and os.path.isfile(rec["file"]):
+                return dict(rec)
+        except Exception:
+            return None
+    return None
+
+
+def _task_upsert(task_id, **fields):
+    """插件侧任务入库：失败静默，不影响抓流。"""
+    if _task_store is None:
+        return False
+    try:
+        return bool(_task_store.update_task(task_id, **fields))
+    except Exception:
+        return False
 
 
 def _yt_streams_snapshot(video_id):
@@ -2461,9 +3725,102 @@ def _handle_douyin_api_request(flow):
 
 
 # ---------------- mitmproxy 钩子 ----------------
+def _deep_sniff_route_request(flow):
+    """处理注入脚本发出的同源深度嗅探请求；返回 True 表示已合成响应，不再继续代理。"""
+    try:
+        path = urllib.parse.urlparse(flow.request.pretty_url).path or ""
+        if path not in ("/__dy_deep_sniff.js", "/__dy_deep_report", "/__dy_deep_upload"):
+            return False
+        host = _deep_sniff_host_for_request(flow)
+        if not _deep_sniff_allowed(host):
+            return False
+        method = str(flow.request.method or "GET").upper()
+        if path == "/__dy_deep_sniff.js":
+            if method not in ("GET", "HEAD"):
+                _deep_synth_response(flow, 405, b"", "text/plain; charset=utf-8")
+                return True
+            _deep_sniff_handle_js(flow)
+            return True
+        if path == "/__dy_deep_report":
+            if method != "POST":
+                _deep_synth_response(flow, 405, b'{"ok":false}', "application/json; charset=utf-8")
+                return True
+            _deep_sniff_handle_report(flow)
+            return True
+        if method != "POST":
+            _deep_synth_response(flow, 405, b'{"ok":false}', "application/json; charset=utf-8")
+            return True
+        _deep_sniff_handle_upload(flow)
+        return True
+    except Exception as e:
+        _log({"t": time.strftime("%H:%M:%S"), "event": "addon-error", "err": "deep-route:" + repr(e)[:180]})
+        return False
+
+
 class BrowserCapture:
+    def tls_clienthello(self, data):
+        """选择性解密：命中透传规则的域名直接透明隧道转发（不拆 TLS），避免证书固定站点/软件断网。"""
+        try:
+            host = str(getattr(getattr(data, "client_hello", None), "sni", "") or "").strip().lower().rstrip(".")
+            if not host or not _tls_should_bypass(host):
+                return
+            data.ignore_connection = True
+            now = time.time()
+            with _LOCK:
+                last = float(_TLS_RULES_CACHE["logged"].get(host) or 0)
+                if now - last > 600.0:
+                    _TLS_RULES_CACHE["logged"][host] = now
+                    if len(_TLS_RULES_CACHE["logged"]) > 400:
+                        _TLS_RULES_CACHE["logged"] = {k: v for k, v in _TLS_RULES_CACHE["logged"].items()
+                                                      if now - float(v) < 600.0}
+                    should_log = True
+                else:
+                    should_log = False
+            if should_log:
+                _log({"t": time.strftime("%H:%M:%S"), "event": "tls-passthrough", "host": host})
+        except Exception:
+            pass
+
+    def responseheaders(self, flow: http.HTTPFlow):
+        """大媒体响应流式转发：不在代理内缓冲整段视频，降低内存/临时磁盘占用和首屏延迟。"""
+        try:
+            resp = flow.response
+            if resp is None or resp.status_code not in (200, 206):
+                return
+            url = flow.request.pretty_url
+            path_low = (urllib.parse.urlparse(url).path or "/").lower()
+            ct = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+            if ("mpegurl" in ct or "dash+xml" in ct
+                    or path_low.endswith((".m3u8", ".mpd"))):
+                return  # 清单很小且需要正文嗅探/改写
+            try:
+                clen = int(resp.headers.get("content-length") or 0)
+            except Exception:
+                clen = 0
+            is_av = ct.startswith(("video/", "audio/")) and "mp2t" not in ct
+            is_media_ext = bool(_MEDIA_EXT_RE.search(path_low))
+            # 无后缀 octet-stream：8–16MB 留给正文嗅探（否则流式后拿不到文件头会漏抓），超过嗅探上限才流式省内存
+            is_large_unknown = ct in ("application/octet-stream", "binary/octet-stream") and clen > _SNIFF_MAX_BODY
+            # 没有 Content-Length（chunked）的二进制/无类型/媒体后缀响应无法预先判断大小：直接流式转发，
+            # 避免 mitmproxy 把几百 MB 甚至 GB 级响应整体缓冲进内存/临时盘后再做正文嗅探
+            is_unknown_len_binary = (clen == 0 and (
+                ct in ("", "application/octet-stream", "binary/octet-stream")
+                or bool(_MEDIA_EXT_RE.search(path_low))))
+            if (clen >= 2 * 1024 * 1024 and (is_av or is_media_ext)) or is_large_unknown \
+                    or is_unknown_len_binary \
+                    or (is_av and clen == 0 and not ct.startswith("audio/")):
+                resp.stream = True
+                try:
+                    flow.metadata["dy_streamed"] = True
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     def request(self, flow: http.HTTPFlow):
         try:
+            if _deep_sniff_route_request(flow):
+                return
             if not _sec_fetch_browserish(flow):
                 return
             _update_cookies(flow)
@@ -2531,6 +3888,11 @@ class BrowserCapture:
 
     def response(self, flow: http.HTTPFlow):
         try:
+            try:
+                if flow.metadata.get("dy_synth"):
+                    return
+            except Exception:
+                pass
             if not _sec_fetch_browserish(flow):
                 return
             req = flow.request
@@ -2547,6 +3909,10 @@ class BrowserCapture:
             # 1) HTML 页面文档：识别站点 + 标题 + 入队
             if ct in ("text/html", "application/xhtml+xml") and resp.status_code in (200, 206):
                 _handle_page_document(flow, url)
+                try:
+                    _deep_sniff_inject(flow, url)
+                except Exception:
+                    pass
                 return
 
             # 2) YouTube 播放器 API 响应

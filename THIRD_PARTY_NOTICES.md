@@ -1,7 +1,7 @@
 # 第三方开源许可声明 / Third-Party Notices
 
-本项目（视频缓存抓取 / Video Cache Grabber）在 v4.2.0–v4.4.0 中直接移植或调用了以下开源项目的代码/方案。
-各项目的版权与许可归其原作者所有；本项目按原许可要求保留署名与许可文本。
+本项目（视频缓存抓取 / Video Cache Grabber）在 v4.2.0–v4.7.0 中直接移植或调用了以下开源项目的代码/方案（属于“代码来源”）；此外在 v4.6.0–v4.9.0 将另一些开源项目作为“功能启发”（仅功能方向/参数取值参考，**不是代码出处**，未复制任何源代码）。
+各项目的版权与许可归其原作者所有；本项目按原许可要求保留代码来源项目的署名与许可文本；仅作为功能启发的项目未复制任何源代码。
 
 | 项目 | 作者/仓库 | 许可 | 本项目使用方式 | 许可文本 |
 |---|---|---|---|---|
@@ -20,16 +20,22 @@
 - `src/overseas_extractors.py`、`src/extra_extractors.py`：新增/扩展适配层，按 lux / Douyin_TikTok_Download_API / DouyinLiveRecorder 的提取逻辑改写为 Python 标准库实现（`urllib` 请求、流列表整理、HLS 多档解析、TikTok 签名接口、全部剩余视频/直播平台）；不复制上游框架与第三方依赖，每个函数头部/元数据标注来源与改编说明。
 - 以上文件头部均保留来源说明与原作者许可信息。
 
-## 功能启发声明（非代码出处，未复制源代码）
+## v4.6.0 功能启发声明（仅功能启发，非代码出处；未复制源代码）
 
-以下项目仅作为功能设计方向的**功能启发**参考，**不是本项目的代码出处或代码来源**；相关实现均为独立编写，未移植、复制或改写其源代码：
+以下项目仅作为功能设计与“同类型工具监听/下载逻辑”的**功能启发**参考，**不是本项目的代码出处，也不属于代码来源**；v4.6.0 新增代码（`src/hls_repair.py`、`src/browser_addon.py` 的选择性 TLS 透传/正文嗅探/流式响应、`src/browser_worker.py` 的广告状态机/直播自愈）均为独立编写，未复制其源码，因此本项目原有 `LICENSE` 保持不变。在此作功能启发致谢：
 
-| 项目 | 作者/仓库 | 许可 | 功能启发内容（非代码来源） |
+| 项目 | 作者/仓库 | 许可 | v4.6.0 功能启发内容（非代码来源） |
 |---|---|---|---|
-| xifangczy/cat-catch（猫抓） | https://github.com/xifangczy/cat-catch | GPL-3.0（仅功能启发，非代码出处，未复制代码） | 媒体流嗅探与多线程分片下载方向（分片并发、功能开关列表） |
-| putyy/res-downloader | https://github.com/putyy/res-downloader | Apache-2.0（仅功能启发，非代码出处，未复制代码） | 多线程分片下载方向 |
-| nilaoda/N_m3u8DL-RE | https://github.com/nilaoda/N_m3u8DL-RE | MIT（仅功能启发，非代码出处，未复制代码） | HLS/DASH 多线程分片方向 |
-| BBDown | https://github.com/nilaoda/BBDown | MIT（仅功能启发，非代码出处，未复制代码） | B站清晰度/通道切换、音轨/字幕语言选择方向 |
+| xifangczy/cat-catch（猫抓） | https://github.com/xifangczy/cat-catch | GPL-3.0（仅功能启发，非代码出处，未复制代码） | 无后缀/文本/JSON 响应的媒体嗅探分类方向、HLS 手动密钥/IV 修复与重封装方向、媒体流地址识别边界（TS 分片不当作视频） |
+| putyy/res-downloader | https://github.com/putyy/res-downloader | Apache-2.0（仅功能启发，非代码出处，未复制代码） | 选择性 MITM（敏感域名走直连隧道避免断网）方向、资源类型分类与流式转发大响应的方向 |
+| nilaoda/N_m3u8DL-RE | https://github.com/nilaoda/N_m3u8DL-RE | MIT（仅功能启发，非代码出处，未复制代码） | HLS 广告段过滤（CUE-OUT/CUE-IN 与广告关键词）及保留 KEY/MAP 状态标签的方向、分片重试与重封装流程、主清单码率选择方向 |
+
+- **猫抓（cat-catch）不在本项目的代码来源列表中**：本项目仅在功能设计层面受其启发，未移植、复制或改写其源代码。
+- 本项目原有 `LICENSE` 为自定义 Non-Commercial License（见根目录 `LICENSE`）；以上功能启发声明不改变本项目许可，也不代表原作者对本项目的认可或背书。
+- **v4.7.0 新增功能启发说明（仍非代码出处，未复制源代码）**：识别记录/过滤/预览、直播分段回看、桌面通知与页面级深度嗅探 POC（DOM video/source、Resource Timing、fetch/XHR 媒体地址、MSE/MediaRecorder/WebRTC 线索诊断）继续仅参考 cat-catch（GPL-3.0）与 res-downloader（Apache-2.0）的功能设计方向；相关新增代码（`src/app_core.py` 的记录/缩略图/增量日志/通知辅助函数、`src/douyin_helper.py` 的「识别记录」页与托盘通知、`src/browser_addon.py` 的深度嗅探注入与合成接口、`src/browser_worker.py` 的历史写入）均为独立编写，未移植、复制或改写其源代码。
+- **v4.8.0 新增功能启发说明（仍非代码出处，未复制源代码）**：统一任务中心/逐任务控制、资源过滤、自动/手动入队、识别记录批量管理、深度嗅探临时授权与 m3u8 离线缓存继续参考 cat-catch（GPL-3.0）、res-downloader（Apache-2.0）与 N_m3u8DL-RE（MIT）的功能设计方向；相关新增代码（`src/task_store.py`、`src/resource_filter.py`、`src/browser_addon.py` 的缓存与手动模式、`src/browser_worker.py` 的任务控制线程、`src/douyin_helper.py` 的任务中心与多链接队列）均为独立编写，未移植、复制或改写其源代码。
+- **v4.9.0 新增功能/参数启发说明（仍非代码出处，未复制源代码）**：高级功能总开关与下载器推荐默认参数仅参考公开默认配置的取值方向——cat-catch（GPL-3.0）`m3u8Thread=6`、500ms 级退避基数、默认屏蔽 `ts/srt/vtt` 字幕与 HLS 片段资源；res-downloader（Apache-2.0）`DownNumber=3`、`MinPartSize=1MB`；N_m3u8DL-RE（MIT）`--download-retry-count=7`、更宽连接超时与分片重试方向。新增/调整代码（`src/app_core.py` 的开关与参数默认值/校验/下发/净空、`src/browser_worker.py` 的 `_dl_params` 与各下载通道接入、`src/browser_addon.py` 的热门控、`src/douyin_helper.py` 的总开关与推荐参数界面）均为独立编写，未移植、复制或改写其源代码；猫抓仍不在本项目代码来源列表中。
+- 如相关项目作者认为声明方式需要调整，请通过仓库 Issue 联系维护者修改。
 
 ## 非商业声明
 

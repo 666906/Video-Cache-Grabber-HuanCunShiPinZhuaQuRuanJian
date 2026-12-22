@@ -1,0 +1,242 @@
+== download publisher script ==
+  % Total    % Received % Xferd  Average Speed  Time    Time    Time   Current
+                                 Dload  Upload  Total   Spent   Left   Speed
+  0      0   0      0   0      0      0      0                              0* Host aka.doubaocdn.com:443 was resolved.
+* IPv6: 2404:2280:180:0:3::d, 2404:2280:180:0:3::c
+* IPv4: 163.181.246.254, 163.181.246.194, 163.181.246.189, 163.181.246.193, 163.181.246.222, 163.181.246.195, 163.181.246.192, 163.181.246.191
+*   Trying [2404:2280:180:0:3::d]:443...
+* Immediate connect fail for 2404:2280:180:0:3::d: Network is unreachable
+*   Trying 163.181.246.254:443...
+* ALPN: curl offers h2,http/1.1
+} [5 bytes data]
+* TLSv1.3 (OUT), TLS handshake, Client hello (1):
+} [1572 bytes data]
+* SSL Trust Anchors:
+*   CAfile: /etc/ssl/certs/ca-certificates.crt
+*   CApath: /etc/ssl/certs
+{ [5 bytes data]
+* TLSv1.3 (IN), TLS handshake, Server hello (2):
+{ [122 bytes data]
+* TLSv1.3 (IN), TLS change cipher, Change cipher spec (1):
+{ [1 bytes data]
+* TLSv1.3 (IN), TLS handshake, Encrypted Extensions (8):
+{ [19 bytes data]
+* TLSv1.3 (IN), TLS handshake, Certificate (11):
+{ [3718 bytes data]
+* TLSv1.3 (IN), TLS handshake, CERT verify (15):
+{ [264 bytes data]
+* TLSv1.3 (IN), TLS handshake, Finished (20):
+{ [36 bytes data]
+* TLSv1.3 (OUT), TLS change cipher, Change cipher spec (1):
+} [1 bytes data]
+* TLSv1.3 (OUT), TLS handshake, Finished (20):
+} [36 bytes data]
+* SSL connection using TLSv1.3 / TLS_AES_128_GCM_SHA256 / x25519 / RSASSA-PSS
+* ALPN: server accepted h2
+* Server certificate:
+*   subject: CN=*.doubaocdn.com
+*   start date: Jan 19 00:00:00 2026 GMT
+*   expire date: Jan 18 23:59:59 2027 GMT
+*   issuer: C=US; O=DigiCert Inc; OU=www.digicert.com; CN=RapidSSL TLS RSA CA G1
+*   Certificate level 0: Public key type RSA (2048/112 Bits/secBits), signed using sha256WithRSAEncryption
+*   Certificate level 1: Public key type RSA (2048/112 Bits/secBits), signed using sha256WithRSAEncryption
+*   Certificate level 2: Public key type RSA (2048/112 Bits/secBits), signed using sha256WithRSAEncryption
+*   subjectAltName: "aka.doubaocdn.com" matches cert's "*.doubaocdn.com"
+* SSL certificate verified via OpenSSL.
+* Established connection to aka.doubaocdn.com (163.181.246.254 port 443) from 10.1.0.217 port 54994 
+* using HTTP/2
+* [HTTP/2] [1] OPENED stream for https://aka.doubaocdn.com/s/yC0uw0ut1B
+* [HTTP/2] [1] [:method: GET]
+* [HTTP/2] [1] [:scheme: https]
+* [HTTP/2] [1] [:authority: aka.doubaocdn.com]
+* [HTTP/2] [1] [:path: /s/yC0uw0ut1B]
+* [HTTP/2] [1] [user-agent: curl/8.18.0]
+* [HTTP/2] [1] [accept: */*]
+} [5 bytes data]
+> GET /s/yC0uw0ut1B HTTP/2
+> Host: aka.doubaocdn.com
+> User-Agent: curl/8.18.0
+> Accept: */*
+> 
+* Request completely sent off
+} [5 bytes data]
+* TLSv1.3 (IN), TLS handshake, Newsession Ticket (4):
+{ [273 bytes data]
+* TLSv1.3 (IN), TLS handshake, Newsession Ticket (4):
+{ [273 bytes data]
+< HTTP/2 302 
+< server: Tengine
+< content-type: application/json
+< content-length: 2
+< location: https://p9-flow-sign.byteimg.com/tos-cn-i-ik7evvg4ik/4a43e7756a2c445184115d6d8af2a46b~tplv-a9rns2rl98-image.image?lk3s=8e244e95&rcl=202612221847282A3350290A5C990614A2&rrcfp=935dee89&x-expires=1798541848&x-signature=Cgvk6kxOzXszk6eTFNrA5h9zVoY%3D
+< date: Tue, 22 Dec 2026 10:57:53 GMT
+< cache-control: public, max-age=604800
+< x-tt-logid: 2026122218575382A68A1BA538AFA70C05
+< server-timing: inner; dur=17,tt_agw; dur=5
+< strict-transport-security: max-age=31536000; includeSubDomains
+< x-tt-trace-host: 0180f1e438627223cea6c3dbc71b51cdc884a915432e197ff924d588ab384db11fa720125b117f02a858650a4ef2b65c6709777031469e88419b31c8be981d9c510a346b62840fd9c5204df57d4f8c68c01f5f1491ac874cf371bc5868659bb239
+< x-tt-trace-tag: id=03;cdn-cache=miss;type=dyn
+< x-tt-trace-id: 00-26122218575382A68A1BA538AFA70C05-4B805D0A1CCEB2A6-00
+< x-tt-timestamp: 1797937073.206
+< via: ens-cache73.l2eo166-17[140,0], ens-cache11.us33[341,0]
+< server-timing: cdn-cache;desc=MISS,edge;dur=201,origin;dur=140
+< timing-allow-origin: *
+< eagleid: a3b5f69f17979370729767738e
+* Ignoring the response-body
+* setting size while ignoring
+< 
+{ [5 bytes data]
+100      2 100      2   0      0      2      0   00:01           00:01      0100      2 100      2   0      0      2      0   00:01           00:01      0
+* Connection #0 to host aka.doubaocdn.com:443 left intact
+* Issue another request to this URL: 'https://p9-flow-sign.byteimg.com/tos-cn-i-ik7evvg4ik/4a43e7756a2c445184115d6d8af2a46b~tplv-a9rns2rl98-image.image?lk3s=8e244e95&rcl=202612221847282A3350290A5C990614A2&rrcfp=935dee89&x-expires=1798541848&x-signature=Cgvk6kxOzXszk6eTFNrA5h9zVoY%3D'
+  0      0   0      0   0      0      0      0                              0* Host p9-flow-sign.byteimg.com:443 was resolved.
+* IPv6: 2407:2440:3::1:1d, 2407:2440:3::1:19, 2407:2440:3::1:1e, 2407:2440:3::1:1a, 2407:2440:3::1:1f, 2407:2440:3::1:26, 2407:2440:3::1:16, 2407:2440:3::1:1c, 2407:2440:3::1:18
+* IPv4: 151.242.229.115, 156.225.111.22, 156.225.111.14, 156.225.111.23, 156.225.111.20, 156.225.111.12, 151.242.229.108, 156.225.111.27, 156.225.111.30, 156.225.111.18, 156.225.111.19
+*   Trying [2407:2440:3::1:1d]:443...
+* Immediate connect fail for 2407:2440:3::1:1d: Network is unreachable
+*   Trying 151.242.229.115:443...
+* ALPN: curl offers h2,http/1.1
+} [5 bytes data]
+* TLSv1.3 (OUT), TLS handshake, Client hello (1):
+} [1579 bytes data]
+* SSL Trust Anchors:
+*   CAfile: /etc/ssl/certs/ca-certificates.crt
+*   CApath: /etc/ssl/certs
+{ [5 bytes data]
+* TLSv1.3 (IN), TLS handshake, Server hello (2):
+{ [106 bytes data]
+* TLSv1.2 (IN), TLS handshake, Certificate (11):
+{ [3705 bytes data]
+* TLSv1.2 (IN), TLS handshake, Server key exchange (12):
+{ [300 bytes data]
+* TLSv1.2 (IN), TLS handshake, Server finished (14):
+{ [4 bytes data]
+* TLSv1.2 (OUT), TLS handshake, Client key exchange (16):
+} [37 bytes data]
+* TLSv1.2 (OUT), TLS change cipher, Change cipher spec (1):
+} [1 bytes data]
+* TLSv1.2 (OUT), TLS handshake, Finished (20):
+} [16 bytes data]
+* TLSv1.2 (IN), TLS handshake, Finished (20):
+{ [16 bytes data]
+* SSL connection using TLSv1.2 / ECDHE-RSA-AES128-GCM-SHA256 / x25519 / rsaEncryption
+* ALPN: server accepted h2
+* Server certificate:
+*   subject: CN=*.byteimg.com
+*   start date: Jan 19 00:00:00 2026 GMT
+*   expire date: Jan 18 23:59:59 2027 GMT
+*   issuer: C=US; O=DigiCert Inc; OU=www.digicert.com; CN=RapidSSL TLS RSA CA G1
+*   Certificate level 0: Public key type RSA (2048/112 Bits/secBits), signed using sha256WithRSAEncryption
+*   Certificate level 1: Public key type RSA (2048/112 Bits/secBits), signed using sha256WithRSAEncryption
+*   Certificate level 2: Public key type RSA (2048/112 Bits/secBits), signed using sha256WithRSAEncryption
+*   subjectAltName: "p9-flow-sign.byteimg.com" matches cert's "*.byteimg.com"
+* SSL certificate verified via OpenSSL.
+* Established connection to p9-flow-sign.byteimg.com (151.242.229.115 port 443) from 10.1.0.217 port 39776 
+* using HTTP/2
+* [HTTP/2] [1] OPENED stream for https://p9-flow-sign.byteimg.com/tos-cn-i-ik7evvg4ik/4a43e7756a2c445184115d6d8af2a46b~tplv-a9rns2rl98-image.image?lk3s=8e244e95&rcl=202612221847282A3350290A5C990614A2&rrcfp=935dee89&x-expires=1798541848&x-signature=Cgvk6kxOzXszk6eTFNrA5h9zVoY%3D
+* [HTTP/2] [1] [:method: GET]
+* [HTTP/2] [1] [:scheme: https]
+* [HTTP/2] [1] [:authority: p9-flow-sign.byteimg.com]
+* [HTTP/2] [1] [:path: /tos-cn-i-ik7evvg4ik/4a43e7756a2c445184115d6d8af2a46b~tplv-a9rns2rl98-image.image?lk3s=8e244e95&rcl=202612221847282A3350290A5C990614A2&rrcfp=935dee89&x-expires=1798541848&x-signature=Cgvk6kxOzXszk6eTFNrA5h9zVoY%3D]
+* [HTTP/2] [1] [user-agent: curl/8.18.0]
+* [HTTP/2] [1] [accept: */*]
+} [5 bytes data]
+> GET /tos-cn-i-ik7evvg4ik/4a43e7756a2c445184115d6d8af2a46b~tplv-a9rns2rl98-image.image?lk3s=8e244e95&rcl=202612221847282A3350290A5C990614A2&rrcfp=935dee89&x-expires=1798541848&x-signature=Cgvk6kxOzXszk6eTFNrA5h9zVoY%3D HTTP/2
+> Host: p9-flow-sign.byteimg.com
+> User-Agent: curl/8.18.0
+> Accept: */*
+> 
+* Request completely sent off
+{ [5 bytes data]
+< HTTP/2 200 
+< date: Tue, 22 Dec 2026 10:57:54 GMT
+< content-type: text/plain; charset=utf-8
+< content-length: 9822
+< vary: Accept-Encoding
+< cache-control: max-age=31536000
+< last-modified: Tue, 22 Dec 2026 10:57:54 GMT
+< nw-session-id: 20261222185754E5DDBBB4984449D422B4n2sc701ff
+< nw-session-trace: 2026-12-22T18:57:54.16472038+08:00 28
+< x-bdcdn-cache-status: TCP_MISS
+< x-kfc-cachekey: http://ik7evvg4ik/tos-cn-i-ik7evvg4ik/4a43e7756a2c445184115d6d8af2a46b~tplv-a9rns2rl98-image.image
+< x-length: 9822
+< x-powered-by: ImageX
+< x-response-date: Tue, 22 Dec 2026 18:57:54 GMT
+< x-tt-logid: 20261222185754E5DDBBB4984449D422B4
+< x-request-ip: fdbd:dc02:20:758::91
+< x-tt-trace-tag: id=09;cdn-cache=miss;type=static
+< x-response-cinfo: 172.214.156.88
+< x-response-cache: miss
+< x-tt-trace-id: 00-261222185754E5DDBBB4984449D422B4-059DE4684826DE18-00
+< server: TLB
+< server-timing: inner; dur=39
+< x-tt-trace-host: 0180f1e438627223cea6c3dbc71b51cdc8e18c291bf9e9ccc7bc3553a6a060efdd097ab45d94ca0ce8a73f23208580085c9736d83123616243a7a9bb0655dd7d38194b736f010432fc34c1260cdf562866ea0933e084a2ee2a673195f4fb24812e
+< x-ser: i90114_c29748
+< x-cache: MISS from i90114_c29748(cloudsvr)
+< access-control-allow-origin: *
+< accept-ranges: bytes
+< access-control-expose-headers: Accept-Ranges,Content-Range
+< content-security-policy: worker-src 'none';
+< x-tt-supplier-id: 0_4
+< server-timing: cdn-cache;desc=MISS,origin;dur=201,edge;dur=325
+< 
+{ [8192 bytes data]
+100   9822 100   9822   0      0   5960      0   00:01   00:01              0100   9822 100   9822   0      0   5960      0   00:01   00:01              0100   9822 100   9822   0      0   5960      0   00:01   00:01              0
+* Connection #1 to host p9-flow-sign.byteimg.com:443 left intact
+curl_rc=0
+9822 /tmp/publish_v46_v49.py
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Publish v4.6.0 -> v4.9.0 releases sequentially and sync main to v4.9.0."""
+== run publisher ==
+[download] video-cache-grabber-v4.9.0-source.zip attempt 1
+  % Total    % Received % Xferd  Average Speed  Time    Time    Time   Current
+                                 Dload  Upload  Total   Spent   Left   Speed
+  0      0   0      0   0      0      0      0                              0100      2 100      2   0      0      5      0                              0100      2 100      2   0      0      5      0                              0
+  0      0   0      0   0      0      0      0                              0  0      0   0      0   0      0      0      0           00:01              0  9 839.5k   9  80019   0      0  32941      0   00:26   00:02   00:24  39167100 839.5k 100 839.5k   0      0 274.1k      0   00:03   00:03          39167100 839.5k 100 839.5k   0      0 274.1k      0   00:03   00:03          39167100 839.5k 100 839.5k   0      0 274.1k      0   00:03   00:03          39167
+[ok] video-cache-grabber-v4.9.0-source.zip sha256=856cfc8c650d4fba48c15bad31a40708012482631ed2bb33dca0054f112c4f4d
+$ unzip -q /tmp/vcg_publish_y5peqvrg/video-cache-grabber-v4.9.0-source.zip -d /tmp/vcg_publish_y5peqvrg/v49src
+$ rsync -a --delete --exclude .git/ --exclude .github/ --exclude _v460_490_release_trigger /tmp/vcg_publish_y5peqvrg/v49src/video-cache-grabber/ /home/runner/work/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/
+[sync] src_root=/tmp/vcg_publish_y5peqvrg/v49src/video-cache-grabber root=/home/runner/work/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian
+[sync] src app_core size=355711 root app_core size=355711
+$ git add -A
+$ git status --porcelain
+M  CHANGELOG.md
+M  README.md
+M  THIRD_PARTY_NOTICES.md
+M  "docs/User Guide (EN).txt"
+M  "docs/\344\275\277\347\224\250\350\257\264\346\230\216.txt"
+D  releases/README.md
+D  releases/RELEASE_NOTES_v4.5.0.md
+D  releases/SHA256SUMS.txt
+M  src/app_core.py
+M  src/browser_addon.py
+M  src/browser_worker.py
+M  src/douyin_helper.py
+A  src/hls_repair.py
+A  src/resource_filter.py
+A  src/task_store.py
+M  tests/conftest.py
+D  tests/test_v380_borrowings.py
+M  tests/test_v39_features.py
+M  tests/test_v40_features.py
+M  tests/test_v42_upstream_engines.py
+M  tests/test_v43_overseas.py
+M  tests/test_v44_extra.py
+A  tests/test_v46_features.py
+A  tests/test_v47_features.py
+A  tests/test_v48_features.py
+A  tests/test_v49_features.py
+[sync] git status:
+None
+Traceback (most recent call last):
+  File "/tmp/publish_v46_v49.py", line 243, in <module>
+    main()
+    ~~~~^^
+  File "/tmp/publish_v46_v49.py", line 220, in main
+    sync_main_to_v490(v49_source)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^
+  File "/tmp/publish_v46_v49.py", line 140, in sync_main_to_v490
+    if status.stdout.strip():
+       ^^^^^^^^^^^^^^^^^^^
+AttributeError: 'NoneType' object has no attribute 'strip'

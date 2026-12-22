@@ -52,7 +52,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "4.5.0"
+APP_VERSION = "4.9.0"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -269,9 +269,13 @@ def _localappdata():
 
 DATA_DIR = os.path.abspath(os.environ.get("DY_DATA_DIR") or os.path.join(_localappdata(), "DouyinVideoHelper"))
 CONFIG = os.path.join(DATA_DIR, "config.json")
-CAPTURE_ROOT = os.path.join(DATA_DIR, "capture")
+CAPTURE_ROOT = os.path.abspath(os.environ.get("DY_CAPTURE_ROOT") or os.path.join(DATA_DIR, "capture"))
 FEATURE_FLAGS_FILE = os.path.join(CAPTURE_ROOT, "feature_flags.json")
 RUNTIME_SETTINGS = os.path.join(CAPTURE_ROOT, "runtime_settings.json")
+TLS_RULES_FILE = os.path.join(CAPTURE_ROOT, "tls_passthrough.txt")
+DEEP_SNIFF_RULES_FILE = os.path.join(CAPTURE_ROOT, "deep_sniff_hosts.txt")
+DEEP_SNIFF_ONCE_FILE = os.path.join(CAPTURE_ROOT, "deep_sniff_once.json")
+RESOURCE_FILTER_FILE = os.path.join(CAPTURE_ROOT, "resource_filter.json")
 UPSTREAM_FALLBACK = os.path.join(CAPTURE_ROOT, "upstream_fallback.json")
 AUTOLOG = os.path.join(CAPTURE_ROOT, "auto_log.jsonl")
 SAVED = os.path.join(CAPTURE_ROOT, "saved_aweme.json")
@@ -295,7 +299,9 @@ _EXPORT_ROOT = os.path.join(_desktop_dir(), "缓存视频导出")
 #     worker / 浏览器插件按文件修改时间热加载：改开关无需重启，只影响之后新建的任务。
 # ----------------------------------------------------------------------
 DEFAULT_FEATURE_FLAGS = {
-    "concurrent_fragments": True,    # HLS/DASH 分片并发下载（普通模式 8 路；安全模式固定 1 路）
+    # ---- v4.9.0：高级功能总开关（默认开启） ----
+    "advanced_features": True,       # 高级功能总开关：关闭后「高级抓取选项」与推荐下载参数全部按默认推荐值执行、高级界面停用
+    "concurrent_fragments": True,    # HLS/DASH 分片并发下载（普通模式 6 路；安全模式固定 1 路）
     "parallel_range": True,          # 直链大文件多连接 Range 分片下载（仅普通模式）
     "live_alternates": True,         # 直播首选流失败时按备选清晰度/协议降档重试
     "metadata_sidecar": True,        # yt-dlp 下载时顺带保存 info.json 与封面（仅普通模式）
@@ -307,13 +313,68 @@ DEFAULT_FEATURE_FLAGS = {
     "safe_live_conservative": True,  # 安全模式直播：备选流最多试 1 个
     "safe_no_upgrade": True,         # 安全模式插件侧：切到更高清晰度时不重复下载/替换
     "hls_ad_filter": True,           # HLS(m3u8) 广告分片过滤（按 #EXT-X-CUE-OUT/IN 与广告 URL 关键词剔除）
+    "hls_strict_fragments": True,    # VOD HLS 缺片直接报错，不静默跳过缺失分片生成残缺视频
+    "hls_manual_repair": True,       # HLS 直链主通道失败时启用内置修复（手动 key/IV、分片重连、重封装）
+    "selective_mitm": True,          # 选择性 TLS 解密：证书固定/敏感域名走直连隧道，其余照常抓流
+    "media_body_sniff": True,        # 无后缀/文本/JSON 响应的有限正文嗅探（HLS/DASH/媒体魔数/JSON 直链）
+    "live_segment_recover": True,    # 直播分段失败自动刷新直播源、退避重试与限时/不限时空闲看门狗
     "native_site_adapters": True,    # v4.3.0：国内/海外逐站最强提取器 + 海外 lux/DTDA/DLR 原生兜底，失败自动回退通用解析
+    # ---- v4.7.0：记录/通知/页面级深度嗅探（全部默认开启，可按项关闭） ----
+    "capture_history": True,         # 识别记录：保存/失败/跳过写入下载历史，支持记录页过滤与预览
+    "desktop_notifications": True,   # 桌面通知：保存完成、直播开始/录制完成、保存失败
+    "page_deep_sniff": True,         # 页面级深度嗅探 POC：选定站点 HTML 注入轻量脚本，捕获 DOM/perf/fetch/XHR/MSE/MediaRecorder/WebRTC 线索
+    # ---- v4.8.0：任务中心/资源过滤/记录管理/深度嗅探缓存（全部默认开启，可按项关闭） ----
+    "task_center": True,             # 统一任务中心与链接多任务队列（逐任务取消/重试/暂挂，候选资源手动开始）
+    "resource_filter": True,         # 资源过滤规则：后缀/MIME/大小/URL 正则，只影响之后新嗅探的候选
+    "deep_sniff_cache": True,        # 深度嗅探增强：缓存 m3u8 正文、收集疑似 key、手动针对任意页面触发
+    "record_management": True,       # 识别记录管理：多选、失败重试、移除记录、复制链接
 }
 FEATURE_FLAG_ORDER = list(DEFAULT_FEATURE_FLAGS.keys())
 
 # 普通模式 HLS/DASH 分片并发数 / 安全模式 yt-dlp 限速参数（与 browser_worker.py 中常量保持一致）
-YTDLP_FRAGMENT_CONCURRENCY_NORMAL = "8"
+YTDLP_FRAGMENT_CONCURRENCY_NORMAL = "6"
 SAFE_YTDLP_LIMIT_RATE = "1M"
+
+# v4.9.0 推荐下载参数（参考开源同类工具默认值后折中）：
+#   cat-catch：m3u8 并发 6、重试 3 次、退避 500ms×次数；默认屏蔽 ts/srt/vtt 片段类资源
+#   res-downloader：并行连接 3、最小分片 1MB、重试 3 次；多分片失败回退单连接
+#   N_m3u8DL-RE：重试 7 次、重试等待上限 5s、超时较宽松（100s）、分片并发按 CPU 核数
+#   yt-dlp：socket 超时默认 20s；综合取 30s 以兼顾国内 CDN 抖动与失败及时反馈
+DEFAULT_DOWNLOAD_PARAMS = {
+    "dl_fragment_concurrency": 6,   # 普通模式 HLS/DASH 分片并发（1–16）
+    "dl_retry_count": 7,            # 网络/分片连续失败重试次数（1–12）
+    "dl_socket_timeout": 30,        # 连接/读取超时秒数（5–120）
+    "dl_retry_backoff_ms": 500,     # 指数退避基数毫秒（200–5000），上限 5 秒
+    "dl_parallel_connections": 3,   # 直链多连接 Range 并行分片数（2–8）
+    "dl_min_part_mb": 1,            # 直链 Range 最小分片大小 MB（1–32）
+}
+DL_PARAM_LIMITS = {
+    "dl_fragment_concurrency": (1, 16),
+    "dl_retry_count": (1, 12),
+    "dl_socket_timeout": (5, 120),
+    "dl_retry_backoff_ms": (200, 5000),
+    "dl_parallel_connections": (2, 8),
+    "dl_min_part_mb": (1, 32),
+}
+
+
+def _norm_dl_param(key, value):
+    """把单个下载参数规整为合法整数；非法值回退推荐默认。"""
+    lo, hi = DL_PARAM_LIMITS[key]
+    dv = int(DEFAULT_DOWNLOAD_PARAMS[key])
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        n = int(float(value))
+    except Exception:
+        return dv
+    return max(lo, min(hi, n))
+
+
+def _norm_dl_params(raw):
+    """返回规整后的复制字典（只含 6 个下载参数）。"""
+    src = raw if isinstance(raw, dict) else {}
+    return {k: _norm_dl_param(k, src.get(k, DEFAULT_DOWNLOAD_PARAMS[k])) for k in DEFAULT_DOWNLOAD_PARAMS}
 
 
 def normalize_feature_flags(raw):
@@ -340,6 +401,40 @@ def feature_flags_from_cfg(cfg):
 def feature_on(cfg, name):
     """查询某个功能开关是否开启（缺省=True）。"""
     return bool(feature_flags_from_cfg(cfg).get(name, True))
+
+
+_RUNTIME_FF_CACHE = {"key": None, "flags": {}}
+
+
+def runtime_feature_flags():
+    """从 CAPTURE_ROOT/feature_flags.json 读取当前生效开关（供无 cfg 的核心写盘函数使用；缺省全开）。"""
+    try:
+        st = os.stat(FEATURE_FLAGS_FILE) if os.path.isfile(FEATURE_FLAGS_FILE) else None
+        key = (st.st_mtime_ns, st.st_size) if st is not None else None
+    except Exception:
+        key = None
+    if key is not None and _RUNTIME_FF_CACHE.get("key") == key:
+        return dict(_RUNTIME_FF_CACHE.get("flags") or {})
+    flags = dict(DEFAULT_FEATURE_FLAGS)
+    if key is not None:
+        try:
+            with open(FEATURE_FLAGS_FILE, "r", encoding="utf-8") as f:
+                j = json.load(f)
+            raw = j.get("feature_flags") if isinstance(j, dict) and isinstance(j.get("feature_flags"), dict) else j
+            if isinstance(raw, dict):
+                flags = normalize_feature_flags(raw)
+        except Exception:
+            pass
+    _RUNTIME_FF_CACHE["key"] = key
+    _RUNTIME_FF_CACHE["flags"] = flags
+    return dict(flags)
+
+
+def runtime_feature_on(name, default=True):
+    try:
+        return bool(runtime_feature_flags().get(name, default))
+    except Exception:
+        return bool(default)
 
 
 DEFAULT_CONFIG = {
@@ -377,9 +472,32 @@ DEFAULT_CONFIG = {
     "link_playlist": False,           # 链接下载：把合集/播放列表整页批量下载
     "link_playlist_items": "",        # 合集只下第几项，如 1-10 或 1,3,5-8；空=全部（最多 2000 项）
     "ad_filter_keywords": "",         # 追加的 HLS 广告分片 URL 关键词（逗号分隔；默认关键词始终生效）
+    # ---- v4.6.0 高级抓取选项 ----
+    "tls_passthrough": "",            # 选择性 TLS 解密透传规则（逗号/换行分隔；支持 *.example.com 与 !host 强制解密）
+    "hls_custom_key": "",             # HLS 手动修复密钥（32 位 Hex / Base64 / 16 字节文本）
+    "hls_custom_iv": "",              # HLS 手动修复 IV（可选；32 位 Hex / Base64 / 16 字节文本，空=按清单/序号）
+    # ---- v4.7.0：页面级深度嗅探域名 ----
+    "deep_sniff_hosts": "",           # 追加页面深度嗅探域名（逗号/换行；支持 !host 关闭内置 POC 站点；留空=仅内置 POC 列表）
+    # ---- v4.8.0：资源列表/任务中心/过滤规则 ----
+    "sniff_queue_mode": "auto",        # auto=嗅探到就自动保存（默认）；manual=先进入任务中心等待手动开始
+    "capture_ext_allow": "",           # 只允许这些后缀（逗号分隔，空=不限）
+    "capture_ext_block": "ts,m4s,srt,vtt,ass",  # 屏蔽这些后缀（逗号分隔；默认参考猫抓屏蔽 HLS 分片/字幕片段）
+    "capture_mime_allow": "",          # MIME 片段白名单（逗号分隔，空=不限）
+    "capture_size_min_mb": 0,          # 小于该 MB 的候选不下载（0=不限；大小未知时不拦截）
+    "capture_size_max_mb": 0,          # 大于该 MB 的候选不下载（0=不限）
+    "capture_url_include": "",         # URL 必须匹配的正则（空=不限）
+    "capture_url_exclude": "",         # URL 命中即屏蔽的正则（空=不屏蔽）
+    # ---- v4.9.0：推荐下载参数（参考猫抓 / res-downloader / N_m3u8DL-RE 后选取） ----
+    "dl_fragment_concurrency": 6,
+    "dl_retry_count": 7,
+    "dl_socket_timeout": 30,
+    "dl_retry_backoff_ms": 500,
+    "dl_parallel_connections": 3,
+    "dl_min_part_mb": 1,
 }
 
 SITE_FILTER_MODES = ("off", "blacklist", "whitelist")
+SNIFF_QUEUE_MODES = ("auto", "manual")
 FILENAME_TEMPLATE_FIELDS = ("title", "id", "site", "uploader", "date")
 DEFAULT_YTDLP_OUTTMPL = "%(title).80B_%(id)s.%(ext)s"
 AD_FILTER_DEFAULT_KEYWORDS = ("/ad/", "/ads/", "/advert", "preroll", "midroll", "postroll",
@@ -393,6 +511,10 @@ def _norm_capture_mode(v):
 
 def _norm_link_format(v):
     return "best" if str(v or "").strip().lower() == "best" else "h264"
+
+
+def _norm_sniff_queue_mode(v):
+    return "manual" if str(v or "").strip().lower() in ("manual", "list", "queue", "手动", "先选后下") else "auto"
 
 
 def _norm_language(v):
@@ -641,6 +763,79 @@ def valid_playlist_items(s):
     return True
 
 
+def normalize_tls_passthrough(v):
+    """选择性 TLS 透传规则：支持域名、*.域名、可选 ! 前缀（强制解密，覆盖前面的透传规则）。
+    可写整条 URL（自动取主机名）或 host:port；去重、小写，最多 200 条。"""
+    if isinstance(v, (list, tuple)):
+        parts = list(v)
+    else:
+        parts = re.split(r"[\n,;，；\s]+", str(v or ""))
+    out = []
+    for it in parts:
+        s = str(it or "").strip()
+        if not s:
+            continue
+        neg = s.startswith("!")
+        if neg:
+            s = s[1:].strip()
+        if "://" in s:
+            try:
+                s = urllib.parse.urlparse(s).hostname or ""
+            except Exception:
+                s = ""
+        if s.count(":") == 1 and s.rsplit(":", 1)[1].isdigit():
+            s = s.rsplit(":", 1)[0]
+        s = s.rstrip(".").lower()
+        if not s or len(s) > 120:
+            continue
+        if not re.fullmatch(r"[a-z0-9*._-]+", s):
+            continue
+        tok = ("!" if neg else "") + s
+        if tok not in out:
+            out.append(tok)
+        if len(out) >= 200:
+            break
+    return ",".join(out)
+
+
+def normalize_deep_sniff_hosts(v):
+    """页面级深度嗅探域名规则：与 TLS 透传同一格式（域名 / *.域名 / !host 关闭内置 POC 站点 / 整条 URL）。"""
+    return normalize_tls_passthrough(v)
+
+
+def parse_hls_material(raw, label="key"):
+    """解析 HLS 手动密钥/IV 文本为 16 字节；空返回 (None, '')，格式错误返回 (None, 'invalid')。"""
+    s = str(raw or "").strip()
+    if not s:
+        return None, ""
+    body = s
+    if body.lower().startswith("0x"):
+        body = body[2:]
+    compact = re.sub(r"\s+", "", body)
+    if len(compact) == 32 and re.fullmatch(r"[0-9a-fA-F]{32}", compact):
+        return bytes.fromhex(compact), ""
+    try:
+        pad = "=" * ((4 - len(compact) % 4) % 4)
+        b = base64.b64decode(compact + pad, validate=True)
+        if len(b) == 16:
+            return b, ""
+    except Exception:
+        pass
+    try:
+        b = compact.encode("latin-1")
+        if len(b) == 16:
+            return b, ""
+    except Exception:
+        pass
+    try:
+        b = s.encode("latin-1")
+        if len(b) == 16:
+            return b, ""
+    except Exception:
+        pass
+    return None, "invalid"
+
+
 def normalize_ad_keywords(v):
     """追加的 HLS 广告分片关键词：列表或逗号/换行分隔字符串 → 去重列表（最多 30 个，每个 ≤48 字符）。"""
     if isinstance(v, (list, tuple)):
@@ -716,8 +911,19 @@ def load_config(path=None):
                             cfg[k] = normalize_download_sections(v)
                         elif k == "filename_template":
                             cfg[k] = normalize_filename_template(v)
-                        elif k in ("link_playlist_items", "ad_filter_keywords"):
+                        elif k in ("link_playlist_items", "ad_filter_keywords", "hls_custom_key", "hls_custom_iv"):
                             cfg[k] = v.strip()
+                        elif k == "tls_passthrough":
+                            cfg[k] = normalize_tls_passthrough(v)
+                        elif k == "deep_sniff_hosts":
+                            cfg[k] = normalize_deep_sniff_hosts(v)
+                        elif k == "sniff_queue_mode":
+                            cfg[k] = _norm_sniff_queue_mode(v)
+                        elif k in ("capture_ext_allow", "capture_ext_block", "capture_mime_allow",
+                                   "capture_url_include", "capture_url_exclude"):
+                            cfg[k] = v.strip()
+                        elif k in DL_PARAM_LIMITS:
+                            cfg[k] = _norm_dl_param(k, v)
                         else:
                             cfg[k] = v
             if isinstance(data.get("feature_flags"), dict):
@@ -779,6 +985,22 @@ def save_config(cfg, path=None):
     data["filename_template"] = normalize_filename_template(data.get("filename_template"))
     data["link_playlist_items"] = str(data.get("link_playlist_items") or "").strip()
     data["ad_filter_keywords"] = str(data.get("ad_filter_keywords") or "").strip()
+    data["tls_passthrough"] = normalize_tls_passthrough(data.get("tls_passthrough"))
+    data["deep_sniff_hosts"] = normalize_deep_sniff_hosts(data.get("deep_sniff_hosts"))
+    data["hls_custom_key"] = str(data.get("hls_custom_key") or "").strip()
+    data["hls_custom_iv"] = str(data.get("hls_custom_iv") or "").strip()
+    data["sniff_queue_mode"] = _norm_sniff_queue_mode(data.get("sniff_queue_mode"))
+    for _k in ("capture_ext_allow", "capture_ext_block", "capture_mime_allow",
+               "capture_url_include", "capture_url_exclude"):
+        data[_k] = str(data.get(_k) or "").strip()
+    for _k in ("capture_size_min_mb", "capture_size_max_mb"):
+        try:
+            data[_k] = max(0, min(1048576, int(float(data.get(_k) or 0))))
+        except Exception:
+            data[_k] = 0
+    for _k in DL_PARAM_LIMITS:
+        data[_k] = _norm_dl_param(_k, data.get(_k))
+    _adv_on = bool(data.get("feature_flags", {}).get("advanced_features", True))
     with _CONFIG_SAVE_LOCK:
         os.makedirs(os.path.dirname(path) or DATA_DIR, exist_ok=True)
         tmp = _atomic_tmp_name(path)
@@ -806,6 +1028,38 @@ def save_config(cfg, path=None):
                     os.remove(ff_tmp)
             except Exception:
                 pass
+        # 同步写 TLS 透传规则文件：插件按 mtime 热加载，保存后下一次 TLS 握手即生效
+        try:
+            os.makedirs(os.path.dirname(TLS_RULES_FILE) or ".", exist_ok=True)
+            tls_tmp = _atomic_tmp_name(TLS_RULES_FILE)
+            with open(tls_tmp, "w", encoding="utf-8") as f:
+                f.write(data["tls_passthrough"] if _adv_on else "")
+            _replace_retry(tls_tmp, TLS_RULES_FILE)
+        except Exception:
+            try:
+                if "tls_tmp" in locals() and os.path.exists(tls_tmp):
+                    os.remove(tls_tmp)
+            except Exception:
+                pass
+        # 同步写页面级深度嗅探域名规则文件：插件按 mtime 热加载，保存后下一次 HTML 响应即生效
+        try:
+            os.makedirs(os.path.dirname(DEEP_SNIFF_RULES_FILE) or ".", exist_ok=True)
+            ds_tmp = _atomic_tmp_name(DEEP_SNIFF_RULES_FILE)
+            with open(ds_tmp, "w", encoding="utf-8") as f:
+                f.write(data["deep_sniff_hosts"] if _adv_on else "")
+            _replace_retry(ds_tmp, DEEP_SNIFF_RULES_FILE)
+        except Exception:
+            try:
+                if "ds_tmp" in locals() and os.path.exists(ds_tmp):
+                    os.remove(ds_tmp)
+            except Exception:
+                pass
+        # v4.8.0：资源过滤规则文件（插件按 mtime 热加载，只影响之后新嗅探的候选资源）
+        try:
+            import resource_filter as _rf
+            _rf.write_rules_file(data if _adv_on else {}, path=RESOURCE_FILTER_FILE)
+        except Exception:
+            pass
 
 
 def validate_config(cfg, require_douyin=False):
@@ -845,7 +1099,9 @@ def validate_config(cfg, require_douyin=False):
                                    "Live recording duration must be -1 (unlimited), 0 (disabled) or 1–180 minutes"))
     except Exception:
         errs.append(_i18n.pick(lg, "直播录制时长必须是数字", "Live recording duration must be a number"))
-    # ---- v4.0.0 高级选项校验 ----
+    # ---- v4.0.0 高级选项校验（v4.9.0：高级功能总开关关闭时跳过，运行时按推荐默认执行） ----
+    if not feature_on(cfg, "advanced_features"):
+        return errs
     if str(cfg.get("site_filter_mode", "off")) not in SITE_FILTER_MODES:
         errs.append(_i18n.pick(lg, "站点过滤模式选项非法", "Invalid site filter mode"))
     raw_list = cfg.get("site_filter_list")
@@ -890,6 +1146,83 @@ def validate_config(cfg, require_douyin=False):
     if pl_items and not valid_playlist_items(pl_items):
         errs.append(_i18n.pick(lg, "合集下载范围格式不正确（示例：1-10 或 1,3,5-8，范围 1–2000）",
                                "Invalid playlist items range (e.g. 1-10 or 1,3,5-8, within 1-2000)"))
+    # ---- v4.6.0 选择性透传 / HLS 手动密钥校验 ----
+    tls_raw = cfg.get("tls_passthrough")
+    if isinstance(tls_raw, (list, tuple)):
+        _tls_tokens = [str(x or "").strip() for x in tls_raw if str(x or "").strip()]
+    else:
+        _tls_tokens = [x for x in re.split(r"[\n,;，；\s]+", str(tls_raw or "")) if x]
+    for tok in _tls_tokens:
+        if not normalize_tls_passthrough(tok):
+            errs.append(_i18n.pickf(lg, "TLS 透传规则格式不正确：{v}（示例：example.com、*.example.com，!host 表示强制解密）",
+                                    "Invalid TLS passthrough rule: {v} (e.g. example.com, *.example.com; !host forces MITM)", v=tok[:40]))
+            break
+    if parse_hls_material(cfg.get("hls_custom_key"), "key")[1]:
+        errs.append(_i18n.pick(lg, "HLS 手动密钥格式不正确（请填写 32 位 Hex、Base64 或 16 字节文本）",
+                               "Invalid HLS key (use 32-char hex, Base64, or 16-byte text)"))
+    if parse_hls_material(cfg.get("hls_custom_iv"), "iv")[1]:
+        errs.append(_i18n.pick(lg, "HLS 手动 IV 格式不正确（请填写 32 位 Hex、Base64 或 16 字节文本，留空则自动推导）",
+                               "Invalid HLS IV (use 32-char hex, Base64, or 16-byte text, or leave empty)"))
+    # ---- v4.7.0 页面深度嗅探域名校验 ----
+    ds_raw = cfg.get("deep_sniff_hosts")
+    if isinstance(ds_raw, (list, tuple)):
+        _ds_tokens = [str(x or "").strip() for x in ds_raw if str(x or "").strip()]
+    else:
+        _ds_tokens = [x for x in re.split(r"[\n,;，；\s]+", str(ds_raw or "")) if x]
+    for tok in _ds_tokens:
+        if not normalize_deep_sniff_hosts(tok):
+            errs.append(_i18n.pickf(lg, "深度嗅探域名格式不正确：{v}（示例：example.com、*.example.com，!host 表示关闭内置站点）",
+                                    "Invalid deep sniff host rule: {v} (e.g. example.com, *.example.com; !host disables a built-in site)", v=tok[:40]))
+            break
+    # ---- v4.8.0 资源过滤规则 / 嗅探队列模式 ----
+    if str(cfg.get("sniff_queue_mode", "auto")) not in SNIFF_QUEUE_MODES:
+        errs.append(_i18n.pick(lg, "嗅探处理模式选项非法", "Invalid sniff handling mode"))
+    try:
+        import resource_filter as _rf
+        for e in _rf.validate_rules(cfg, lang=lg):
+            errs.append(e)
+    except Exception:
+        pass
+    try:
+        smin = int(float(cfg.get("capture_size_min_mb") or 0))
+        smax = int(float(cfg.get("capture_size_max_mb") or 0))
+        if smin < 0 or smax < 0:
+            errs.append(_i18n.pick(lg, "文件大小过滤不能为负数", "File size filters cannot be negative"))
+        elif smin > 0 and smax > 0 and smax < smin:
+            errs.append(_i18n.pick(lg, "最小文件大小不能大于最大文件大小",
+                                   "Minimum file size cannot be greater than maximum file size"))
+    except Exception:
+        errs.append(_i18n.pick(lg, "文件大小过滤必须是数字", "File size filters must be numbers"))
+    # ---- v4.9.0 推荐下载参数校验 ----
+    for _k, (_lo, _hi) in DL_PARAM_LIMITS.items():
+        _label_zh = {
+            "dl_fragment_concurrency": "分片并发数",
+            "dl_retry_count": "重试次数",
+            "dl_socket_timeout": "连接超时（秒）",
+            "dl_retry_backoff_ms": "重试退避（毫秒）",
+            "dl_parallel_connections": "直链并行连接数",
+            "dl_min_part_mb": "最小分片大小（MB）",
+        }[_k]
+        _label_en = {
+            "dl_fragment_concurrency": "Fragment concurrency",
+            "dl_retry_count": "Retry count",
+            "dl_socket_timeout": "Socket timeout (s)",
+            "dl_retry_backoff_ms": "Retry backoff (ms)",
+            "dl_parallel_connections": "Direct download connections",
+            "dl_min_part_mb": "Minimum part size (MB)",
+        }[_k]
+        _raw_v = cfg.get(_k, DEFAULT_DOWNLOAD_PARAMS[_k])
+        try:
+            if isinstance(_raw_v, bool):
+                raise ValueError
+            _iv = int(float(_raw_v))
+        except Exception:
+            errs.append(_i18n.pickf(lg, "{label}必须是数字", "{label} must be a number",
+                                    label=_i18n.pick(lg, _label_zh, _label_en)))
+            continue
+        if not (_lo <= _iv <= _hi):
+            errs.append(_i18n.pickf(lg, "{label}必须在 {lo}–{hi} 之间", "{label} must be between {lo} and {hi}",
+                                    label=_i18n.pick(lg, _label_zh, _label_en), lo=_lo, hi=_hi))
     return errs
 
 
@@ -913,7 +1246,24 @@ def save_runtime_settings(cfg):
     tmp = ""
     try:
         cfg = cfg or {}
-        data = {"link_format": _norm_link_format(cfg.get("link_format"))}
+        data = {}
+        _ff_present = isinstance(cfg.get("feature_flags"), dict) or "advanced_features" in cfg
+        _adv_on = feature_on(cfg, "advanced_features") if _ff_present else True
+        if "link_format" in cfg:
+            data["link_format"] = _norm_link_format(cfg.get("link_format"))
+        if "sniff_queue_mode" in cfg or (_ff_present and not _adv_on):
+            data["sniff_queue_mode"] = (_norm_sniff_queue_mode(cfg.get("sniff_queue_mode"))
+                                         if _adv_on else "auto")
+        _rf_keys = ("ext_allow", "ext_block", "mime_allow", "size_min_mb", "size_max_mb",
+                    "url_include", "url_exclude", "capture_ext_allow", "capture_ext_block",
+                    "capture_mime_allow", "capture_size_min_mb", "capture_size_max_mb",
+                    "capture_url_include", "capture_url_exclude")
+        if any(k in cfg for k in _rf_keys) or (_ff_present and not _adv_on):
+            try:
+                import resource_filter as _rf
+                data["resource_filter"] = _rf.normalize_rules(cfg if _adv_on else {})
+            except Exception:
+                pass
         os.makedirs(CAPTURE_ROOT, exist_ok=True)
         tmp = RUNTIME_SETTINGS + ".tmp.%d" % os.getpid()
         with open(tmp, "w", encoding="utf-8") as f:
@@ -3096,9 +3446,24 @@ def _worker_env(out_dir, upstream="", cfg=None):
         live_m = -1
     env["DY_LIVE_MAX_SECONDS"] = "-1" if live_m < 0 else str(live_m * 60)
     env["DY_DOUYIN_CAPTURE"] = "1" if (cfg is None or _is_douyin_exe(cfg.get("douyin_exe") or "")) else "0"
-    # ---- v4.0.0 高级抓取选项（worker 按环境变量读取） ----
+    # ---- v4.0.0 高级抓取选项（worker 按环境变量读取）；v4.9.0 受「高级功能」总开关控制 ----
+    _adv_on = feature_on(cfg, "advanced_features") if cfg is not None else True
+    env["DY_ADVANCED_FEATURES"] = "1" if _adv_on else "0"
     try:
-        _c = cfg or {}
+        _raw_c = cfg or {}
+        if not _adv_on:
+            _c = {
+                "filename_template": "", "audio_langs": "", "subtitle_langs": "",
+                "subtitle_mode": "sidecar", "download_sections": "", "live_from_start": False,
+                "live_segment_minutes": 0, "site_filter_mode": "off", "site_filter_list": [],
+                "ad_filter_keywords": "", "tls_passthrough": "", "deep_sniff_hosts": "",
+                "hls_custom_key": "", "hls_custom_iv": "", "sniff_queue_mode": "auto",
+                "capture_ext_allow": "", "capture_ext_block": "", "capture_mime_allow": "",
+                "capture_size_min_mb": 0, "capture_size_max_mb": 0,
+                "capture_url_include": "", "capture_url_exclude": "",
+            }
+        else:
+            _c = _raw_c
         env["DY_FILENAME_TEMPLATE"] = normalize_filename_template(_c.get("filename_template", ""))
         env["DY_AUDIO_LANGS"] = normalize_lang_list(_c.get("audio_langs", ""))
         env["DY_SUBTITLE_LANGS"] = normalize_lang_list(_c.get("subtitle_langs", ""))
@@ -3114,6 +3479,23 @@ def _worker_env(out_dir, upstream="", cfg=None):
         _sf_mode, _sf_list = normalize_site_filter(_c.get("site_filter_mode", "off"), _c.get("site_filter_list"))
         env["DY_SITE_FILTER"] = json.dumps({"mode": _sf_mode, "items": _sf_list}, ensure_ascii=False, separators=(",", ":"))
         env["DY_AD_FILTER_KEYWORDS"] = ",".join(normalize_ad_keywords(_c.get("ad_filter_keywords", "")))
+        env["DY_TLS_PASSTHROUGH"] = normalize_tls_passthrough(_c.get("tls_passthrough", ""))
+        env["DY_DEEP_SNIFF_HOSTS"] = normalize_deep_sniff_hosts(_c.get("deep_sniff_hosts", ""))
+        env["DY_HLS_CUSTOM_KEY"] = str(_c.get("hls_custom_key", "") or "").strip()
+        env["DY_HLS_CUSTOM_IV"] = str(_c.get("hls_custom_iv", "") or "").strip()
+        env["DY_SNIFF_QUEUE_MODE"] = _norm_sniff_queue_mode(_c.get("sniff_queue_mode"))
+        try:
+            import resource_filter as _rf
+            env["DY_RESOURCE_FILTER"] = json.dumps(_rf.normalize_rules(_c), ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            pass
+        _dl_p = _norm_dl_params(_c if _adv_on else {})
+        env["DY_DL_FRAGMENT_CONCURRENCY"] = str(_dl_p["dl_fragment_concurrency"])
+        env["DY_DL_RETRY_COUNT"] = str(_dl_p["dl_retry_count"])
+        env["DY_DL_SOCKET_TIMEOUT"] = str(_dl_p["dl_socket_timeout"])
+        env["DY_DL_RETRY_BACKOFF_MS"] = str(_dl_p["dl_retry_backoff_ms"])
+        env["DY_DL_PARALLEL_CONNECTIONS"] = str(_dl_p["dl_parallel_connections"])
+        env["DY_DL_MIN_PART_MB"] = str(_dl_p["dl_min_part_mb"])
     except Exception:
         pass
     try:
@@ -4339,13 +4721,6 @@ def read_autolog_tail(n=120):
     return res
 
 
-def autolog_size():
-    try:
-        return os.path.getsize(AUTOLOG)
-    except Exception:
-        return 0
-
-
 _EVENT_TEXT_EN = {
     "桌面端已保存同一视频，避免重复下载": "Already saved by the desktop app; skipping duplicate",
     "已用更高清晰度版本替换旧文件": "Replaced the old file with the higher-quality version",
@@ -4584,6 +4959,17 @@ def translate_event(ev, lang=None):
             return f"[{t}] ↷ Skipped ({site}): {why}"
         why = str(ev.get("why") or "桌面端已保存同一视频，避免重复下载")
         return f"[{t}] ↷ 已跳过（{site}）：{why}"
+    if e == "browser-cancelled":
+        site = _event_site_en(ev.get("site") or P("网页", "Web page"), lg)
+        title = (ev.get("title") or "")[:40]
+        why = str(ev.get("why") or ("Cancelled by user" if en else "用户取消下载"))
+        return (f"[{t}] ↷ Cancelled ({site}): {title} — {why[:100]}" if en
+                else f"[{t}] ↷ 已取消（{site}）：{title} — {why[:100]}")
+    if e == "browser-filtered":
+        site = _event_site_en(ev.get("site") or P("网页", "Web page"), lg)
+        why = str(ev.get("why") or ev.get("reason") or "")
+        return (f"[{t}] ↷ Filtered candidate ({site}): {why[:100]}" if en
+                else f"[{t}] ↷ 候选资源被过滤规则跳过（{site}）：{why[:100]}")
     if e == "browser-upgraded":
         site = _event_site_en(ev.get("site") or P("网页", "Web page"), lg)
         title = (ev.get("title") or "")[:40]
@@ -4598,6 +4984,28 @@ def translate_event(ev, lang=None):
             up = "Direct" if up == "直连" else up
             return f"[{t}] ● Web video save worker started (network: {up})"
         return f"[{t}] ● 网页视频保存任务已启动（网络：{ev.get('upstream') or '直连'}）"
+    if e == "tls-passthrough":
+        host = str(ev.get("host") or "")[:80]
+        return (f"[{t}] ↷ TLS passthrough: {host} (not decrypted)" if en
+                else f"[{t}] ↷ TLS 透传直连：{host}（不拆证书）")
+    if e == "hls-repair-saved":
+        title = str(ev.get("title") or ev.get("file") or "")[:60]
+        return (f"[{t}] ✔ HLS repaired: {title} ({ev.get('file') or ''})" if en
+                else f"[{t}] ✔ HLS 修复成功：{title}（{ev.get('file') or ''}）")
+    if e == "deep-sniff-hit":
+        src = str(ev.get("source") or "page")[:20]
+        title = str(ev.get("title") or ev.get("site") or ev.get("media_url") or "")[:70]
+        return (f"[{t}] 🔍 Deep page sniff ({src}): {title}" if en
+                else f"[{t}] 🔍 页面深度嗅探（{src}）：{title}")
+    if e == "deep-sniff-diag":
+        kind = str(ev.get("kind") or "")[:40]
+        detail = str(ev.get("detail") or "")[:80]
+        return (f"[{t}] 🔍 Deep page sniff detected: {kind} {detail}" if en
+                else f"[{t}] 🔍 页面深度嗅探识别到：{kind} {detail}")
+    if e == "deep-sniff-saved":
+        title = str(ev.get("title") or ev.get("file") or "")[:70]
+        return (f"[{t}] ✔ Deep capture saved: {title}" if en
+                else f"[{t}] ✔ 页面深度捕获已保存：{title}")
     if e in ("browser-progress", "browser-addon-loaded"):
         return None
     if e in ("probe", "feed-ingested", "vreq", "video-seen"):
@@ -4965,8 +5373,11 @@ def append_download_history(rec, path=None):
     path = history_path(path)
     if not isinstance(rec, dict):
         return False
+    if not runtime_feature_on("capture_history", True):
+        return False
     item = dict(rec)
     item.setdefault("ts", time.time())
+    item.setdefault("status", "saved")
     if "url" in item:
         item["url"] = redact_history_url(item.get("url"))
     try:
@@ -5045,6 +5456,518 @@ def clear_download_history(path=None):
         return True
     except Exception:
         return False
+
+
+def capture_record_key(rec):
+    """记录唯一键（与 GUI 记录页保持一致：文件|时间戳|标题）。"""
+    if not isinstance(rec, dict):
+        return ""
+    return "%s|%s|%s" % (rec.get("file") or "", rec.get("ts") or "", rec.get("title") or "")
+
+
+def delete_capture_records(keys, path=None):
+    """按唯一键删除识别记录（只改 history 索引，不删除本地视频文件）；返回删除条数，失败返回 -1。"""
+    want = {str(k) for k in (keys or []) if str(k or "")}
+    if not want:
+        return 0
+    path = history_path(path)
+    removed = 0
+    try:
+        with _HISTORY_LOCK:
+            if not os.path.isfile(path):
+                return 0
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+            keep = []
+            for ln in lines:
+                s = ln.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except Exception:
+                    keep.append(ln if ln.endswith("\n") else ln + "\n")
+                    continue
+                if isinstance(obj, dict) and capture_record_key(obj) in want:
+                    removed += 1
+                    continue
+                keep.append(ln if ln.endswith("\n") else ln + "\n")
+            if removed:
+                tmp = _atomic_tmp_name(path)
+                try:
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        f.writelines(keep)
+                    _replace_retry(tmp, path)
+                except Exception:
+                    try:
+                        if os.path.exists(tmp):
+                            os.remove(tmp)
+                    except Exception:
+                        pass
+                    return -1
+        return removed
+    except Exception:
+        return -1
+
+
+# ----------------------------------------------------------------------
+# v4.8.0 任意页面手动深度嗅探：一次性授权 + 走抓流代理启动新窗口
+# ----------------------------------------------------------------------
+def arm_deep_sniff_url(url, ttl=1800):
+    """给指定 URL 的域名写入一次性深度嗅探授权（默认 30 分钟），返回 (ok, host, msg)。"""
+    try:
+        u = urllib.parse.urlparse(str(url or "").strip())
+        host = (u.hostname or "").strip().lower().rstrip(".")
+        if u.scheme not in ("http", "https") or not host or "." not in host:
+            return False, "", "请输入完整的 http/https 网页链接"
+        if host in ("localhost", "127.0.0.1", "::1") or re.fullmatch(r"[0-9.]+", host):
+            return False, "", "不支持对本机或纯 IP 地址开启深度嗅探"
+        now = time.time()
+        data = {}
+        if os.path.isfile(DEEP_SNIFF_ONCE_FILE):
+            try:
+                with open(DEEP_SNIFF_ONCE_FILE, "r", encoding="utf-8") as f:
+                    j = json.load(f)
+                if isinstance(j, dict):
+                    data = {str(k).lower(): float(v) for k, v in j.items()
+                            if str(k).strip() and float(v or 0) > now}
+            except Exception:
+                data = {}
+        data[host] = now + max(60, min(int(ttl or 1800), 24 * 3600))
+        try:
+            os.makedirs(CAPTURE_ROOT, exist_ok=True)
+            tmp = _atomic_tmp_name(DEEP_SNIFF_ONCE_FILE)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            _replace_retry(tmp, DEEP_SNIFF_ONCE_FILE)
+        except Exception as e:
+            return False, host, "写入一次性深度嗅探授权失败：%s" % e
+        return True, host, ""
+    except Exception as e:
+        return False, "", "解析链接失败：%s" % e
+
+
+def open_url_for_deep_sniff(cfg, url, log=None):
+    """把任意页面交给已配置抓流代理的 Edge/Chrome 新窗口打开（不关闭、不抢占现有窗口）。
+    返回 (ok, message)。要求自动保存正在运行且至少一个所选浏览器已走本软件代理。"""
+    log = log or (lambda s: None)
+    u = str(url or "").strip()
+    if not re.match(r"^https?://", u, re.I):
+        return False, "请输入完整的 http/https 网页链接"
+    _armed, _ahost, _amsg = arm_deep_sniff_url(u)
+    if not _armed:
+        return False, _amsg or "无法授权该页面深度嗅探"
+    cfg = cfg or {}
+    try:
+        if not snapshot(cfg).get("running"):
+            return False, "请先回到首页点「开启自动保存」，再使用深度嗅探打开页面"
+    except Exception:
+        pass
+    port = int(cfg.get("port", 8080))
+    browsers = selected_browsers(cfg)
+    if not browsers:
+        return False, "「网页视频」未启用或未选择 Edge/Chrome，无法打开深度嗅探页面"
+    proxied = [b for b in browsers if browser_proxied_ours(b["key"], port)]
+    closed = [b for b in browsers if not browser_is_open(b["key"])]
+    pick = proxied[0] if proxied else (closed[0] if closed else None)
+    if pick is None:
+        return False, "所选浏览器正在运行但没有走本软件抓流服务；请先到「网页视频」点「重新打开所选浏览器」，再重试深度嗅探"
+    try:
+        if pick in closed:
+            args = [pick["exe"], f"--proxy-server=http://{PROXY_HOST}:{port}", "--disable-quic",
+                    "--new-window", u]
+            log("正在启动 %s 打开深度嗅探页面（%s）…" % (pick["name"], pick["key"]))
+            _spawn_process(args, allow_shutdown=False, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=CREATE_NO_WINDOW, close_fds=True)
+        else:
+            # 已走代理的浏览器进程：再启动一次 exe 并带 URL，会把新窗口/标签交给现有进程（继承其代理参数）
+            args = [pick["exe"], "--new-window", u]
+            log("正在已走抓流服务的 %s 中新开深度嗅探窗口…" % pick["name"])
+            _spawn_process(args, allow_shutdown=False, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=CREATE_NO_WINDOW, close_fds=True)
+    except Exception as e:
+        return False, "打开浏览器失败：%s" % e
+    return True, "已用 %s 打开页面；本页正在深度嗅探（30 分钟内同域名自动生效）" % pick["name"]
+
+
+# ----------------------------------------------------------------------
+# v4.7.0 识别记录：规整 / 过滤 / 直播回看分组 / 缩略图预览
+# ----------------------------------------------------------------------
+def _short_size_text(n):
+    try:
+        n = float(n)
+    except Exception:
+        return ""
+    if n >= 1048576:
+        return "%.1f MB" % (n / 1048576.0)
+    if n >= 1024:
+        return "%.0f KB" % (n / 1024.0)
+    return "%d B" % int(n)
+
+
+def capture_kind_group(rec):
+    """把记录 kind 归为界面分组：live（直播回看）/ link（链接下载）/ web（网页/客户端）。"""
+    if not isinstance(rec, dict):
+        return "web"
+    k = str(rec.get("kind") or "").strip().lower()
+    if k == "live" or rec.get("live"):
+        return "live"
+    if k == "link":
+        return "link"
+    return "web"
+
+
+def normalize_capture_record(rec):
+    """规整一条历史记录（不修改原 dict）：补齐 status/ts/字符串字段，兼容旧版本没有 status 的记录。"""
+    if not isinstance(rec, dict):
+        return None
+    out = dict(rec)
+    st = str(out.get("status") or "").strip().lower()
+    out["status"] = st or "saved"
+    try:
+        out["ts"] = float(out.get("ts") or 0.0)
+    except Exception:
+        out["ts"] = 0.0
+    for k in ("title", "site", "kind", "file", "url", "err", "why"):
+        if out.get(k) is None:
+            out[k] = ""
+        elif not isinstance(out.get(k), str):
+            out[k] = str(out.get(k))
+    try:
+        out["bytes"] = int(out.get("bytes") or 0)
+    except Exception:
+        out["bytes"] = 0
+    if not out.get("title") and out.get("file"):
+        out["title"] = os.path.basename(out["file"])
+    return out
+
+
+def load_capture_records(limit=800, path=None):
+    """读取并规整识别/下载记录（最新在前），过滤坏行；缺失返回 []。"""
+    rows = load_download_history(limit=limit, path=path)
+    out = []
+    for r in rows:
+        nr = normalize_capture_record(r)
+        if nr is not None:
+            out.append(nr)
+    return out
+
+
+def filter_capture_records(records, query="", site="", kind="", status="", days=0, now=None):
+    """按关键词/站点/类型/状态/最近天数过滤识别记录（纯函数，供 GUI 与单测使用）。
+
+    kind: ''/all=全部；live=直播回看；link=链接下载；web=网页/客户端；其余按 kind 原值精确匹配。
+    status: ''/all=全部；saved=已保存（旧记录缺省也视为已保存）；failed=失败；skipped=跳过。
+    days: 0/None=不限；>0 只保留最近 N 天（按 ts）。
+    """
+    q = str(query or "").strip().casefold()
+    want_site = str(site or "").strip().casefold()
+    if want_site in ("all", "*", "全部"):
+        want_site = ""
+    want_kind = str(kind or "").strip().lower()
+    if want_kind in ("all", "*", "全部"):
+        want_kind = ""
+    want_status = str(status or "").strip().lower()
+    if want_status in ("all", "*", "全部"):
+        want_status = ""
+    try:
+        days_n = float(days or 0)
+    except Exception:
+        days_n = 0.0
+    cutoff = None
+    if days_n > 0:
+        base_now = time.time() if now is None else float(now)
+        cutoff = base_now - days_n * 86400.0
+    out = []
+    for raw in records or []:
+        rec = normalize_capture_record(raw)
+        if rec is None:
+            continue
+        if cutoff is not None and rec["ts"] and rec["ts"] < cutoff:
+            continue
+        if cutoff is not None and not rec["ts"]:
+            continue
+        if want_site and want_site not in rec["site"].casefold():
+            continue
+        if want_kind:
+            if want_kind == "live":
+                if capture_kind_group(rec) != "live":
+                    continue
+            elif want_kind == "link":
+                if capture_kind_group(rec) != "link":
+                    continue
+            elif want_kind == "web":
+                if capture_kind_group(rec) != "web":
+                    continue
+            elif rec["kind"].lower() != want_kind:
+                continue
+        if want_status:
+            st = rec["status"]
+            if want_status == "saved":
+                if st not in ("saved", "ok", "done", "success"):
+                    continue
+            elif st != want_status:
+                continue
+        if q:
+            hay = " ".join([rec["title"], rec["site"], rec["file"], rec["url"], rec["err"], rec["why"]]).casefold()
+            if q not in hay:
+                continue
+        out.append(rec)
+    return out
+
+
+def capture_record_sites(records):
+    """返回记录中出现的站点集合（过滤下拉框用，去空、排序）。"""
+    sites = set()
+    for r in records or []:
+        if isinstance(r, dict):
+            s = str(r.get("site") or "").strip()
+            if s:
+                sites.add(s)
+    return sorted(sites, key=lambda s: s.casefold())
+
+
+def _live_part_number(rec):
+    for key in ("file", "title"):
+        s = os.path.basename(str(rec.get(key) or ""))
+        m = re.search(r"part[_\-]?\s*(\d{1,4})(?:\D|$)", s, re.I)
+        if m:
+            try:
+                return int(m.group(1))
+            except Exception:
+                pass
+    return 0
+
+
+def _live_title_base(title):
+    s = os.path.basename(str(title or ""))
+    s = re.sub(r"\.(?:mp4|mkv|ts|webm|flv|mov|m4v)$", "", s, flags=re.I)
+    s = re.sub(r"[_\-\s]*[\[\(【（]?part[_\-]?\s*\d{1,4}[\]\)】）]?$", "", s, flags=re.I)
+    return s.strip()
+
+
+def live_replay_parts(record, records):
+    """直播回看：找出与选中直播记录同站点/同标题（24 小时内）的所有分段，按分段号/时间排序。"""
+    rec = normalize_capture_record(record)
+    if not rec or capture_kind_group(rec) != "live":
+        return []
+    base = _live_title_base(rec.get("title") or rec.get("file") or "")
+    if not base:
+        return []
+    site = rec.get("site") or ""
+    ts0 = float(rec.get("ts") or 0.0)
+    picked = []
+    for raw in records or []:
+        r = normalize_capture_record(raw)
+        if not r or capture_kind_group(r) != "live":
+            continue
+        if (r.get("site") or "") != site:
+            continue
+        rb = _live_title_base(r.get("title") or r.get("file") or "")
+        if rb != base:
+            continue
+        if ts0 and r.get("ts") and abs(r["ts"] - ts0) > 24 * 3600:
+            continue
+        picked.append(r)
+    # 去重（同文件/同记录）
+    uniq = []
+    seen = set()
+    for r in picked:
+        k = (r.get("file") or "", r.get("ts") or 0.0, r.get("title") or "")
+        if k in seen:
+            continue
+        seen.add(k)
+        uniq.append(r)
+    uniq.sort(key=lambda r: (_live_part_number(r) or 999999, r.get("ts") or 0.0, os.path.basename(r.get("file") or "")))
+    return uniq
+
+
+def thumbnail_cache_dir(cache_dir=None):
+    d = cache_dir or os.path.join(CAPTURE_ROOT, "thumbs")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+
+def video_thumbnail_path(video_path, cache_dir=None):
+    """返回视频缩略图缓存路径（不检查是否存在）；同一文件修改后 key 自动变化。"""
+    fp = os.path.abspath(str(video_path or ""))
+    try:
+        st = os.stat(fp)
+        sig = "%s|%d|%d" % (fp.casefold(), int(st.st_mtime_ns), int(st.st_size))
+    except Exception:
+        sig = fp.casefold()
+    key = hashlib.sha1(sig.encode("utf-8", "replace")).hexdigest()[:20]
+    return os.path.join(thumbnail_cache_dir(cache_dir), key + ".jpg")
+
+
+def make_video_thumbnail(video_path, ffmpeg_path=None, cache_dir=None, timeout=12.0):
+    """用 ffmpeg 抽取视频缩略图（带磁盘缓存）；成功返回 jpg 路径，失败返回 ''，不抛异常。"""
+    try:
+        fp = str(video_path or "")
+        if not fp or not os.path.isfile(fp):
+            return ""
+        out = video_thumbnail_path(fp, cache_dir)
+        try:
+            if os.path.isfile(out) and os.path.getsize(out) >= 512:
+                return out
+        except Exception:
+            pass
+        ff = str(ffmpeg_path or "").strip()
+        if not ff or not os.path.isfile(ff):
+            try:
+                ff = FFMPEG if os.path.isfile(FFMPEG) else (shutil.which("ffmpeg") or "")
+            except Exception:
+                ff = ""
+        if not ff:
+            return ""
+        os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+        # 临时文件名带线程/进程标识：同一视频在刷新记录时被并发抽帧不会互踩临时文件
+        tmp = "%s.%d.%d.tmp.jpg" % (out, os.getpid(), threading.get_ident())
+        base_cmd = [ff, "-hide_banner", "-loglevel", "error", "-nostdin"]
+        attempts = [
+            base_cmd + ["-ss", "1", "-i", fp, "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "4", "-y", tmp],
+            base_cmd + ["-i", fp, "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "4", "-y", tmp],
+        ]
+        for cmd in attempts:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+            try:
+                _run_capture(cmd, timeout=timeout)
+            except Exception:
+                continue
+            try:
+                if os.path.isfile(tmp) and os.path.getsize(tmp) >= 512:
+                    _replace_retry(tmp, out)
+                    return out
+            except Exception:
+                pass
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        return ""
+    except Exception:
+        return ""
+
+
+# ----------------------------------------------------------------------
+# v4.7.0 桌面通知：增量读取 auto_log，按事件生成通知内容（纯函数可单测）
+# ----------------------------------------------------------------------
+def autolog_size(path=None):
+    p = path or AUTOLOG
+    try:
+        return int(os.path.getsize(p)) if os.path.isfile(p) else 0
+    except Exception:
+        return 0
+
+
+def read_autolog_since(offset, path=None, max_bytes=512 * 1024):
+    """从字节 offset 起增量读取 auto_log.jsonl 的完整行；返回 (新 offset, [事件 dict])。
+
+    · 只消费到最后一个换行，避免读到半行 JSON；
+    · 文件被截断/轮转（size < offset）自动从头读；
+    · 单次读取超过 max_bytes 时只读到该上限，剩余下次继续。
+    """
+    p = path or AUTOLOG
+    try:
+        off = max(0, int(offset or 0))
+    except Exception:
+        off = 0
+    try:
+        if not os.path.isfile(p):
+            return 0, []
+        size = os.path.getsize(p)
+        if size < off:
+            off = 0
+        if size == off:
+            return off, []
+        want = min(int(max_bytes or 512 * 1024), size - off)
+        with open(p, "rb") as f:
+            f.seek(off)
+            data = f.read(want)
+        if not data:
+            return off, []
+        nl = data.rfind(b"\n")
+        if nl < 0:
+            # 单行超过上限或尚未写完：避免卡死，若已读满一块就丢弃这行继续往后
+            if len(data) >= int(max_bytes or 512 * 1024):
+                return off + len(data), []
+            return off, []
+        chunk = data[:nl + 1]
+        new_off = off + nl + 1
+        events = []
+        for raw in chunk.splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                ev = json.loads(raw.decode("utf-8", "replace"))
+            except Exception:
+                continue
+            if isinstance(ev, dict):
+                events.append(ev)
+        return new_off, events
+    except Exception:
+        return off, []
+
+
+def notification_for_event(ev, lang="zh"):
+    """把 auto_log 事件转成桌面通知 dict(title/body/level)；不需要通知返回 None。"""
+    if not isinstance(ev, dict):
+        return None
+    en = str(lang or "zh").lower().startswith("en")
+    name = str(ev.get("event") or "").strip()
+    title = str(ev.get("title") or ev.get("aweme_id") or "").strip()
+    title = title[:80] if title else ""
+    site = str(ev.get("site") or "").strip()[:40]
+    size_text = str(ev.get("size_text") or "").strip() or _short_size_text(ev.get("bytes") or 0)
+    if name == "browser-saved":
+        live = bool(ev.get("live")) or str(ev.get("kind") or "").lower() == "live"
+        if live:
+            head = "直播录制完成" if not en else "Live recording saved"
+        else:
+            head = "视频已保存" if not en else "Video saved"
+        parts = [p for p in (title, site, size_text) if p]
+        return {"title": head, "body": " · ".join(parts) or (str(ev.get("file") or "")[:120]), "level": "saved"}
+    if name == "saved":
+        parts = [p for p in (title, site, size_text) if p]
+        return {"title": "视频已保存" if not en else "Video saved",
+                "body": " · ".join(parts) or (str(ev.get("file") or "")[:120]), "level": "saved"}
+    if name == "browser-live":
+        mins = ev.get("minutes")
+        try:
+            mins_i = int(mins or 0)
+        except Exception:
+            mins_i = 0
+        if ev.get("unlimited") or mins_i <= 0:
+            dur = "不限时" if not en else "unlimited"
+        else:
+            dur = ("%d 分钟" % mins_i) if not en else ("%d min" % mins_i)
+        body = " · ".join([p for p in (title, site, dur) if p])
+        return {"title": "直播开始录制" if not en else "Live recording started", "body": body, "level": "live"}
+    if name == "browser-failed" or name == "failed":
+        err = str(ev.get("err") or "").strip()[:160]
+        parts = [p for p in (title, site, err) if p]
+        return {"title": "保存失败" if not en else "Save failed", "body": " · ".join(parts) or "请打开检查与日志查看详情", "level": "error"}
+    if name == "skip-large":
+        err = str(ev.get("err") or "").strip()[:160]
+        body = " · ".join([p for p in (title, err) if p])
+        return {"title": "大文件已跳过" if not en else "Large file skipped", "body": body, "level": "warn"}
+    if name == "browser-skip":
+        why = str(ev.get("why") or "")
+        if any(k in why for k in ("超过", "过大", "大文件")):
+            body = " · ".join([p for p in (title, site, why[:160]) if p])
+            return {"title": "大文件已跳过" if not en else "Large file skipped", "body": body, "level": "warn"}
+    return None
 
 
 def set_queue_paused(paused, path=None, reason=""):
@@ -5470,21 +6393,25 @@ def build_ytdlp_args(url, cfg, out_dir, proxy="", cookie_jar="", unique_names=Fa
         selector = "b[ext=flv]/b[ext=mp4]/b[ext=ts]/b[ext!=fmp4]/b"
     safe_mode = _norm_capture_mode(cfg.get("capture_mode", "normal")) == "safe"
     flags = feature_flags_from_cfg(cfg)
-    retries = "2" if safe_mode else "4"
-    frag_retries = "4" if safe_mode else "12"
-    # 分片并发（借鉴 N_m3u8DL-RE / 猫抓的多线程分片思路）：普通模式 8 路，安全模式固定 1 路；开关关闭统一 1 路
+    adv_on = bool(flags.get("advanced_features", True))
+    _dl = _norm_dl_params(cfg if adv_on else {})
+    _retry_total = int(_dl["dl_retry_count"])
+    retries = "2" if safe_mode else str(_retry_total)
+    frag_retries = str(min(4, _retry_total)) if safe_mode else str(_retry_total)
+    # 分片并发（功能启发自 N_m3u8DL-RE / 猫抓的功能方向，非代码出处、代码独立编写）：普通模式默认 6 路（可在高级选项调整），安全模式固定 1 路；开关关闭统一 1 路
     if safe_mode or not flags.get("concurrent_fragments", True):
         frag_parallel = "1"
     else:
-        frag_parallel = YTDLP_FRAGMENT_CONCURRENCY_NORMAL
-    playlist = bool(cfg.get("link_playlist", False))
-    outtmpl = ytdlp_outtmpl(cfg.get("filename_template", ""))
+        frag_parallel = str(_dl["dl_fragment_concurrency"])
+    playlist = bool(cfg.get("link_playlist", False)) and adv_on
+    outtmpl = ytdlp_outtmpl(cfg.get("filename_template", "") if adv_on else "")
     if (playlist or unique_names) and "%(id)s" not in outtmpl and outtmpl.endswith(".%(ext)s"):
         # 合集/多条目图集：模板里没有 {id} 时强制补 %(id)s，避免同标题条目互相覆盖或被 yt-dlp 当作已存在而跳过
         outtmpl = outtmpl[:-len(".%(ext)s")] + "_%(id)s.%(ext)s"
     args = [PYTHON, "-m", "yt_dlp", "--yes-playlist" if playlist else "--no-playlist",
             "--newline", "--progress", "--no-colors", "--no-warnings",
-            "--encoding", "utf-8", "--windows-filenames", "--trim-filenames", "100", "--socket-timeout", "30",
+            "--encoding", "utf-8", "--windows-filenames", "--trim-filenames", "100",
+            "--socket-timeout", str(_dl["dl_socket_timeout"]),
             "--retries", retries, "--fragment-retries", frag_retries,
             "--concurrent-fragments", frag_parallel,
             "-P", out_dir, "-o", outtmpl,
@@ -5496,23 +6423,24 @@ def build_ytdlp_args(url, cfg, out_dir, proxy="", cookie_jar="", unique_names=Fa
         pl_items = str(cfg.get("link_playlist_items") or "").strip()
         if pl_items and valid_playlist_items(pl_items):
             args += ["--playlist-items", pl_items]
-    # 首选音轨语言：按 lang 字段做格式排序，匹配语言优先
-    audio_items = lang_list_items(cfg.get("audio_langs"))
-    if audio_items:
-        args += ["-S", "lang:" + ":".join(audio_items)]
-    # 字幕：sidecar=另存字幕文件；embed=内嵌进视频（需要 ffmpeg，缺 ffmpeg 时自动按 sidecar 另存）
-    sub_items = lang_list_items(cfg.get("subtitle_langs"))
-    if sub_items:
-        args += ["--write-subs", "--sub-langs", ",".join(sub_items), "--sub-format", "srt/vtt/best"]
-        if _norm_subtitle_mode(cfg.get("subtitle_mode")) == "embed" and has_ff:
-            args += ["--embed-subs"]
-    # 只下载指定时间段（需要 ffmpeg 在剪切点强制关键帧）
-    if has_ff:
-        for sec in download_sections_items(cfg.get("download_sections")):
-            args += ["--download-sections", sec, "--force-keyframes-at-cuts"]
-    # 直播从头/中断点开始下载
-    if cfg.get("live_from_start", False):
-        args += ["--live-from-start"]
+    if adv_on:
+        # 首选音轨语言：按 lang 字段做格式排序，匹配语言优先
+        audio_items = lang_list_items(cfg.get("audio_langs"))
+        if audio_items:
+            args += ["-S", "lang:" + ":".join(audio_items)]
+        # 字幕：sidecar=另存字幕文件；embed=内嵌进视频（需要 ffmpeg，缺 ffmpeg 时自动按 sidecar 另存）
+        sub_items = lang_list_items(cfg.get("subtitle_langs"))
+        if sub_items:
+            args += ["--write-subs", "--sub-langs", ",".join(sub_items), "--sub-format", "srt/vtt/best"]
+            if _norm_subtitle_mode(cfg.get("subtitle_mode")) == "embed" and has_ff:
+                args += ["--embed-subs"]
+        # 只下载指定时间段（需要 ffmpeg 在剪切点强制关键帧）
+        if has_ff:
+            for sec in download_sections_items(cfg.get("download_sections")):
+                args += ["--download-sections", sec, "--force-keyframes-at-cuts"]
+        # 直播从头/中断点开始下载
+        if cfg.get("live_from_start", False):
+            args += ["--live-from-start"]
     if safe_mode:
         args += ["--sleep-requests", "0.5"]
         if flags.get("safe_limit_rate", True):
@@ -6150,6 +7078,8 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
         return False, _i18n.pickf(lg, "缺少 yt-dlp（便携 runtime 不完整）：{p}",
                                   "yt-dlp is missing (incomplete portable runtime): {p}", p=SITE_PACKAGES), ""
     base_args = build_ytdlp_args(url, cfg, out_dir, proxy=link_proxy, cookie_jar=cookie_jar)
+    _adv_on_link = feature_on(cfg, "advanced_features")
+    _link_playlist_on = bool(cfg.get("link_playlist", False)) and _adv_on_link
     # v4.3.0：只有 yt-dlp 未覆盖/更弱的站点（抖音、快手、好看、Threads/OK/Kwai/Triller 等）
     # 才原生优先；B站/腾讯/AcFun/微博/小红书/西瓜/YouTube/TikTok 等继续由 yt-dlp 上游完整提取器
     # 优先（多清晰度 DASH、字幕、分P/合集、站点签名参数由上游持续维护），失败后再走 v4.3.0 的
@@ -6160,7 +7090,7 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
         _sid_video = _site_extractors.detect_site(url) if _site_extractors is not None else ""
     except Exception:
         _sid_video = ""
-    if (_site_extractors is not None and _sid_video and not bool(cfg.get("link_playlist", False))
+    if (_site_extractors is not None and _sid_video and not _link_playlist_on
             and feature_on(cfg, "native_site_adapters")
             and _site_extractors.uses_native(_sid_video, "video")
             and not _site_extractors.is_live_url(url, _sid_video)):
@@ -6198,7 +7128,7 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
     # 兜底适配（lux / DTDA / DLR 全量移植 + 国内新站点专属解析 + 通用页面兜底），保留 yt-dlp 的完整能力优先权。
     _overseas_fallback = False
     if (_site_extractors is not None and native_args is None
-            and not bool(cfg.get("link_playlist", False))
+            and not _link_playlist_on
             and feature_on(cfg, "native_site_adapters")):
         try:
             if (_sid_video and _site_extractors.has_fallback_extractor(_sid_video, "video")

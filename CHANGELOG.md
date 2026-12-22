@@ -1,5 +1,141 @@
 # Changelog
 
+## v4.9.0（2026-12-22）
+
+> 对比基准：v4.8.0。为「高级抓取选项」增加总开关，并参照猫抓（cat-catch，GPL-3.0，仅功能/参数启发、非代码出处，未复制代码）、res-downloader（Apache-2.0）、N_m3u8DL-RE（MIT）挑出适合本软件的下载器推荐参数作为默认值，统一贯穿 app_core / browser_worker / browser_addon / 设置界面；新增代码均为独立重写。功能开关 25 → 26；测试 665 → 675 条全通过。
+
+### 新增功能
+
+- **高级功能总开关（`advanced_features`，默认开启）**：`DEFAULT_FEATURE_FLAGS` 首位新增总开关，设置页「功能开关」列表同步置顶。关闭时：高级抓取选项卡片整体停用（标题变橙色提示），`validate_config` 跳过全部高级选项/下载参数校验（不删除已保存值），`_worker_env` 将命名模板、音轨/字幕、时间段、直播从头/分段/开播监控、站点名单、广告关键词、TLS 透传、深度嗅探白名单、HLS 手动密钥/IV、手动入队模式、资源过滤规则全部净空；`save_config` 写入空的 `tls_passthrough.txt`、`deep_sniff_hosts.txt` 与空 `resource_filter.json`；`save_runtime_settings` 强制 `sniff_queue_mode=auto` 与空资源过滤；worker/插件侧 `_flag("advanced_features")` 热门控（任务开始拍快照，反复开关不影响进行中任务）。
+- **下载器推荐参数（默认值 + 可调 + 校验）**：`DEFAULT_DOWNLOAD_PARAMS` / `DL_PARAM_LIMITS` 新增 6 项：`dl_fragment_concurrency=6`（参考猫抓 6 路分片）、`dl_retry_count=7`（参考 N_m3u8DL-RE 7 次重试）、`dl_socket_timeout=30` 秒（介于 yt-dlp 20 与 N_m3u8DL-RE 100 之间）、`dl_retry_backoff_ms=500`（参考猫抓 500ms 退避基数）、`dl_parallel_connections=3`（参考 res-downloader `DownNumber=3`）、`dl_min_part_mb=1`（参考 res-downloader `MinPartSize=1MB`）；`_norm_dl_param` 规则化（越界/非法回退默认），`validate_config` 逐项范围校验并给出中英文错误，`save_config` 保存前规整，`_worker_env` 下发 `DY_DL_*` 六个环境变量（总开关关闭时一律发推荐默认）。
+- **yt-dlp 接入**：`build_ytdlp_args` 及 worker 的通用 `_run_ytdlp`、B站快速 `_run_bili_ytdlp`、直播元数据探测 `_ytdlp_live_info` 统一使用推荐参数（普通模式 6 路并发/7 次重试/7 次分片重试/30 秒超时；安全模式保持 2 次重试、4 次分片重试、1 路并发；分片并发开关关闭固定 1 路）；`link_playlist` 与高级参数仅在总开关开启时生效。
+- **直链 / HLS 修复接入**：`browser_worker._dl_params` 读取并 clamp 六个参数；`_download_direct` 的重试次数、退避基数（2–5 秒上限）、默认超时改取参数；`_download_direct_parallel` 单分片最多尝试次数取 `min(4, dl_retry_count)`；`_parallel_parts_for` 默认目标/最小分片 = `dl_min_part_mb` MB、最多 `dl_parallel_connections` 段；HLS 修复器传入推荐超时。
+- **资源过滤默认值**：`capture_ext_block` 默认从空改为 `ts,m4s,srt,vtt,ass`（参考猫抓默认屏蔽 HLS 分片与字幕片段）；设置页占位文案同步更新。
+- **设置界面**：新增「下载器推荐参数（高级功能开启时生效）」行：6 个 QSpinBox + 「恢复推荐参数」按钮 + 来源说明（功能/参数启发声明）；`save_settings`、`reset_defaults`、`need_worker_reload`（6 项参数改动触发 worker 热重载）全部接入；功能开关描述更新为 6 路并发/默认 3 连接。
+
+### 本轮审查与兼容处理
+
+- 旧测试中版本号（4.8.0 → 4.9.0）、6 路并发与 4MB 文件 3 段切分的旧断言同步更新；新增 `tests/test_v49_features.py` 10 条覆盖默认值/校验/环境下发/规则文件净空/运行时净空/yt-dlp 参数/worker 参数读取与开关门控/插件门控/GUI 状态。
+- `_dl_params` 在总开关关闭时强制回退推荐默认；所有 worker 高级参数读取处与插件 `_load_tls_rules` 缓存键均纳入总开关状态，避免热切换后缓存串用。
+- 旧 `browser_worker` 调用 `_download_direct` 不传 `timeout` 时改为读取推荐超时（不破坏传入显式 timeout 的调用方）；`repair_hls_to_file` 新增 timeout 仍兼容测试替身。
+
+### 验证
+
+- `tests/test_v49_features.py` 10 条通过；全量 pytest **675 passed**，`compileall` / `pyflakes` 通过。
+- 离屏 GUI 冒烟、便携 runtime 导入、打包 exe 冒烟与桌面便携版部署验证通过。
+- 本轮未上传 GitHub（遵循用户先前“先不要上传版本到 github”的要求）。
+
+## v4.8.0（2026-12-22）
+
+> 对比基准：v4.7.0。按“适合、兼容、实用”的边界落地统一任务中心、逐任务控制、资源过滤、自动/手动入队、识别记录批量管理、深度嗅探与 m3u8 缓存产品化、多链接队列；不加入 DRM/付费破解、不默认全站注入。功能方向仅参考猫抓（cat-catch，GPL-3.0，仅功能启发、非代码出处，未复制代码）、res-downloader（Apache-2.0）与 N_m3u8DL-RE（MIT）；新增代码均为独立重写。功能开关 21 → 25，测试 642 → 665 条全通过。
+
+### 新增功能
+
+- **统一任务中心（`task_center`，新增第 7 页签）**：新增 `src/task_store.py`，以 `task_events.jsonl`、`browser_commands.jsonl`、`browser_commands_state.json` 持久化任务与命令；任务来源覆盖自动抓取、深度嗅探与链接队列；支持状态/来源/关键词筛选，逐任务开始、暂停、继续、取消、重试、移除、清空已结束、打开文件/文件夹、复制链接。设置页新增“自动入队 / 手动入队”模式，手动模式任务先进入 `waiting`，手动开始后执行。
+- **worker 控制线程与逐任务控制**：`browser_worker.py` 启动 `task-control` 线程消费命令；事件到任务状态实时同步（含直播录制 `recording` 不回落为 `downloading`）；暂停排队任务后在上一任务完成时保持暂停，恢复后重新入队；取消活动任务通过 `_job_cancel_event` 与 `_popen_tracked` 终止子进程并清理未完成 `.part`，不阻塞后续排队任务；重试生成新 job key 并映射回原任务 ID。
+- **资源过滤（`resource_filter`）**：新增 `src/resource_filter.py`，支持扩展名/MIME 白黑名单、体积上下限、URL 包含/排除正则；`validate_rules` 拦截非法正则和大小倒置；过滤接入自动抓取、深度嗅探与直链入队，命中写 `browser-filtered` 事件；规则文件 `resource_filter.json` 随配置保存并热加载，`save_runtime_settings` 下发 `DY_RESOURCE_FILTER` 与 `DY_SNIFF_QUEUE_MODE`。
+- **记录批量管理与深度嗅探产品化**：识别记录页支持多选、复制链接、重试失败、移除记录（不删本地视频）；支持任意网页地址一次性深度嗅探授权（`captureRoot/deep_sniff_once.json`，仅目标域及子域、短时有效）；m3u8 响应缓存到 `ROOT/m3u8_cache` 并提取 KEY 线索，`hls_repair.py` 支持传入缓存清单正文，完全离线解析分片；深度嗅探命中直接写入统一任务中心。
+- **多链接下载队列**：链接页改为顺序队列，支持批量入队去重、暂停等待任务（移入暂挂队列）、继续、取消当前/已暂停任务、清空等待与逐任务状态显示；队列运行中阻止切换语言，关闭窗口时将等待/暂挂任务标记为 `cancelled`；非链接任务在自动保存未运行时提示先开启，避免任务长期停留在 `queued`。
+
+### 本轮审查发现并修复的问题
+
+- `resource_filter.normalize_mime_list` 正则拒绝 `video/` 这类尾部斜杠 MIME 前缀导致白名单失效 → 允许斜杠后为空并新增测试。
+- `save_runtime_settings` 最初无条件写入新字段导致旧测试的精确 runtime 设置断言失败 → 改为仅配置中出现相关键时写入新字段。
+- worker 直播录制期间收到 `browser-progress` 曾把状态从 `recording` 改回 `downloading` → 按现有状态/kind/live 保持 `recording`。
+- 活动任务取消被 `except Exception` 吞掉 → `_JobCancelled` 继承 `BaseException`；并行直链分片线程显式检查取消 Event，重试间隙响应取消并清理 `.part`。
+- GUI 队列关闭残留 `queued` 状态、语言切换未适配 `QPlainTextEdit`、运行中切换语言丢队列 → 逐项修复并加保护。
+
+### 验证
+
+- `tests/test_v48_features.py` 23 条通过；全量 pytest **665 passed**，`compileall` 通过，`pyflakes src tests` 零告警。
+- 离屏 GUI 冒烟三组通过（7 页签、多链接队列暂停/恢复/取消、任务表状态、记录多选与重试、设置保存/非法正则拦截、深度嗅探入口、语言重建）。
+- 真实 `browser_worker` 子进程集成验证通过：本地 HTTP + 有效 MP4 直链保存、排队任务暂停后在活动任务完成后保持暂停、恢复后保存、活动任务取消不保存且后续任务继续保存、手动等待→开始后保存。首次失败已定位为测试夹具使用了无 MP4 结构的填充字节触发结构校验，改用有效 MP4 后全部通过。
+- 本轮未上传 GitHub（遵循用户先前“先不要上传版本到 github”的要求）；完成本地打包与桌面部署。
+
+## v4.7.0（2026-12-22）
+
+> 对比基准：v4.6.0。补齐第二批剩余的「识别记录/过滤/预览、直播回看与桌面通知」及第三批可落地的「页面级深度嗅探 / MSE / MediaRecorder / WebRTC 线索兜底 POC」；所有新功能默认开启、可按开关关闭；不加入无用或不兼容功能。功能方向仅参考猫抓（cat-catch，GPL-3.0，仅功能启发、非代码出处，未复制代码）与 res-downloader（Apache-2.0），新增代码均为独立重写；功能开关 18 → 21；测试 623 → 642 条全通过。
+
+### 新增功能
+
+- **识别记录页（`capture_history`，默认开）**：
+  - `douyin_helper.py` 新增「识别记录」页签（位于「链接下载」之后，共 6 页签）：关键词、站点、类型（网页/直播/链接）、状态（已保存/失败/已跳过）与最近 1/3/7/30 天过滤；表格显示时间、站点、标题、类型、状态、大小、路径；状态栏显示筛选后数量与失败/跳过统计。
+  - 右侧预览面板：ffmpeg 后台抽帧缩略图（按文件路径+大小+修改时间缓存，缓存目录 `captureRoot/thumbnails`；缺失 ffmpeg 时静默降级不报错）、完整元数据（站点/时间/类型/状态/大小/路径/来源/失败原因）与直播分段列表；双击直播分段或点「播放」回看；支持打开文件夹、复制路径、打开来源与「清空记录」；停留在记录页时历史文件变化自动刷新且保持当前筛选；后台抽帧用 token 防止选中项切换后串台。
+  - `app_core.py` 新增 `capture_kind_group()`、`normalize_capture_record()`、`load_capture_records()`、`filter_capture_records()`、`capture_record_sites()`、`live_replay_parts()`、`thumbnail_cache_dir()`、`video_thumbnail_path()`、`make_video_thumbnail()`、`autolog_size()`、`read_autolog_since()`、`notification_for_event()`。
+  - `browser_worker.py` 新增 `_history_append()`：成功、失败终态与直播关闭跳过均写入 `download_history.jsonl`（失败/跳过带原因，直播失败/跳过归类 `live`）；受 `capture_history` 热开关控制；关闭后 worker/addon 不再写新历史，记录页隐藏旧记录并提示已关闭；链接下载与直播分段原有历史写入保留。
+- **桌面通知（`desktop_notifications`，默认开）**：
+  - 通过系统托盘 `QSystemTrayIcon.showMessage()` 发送保存完成（含站点/大小）、保存失败（含原因）、直播开始录制、直播录制完成与链接下载完成/失败通知；轮询 `auto_log.jsonl` 增量事件（`deep-sniff-hit` / `deep-sniff-diag` / `deep-sniff-saved` 也接入翻译），一轮最多弹 4 条防风暴，同一日志偏移不重复；关闭开关时自动跳过积压、重新开启不补弹旧通知；托盘首次通知时按需创建，退出时隐藏清理；托盘不可用时静默降级。
+  - `translate_event()` 补齐深度嗅探三类事件中英翻译。
+- **页面级深度嗅探 POC（`page_deep_sniff`，默认开，改 `browser_addon.py`）**：
+  - 内置 10 个 POC 站点：`ixigua.com`、`iqiyi.com`、`v.qq.com`、`youku.com`、`mgtv.com`、`yangshipin.cn`、`france24.com`、`news.qq.com`、`xiaohongshu.com`、`weibo.com`；高级设置新增「页面深度嗅探域名」追加规则（`example.com`、`*.domain`、`!host` 排除内置站点、可直接粘贴整条 URL），保存写入 `captureRoot/deep_sniff_hosts.txt` 按 mtime 热加载，也支持 `DY_DEEP_SNIFF_HOSTS` 环境变量与 `!host` 排除。
+  - 仅对白名单站点 HTML 响应做字节级注入（兼容 UTF-8/GBK，复用 CSP nonce；遇到 `strict-dynamic` 且无 nonce、压缩响应、XHR 片段不注入；修正 `Content-Length` 并去掉 identity 编码头）；注入只读 JS 采集 DOM `video/source`、Resource Timing 媒体地址、页面 `fetch`/XHR 媒体地址，诊断 MSE / MediaRecorder / WebRTC 线索；MediaRecorder 停止时 ≤48 MB 的 Blob 通过 `/__dy_deep_upload` 回传保存目录。
+  - 合成接口 `/__dy_deep_sniff.js`、`/__dy_deep_report`、`/__dy_deep_upload` 仅在代理内响应；上报/上传校验 `page` 域归属当前请求域名或父子域并限制体积（上报 128 KB、上传 48 MB）；媒体地址去重后以 `deep:` key 入队交给下载 worker，写 `deep-sniff-hit` / `deep-sniff-diag` / `deep-sniff-saved` 日志与下载历史；关闭开关后不再注入/响应，规则热加载仅影响下一次页面加载。
+- **配置与界面**：`APP_VERSION = "4.7.0"`；`DEFAULT_CONFIG` 新增 `deep_sniff_hosts`，`normalize_deep_sniff_hosts()`、`validate_config()`、`save_config()` 原子写 `deep_sniff_hosts.txt`、`_worker_env()` 同步环境变量全部接入；`DEFAULT_FEATURE_FLAGS` 新增 `capture_history`、`desktop_notifications`、`page_deep_sniff`（默认 True）；设置页功能开关 18 → 21 个，并新增深度嗅探域名输入框、占位说明与恢复默认处理；`runtime_feature_flags()` / `runtime_feature_on()` 支持文件热读取。
+
+### 本轮审查发现并修复
+
+- 修复 GUI `_poll_notifications()` 把 `core.read_autolog_since()` 返回值 `(新 offset, 事件列表)` 解包顺序写反的问题（此前通知永不弹出，异常被 `except Exception: pass` 吞掉）→ 改为 `new_pos, events = ...` 并新增回归测试。
+- 修复 `CAPTURE_ROOT` 未优先尊重 `DY_CAPTURE_ROOT`，导致 `app_core` 与 `browser_addon`/`browser_worker` 在测试或自定义抓取目录下路径分裂的问题 → 统一优先取 `DY_CAPTURE_ROOT`。
+- 删除 `app_core.autolog_size()` 的重复旧定义（旧定义会遮蔽新实现）；修复 GUI 初始化误写 `self._msg_default` 导致的 `AttributeError`（改回 `self.msg_default`）。
+- 直播回看分段号解析支持 `[part03]` 等带括号形式；`live_replay_parts()` 改为站点必须严格一致且标题/文件基名为空时返回空列表，避免不同站点或空标题记录混在一起。
+- 直播失败与关闭跳过的历史记录 `kind` 由 `page/direct` 统一改为 `live`，记录页按「直播」过滤不再漏项；关闭直播录制且开启历史时写入 `skipped` 历史。
+- 深度嗅探上传接口原先未校验 `page` 归属，第三方页面可伪造记录来源 → 与上报接口共用 `_deep_sniff_page_host_ok()`，非法来源置空。
+- 记录页自动刷新改为读取历史前快照文件签名，避免读取期间的新写入漏刷新；缩略图临时文件名加入进程/线程 ID，避免同一视频并发抽帧互踩临时文件。
+- 清理 `browser_addon.py` 中深度嗅探域名归属判断重复逻辑，统一为共享辅助函数。
+
+### 验证
+
+- 新增 `tests/test_v47_features.py` 19 条：默认开关/配置/热读取、深度嗅探规则规整与校验、记录规整/排序/过滤/站点列表、直播分段分组与站点隔离、缩略图缓存与 ffmpeg 缺失降级、`autolog_size`/`read_autolog_since` 增量读取、通知事件映射、worker 历史写入/失败/跳过归类、深度嗅探规则/注入/路由/上报/上传/来源校验/开关、GUI 通知解包回归。
+- 全量 pytest：**642 passed**（v4.6.0 为 623）；`pyflakes src` 零告警；`compileall src` 通过。
+- 离屏 GUI `--smoke` 中英文均通过；另运行离屏 GUI 集成测试脚本验证：6 页签、记录页 4 条记录与失败/直播过滤、直播分段回看列表 2 段、缩略图 token 防串台、设置保存/恢复默认、三个新开关关闭/恢复、深度嗅探域名保存、桌面通知 2 条且不重复/关闭开关后不弹。
+- 本轮未上传 GitHub（遵循用户先前“先不要上传版本到 github”的要求）；完成本地打包与桌面部署。
+
+## v4.6.0（2026-12-22）
+
+> 对比基准：v4.5.0。功能启发自猫抓（cat-catch，GPL-3.0，仅功能启发、非代码出处，未复制代码）、res-downloader（Apache-2.0）与 N_m3u8DL-RE（MIT）补上选择性 TLS 透传、无后缀/文本/JSON 正文嗅探、HLS 广告状态机、VOD 缺片严格报错、直播失败刷新重试、HLS 手动密钥修复/重封装，并逐段审查修复新代码中的隐患；功能开关 13 → 18（新增 5 个默认开启、可热关闭项）；测试 590 → 623 条全通过。
+
+### 新增功能
+
+- **选择性 TLS 解密（`selective_mitm`，默认开）**：`browser_addon.py` 新增内置 `_DEFAULT_TLS_PASSTHROUGH` 保护名单（Google 登录/API、Apple/iCloud、Microsoft/Windows Update、Mozilla、常见广告统计域）与 `BrowserCapture.tls_clienthello` 钩子：命中规则时设置 `data.ignore_connection = True`，mitmproxy 直接透明隧道转发、不拆 TLS，避免证书固定站点/系统更新/软件断网；`_tls_host_match` 支持精确域名（含子域名）、`*.example.com`、通配符，`!host` 强制解密且后匹配优先；`_load_tls_rules` 按 `captureRoot/tls_passthrough.txt` 的 mtime_ns + size 热加载，其次读 `DY_TLS_PASSTHROUGH`；透传日志按 host 10 分钟去重；开关关闭时完全不透传（恢复旧全局解密行为）。
+- **配置与校验**：`DEFAULT_CONFIG` 新增 `tls_passthrough`、`hls_custom_key`、`hls_custom_iv`；`normalize_tls_passthrough()` 规整逗号/换行/分号/空白分隔的规则（去协议/端口/路径、去 `www.`、小写化，保留 `*.` 与 `!` 前缀），`save_config()` 原子写入 `tls_passthrough.txt`，`validate_config()` 校验非法规则与密钥/IV 格式（32 位 Hex、Base64 或 16 字节文本）；`_worker_env()` 注入 `DY_TLS_PASSTHROUGH`、`DY_HLS_CUSTOM_KEY`、`DY_HLS_CUSTOM_IV`。
+- **无后缀 / 文本 / JSON 正文有限嗅探（`media_body_sniff`，默认开）**：
+  - `_sniff_media_bytes()` 识别 `#EXTM3U`（区分主清单与媒体清单，无 ENDLIST 标记 `live_hint`）、`<MPD`、MP4/fMP4 `ftyp`（QuickTime 归 `.mov`）、WebM EBML、FLV 魔数；不把 TS 分片当视频。
+  - `_sniff_json_media_urls()` 在 ≤2 MiB 的 JSON 中深度/节点限额遍历，最多取 4 条带媒体扩展名的 URL（支持 `//` 与根相对路径补全），跳过 `/ad/`、doubleclick、googleads、tracking 等广告统计路径。
+  - `_sniff_response_body()` 仅处理 200/206、非流式（无 `dy_streamed`）、长度 ≤16 MiB 的响应，且 **URL 后缀 / Content-Type 已确认是媒体或清单时直接返回、不访问 `resp.content`**；`_handle_direct_media()` 将嗅探结果复用到直链入队（`ext_hint`、`sniffed_size`、`live_hint`），JSON 嗅探出的多条候选逐条入队并沿用原有分组/去重/去广告逻辑。
+  - `_MEDIA_EXT_RE` 覆盖 mp4/m4v/m3u8/mpd/webm/flv/mov/mkv；`_enqueue_direct_media_job()` 抽成独立函数供原地址与 JSON 候选共用。
+- **大媒体流式转发**：`BrowserCapture.responseheaders` 对 ≥2 MiB 的音视频/媒体后缀响应、>16 MiB 的未知 octet-stream、无 Content-Length 的音视频以及 **chunked/无长度的二进制、空类型、媒体后缀响应** 设置 `resp.stream=True` 并写 `flow.metadata["dy_streamed"]`，避免 mitmproxy 把整段大文件缓冲进内存/临时盘；8–16 MiB 未知 octet-stream 保留给正文魔数嗅探；mpegurl/dash+xml 清单不流式。
+- **HLS 广告状态机与缺片严格报错（`hls_ad_filter`/`hls_strict_fragments`，默认开）**：`_filter_m3u8_ads()` 剔除 `#EXT-X-CUE-OUT…CUE-IN`、`CUE-OUT-CONT` 与广告关键词分片时保留 `#EXT-X-KEY`/`#EXT-X-MAP` 状态标签（后续正片密钥仍覆盖广告密钥）；支持 UTF-8 BOM 清单；保留分片的标签 URI 与分片地址被改写为绝对地址；剔除全部广告后返回原清单文本/数量 0；`_run_ytdlp()` 对 VOD HLS 且开关开启时加入 `--abort-on-unavailable-fragments`。
+- **直播分段失败自愈（`live_segment_recover`，默认开）**：`_live_retryable_error()` 区分可重试错误（网络/签名/非零退出等）与正常结束/超时/缺 ffmpeg；`_refresh_live_source()` 对页面型任务重新分类解析直播源、按新流地址重算 Cookie（显式流 Cookie 优先）、重算代理，并同步 `_live_raw_hdr`；`_record_live_with_recover()` 最多 3 次尝试、段间退避 `DY_LIVE_RETRY_DELAY`（0–5 秒，默认 0.8）、发送中英文进度事件；`_run_live_ffmpeg_once()` 统一 stderr 排空线程 + 输出文件增长看门狗（限时模式额外硬截止：上限 +75 秒），避免 ffmpeg 挂死；`_strip_cross_domain_cookie()` 在初始解析与刷新后都对跨注册域多输入流剥离 Cookie。
+- **HLS 手动密钥修复与重封装（`hls_manual_repair`，默认开，新模块 `src/hls_repair.py`）**：
+  - 解析主清单选最高 BANDWIDTH 变体（失败依序降级下一变体）、媒体清单支持 `EXT-X-KEY`（AES-128 / NONE）、KEYFORMAT 校验（非 identity 视为 DRM 拒绝）、`EXT-X-MAP`、`EXT-X-BYTERANGE`、媒体序列号派生 IV、多 KEY 切换、`EXT-X-GAP` 跳过、未 ENDLIST 的直播清单拒绝。
+  - 支持手动密钥/IV（Hex/Base64/16 字节文本，含带空格文本回退）；清单声明加密时自定义密钥覆盖；清单未声明加密时仅当内容不像媒体才尝试自定义密钥，避免误伤未加密正片。
+  - 分片/初始化段下载 3 次重试、BYTERANGE 长度不足始终报错、AES-CBC 解密 PKCS7 去填充、TS 同步字节/fMP4 盒/ADTS 头校验；顺序拼接后 ffmpeg 无转码封装 faststart MP4（成功且文件头/大小校验通过），ffmpeg 不可用/失败则保留校验过的 `.ts`；临时目录 finally 清理。
+  - 请求显式 `--proxy ""` 策略：无上游代理走直连（`ProxyHandler({})`），HTTP(S) 代理走代理，非 HTTP(S) 上游代理直接拒绝（防 socks 等情况静默直连泄露 IP）；跨域名重定向剥离 Cookie/Authorization/Origin；响应体上限保护；安全模式先消毒请求头。
+  - 支持 `confirm_large(est_total_bytes)` 回调：按已下分片与 EXTINF 时长动态估算总大小，>1 GB 时由 worker 用 `download_confirm` 弹窗询问，拒绝即终止并清理；worker 在主通道错误含 `已取消下载`/`用户取消下载`/`等待用户确认超时`/`下载超时` 时跳过修复通道。
+  - `_save_direct_job()` 接入：主通道失败且 `hls_manual_repair` 开启时调用修复器，进度事件 `HLS 修复下载中：x/y 分片`，成功写 `hls-repair-saved` 日志并返回产物；修复产物用 `_quick_file_ok` 校验，不通过则删除并合并错误；失败把 `；HLS 修复：...` 拼入原 err。
+- **GUI 与事件**：设置卡片五新增「TLS 透传域名」输入框与「HLS 手动密钥」「HLS 手动 IV」密码框（含占位说明），保存/恢复默认/热重载键接入，提示文案注明下一次 TLS 握手即生效；`_flag_rows` 按顺序新增 5 个开关（共 18 个）；`translate_event()` 新增 `tls-passthrough`、`hls-repair-saved` 中英翻译；`APP_VERSION = "4.6.0"`。
+
+### 本轮审查发现并修复
+
+- 正文嗅探原会把 URL 已以 `.mp4` 等结尾或 Content-Type 已明确为音视频的响应体整段读入内存（尤其 chunked 无 Content-Length 时）→ `_sniff_response_body` 对已确认媒体直接跳过（零访问 `resp.content`）；`responseheaders` 对 chunked/无长度的二进制、空类型、媒体后缀响应直接流式转发。
+- 直播源刷新路径原先只重算 Cookie，没有像初始路径那样在多个输入流跨注册域时剥离 Cookie，可能把 A 站 Cookie 发给 B 站 CDN → 抽出 `_strip_cross_domain_cookie()`，初始与刷新路径共用。
+- `hls_repair._http_get` 对非 HTTP(S) 代理原会静默回退直连，海外流量可能泄露真实 IP → 改为抛出 `HlsRepairError("HLS 修复通道不支持该代理协议：...")`。
+- `hls_repair._SegmentFetcher._key_for` 原只要填了自定义密钥就对所有分片（包括未加密或 METHOD=NONE 的 TS）强制 AES 解密，未加密正片会误报校验失败 → 仅清单明确声明加密时用自定义 key，未声明时由 `_decode_maybe_encrypted` 只在内容不像媒体时兜底尝试。
+- `app_core.parse_hls_material` 与 `hls_repair.parse_key_material` 对「带空格的 16 字节文本」处理不一致 → 增加去空白后的 latin-1 16 字节回退。
+- `responseheaders` 原将 ≥8 MiB 的无后缀 octet-stream 全部流式转发，8–16 MiB 未知类型无法被正文嗅探 → 仅 `clen > _SNIFF_MAX_BODY` (16 MiB) 才流式，8–16 MiB 留给魔数嗅探，并补充测试。
+- `hls_repair` 原先绕过 >1 GB 下载询问规则，且 yt-dlp 主通道已因用户拒绝大文件/超时失败后仍会二次启动修复下载 → 增加 `confirm_large` 回调与动态估算，`_save_direct_job` 在取消/超时类错误后跳过修复通道。
+- `_save_direct_job` 修复成功判定只检查体积 ≥30 KiB、未校验文件头，且不合格产物会遗留在保存目录 → 改用 `_quick_file_ok` 校验并清理坏文件。
+- `_filter_m3u8_ads` 对带 UTF-8 BOM 的清单会把 BOM 行当作 URI、丢掉 `#EXTM3U` → 输入先 `lstrip("\ufeff")`。
+- `hls_repair` 的 BYTERANGE 响应偏短时最后一次重试会接受截断数据 → 始终报错并重试；`EXT-X-MAP` 下载增加 3 次重试；新增跨域名重定向剥离 Cookie/Authorization/Origin 的 `_SafeRepairRedirectHandler`。
+- 设置页 `media_body_sniff` 描述误写支持「TS 魔数」→ 改为实际支持的 MP4/WebM/FLV 魔数并注明 TS 分片不嗅探；清理 `hls_repair.py` 未使用的 `binascii` 导入与 `_live_retryable_error` 冗余分支；历史版本断言同步为 `4.6.0`。
+
+### 验证
+
+- 新增 `tests/test_v46_features.py` 33 条：默认开关/配置字段、TLS 规则规整/校验/通配符/`!host`/热加载/clienthello 透传与坏对象容错、`responseheaders` 流式边界（含 chunked 与 8–16 MiB）、已知媒体跳过正文读取、魔数/HLS/DASH/JSON 嗅探与直链入队（含广告过滤）、广告 KEY/MAP 状态机与 BOM、VOD abort 参数及开关/页面任务边界、直播可重试/不可重试/开关/进度事件/跨域名 Cookie 剥离/刷新源、HLS 解析（主清单最高码率、BYTERANGE、MAP）、本地 HTTP 端到端修复（AES-128 清单 key、media-sequence IV、手动 key 覆盖、错 key 校验、未加密+自定义 key 回归、直播/DRM/GAP/坏分片/代理拒绝）、重定向去凭据、`_save_direct_job` 修复成功/失败组合错误/大文件拒绝/主通道已拒绝跳过/产物清理。
+- 全量 pytest：**623 passed**；`pyflakes` 零告警；`compileall` 通过。
+- 真实运行时验证：便携 `runtime\python.exe` + 真实 `cryptography` 生成 AES-128-CBC 加密的 3 段真实 TS（`ffmpeg.exe` 生成 318,472 字节测试源），经本地 HTTP 服务由 `repair_hls_to_file` 修复并重封装为 MP4，`ffmpeg -v error -i out.mp4 -f null -` 解码返回 0；`confirm_large` 返回拒绝时输出文件不存在并返回「用户取消下载」；真实 mitmproxy 12.3.2 加载 `capture_addon` + `browser_addon` 冒烟确认 2 个 addon 与 `tls_clienthello`/`responseheaders` 钩子就绪。
+- 已知边界：DRM/SAMPLE-AES 与直播清单不在 HLS 修复器处理范围；TLS 透传依赖 SNI 域名，无 SNI 的流量不命中透传规则；HLS 修复通道仅支持 HTTP(S) 上游代理；12 月 22 日未做真实站点联网回归（本轮为本地确定性测试 + 真实 ffmpeg/mitmproxy 运行时验证）。
+
 ## v4.5.0（2026-12-22）
 
 > 对比基准：v4.4.2。全站点通用兜底、浏览器登录态重试、停运站点标注、直播链接原生录制与界面排版修复；Windows 真机 Edge 全站实测补充修复；测试 570 → 590 条全通过。

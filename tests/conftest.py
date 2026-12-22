@@ -32,6 +32,17 @@ def _install_stubs():
             pass
 
         http.HTTPFlow = HTTPFlow
+
+        class _StubResponse:
+            @staticmethod
+            def make(status_code=200, content=b"", headers=None):
+                return types.SimpleNamespace(
+                    status_code=status_code,
+                    content=content if isinstance(content, (bytes, bytearray)) else str(content).encode("utf-8"),
+                    headers=dict(headers or {}),
+                )
+
+        http.Response = _StubResponse
         mitmproxy.http = http
         sys.modules["mitmproxy"] = mitmproxy
         sys.modules["mitmproxy.http"] = http

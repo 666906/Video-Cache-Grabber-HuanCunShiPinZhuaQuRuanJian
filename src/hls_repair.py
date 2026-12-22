@@ -1,0 +1,778 @@
+# -*- coding: utf-8 -*-
+# ============================================================
+#  视频缓存抓取 / Video Cache Grabber
+#  License: Non-Commercial License (see LICENSE)
+#  Author 作者 : Glum Ghost (666906)
+#  GitHub      : https://github.com/666906  (欢迎关注 / Follow)
+#  Email       : 1909572420@qq.com
+#  Watermark   : 本文件保留作者署名与 GitHub 关注信息，请勿删除
+# ============================================================
+"""HLS 手动修复/重封装器（v4.6.0）
+
+设计目标（功能启发自猫抓的密钥/IV 手动修复与 N_m3u8DL-RE 的分片解析功能方向，非代码出处，代码独立重写）：
+  · 解析主清单/媒体清单，自动选择最高码率主变体；
+  · 支持 EXT-X-KEY(METHOD=AES-128 / NONE)、EXT-X-MAP、EXT-X-BYTERANGE、EXT-X-MEDIA-SEQUENCE 派生 IV；
+  · 支持手动指定 16 字节密钥/IV（32 位 Hex、Base64 或 16 字节文本），覆盖清单内 key URI；
+  · 解出结果做 TS 同步字节 / fMP4 盒 / ADTS 头校验，密钥错误会明确报错而不是产出乱码文件；
+  · TS 分片顺序拼接后调用 ffmpeg 无转码封装成 MP4（faststart），ffmpeg 不可用/失败则保留可播放的 TS；
+  · 不处理 DRM / SAMPLE-AES，不用于直播拉流（直播由 browser_worker 的直播录制通道负责）。
+"""
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+class HlsRepairError(Exception):
+    pass
+
+
+_ATTR_RE = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)')
+_BYTERANGE_RE = re.compile(r"^\s*(\d+)(?:@(\d+))?\s*$")
+_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+
+
+def parse_key_material(raw):
+    """把用户输入的密钥/IV 解析为 16 字节；格式错误抛 HlsRepairError。"""
+    s = str(raw or "").strip()
+    if not s:
+        raise HlsRepairError("未提供密钥/IV")
+    body = s[2:] if s.lower().startswith("0x") else s
+    compact = re.sub(r"\s+", "", body)
+    if len(compact) == 32 and _HEX_RE.match(compact):
+        return bytes.fromhex(compact)
+    try:
+        pad = "=" * ((4 - len(compact) % 4) % 4)
+        b = base64.b64decode(compact + pad, validate=True)
+        if len(b) == 16:
+            return b
+    except Exception:
+        pass
+    try:
+        b = compact.encode("latin-1")
+        if len(b) == 16:
+            return b
+    except Exception:
+        pass
+    try:
+        b = s.encode("latin-1")
+        if len(b) == 16:
+            return b
+    except Exception:
+        pass
+    raise HlsRepairError("密钥/IV 格式不正确（请填 32 位 Hex、Base64 或 16 字节文本）")
+
+
+def _parse_attrs(text):
+    out = {}
+    for m in _ATTR_RE.finditer(str(text or "")):
+        k = (m.group(1) or "").upper()
+        v = (m.group(2) or "").strip()
+        if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+            v = v[1:-1]
+        out[k] = v
+    return out
+
+
+def _parse_byterange(text, prev_end=None, url_key=""):
+    m = _BYTERANGE_RE.match(str(text or ""))
+    if not m:
+        return None
+    length = int(m.group(1))
+    if m.group(2) is not None:
+        off = int(m.group(2))
+    elif prev_end is not None and url_key in prev_end:
+        off = prev_end[url_key]
+    else:
+        off = 0
+    if length <= 0:
+        return None
+    if prev_end is not None:
+        prev_end[url_key] = off + length
+    return length, off
+
+
+def _abs_url(uri, base_url):
+    u = str(uri or "").strip()
+    if not u:
+        return ""
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", u):
+        return u
+    try:
+        return urllib.parse.urljoin(base_url, u)
+    except Exception:
+        return u
+
+
+def _header_request(headers, extra=None):
+    hdr = {}
+    src = dict(headers or {})
+    # 兼容 worker job 的小写字段
+    low = {str(k).lower(): v for k, v in src.items() if v is not None}
+    ua = str(low.get("user_agent") or low.get("user-agent") or "").strip()
+    hdr["User-Agent"] = ua or ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                              "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+    hdr["Accept"] = "*/*"
+    hdr["Accept-Encoding"] = "identity"
+    if low.get("referer"):
+        hdr["Referer"] = str(low["referer"])
+    if low.get("origin"):
+        hdr["Origin"] = str(low["origin"])
+    if low.get("cookie"):
+        hdr["Cookie"] = str(low["cookie"])
+    if low.get("accept_language") or low.get("accept-language"):
+        hdr["Accept-Language"] = str(low.get("accept_language") or low.get("accept-language"))
+    if low.get("authorization"):
+        hdr["Authorization"] = str(low["authorization"])
+    for k, v in (extra or {}).items():
+        hdr[k] = str(v)
+    return hdr
+
+
+class _SafeRepairRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """跨域名重定向时剥离 Cookie/Authorization/Origin，避免清单或分片跳到 CDN 时把观看页凭据带给第三方域。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return new
+        try:
+            old_host = (urllib.parse.urlparse(req.full_url).hostname or "").lower()
+            new_host = (urllib.parse.urlparse(new.full_url).hostname or "").lower()
+            if old_host != new_host:
+                for k in list(new.headers.keys()):
+                    if str(k).lower() in ("cookie", "authorization", "origin"):
+                        new.headers.pop(k, None)
+                try:
+                    for k in list(new.unredirected_hdrs.keys()):
+                        if str(k).lower() in ("cookie", "authorization", "origin"):
+                            new.unredirected_hdrs.pop(k, None)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return new
+
+
+def _http_get(url, headers=None, proxy="", timeout=20.0, max_bytes=256 * 1024 * 1024, range_tuple=None):
+    """带显式代理策略的 GET；返回 (bytes, final_url, response_headers)。无代理时绕过系统环境代理。"""
+    hdrs = _header_request(headers)
+    if range_tuple:
+        length, off = range_tuple
+        hdrs["Range"] = "bytes=%d-%d" % (int(off), int(off) + int(length) - 1)
+    proxy = str(proxy or "").strip()
+    if proxy.lower().startswith(("http://", "https://")):
+        opener = urllib.request.build_opener(_SafeRepairRedirectHandler(),
+                                             urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    elif proxy:
+        # 有上游代理但协议不是 urllib 能处理的 HTTP(S)（如 socks5）：绝不静默回退直连，避免海外流量泄露真实 IP
+        raise HlsRepairError("HLS 修复通道不支持该代理协议：%s" % _redact_url(proxy))
+    else:
+        opener = urllib.request.build_opener(_SafeRepairRedirectHandler(),
+                                             urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, headers=hdrs)
+    last = None
+    for attempt in range(3):
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                final_url = resp.geturl() or url
+                rh = {str(k).lower(): v for k, v in resp.headers.items()}
+                enc = (rh.get("content-encoding") or "").lower()
+                clen = 0
+                try:
+                    clen = int(rh.get("content-length") or 0)
+                except Exception:
+                    clen = 0
+                if clen and clen > max_bytes + 1024:
+                    raise HlsRepairError("响应过大（%d 字节）" % clen)
+                buf = bytearray()
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes + 1024:
+                        raise HlsRepairError("响应过大")
+                data = bytes(buf)
+                if enc == "gzip":
+                    import gzip
+                    data = gzip.decompress(data)
+                elif enc == "deflate":
+                    import zlib
+                    try:
+                        data = zlib.decompress(data)
+                    except Exception:
+                        data = zlib.decompress(data, -zlib.MAX_WBITS)
+                status = getattr(resp, "status", 200)
+                if range_tuple and status == 200:
+                    # 服务器忽略 Range 返回整文件：本地切片（哪怕整文件刚好等于 off+len 也要切）
+                    length, off = int(range_tuple[0]), int(range_tuple[1])
+                    if off > 0 or len(data) > length:
+                        data = data[off:off + length]
+                return data, final_url, rh
+        except urllib.error.HTTPError as e:
+            last = "HTTP %s" % e.code
+            if e.code in (400, 401, 403, 404, 410, 416):
+                raise HlsRepairError("请求失败：%s（%s）" % (last, _redact_url(url)))
+            if attempt < 2:
+                time.sleep(0.4 * (attempt + 1))
+                continue
+            raise HlsRepairError("请求失败：%s（%s）" % (last, _redact_url(url)))
+        except HlsRepairError:
+            raise
+        except Exception as e:
+            last = repr(e)[:160]
+            if attempt < 2:
+                time.sleep(0.4 * (attempt + 1))
+                continue
+            raise HlsRepairError("网络请求失败：%s（%s）" % (last, _redact_url(url)))
+    raise HlsRepairError("网络请求失败：%s" % (last or "未知错误"))
+
+
+def _redact_url(url):
+    try:
+        p = urllib.parse.urlparse(url)
+        return "%s://%s%s" % (p.scheme, p.hostname or "", p.path or "")
+    except Exception:
+        return "(url)"
+
+
+def _parse_master(text, base_url):
+    """解析主清单，返回 [(bandwidth, resolution, url)]（按出现顺序）。"""
+    variants = []
+    lines = str(text or "").splitlines()
+    for i, raw in enumerate(lines):
+        line = raw.strip()
+        if not line.upper().startswith("#EXT-X-STREAM-INF"):
+            continue
+        attrs = _parse_attrs(line.split(":", 1)[1] if ":" in line else "")
+        try:
+            bw = int(attrs.get("BANDWIDTH") or 0)
+        except Exception:
+            bw = 0
+        res = attrs.get("RESOLUTION") or ""
+        for j in range(i + 1, len(lines)):
+            nxt = lines[j].strip()
+            if not nxt:
+                continue
+            if nxt.startswith("#"):
+                break
+            variants.append((bw, res, _abs_url(nxt, base_url)))
+            break
+    return variants
+
+
+def _parse_media(text, base_url):
+    """解析媒体清单，返回 {segments, has_endlist, media_sequence, has_map}。"""
+    lines = str(text or "").splitlines()
+    segs = []
+    has_endlist = False
+    seq = 0
+    current_key = None
+    current_map = None
+    pending_duration = 0.0
+    pending_byterange_raw = ""
+    pending_gap = False
+    pending_discontinuity = False
+    prev_end = {}
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            up = line.upper()
+            if up.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+                try:
+                    seq = int(line.split(":", 1)[1].strip())
+                except Exception:
+                    seq = 0
+            elif up.startswith("#EXT-X-KEY"):
+                attrs = _parse_attrs(line.split(":", 1)[1] if ":" in line else "")
+                method = (attrs.get("METHOD") or "").upper()
+                if method in ("", "NONE", "NULL"):
+                    current_key = None
+                else:
+                    uri = _abs_url(attrs.get("URI") or "", base_url)
+                    iv = attrs.get("IV") or ""
+                    current_key = {"method": method, "uri": uri, "iv": iv,
+                                   "keyformat": (attrs.get("KEYFORMAT") or "identity").lower()}
+            elif up.startswith("#EXT-X-MAP"):
+                attrs = _parse_attrs(line.split(":", 1)[1] if ":" in line else "")
+                map_uri = _abs_url(attrs.get("URI") or "", base_url)
+                map_br = None
+                if attrs.get("BYTERANGE"):
+                    map_br = _parse_byterange(attrs.get("BYTERANGE"), prev_end, "map:" + map_uri)
+                current_map = {"uri": map_uri, "byterange": map_br, "key": current_key}
+            elif up.startswith("#EXT-X-BYTERANGE:"):
+                pending_byterange_raw = line.split(":", 1)[1].strip()
+            elif up.startswith("#EXTINF:"):
+                try:
+                    pending_duration = float(line.split(":", 1)[1].split(",", 1)[0].strip())
+                except Exception:
+                    pending_duration = 0.0
+            elif up.startswith("#EXT-X-GAP"):
+                pending_gap = True
+            elif up.startswith("#EXT-X-DISCONTINUITY"):
+                pending_discontinuity = True
+            elif up.startswith("#EXT-X-ENDLIST"):
+                has_endlist = True
+            continue
+        # 媒体分片地址行
+        uri = _abs_url(line, base_url)
+        br = _parse_byterange(pending_byterange_raw, prev_end, uri) if pending_byterange_raw else None
+        segs.append({
+            "uri": uri,
+            "seq": seq,
+            "duration": pending_duration,
+            "key": current_key,
+            "map": current_map,
+            "byterange": br,
+            "gap": pending_gap,
+            "discontinuity": pending_discontinuity,
+        })
+        seq += 1
+        pending_duration = 0.0
+        pending_byterange_raw = ""
+        pending_gap = False
+        pending_discontinuity = False
+    return {"segments": segs, "has_endlist": has_endlist, "media_sequence": seq}
+
+
+def _load_media_playlist(url, headers, proxy, timeout, depth=0):
+    """抓取主/媒体清单；如果是主清单自动选择最高 BANDWIDTH 变体，返回 (text, final_url)。"""
+    if depth > 3:
+        raise HlsRepairError("主清单嵌套层数过深")
+    data, final_url, _rh = _http_get(url, headers, proxy, timeout=timeout, max_bytes=4 * 1024 * 1024)
+    try:
+        text = data.decode("utf-8-sig")
+    except Exception:
+        text = data.decode("utf-8", "replace")
+    if "#EXTM3U" not in text[:4096]:
+        raise HlsRepairError("响应不是有效的 HLS(m3u8) 清单")
+    if "#EXT-X-STREAM-INF" in text:
+        variants = _parse_master(text, final_url)
+        variants = [v for v in variants if v[2]]
+        if not variants:
+            raise HlsRepairError("主清单里没有可用变体")
+        variants.sort(key=lambda x: x[0], reverse=True)
+        last_err = None
+        for bw, _res, vurl in variants:
+            try:
+                return _load_media_playlist(vurl, headers, proxy, timeout, depth + 1)
+            except Exception as e:
+                last_err = e
+                continue
+        raise HlsRepairError("主清单变体均无法加载：%s" % (last_err or "未知错误"))
+    return text, final_url
+
+
+def _aes128_cbc_decrypt(data, key, iv):
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    except Exception as e:
+        raise HlsRepairError("缺少 cryptography 解密组件：%s" % (repr(e)[:100]))
+    try:
+        dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+        pt = dec.update(data) + dec.finalize()
+    except Exception as e:
+        raise HlsRepairError("AES-128 解密失败：%s" % (repr(e)[:100]))
+    if not pt:
+        return pt
+    pad = pt[-1]
+    if 1 <= pad <= 16 and len(pt) >= pad and pt[-pad:] == bytes([pad]) * pad:
+        return pt[:-pad]
+    return pt
+
+
+def _looks_like_media(data, expect_map=False):
+    """校验解密后内容是否像合法媒体，防止错误密钥产出随机乱码却当成功。"""
+    if not data or len(data) < 4:
+        return False
+    d = bytes(data)
+    # MPEG-TS：188 字节包同步字节 0x47
+    if len(d) >= 188 and d[0] == 0x47:
+        ok = 0
+        need = min(3, len(d) // 188)
+        for i in range(need):
+            if d[i * 188] != 0x47:
+                ok = -1
+                break
+            ok += 1
+        if ok == need and need >= 1 and (len(d) < 188 * 2 or ok >= 2):
+            return True
+        if len(d) == 188 and d[0] == 0x47:
+            return True
+    # fMP4/MP4 盒
+    head = d[:128]
+    if len(d) >= 8 and d[4:8] in (b"ftyp", b"styp", b"moov", b"moof", b"sidx", b"free", b"mdat", b"prft"):
+        return True
+    if b"ftyp" in head and len(d) >= 12:
+        return True
+    if b"moof" in head or b"styp" in head:
+        return True
+    # ADTS AAC
+    if len(d) >= 7 and d[0] == 0xFF and (d[1] & 0xF0) == 0xF0:
+        return True
+    # ID3 头后可能跟 AAC/TS
+    if d[:3] == b"ID3":
+        return True
+    return False
+
+
+def _key_bytes_from_response(data):
+    if not data:
+        raise HlsRepairError("密钥地址返回空内容")
+    if len(data) == 16:
+        return data
+    txt = data.strip()
+    try:
+        s = txt.decode("ascii", "strict").strip()
+    except Exception:
+        s = ""
+    if s:
+        try:
+            return parse_key_material(s)
+        except HlsRepairError:
+            pass
+    if len(data) >= 16:
+        return data[:16]
+    raise HlsRepairError("密钥长度不是 16 字节（实际 %d 字节）" % len(data))
+
+
+class _SegmentFetcher:
+    def __init__(self, url, headers, proxy, timeout, custom_key_raw="", custom_iv_raw=""):
+        self.url = url
+        self.headers = headers or {}
+        self.proxy = proxy or ""
+        self.timeout = timeout
+        self.custom_key = bytes(parse_key_material(custom_key_raw)) if str(custom_key_raw or "").strip() else None
+        self.custom_iv = bytes(parse_key_material(custom_iv_raw)) if str(custom_iv_raw or "").strip() else None
+        self.key_cache = {}
+        self.tried_custom_key = False
+        self.segments_done = 0
+
+    def _key_for(self, key_info, seq):
+        method = str((key_info or {}).get("method") or "").upper()
+        if key_info and method not in ("NONE", "NULL", ""):
+            if method != "AES-128":
+                raise HlsRepairError("不支持的 HLS 加密方式：%s（仅支持 AES-128，不处理 DRM/SAMPLE-AES）" % method)
+            kf = str(key_info.get("keyformat") or "identity").lower()
+            if kf not in ("", "identity"):
+                raise HlsRepairError("不支持的密钥格式：%s（不处理 DRM）" % kf)
+            if self.custom_key is not None:
+                iv = self.custom_iv
+                if iv is None:
+                    iv_hex = str((key_info or {}).get("iv") or "").strip()
+                    iv = self._iv_from_hex(iv_hex) if iv_hex else None
+                if iv is None:
+                    iv = int(seq).to_bytes(16, "big")
+                return self.custom_key, iv
+        if not key_info or method in ("NONE", "NULL", ""):
+            return None, None
+        uri = str(key_info.get("uri") or "").strip()
+        if not uri:
+            raise HlsRepairError("清单声明 AES-128 加密但缺少密钥地址，请在设置里填写 HLS 手动修复密钥")
+        if uri.lower().startswith(("skd://", "data:")):
+            raise HlsRepairError("该密钥地址不是标准 HTTP 密钥（可能是 DRM），不支持")
+        kb = self.key_cache.get(uri)
+        if kb is None:
+            data, _fu, _rh = _http_get(uri, self.headers, self.proxy, timeout=self.timeout, max_bytes=1024 * 1024)
+            kb = _key_bytes_from_response(data)
+            self.key_cache[uri] = kb
+        iv_hex = str(key_info.get("iv") or "").strip()
+        iv = self._iv_from_hex(iv_hex) if iv_hex else int(seq).to_bytes(16, "big")
+        return kb, iv
+
+    @staticmethod
+    def _iv_from_hex(iv_hex):
+        s = str(iv_hex or "").strip()
+        if s.lower().startswith("0x"):
+            s = s[2:]
+        if len(s) != 32 or not _HEX_RE.match(s):
+            raise HlsRepairError("清单里的 IV 格式无效")
+        return bytes.fromhex(s)
+
+    def _decode_maybe_encrypted(self, data, key_info, seq, validate=True):
+        kb, iv = self._key_for(key_info, seq)
+        if kb is not None:
+            pt = _aes128_cbc_decrypt(data, kb, iv)
+            if validate and not _looks_like_media(pt):
+                raise HlsRepairError("密钥/IV 校验失败：解密后的内容不是有效的 TS/fMP4 媒体数据")
+            return pt
+        # 清单没有声明加密，但用户手动给了密钥：内容若不像媒体则尝试用自定义密钥解密（兼容清单缺 KEY 行）
+        if self.custom_key is not None and validate and not _looks_like_media(data):
+            iv2 = self.custom_iv or int(seq).to_bytes(16, "big")
+            pt = _aes128_cbc_decrypt(data, self.custom_key, iv2)
+            if _looks_like_media(pt):
+                return pt
+            raise HlsRepairError("密钥/IV 校验失败：自定义密钥无法解出有效媒体数据")
+        return data
+
+    def fetch_segment(self, seg, attempts=3):
+        uri = seg["uri"]
+        br = seg.get("byterange")
+        last = None
+        for attempt in range(attempts):
+            try:
+                data, _fu, _rh = _http_get(uri, self.headers, self.proxy, timeout=self.timeout,
+                                           max_bytes=256 * 1024 * 1024,
+                                           range_tuple=br if isinstance(br, tuple) else None)
+                if br and len(data) < int(br[0]):
+                    raise HlsRepairError("分片字节范围响应不完整（期望 %d 字节，实际 %d 字节）" % (
+                        int(br[0]), len(data)))
+                return self._decode_maybe_encrypted(data, seg.get("key"), seg.get("seq", 0))
+            except HlsRepairError as e:
+                last = e
+                if attempt < attempts - 1:
+                    time.sleep(0.4 * (attempt + 1))
+                    continue
+                raise
+            except Exception as e:
+                last = e
+                if attempt < attempts - 1:
+                    time.sleep(0.4 * (attempt + 1))
+                    continue
+                raise HlsRepairError("分片下载失败：%s" % (repr(e)[:140]))
+        raise HlsRepairError(str(last or "分片下载失败"))
+
+    def fetch_map(self, map_info, seq=0, attempts=3):
+        uri = map_info.get("uri") or ""
+        if not uri:
+            return b""
+        br = map_info.get("byterange")
+        data = None
+        last = None
+        for attempt in range(attempts):
+            try:
+                data, _fu, _rh = _http_get(uri, self.headers, self.proxy, timeout=self.timeout,
+                                           max_bytes=64 * 1024 * 1024,
+                                           range_tuple=br if isinstance(br, tuple) else None)
+                if br and len(data) < int(br[0]):
+                    raise HlsRepairError("初始化段字节范围响应不完整（期望 %d 字节，实际 %d 字节）" % (
+                        int(br[0]), len(data)))
+                break
+            except HlsRepairError as e:
+                last = e
+                if attempt < attempts - 1:
+                    time.sleep(0.4 * (attempt + 1))
+                    continue
+                raise
+            except Exception as e:
+                last = e
+                if attempt < attempts - 1:
+                    time.sleep(0.4 * (attempt + 1))
+                    continue
+                raise HlsRepairError("初始化段下载失败：%s" % (repr(e)[:140]))
+        if data is None:
+            raise HlsRepairError(str(last or "初始化段下载失败"))
+        key_info = map_info.get("key")
+        return self._decode_maybe_encrypted(data, key_info, seq, validate=True)
+
+
+def _remux_ts_to_mp4(ffmpeg_path, ts_path, mp4_path):
+    if not ffmpeg_path or not os.path.isfile(ffmpeg_path):
+        return False
+    cmd = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+           "-i", ts_path, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", mp4_path]
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                           text=True, encoding="utf-8", errors="replace",
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=900)
+        if r.returncode == 0 and os.path.isfile(mp4_path) and os.path.getsize(mp4_path) >= 30 * 1024:
+            try:
+                with open(mp4_path, "rb") as f:
+                    head = f.read(64)
+                if b"ftyp" in head or b"moov" in head:
+                    return True
+            except Exception:
+                return False
+    except Exception:
+        pass
+    try:
+        if os.path.exists(mp4_path):
+            os.remove(mp4_path)
+    except Exception:
+        pass
+    return False
+
+
+def repair_hls_to_file(url, dest_mp4, dest_ts="", headers=None, proxy="", custom_key="",
+                       custom_iv="", ffmpeg_path="", work_dir="", progress=None,
+                       timeout=20.0, max_segments=20000, confirm_large=None, playlist_text=""):
+    """下载并修复一条 HLS 直链，返回 (output_path, error)。
+
+    · 支持 AES-128（清单密钥地址或手动密钥/IV）、EXT-X-MAP、EXT-X-BYTERANGE、主清单自动选最高码率；
+    · 输出优先封装为 MP4；ffmpeg 不可用/封装失败且 TS 有效时保留 .ts 文件；
+    · confirm_large(est_total_bytes) -> (allow, deny_message)：按已下载分片大小与时长动态估算总大小，
+      预计超过大文件阈值时由调用方询问用户（与 yt-dlp / 直链下载共用 1GB 确认规则）；
+    · 失败时返回 ("", 错误信息)，不抛出异常（调用方负责在日志/界面展示）。
+    """
+    work = ""
+    try:
+        if not str(url or "").strip():
+            return "", "缺少 HLS 地址"
+        custom_key_s = str(custom_key or "").strip()
+        custom_iv_s = str(custom_iv or "").strip()
+        if custom_key_s:
+            parse_key_material(custom_key_s)   # 尽早校验格式
+        if custom_iv_s:
+            parse_key_material(custom_iv_s)
+        if str(playlist_text or "").strip():
+            # v4.8.0：优先用插件缓存下来的已绝对化 m3u8 正文，解决一次性/过期清单 URL 无法重新拉取的问题
+            text = str(playlist_text)
+            base_url = str(url or "")
+            if "#EXTM3U" not in text[:4096]:
+                raise HlsRepairError("缓存的 HLS(m3u8) 正文无效")
+            if "#EXT-X-STREAM-INF" in text:
+                variants = _parse_master(text, base_url)
+                variants = [v for v in variants if v[2]]
+                if not variants:
+                    raise HlsRepairError("缓存的主清单里没有可用变体")
+                variants.sort(key=lambda x: x[0], reverse=True)
+                # 主清单里是绝对化后的变体地址；逐个尝试网络拉取，失败再回到原始地址
+                loaded = None
+                last_err = None
+                for _bw, _res, vurl in variants:
+                    try:
+                        loaded = _load_media_playlist(vurl, headers or {}, proxy or "", timeout)
+                        break
+                    except Exception as e:
+                        last_err = e
+                if loaded is None:
+                    raise HlsRepairError("缓存主清单的变体均无法加载：%s" % (last_err or "未知错误"))
+                text, base_url = loaded
+        else:
+            text, base_url = _load_media_playlist(url, headers or {}, proxy or "", timeout)
+        parsed = _parse_media(text, base_url)
+        segments = parsed["segments"]
+        if not parsed["has_endlist"] and len(segments) > 0:
+            # 没有 ENDLIST 的清单大概率是直播/事件流，修复器只适合 VOD，避免只录到开头几秒就报成功
+            raise HlsRepairError("该 HLS 清单是直播/未结束流（缺少 #EXT-X-ENDLIST），请使用直播录制功能")
+        if not segments:
+            raise HlsRepairError("HLS 清单里没有可下载的分片")
+        if len(segments) > max_segments:
+            raise HlsRepairError("分片数量超过上限（%d）" % max_segments)
+        # 跳过 EXT-X-GAP 空分片；如果全被跳过则报错
+        usable = [s for s in segments if not s.get("gap")]
+        if not usable:
+            raise HlsRepairError("清单里的分片都被标记为不可用（EXT-X-GAP）")
+        os.makedirs(work_dir or tempfile.gettempdir(), exist_ok=True)
+        work = tempfile.mkdtemp(prefix="hls_repair_", dir=(work_dir or None))
+        fetcher = _SegmentFetcher(url, headers or {}, proxy or "", timeout,
+                                  custom_key_raw=custom_key_s, custom_iv_raw=custom_iv_s)
+        is_fmp4 = any(s.get("map") for s in usable)
+        raw_path = os.path.join(work, "init+segments.mp4" if is_fmp4 else "segments.ts")
+        written = 0
+        written_media = 0
+        downloaded_dur = 0.0
+        total_dur = sum(max(0.0, float(s.get("duration") or 0.0)) for s in usable)
+        written_map_uri = ""
+        total = len(usable)
+        with open(raw_path, "wb") as f:
+            for idx, seg in enumerate(usable):
+                map_info = seg.get("map")
+                if map_info and map_info.get("uri") and map_info.get("uri") != written_map_uri:
+                    # 新的 EXT-X-MAP 初始化段：写到当前输出最前面（同一 MAP 不重复写）
+                    init_data = fetcher.fetch_map(map_info, seg.get("seq", 0))
+                    if init_data:
+                        if not _looks_like_media(init_data, expect_map=True):
+                            raise HlsRepairError("EXT-X-MAP 初始化段校验失败")
+                        f.write(init_data)
+                        written += len(init_data)
+                        is_fmp4 = True
+                        written_map_uri = map_info.get("uri") or ""
+                data = fetcher.fetch_segment(seg)
+                if not data:
+                    raise HlsRepairError("第 %d 个分片内容为空" % (idx + 1))
+                if idx == 0 and not is_fmp4 and not _looks_like_media(data):
+                    # 第一片既没有 MAP 也不像 TS/AAC：可能是加密方式或内容不匹配
+                    raise HlsRepairError("分片内容不是有效的 TS/fMP4 媒体数据（可能加密方式不支持）")
+                written_media += len(data)
+                downloaded_dur += max(0.0, float(seg.get("duration") or 0.0))
+                if confirm_large is not None:
+                    try:
+                        if total_dur > 0 and downloaded_dur > 0:
+                            est = int(written_media * total_dur / downloaded_dur)
+                        else:
+                            est = int(written_media * total / (idx + 1))
+                        allow, deny_msg = confirm_large(est)
+                        if not allow:
+                            raise HlsRepairError(str(deny_msg or "用户取消下载"))
+                    except HlsRepairError:
+                        raise
+                    except Exception:
+                        pass
+                f.write(data)
+                written += len(data)
+                fetcher.segments_done = idx + 1
+                if progress:
+                    try:
+                        progress(idx + 1, total)
+                    except Exception:
+                        pass
+        if written < 30 * 1024:
+            raise HlsRepairError("修复结果过小（%d 字节），可能分片下载不完整" % written)
+        os.makedirs(os.path.dirname(dest_mp4) or ".", exist_ok=True)
+        if is_fmp4:
+            # 已是 fMP4 容器：优先用 ffmpeg 重新封装整理（ffmpeg 不可用时保留原始拼接 fMP4）
+            if ffmpeg_path and os.path.isfile(ffmpeg_path):
+                tmp_mp4 = os.path.join(work, "remux.mp4")
+                cmd = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                       "-i", raw_path, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmp_mp4]
+                try:
+                    r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                       text=True, encoding="utf-8", errors="replace",
+                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=900)
+                except Exception:
+                    r = None
+                if r is not None and r.returncode == 0 and os.path.isfile(tmp_mp4) and os.path.getsize(tmp_mp4) >= 30 * 1024:
+                    shutil.move(tmp_mp4, dest_mp4)
+                    return dest_mp4, ""
+            with open(raw_path, "rb") as _f:
+                _raw_head = _f.read(128)
+            if not _looks_like_media(_raw_head):
+                raise HlsRepairError("fMP4 拼接结果缺少有效文件头（ftyp/moov）")
+            shutil.move(raw_path, dest_mp4)
+            return dest_mp4, ""
+        # MPEG-TS：先确认同步字节
+        with open(raw_path, "rb") as f:
+            head = f.read(376)
+        if not head or head[0] != 0x47:
+            raise HlsRepairError("修复得到的 TS 文件头无效")
+        if ffmpeg_path and os.path.isfile(ffmpeg_path):
+            if _remux_ts_to_mp4(ffmpeg_path, raw_path, dest_mp4):
+                return dest_mp4, ""
+        ts_out = dest_ts or (os.path.splitext(dest_mp4)[0] + ".ts")
+        os.makedirs(os.path.dirname(ts_out) or ".", exist_ok=True)
+        shutil.move(raw_path, ts_out)
+        return ts_out, ""
+    except HlsRepairError as e:
+        return "", str(e)
+    except Exception as e:
+        return "", "HLS 修复失败：" + repr(e)[:180]
+    finally:
+        try:
+            if work and os.path.isdir(work):
+                shutil.rmtree(work, ignore_errors=True)
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    import sys
+    if len(sys.argv) < 3:
+        print("usage: hls_repair.py <m3u8_url> <out.mp4> [key] [iv]")
+        raise SystemExit(2)
+    _k = sys.argv[3] if len(sys.argv) > 3 else ""
+    _iv = sys.argv[4] if len(sys.argv) > 4 else ""
+    _ff = os.environ.get("DY_FFMPEG") or ""
+    out, err = repair_hls_to_file(sys.argv[1], sys.argv[2], headers={}, custom_key=_k, custom_iv=_iv,
+                                  ffmpeg_path=_ff, work_dir=tempfile.gettempdir())
+    print(json.dumps({"file": out, "err": err}, ensure_ascii=False))

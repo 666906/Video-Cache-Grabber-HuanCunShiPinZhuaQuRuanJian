@@ -250,7 +250,7 @@ def test_build_ytdlp_args_v39_defaults_unchanged(tmp_path):
     args = core.build_ytdlp_args("https://x/v", _base_cfg(), str(tmp_path))
     assert "--no-playlist" in args and "--yes-playlist" not in args
     assert _arg_val(args, "-o") == "%(title).80B_%(id)s.%(ext)s"
-    assert _arg_val(args, "--concurrent-fragments") == "8"
+    assert _arg_val(args, "--concurrent-fragments") == "6"
     assert "-S" not in args and "--write-subs" not in args and "--download-sections" not in args
     assert "--live-from-start" not in args and "--playlist-items" not in args
     assert args[-1] == "https://x/v"

@@ -9,12 +9,79 @@
 > This project is for personal, educational and non-commercial use only. **Any commercial use is strictly prohibited** without prior written permission, including resale, paid distribution, paid services, advertising or monetization, commercial deployment, and integration into commercial products.
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
-![Version](https://img.shields.io/badge/version-v4.5.0-green)
+![Version](https://img.shields.io/badge/version-v4.9.0-green)
 ![License](https://img.shields.io/badge/license-Non--Commercial-red)
 
 ---
 
 ## 中文
+
+### v4.9.0 更新摘要（对比 v4.8.0：高级功能总开关 + 参照开源同类软件挑选的下载器推荐默认参数）
+
+> 参数取值与功能方向参考猫抓（cat-catch，GPL-3.0，**仅功能/参数启发、非代码出处，未复制代码**）、res-downloader（Apache-2.0）与 N_m3u8DL-RE（MIT）；新增代码均为独立重写。功能开关 25 → 26（新增 `advanced_features` 总开关，默认开启）。
+
+- **高级功能总开关（`advanced_features`）**：置顶于设置页功能开关列表，一键总控「高级抓取选项」卡片和下载器推荐参数。关闭后高级界面停用并变为橙色提示，后台统一按推荐默认值执行：站点黑白名单、命名模板、音轨/字幕、时间段、直播从头下载/分段/开播监控、合集、广告关键词、TLS 透传、HLS 手动密钥、深度嗅探白名单、手动入队模式、资源过滤规则均不生效；已保存的配置值保留不删除，重新开启即恢复。运行中的任务按任务开始时快照继续，不受中途切换影响。
+- **下载器推荐参数（6 项，可在高级抓取选项调整并一键「恢复推荐参数」）**：分片并发 **6** 路（参考猫抓 `m3u8Thread=6`）、重试 **7** 次（参考 N_m3u8DL-RE `--download-retry-count 7`）、连接超时 **30** 秒（介于 yt-dlp 20 秒与 N_m3u8DL-RE 100 秒之间）、重试退避基数 **500 ms**（参考猫抓 500ms 退避）、直链分片连接 **3** 路（参考 res-downloader `DownNumber=3`）、最小分片 **1 MB**（参考 res-downloader `MinPartSize=1MB`）。覆盖 yt-dlp（含 B站快速通道与元数据探测）、直链断点续传/多连接 Range 分片、HLS 修复器超时；安全模式仍保持更保守的 2 次重试/4 次分片重试/单连接。
+- **资源过滤默认值调整**：`capture_ext_block` 默认由空改为 `ts,m4s,srt,vtt,ass`（参考猫抓默认屏蔽 HLS 分片与字幕片段，减少误抓）。
+- **配置/保存/运行时净空**：`DEFAULT_DOWNLOAD_PARAMS` 与 `DL_PARAM_LIMITS` 统一校验（分片并发 1–16、重试 1–12、超时 5–120 秒、退避 200–5000 ms、连接 2–8、最小分片 1–32 MB）；`_worker_env`、`save_config`、`save_runtime_settings` 在总开关关闭时下发推荐默认并清空规则文件，插件/worker 热开关同步门控。
+- **验证**：新增 `tests/test_v49_features.py` 10 条；全量 pytest **675 passed**；`compileall`/`pyflakes` 通过；离屏 GUI 冒烟与便携版部署验证通过。功能/参数启发声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+
+---
+
+### v4.8.0 更新摘要（对比 v4.7.0：统一任务中心、逐任务控制、资源过滤、手动入队、记录批量管理与 m3u8 缓存/深度嗅探产品化）
+
+> 功能方向继续参考猫抓（cat-catch，GPL-3.0，**仅功能启发、非代码出处，未复制代码**）、res-downloader（Apache-2.0）与 N_m3u8DL-RE（MIT）；新增代码均为独立重写。新增 4 个默认开启、可热关闭的功能开关（开关总数 21 → 25）。
+
+- **统一任务中心（`task_center`，新增第 7 个页签）**：`src/task_store.py` 持久化 `task_events.jsonl`、`browser_commands.jsonl` 与 `browser_commands_state.json`，汇聚自动抓取、页面深度嗅探与链接队列任务；支持按状态/来源/关键词筛选，逐任务开始、暂停、继续、取消、重试、移除、清空已结束、打开文件/文件夹与复制链接；可在设置中选择“自动入队”或“手动入队（先进入等待，确认后再下载）”。
+- **逐任务控制闭环（worker 控制线程）**：`browser_worker.py` 启动独立任务控制线程消费命令；任务状态随保存/失败/取消/直播进度实时同步；暂停排队任务后不会在上一任务完成时偷偷启动，恢复后重新排队；取消活动任务会终止其下载进程并清理未完成 `.part`，不阻塞后续任务；重试沿用原任务 ID、生成新 job key 并重新走 HLS 缓存与直链下载。
+- **资源过滤（`resource_filter`）**：设置页支持扩展名白/黑名单、MIME 白/黑名单、最小/最大体积（MB）及 URL 包含/排除正则；非法正则或大小范围倒置在保存时拦截；过滤规则对自动抓取、深度嗅探与直链入队生效，被过滤项写 `browser-filtered` 事件便于诊断；规则写入 `resourceFilter.json`（根目录 `resource_filter.json`）并热加载。
+- **识别记录批量管理（`record_management`）**：识别记录页支持多选、复制所选链接、重试失败记录、移除所选记录（只删记录不删视频文件）；支持从任意网页手动触发一次深度嗅探。
+- **深度嗅探与 m3u8 缓存增强（`deep_sniff_cache`）**：页面深度嗅探命中线索写入统一任务中心；新增一次性深度嗅探授权（`captureRoot/deep_sniff_once.json`，只允许目标域及其子域，默认短时有效）；m3u8 响应缓存到 `ROOT/m3u8_cache` 并提取 KEY 线索，worker 修复 HLS 时优先使用缓存清单，断网/防盗链刷新导致原链接失效时仍可离线解析。
+- **多链接下载队列**：链接页支持批量入队顺序下载、暂停等待任务（移入暂挂队列）、继续、取消当前/已暂停任务、清空等待，逐任务状态显示；队列运行期间切换语言会被拦截，避免界面重建导致队列状态丢失。
+- **配置与校验**：`APP_VERSION = "4.8.0"`；`DEFAULT_FEATURE_FLAGS` 新增 `task_center`、`resource_filter`、`deep_sniff_cache`、`record_management`（均默认开启）；`DEFAULT_CONFIG` 新增 `sniff_queue_mode` 与 `capture_ext_allow/block`、`capture_mime_allow/block`、`capture_size_min_mb/max_mb`、`capture_url_include/exclude`；`save_runtime_settings` 兼容旧键并热下发 `DY_SNIFF_QUEUE_MODE` 与 `DY_RESOURCE_FILTER`。
+- **验证**：新增 `tests/test_v48_features.py` 23 条；全量 pytest **665 passed**；真实 `browser_worker` 子进程集成验证通过（直链保存、排队暂停/恢复、活动任务取消不阻塞后续、手动等待→开始、重试映射原任务）；离屏 GUI 冒烟验证 7 页签与多链接队列/记录批量操作/设置保存/深度嗅探入口。功能启发声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+
+---
+
+### v4.7.0 更新摘要（对比 v4.6.0：识别记录/过滤/预览、直播回看与桌面通知、页面级深度嗅探 POC，并修复自测发现的问题）
+
+> 功能方向继续参考猫抓（cat-catch，GPL-3.0，**仅功能启发、非代码出处，未复制代码**）与 res-downloader（Apache-2.0）；新增代码均为独立重写。新增 3 个默认开启、可热关闭的功能开关（开关总数 18 → 21），所有新功能默认开启、可在设置页逐项关闭。
+
+- **识别记录页与预览（`capture_history`）**：新增「识别记录」页签（位于「链接下载」之后）。支持关键词、站点、类型（网页/直播/链接）、状态（已保存/失败/已跳过）与最近 1/3/7/30 天过滤；表格显示时间、站点、标题、类型、状态、大小与路径；右侧预览面板显示缩略图（ffmpeg 后台抽帧并按文件路径+大小+修改时间缓存）、完整元数据与直播分段列表。点击「播放」或双击直播分段即可回看，另有「打开文件夹」「复制路径」「打开来源」「清空记录」；停留在本页时历史文件变化会自动刷新且不打断当前筛选。
+- **保存/失败历史补齐**：`browser_worker` 与 `browser_addon` 在保存成功、失败终态及直播关闭跳过时写入下载历史（失败带错误原因，直播失败/跳过统一归类 `live`）；关闭 `capture_history` 后不再写入新记录，记录页提示已关闭并隐藏旧记录。`capture_records` 读取兼容旧记录并规整字段，最多展示最近 800 条。
+- **桌面通知（`desktop_notifications`）**：通过系统托盘 `QSystemTrayIcon` 弹出保存完成（含站点/大小）、直播开始录制、直播录制完成、保存失败（含失败原因）和链接下载完成/失败通知；轮询 `auto_log.jsonl` 增量事件，一轮最多弹 4 条，同一日志偏移不重复通知；关闭开关时自动跳过积压（重新开启不会补弹旧通知），关闭窗口时隐藏并清理托盘图标。托盘不可用时静默降级，不影响保存。
+- **页面级深度嗅探 POC（`page_deep_sniff`，新能力在 `browser_addon.py`）**：仅对白名单站点 HTML 响应注入只读脚本，采集 DOM `video/source`、Resource Timing 媒体地址、页面 `fetch`/XHR 媒体地址，并诊断 MSE / MediaRecorder / WebRTC 线索；MediaRecorder 停止时 ≤48 MB 的 Blob 可回传到保存目录。内置 10 个 POC 站点（ixigua.com、iqiyi.com、v.qq.com、youku.com、mgtv.com、yangshipin.cn、france24.com、news.qq.com、xiaohongshu.com、weibo.com）；高级设置新增「页面深度嗅探域名」追加名单（`example.com`、`*.domain`、`!host` 排除内置站点、可直接粘贴 URL），保存写入 `captureRoot/deep_sniff_hosts.txt` 并热加载，也支持环境变量 `DY_DEEP_SNIFF_HOSTS`。注入做字节级 UTF-8/GBK 兼容、复用 CSP nonce、遇 `strict-dynamic` 无 nonce/压缩响应/XHR 片段不注入；`/__dy_deep_sniff.js`、`/__dy_deep_report`、`/__dy_deep_upload` 三个合成接口只在本软件代理内响应，上报/上传会校验 `page` 归属当前域名并限制体积（上报 128 KB、上传 48 MB），媒体线索去重入队并写 `deep-sniff-hit` / `deep-sniff-diag` / `deep-sniff-saved` 日志与历史记录。
+- **本轮自测发现并修复的问题**：
+  - GUI 通知轮询把 `read_autolog_since()` 返回的 `(新偏移, 事件列表)` 解包顺序写反，导致通知永不弹出 → 已修正并新增回归测试。
+  - `CAPTURE_ROOT` 未优先尊重 `DY_CAPTURE_ROOT`，测试/自定义抓取目录下 `app_core` 与 `browser_addon`/`browser_worker` 写入路径可能分裂 → 统一以 `DY_CAPTURE_ROOT` 为准。
+  - `app_core.autolog_size()` 存在重复定义（旧定义遮蔽新实现）→ 删除旧定义；GUI 初始化中误写的 `self._msg_default` 属性已改回 `self.msg_default`。
+  - 直播分段回看的分段号解析支持 `[part03]` 等带括号形式；分组改为站点必须严格一致且标题基名为空时不匹配，避免把不同站点或空标题记录混在一起。
+  - 直播失败/关闭跳过的历史记录 `kind` 统一为 `live`，记录页按「直播」过滤时不再漏项。
+  - 深度嗅探上传接口原先未校验 `page` 归属，第三方页面可伪造记录来源 → 与上报接口共用域名归属校验，非法来源置空。
+  - 记录页自动刷新原在读取历史后才记录文件签名，读取期间新写入可能漏刷新 → 改为读取前取签名；缩略图临时文件改为带进程/线程标识，避免同一视频并发抽帧互踩临时文件。
+- **配置、界面与兼容**：`APP_VERSION = "4.7.0"`；`DEFAULT_CONFIG` 新增 `deep_sniff_hosts`，`validate_config` 校验规则格式；`DEFAULT_FEATURE_FLAGS` 新增 `capture_history`、`desktop_notifications`、`page_deep_sniff`（均默认 `True`）；`save_config` 原子同步 `feature_flags.json` 与 `deep_sniff_hosts.txt`；`translate_event` 新增 `deep-sniff-hit` / `deep-sniff-diag` / `deep-sniff-saved`；新增依赖仍为现有 PySide6 / ffmpeg，无额外第三方包。
+- **验证**：新增 `tests/test_v47_features.py` 19 条（默认开关与配置、规则规整/校验、记录过滤与排序、直播分段分组、缩略图缓存与 ffmpeg 降级、增量日志、通知事件映射、worker 历史写入/失败/跳过归类、深度嗅探规则/注入/路由/上报/上传/来源校验/开关、GUI 通知轮询解包回归）；全量 pytest **642 passed**（v4.6.0 为 623），`pyflakes` / `compileall` 零告警；离屏 `--smoke` 中英文启动通过，另跑离屏 GUI 集成脚本验证 6 页签、记录过滤/预览/直播分段、缩略图、设置保存与恢复默认、三个开关关闭/恢复、桌面通知（2 条、去重、关闭开关后不弹）全部通过。功能启发声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+
+---
+
+### v4.6.0 更新摘要（对比 v4.5.0：选择性 TLS 透传、无后缀正文嗅探、HLS 广告状态机、直播自愈重试、HLS 手动密钥修复与审查加固）
+
+> 功能启发自猫抓（cat-catch，GPL-3.0，仅功能启发、非代码出处，未复制代码）、res-downloader（Apache-2.0）与 N_m3u8DL-RE（MIT），新增代码均为自行重写；新增 5 个默认开启、可热关闭的开关（开关总数 13 → 18）。
+
+- **选择性 TLS 解密（`selective_mitm`）**：新增 `BrowserCapture.tls_clienthello` 钩子，命中透传规则的域名设置 `ignore_connection=True`，由 mitmproxy 直接透明隧道转发、不拆 TLS，避免证书固定/系统更新/登录支付类站点或软件断网；内置 Google 登录与 API、Apple/iCloud、Microsoft/Windows Update、Mozilla、常见广告统计域；高级设置新增「TLS 透传域名」输入框（`example.com`、`*.example.com`、`!host` 强制解密，后匹配优先），保存后写入 `captureRoot/tls_passthrough.txt` 并按下一次 TLS 握手热加载（无需重启自动保存），透传日志按域名 10 分钟去重。
+- **无后缀 / 文本 / JSON 媒体正文嗅探（`media_body_sniff`）**：对无后缀、`text/plain`、`application/json`、`application/octet-stream` 且长度 ≤16 MiB 的 200/206 响应做有限正文嗅探，识别 `#EXTM3U`（区分主/媒体清单并标记疑似直播）、`<MPD`、MP4/fMP4/WebM/FLV 魔数，以及 JSON 中最多 4 条带媒体扩展名的直链（跳过广告/统计路径）；已由 URL 后缀或 Content-Type 确认的媒体不再读取正文，TS 分片不按视频嗅探；`_MEDIA_EXT_RE` 覆盖 mp4/m4v/m3u8/mpd/webm/flv/mov/mkv。
+- **大媒体流式转发与内存保护**：`responseheaders` 对流式/大媒体设置 `resp.stream=True` 并标记 `dy_streamed`；8–16 MiB 未知 octet-stream 留给正文嗅探，>16 MiB 或 **chunked/无 Content-Length 的二进制、无类型、媒体后缀响应**直接流式转发，避免 mitmproxy 把整段视频缓冲进内存/临时盘。
+- **HLS 广告状态机与缺片严格报错（`hls_ad_filter` / `hls_strict_fragments`）**：广告分片过滤改为状态机，剔除 `#EXT-X-CUE-OUT…CUE-IN` 及广告关键词分片时保留 `#EXT-X-KEY` / `#EXT-X-MAP` 状态标签（KEY/MAP 后出现的正片密钥仍可正确覆盖），支持 UTF-8 BOM 清单，分片与 `URI="..."` 绝对化；VOD HLS 在 yt-dlp 参数中加 `--abort-on-unavailable-fragments`，缺片直接报错并进入修复/回退，不再静默产出残缺视频（直播不受影响）。
+- **直播分段失败自动刷新与退避重试（`live_segment_recover`）**：直播录制失败（签名过期、偶发 403/404/超时、断流等可重试错误）时最多 3 次尝试，段间自动重新解析直播源（页面任务）、按实际流地址重算 Cookie 并清理跨注册域多输入 Cookie、退避 `DY_LIVE_RETRY_DELAY`（默认 0.8 秒，最长 5 秒）；限时/不限时录制统一使用 stderr 排空线程 + 输出增长看门狗（限时另有硬截止），避免 ffmpeg 挂死。
+- **HLS 手动密钥修复与重封装（`hls_manual_repair`，新模块 `src/hls_repair.py`）**：直链 `.m3u8` 主通道 yt-dlp 失败后启用内置修复器——主清单自动选最高码率，支持 `EXT-X-KEY`（AES-128 / NONE）、`EXT-X-MAP`、`EXT-X-BYTERANGE`、`EXT-X-MEDIA-SEQUENCE` 派生 IV、多 KEY 轮换与分片重试；高级设置新增「HLS 手动密钥」「HLS 手动 IV」（32 位 Hex / Base64 / 16 字节文本；仅在清单声明加密时覆盖，未声明加密则仅在内容不像媒体时兜底尝试）；解密结果做 TS/fMP4/ADTS 魔数校验，错误密钥明确报错；优先 ffmpeg 无转码重封装 MP4（faststart），失败保留可播放 `.ts`；透传请求头（安全模式先消毒）、严格代理策略（有非 HTTP(S) 上游代理时拒绝而非直连泄露）、跨域名重定向剥离 Cookie/Authorization/Origin、遵守 >1GB 下载前询问规则且在用户已拒绝/主通道超时时不二次启动、产物校验不通过时清理坏文件。
+- **审查发现并修复的问题（本次新增代码）**：
+  - 正文嗅探跳过已确认媒体，修复无 Content-Length 的 `.mp4`/octet-stream 响应可能被整段读入内存；chunked 二进制直接流式转发。
+  - 直播源刷新后重新剥离跨注册域多输入流的 Cookie，避免把 A 站 Cookie 发给 B 站 CDN；初始与刷新路径共用 `_strip_cross_domain_cookie`。
+  - `hls_repair` 非 HTTP(S) 代理不再静默回退直连（避免海外流量泄露真实 IP）；自定义密钥不再对未加密分片强制解密；带空格 16 字节密钥解析一致；BYTERANGE 返回字节数不足时始终报错重试而非接受截断分片；EXT-X-MAP 下载增加 3 次重试。
+  - `hls_repair` 跨域名重定向剥离敏感头；`_save_direct_job` 在主通道已取消/超时（含 `等待用户确认超时`、`下载超时`）时跳过修复通道，修复产物用 `_quick_file_ok` 校验并清理不合格文件。
+  - 过滤 HLS 广告时保留广告段携带的 KEY/MAP 状态标签并正确处理 BOM；设置页嗅探开关说明去掉「TS 魔数」与实际行为不一致的文案；清理未使用导入与冗余判断。
+- **配置与界面**：`APP_VERSION = "4.6.0"`；`DEFAULT_CONFIG` 新增 `tls_passthrough`、`hls_custom_key`、`hls_custom_iv`，`validate_config` 校验占位符与密钥格式；worker 环境变量 `DY_TLS_PASSTHROUGH` / `DY_HLS_CUSTOM_KEY` / `DY_HLS_CUSTOM_IV`；设置卡片五新增 TLS 透传输入框与 HLS 密钥/IV 密码框，保存/恢复默认/热重载路径全部接入；中英事件翻译新增 `tls-passthrough`、`hls-repair-saved`。
+- **验证**：新增 `tests/test_v46_features.py` 33 条（配置/校验、TLS 规则匹配与热加载、clienthello 透传、流式边界与 chunked、魔数/JSON 嗅探、已知媒体不读正文、广告 KEY/MAP 状态机与 BOM、VOD abort 参数、直播刷新/重试/非重试/开关/跨域 Cookie、HLS 解析与本地 HTTP 端到端修复、AES-128 与手动密钥、错密钥、BYTERANGE/MAP、代理拒绝、重定向去凭据、>1GB 确认与主通道拒绝跳过、产物校验清理）；全量 **623 passed**，`pyflakes`/`compileall` 零告警；另用便携 runtime 的真实 `cryptography` + 真实 `ffmpeg.exe` 对 AES-128 加密 TS 分片做端到端验证（成功重封装为可解码 MP4、拒绝大文件回调不产出文件），并用真实 mitmproxy 12.3.2 加载 `capture_addon` + `browser_addon` 冒烟确认 `tls_clienthello` / `responseheaders` 钩子就绪。功能启发声明（非代码出处）见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
 ### v4.5.0 更新摘要（对比 v4.4.2：全站点通用兜底、浏览器登录态重试、已停运站点标注、直播链接录制与界面排版修复）
 
@@ -184,7 +251,7 @@
 - 请求头消毒：只保留必要请求头、清除控制字符；站点因此拒绝（400 / 403 / 416）时自动换回原始请求头重试一次（直链下载、直播 ffmpeg、yt-dlp 全链路）。
 - 下载限速 1MB/s（yt-dlp `--limit-rate 1M` + 直链 1MB/s 节流）、任务间延迟 1.5 秒、诊断日志脱敏（链接只留域名与路径、抹掉 Cookie / auth_key / signature 等值）、任务结束即删临时 cookies.txt、直播备选流最多试 1 个、切更高清晰度不再重复下载。
 
-**普通模式新增（借鉴开源项目思路，已在 README 致谢中标注出处）**
+**普通模式新增（功能启发，已在 README 功能启发声明中标注，非代码出处）**
 - HLS/DASH 分片并发 8 路（yt-dlp `--concurrent-fragments`，安全模式固定 1 路）。
 - 直链大文件（≥8MB 且服务器支持 Range）2–4 段多连接并行下载，每片重试/校验 Content-Range，服务端忽略 Range 时自动回退单连接断点续传；安全模式永不启用。
 - 直播首选流录制失败时，按 yt-dlp 给出的其它清晰度依次降档重试（最多 3 个备选）。
@@ -211,16 +278,20 @@
 - **多站点适配**：按分类列出 160 个网站（海外 91 个），每个网站单独适配 Cookie 域、登录态 Cookie 优先级、Origin / Referer 与媒体 CDN 域；v4.4.0 已全量移植 lux 剩余提取器与 DLR 剩余直播平台（`src/extra_extractors.py`），综合/视频站仍以 yt-dlp 为主引擎、失败后自动走原生兜底（B站/腾讯/AcFun/微博/小红书/西瓜/YouTube/TikTok 等均补齐二级兜底），纯直播站点与抖音/快手/好看走原生优先；未列出的普通网站只要播放标准媒体流也可通过通用嗅探或 yt-dlp 链接下载保存。
 - **退出清理**：默认关闭窗口时停止后台自动保存、结束本软件子进程并释放本软件端口，恢复普通联网；只清理本软件自己的进程和端口，不修改系统代理，也不影响其他代理软件。
 - **中英文界面**：设置页可在简体中文与 English 之间即时切换。
-- **下载稳定性**：断点续传、429/5xx 退避重试、超时子进程树清理、视频完整性校验、YouTube 人机验证自动切换解析通道重试；普通模式分片并发 8 路、大文件多连接 Range 分片、直播备选流降档重试。
-- **功能开关（默认全开）**：设置页提供 13 个独立开关（分片并发、多连接 Range、直播备选流、元数据/封面、安全模式限速 / 任务延迟 / 请求头消毒 / 日志脱敏 / 临时 Cookie / 直播保守降档 / 不重复升级、HLS 广告分片过滤、站点专用提取器），保存即热生效，不打断正在进行的任务。
+- **下载稳定性**：断点续传、429/5xx 退避重试、超时子进程树清理、视频完整性校验、YouTube 人机验证自动切换解析通道重试；普通模式分片并发 8 路、大文件多连接 Range 分片、直播备选流降档重试、VOD HLS 缺片严格报错、直播失败自动刷新源并退避重试、直链 HLS 失败后内置修复器重封装。
+- **无后缀媒体与安全透传**：无后缀 / text/plain / JSON / octet-stream 响应做有限正文嗅探（HLS/DASH/MP4/WebM/FLV 魔数与 JSON 媒体直链）；证书固定/系统更新/登录支付域默认走 TLS 透传隧道，避免个别站点或软件断网，可在高级选项追加规则或 `!host` 强制解密。
+- **识别记录与直播回看（v4.7.0）**：新增「识别记录」页签，按关键词 / 站点 / 类型 / 状态 / 最近天数过滤已保存与失败记录；右侧预览缩略图、完整信息和直播分段列表，双击分段即可回看。
+- **桌面通知（v4.7.0）**：保存完成、失败、直播开始/录制完成及链接下载完成后弹出系统托盘通知，可在设置中关闭。
+- **页面级深度嗅探 POC（v4.7.0）**：仅对白名单站点注入只读脚本，补充 DOM / 资源计时 / fetch / XHR 媒体线索并诊断 MSE / MediaRecorder / WebRTC；内置 10 个 POC 站点并支持自定义域名，默认开启、可关闭。
+- **功能开关（默认全开）**：设置页提供 21 个独立开关（原有 18 个 + v4.7.0 的识别记录、桌面通知、页面级深度嗅探；分片并发、多连接 Range、直播备选流、元数据/封面、安全模式限速 / 任务延迟 / 请求头消毒 / 日志脱敏 / 临时 Cookie / 直播保守降档 / 不重复升级、HLS 广告分片过滤、HLS 缺片严格报错、HLS 手动密钥修复、选择性 TLS 解密、正文嗅探、直播分段失败自动重试、站点专用提取器），保存即热生效，不打断正在进行的任务；下载中改变开关只影响之后新建的任务，进行中的任务沿用开始时的开关快照。
 
 ### 支持来源
 
 | 分类 | 数量 | 代表站点 |
 | --- | ---: | --- |
-| 国内视频平台 | 22 | 哔哩哔哩、西瓜视频、腾讯视频、爱奇艺、优酷、芒果TV、AcFun、央视网等 |
-| 国内短视频与社区 | 12 | 抖音、快手、微博、小红书、知乎视频、今日头条视频等 |
-| 国外综合视频 | 34 | YouTube、X、Vimeo、Dailymotion、Twitch、Rumble、Kick、Tubi、SOOP、CHZZK、Showroom、TwitCasting、17LIVE、LangLive、Picarto、Shopee Live 等 |
+| 国内视频平台 | 32 | 哔哩哔哩、西瓜视频、腾讯视频、爱奇艺、优酷、芒果TV、AcFun、央视网等 |
+| 国内短视频与社区 | 30 | 抖音、快手、微博、小红书、知乎视频、今日头条视频等 |
+| 国外综合视频 | 48 | YouTube、X、Vimeo、Dailymotion、Twitch、Rumble、Kick、Tubi、SOOP、CHZZK、Showroom、TwitCasting、17LIVE、LangLive、Picarto、Shopee Live 等 |
 | 国外短视频与社交 | 13 | TikTok、Instagram、Facebook、Reddit、VK、Pinterest、Threads 等 |
 | 新闻与媒体视频 | 26 | BBC、CNN、NBC News、Reuters、Sky News、DW、半岛电视台、TED、ESPN 等 |
 | 电视、课程与更多 | 11 | Arte、ARD Mediathek、ZDF、France.tv、RTVE、SVT Play、NRK TV、Udemy 等 |
@@ -235,6 +306,18 @@
   - **限时录制**：自定义 1–180 分钟；
   - **不录制直播**。
 - 支持浏览器嗅探到的 HLS / DASH / FLV 直播流，以及 YouTube、Twitch、Kick、斗鱼、虎牙等直播页面。
+- 录制中遇到签名过期、偶发 403/404、网络中断等可重试错误时，自动刷新直播源并退避重试（最多 3 次尝试），分段录制会保留此前已保存的分段；限时与不限时录制均带输出空闲看门狗，ffmpeg 挂死不会无限等待。
+
+### 识别记录、桌面通知与页面级深度嗅探（v4.7.0）
+
+- **识别记录页**：位于「链接下载」之后，可按关键词 / 站点 / 类型 / 状态 / 最近 1、3、7、30 天过滤；预览面板支持缩略图缓存（ffmpeg 抽帧）、失败原因、直播分段列表双击回看、播放 / 打开文件夹 / 复制路径 / 打开来源 / 清空记录。关闭「识别记录」开关后 worker / 插件不再写历史，页面隐藏记录。
+- **桌面通知**：保存完成、保存失败、直播开始/完成、链接下载完成/失败时通过系统托盘弹出通知；关闭后不补弹积压通知，退出时隐藏托盘图标。
+- **页面级深度嗅探（POC）**：设置页高级选项可填「页面深度嗅探域名」（如 `example.com, *.foo.com, !v.qq.com` 或直接粘贴 URL）；留空使用内置 10 个 POC 站点（西瓜、爱奇艺、腾讯视频、优酷、芒果TV、央视频、France24、腾讯新闻、小红书、微博）。只向白名单站点 HTML 注入只读脚本，捕获 DOM video/source、Resource Timing、fetch/XHR 媒体地址并诊断 MSE / MediaRecorder / WebRTC；MediaRecorder 停止时 ≤48 MB 的 Blob 可自动上传保存。规则保存后写入 `captureRoot/deep_sniff_hosts.txt` 热加载，仅影响下一次页面加载；不抓取 XHR 片段、不破坏 CSP（无 nonce 的 strict-dynamic 页面自动跳过注入）。上报与上传接口校验页面域名归属并限制体积，媒体地址去重后交给下载 worker。
+
+### 高级修复与透传（v4.6.0）
+
+- **TLS 透传**：设置页高级选项可填 `bank.example.com, *.paypal.com, !youtube.com`（`!host` 强制解密）；保存后下一次 TLS 握手即生效，也可以直接编辑 `captureRoot/tls_passthrough.txt` 触发热加载。
+- **HLS 手动密钥修复**：直链 `.m3u8` 主通道失败时，可用设置页「HLS 手动密钥 / HLS 手动 IV」（32 位 Hex、Base64 或 16 字节文本）修复 AES-128 加密或清单缺 KEY 的 HLS；支持主清单选最高码率、`EXT-X-MAP`、`BYTERANGE`、分片重试，自动重封装 MP4，失败保留 `.ts`。DRM/SAMPLE-AES 不支持；修复通道同样遵守 >1 GB 下载前确认规则。
 
 ### 运行与构建
 
@@ -271,7 +354,7 @@
 
 ### 代码来源与功能启发致谢
 
-本软件主引擎为 yt-dlp。以下将**代码来源**与**功能启发**分开列明：代码来源按各上游许可证直接移植/改造（版权归原作者所有，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 与 `licenses/`）；功能启发仅为功能设计方向参考，**不是代码出处/代码来源**，相关实现均为独立编写、未复制源代码。
+本软件主引擎为 yt-dlp。以下将**代码来源**与**功能启发**分开列明：代码来源按各上游许可证直接移植/改造（版权归原作者所有，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 与 `licenses/`）；功能启发仅为功能设计方向参考，**不是代码出处/代码来源**，新增代码均为独立重写、未复制源代码。
 
 **代码来源（按许可证移植/改造）**
 
@@ -286,9 +369,9 @@
 
 | 项目 | 许可证 | 功能启发内容 |
 | --- | --- | --- |
-| putyy/res-downloader | Apache-2.0 | 多线程分片下载方向 → 直链多连接 Range 分片 `_download_direct_parallel` |
-| xifangczy/cat-catch | GPL-3.0 | **仅功能启发、非代码出处，未复制代码**：媒体流嗅探与多线程分片下载方向 → 分片并发、功能开关列表 |
-| nilaoda/N_m3u8DL-RE | MIT | HLS/DASH 多线程分片方向 → `--concurrent-fragments` |
+| putyy/res-downloader | Apache-2.0 | 多线程分片下载方向 → 直链多连接 Range 分片 `_download_direct_parallel`；v4.6.0 选择性 MITM/敏感域名透传与资源类型分类方向；v4.7.0 页面级深度嗅探与媒体线索分类方向 |
+| xifangczy/cat-catch | GPL-3.0 | **仅功能启发、非代码出处，未复制代码**：媒体流嗅探与多线程分片下载方向 → 分片并发、功能开关列表；v4.6.0 无后缀/文本响应嗅探与 HLS 手动密钥/IV 修复方向；v4.7.0 识别记录/过滤/预览、桌面通知与页面级深度嗅探（DOM/资源计时/fetch-XHR/MSE/MediaRecorder/WebRTC 线索）方向 |
+| nilaoda/N_m3u8DL-RE | MIT | HLS/DASH 多线程分片方向 → `--concurrent-fragments`；v4.6.0 HLS 广告段过滤、KEY/MAP 状态保持与分片修复方向 |
 | BBDown | MIT | B站清晰度/通道切换方向、音轨/字幕语言选择方向 |
 
 > 猫抓（xifangczy/cat-catch）仅作为本项目的功能启发项目列出，**不是本项目的代码出处或代码来源**；本项目未移植、复制或改写其源代码。
@@ -307,6 +390,68 @@
 ---
 
 ## English
+
+### What's New in v4.9.0 (vs v4.8.0: Advanced features master switch + recommended downloader parameters picked from open-source peers)
+
+> Parameter values and feature direction reference cat-catch (GPL-3.0, **feature/parameter inspiration only, not a code source; no code copied**), res-downloader (Apache-2.0) and N_m3u8DL-RE (MIT); all new code is independently written. Feature flags 25 → 26 (new `advanced_features` master switch, ON by default).
+
+- **Advanced features master switch (`advanced_features`)**: placed first in the Settings feature-flag list; controls the whole Advanced capture options card and the recommended downloader parameters. When off, the advanced card is disabled with an orange notice and the backend runs on the recommended defaults: site allow/deny list, filename template, audio/subtitles, sections, live-from-start/segments/monitor, playlist, ad keywords, TLS passthrough, HLS custom key, deep-sniff hosts, manual queue mode and resource-filter rules are inactive; saved values are kept and restored when switched back on. Running tasks keep the flag snapshot taken when they started.
+- **Recommended downloader parameters (6 tunables in Advanced options with a Reset to recommended button)**: fragment concurrency **6** (cat-catch `m3u8Thread=6`), retries **7** (N_m3u8DL-RE `--download-retry-count 7`), socket timeout **30 s** (between yt-dlp 20 s and N_m3u8DL-RE 100 s), retry backoff base **500 ms** (cat-catch 500 ms), direct multi-part connections **3** (res-downloader `DownNumber=3`), minimum part size **1 MB** (res-downloader `MinPartSize=1MB`). Applied to yt-dlp (including the Bilibili fast path and metadata probe), direct resume/parallel Range downloads and the HLS repairer timeout; Safe mode stays conservative (2 retries / 4 fragment retries / single connection).
+- **Resource-filter default**: `capture_ext_block` now defaults to `ts,m4s,srt,vtt,ass` (inspired by cat-catch blocking HLS segments and subtitle fragments by default to reduce false hits).
+- **Config / save / runtime neutralization**: `DEFAULT_DOWNLOAD_PARAMS` and `DL_PARAM_LIMITS` validate all six values (fragment concurrency 1–16, retries 1–12, timeout 5–120 s, backoff 200–5000 ms, connections 2–8, min part 1–32 MB); `_worker_env`, `save_config` and `save_runtime_settings` emit recommended defaults and clear rule files when the master switch is off, and the addon/worker honor the hot switch.
+- **Verification**: `tests/test_v49_features.py` adds 10 tests; full pytest **675 passed**; `compileall`/`pyflakes` clean; offscreen GUI smoke and portable deployment verified. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for feature/parameter-inspiration notices.
+
+---
+
+### What's New in v4.8.0 (vs v4.7.0: unified task center, per-task controls, resource filter, manual queue mode, record batch actions and m3u8 cache / deep-sniff productization)
+
+> Feature direction only references cat-catch (GPL-3.0, **functional inspiration only, not a code source; no code copied**), res-downloader (Apache-2.0) and N_m3u8DL-RE (MIT); all new code is independently written. 4 new default-on, hot-switchable flags (total 21 → 25).
+
+- **Unified task center (`task_center`, new 7th tab)**: `src/task_store.py` persists `task_events.jsonl`, `browser_commands.jsonl` and `browser_commands_state.json`, merging auto-capture, page deep-sniff and link-queue tasks; filter by status/source/keyword; per-task start, pause, resume, cancel, retry, remove, clear finished, open file/folder and copy URL; choose Auto queue or Manual queue (task waits until confirmed) in Settings.
+- **Per-task control loop (worker control thread)**: `browser_worker.py` runs a dedicated control thread consuming commands; status follows saved/failed/cancelled/live progress in real time; pausing a queued task keeps it paused after the active task finishes and resume re-queues it; cancelling the active task terminates its download processes and cleans unfinished `.part` files without blocking later tasks; retry reuses the original task ID with a new job key and keeps HLS cache/direct-download paths.
+- **Resource filter (`resource_filter`)**: Settings support extension allow/block lists, MIME allow/block lists, min/max size (MB) and URL include/exclude regexes; invalid regex or inverted range are rejected on save; rules apply to auto capture, deep sniff and direct enqueue, filtered items emit `browser-filtered`; rules saved to root `resource_filter.json` and hot-loaded.
+- **Record batch management (`record_management`)**: select multiple records, copy selected URLs, retry failed records, remove selected records (records only; video files are kept); trigger a one-off deep sniff for any page URL.
+- **Deep sniff and m3u8 cache (`deep_sniff_cache`)**: deep-sniff hits enter the unified task center; one-off authorization (`captureRoot/deep_sniff_once.json`) allows only the target host and its subdomains with a short TTL; m3u8 responses are cached under `ROOT/m3u8_cache` with KEY clues and the worker passes cached playlists into HLS repair so token expiry/network refresh does not lose the playlist.
+- **Multi-link download queue**: link tab supports numbered queued downloads, pausing waiting tasks (moved to a paused queue), resume, cancelling the active/paused task and clearing waiting items; changing UI language is blocked while the queue runs to avoid losing queue state during rebuild.
+- **Config and validation**: `APP_VERSION = "4.8.0"`; `DEFAULT_FEATURE_FLAGS` adds `task_center`, `resource_filter`, `deep_sniff_cache`, `record_management` (all default on); `DEFAULT_CONFIG` adds `sniff_queue_mode` and `capture_ext_allow/block`, `capture_mime_allow/block`, `capture_size_min_mb/max_mb`, `capture_url_include/exclude`; `save_runtime_settings` stays backward-compatible and hot-pushes `DY_SNIFF_QUEUE_MODE` / `DY_RESOURCE_FILTER`.
+- **Verification**: `tests/test_v48_features.py` adds 23 tests; full pytest **665 passed**; real `browser_worker` subprocess integration passed (direct save, queue pause/resume, active cancel without blocking next, manual wait→start, retry mapping); offscreen GUI smoke covered 7 tabs, multi-link queue, record batch actions, settings roundtrip and deep-sniff entry. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for functional-inspiration notices.
+
+---
+
+### What's New in v4.7.0 (vs v4.6.0: capture records/filter/preview, live replay, desktop notifications, page-level deep-sniff POC, plus fixes found in self-testing)
+
+> Feature direction continues to draw functional inspiration only from cat-catch (GPL-3.0 — **functional inspiration only, not a code source; no code copied**) and res-downloader (Apache-2.0); all new code was written independently. Adds 3 default-ON hot-switchable feature flags (18 → 21 total); every new feature is on by default and can be turned off individually in Settings.
+
+- **Capture records page and preview (`capture_history`)**: new "Capture records" tab after Link download. Filters by keyword, site, kind (web/live/link), status (saved/failed/skipped) and recent 1/3/7/30 days; the table lists time, site, title, kind, status, size and path; the side preview shows a thumbnail (ffmpeg frame grab cached by path + size + mtime), full metadata and a live-segment list. Double-click a live segment or press Play to replay, plus Open folder / Copy path / Open source / Clear history. While the tab is open, history file changes auto-refresh without clearing the current filters.
+- **Saved/failed history coverage**: `browser_worker` and `browser_addon` now write history on success, failure (with error reason) and skipped live-disabled jobs; failed/skipped live entries are normalized to `kind = "live"`. Turning `capture_history` off stops new history writes in the worker/addons and hides records with a disabled notice in the UI. Loading normalizes legacy rows and displays up to the latest 800 entries.
+- **Desktop notifications (`desktop_notifications`)**: `QSystemTrayIcon` notifications for save complete (site/size), live recording start/finish, save failure (reason) and link download finish/failure. Polls incremental `auto_log.jsonl` events, at most 4 per round, never repeats an offset; disabling the switch skips the backlog (re-enabling never replays old events) and closing the window hides/cleans the tray icon. Notification failures degrade silently and never affect saving.
+- **Page-level deep-sniff POC (`page_deep_sniff`, implemented in `browser_addon.py`)**: injects a read-only script only into whitelisted-site HTML responses to collect DOM video/source, Resource Timing media URLs and page fetch/XHR media URLs, and diagnose MSE / MediaRecorder / WebRTC clues; MediaRecorder Blobs up to 48 MB are uploaded when recording stops. Ten built-in POC hosts (ixigua.com, iqiyi.com, v.qq.com, youku.com, mgtv.com, yangshipin.cn, france24.com, news.qq.com, xiaohongshu.com, weibo.com); Advanced Settings adds a "Page deep-sniff hosts" field (`example.com`, `*.domain`, `!host` to exclude a built-in site, or a pasted URL), saved to `captureRoot/deep_sniff_hosts.txt` and hot-reloaded; `DY_DEEP_SNIFF_HOSTS` env is also supported. Injection is byte-safe for UTF-8/GBK, reuses a CSP nonce, and skips compressed responses, XHR fragments and strict-dynamic pages without a nonce. Synthetic endpoints `/__dy_deep_sniff.js`, `/__dy_deep_report` and `/__dy_deep_upload` exist only inside this app's proxy; report/upload validate that `page` belongs to the request host and cap size (128 KB report, 48 MB upload); media clues are deduplicated into the worker queue and logged via `deep-sniff-hit` / `deep-sniff-diag` / `deep-sniff-saved` plus history records.
+- **Bugs found and fixed during self-testing**:
+  - The GUI notification poll reversed the `(new_offset, events)` tuple returned by `read_autolog_since()`, so notifications never appeared; fixed with a regression test.
+  - `CAPTURE_ROOT` did not prefer `DY_CAPTURE_ROOT`, so `app_core` and `browser_addon`/`browser_worker` could split history paths in tests/custom capture roots; unified to honor `DY_CAPTURE_ROOT` first.
+  - Removed a duplicate `app_core.autolog_size()` definition that shadowed the new implementation, and fixed a mistyped `self._msg_default` attribute back to `self.msg_default` during GUI initialization.
+  - Live replay part parsing now accepts bracketed numbers such as `[part03]`; grouping requires an exact site match and returns no parts for an empty title base, preventing cross-site or empty-title mixes.
+  - Failed/skipped live history rows now use `kind = "live"` so the Live filter does not miss them.
+  - The deep-sniff upload endpoint did not validate the `page` host; it now shares the report endpoint's host-ownership check and blanks foreign origins.
+  - Record auto-refresh now snapshots the history file signature before reading (new writes during a read are picked up next poll); thumbnail temp files include process/thread IDs so concurrent frame grabs of the same video cannot collide.
+- **Config, UI and compatibility**: `APP_VERSION = "4.7.0"`; `DEFAULT_CONFIG` adds `deep_sniff_hosts` validated by `validate_config`; `DEFAULT_FEATURE_FLAGS` adds `capture_history`, `desktop_notifications`, `page_deep_sniff` (all `True`); `save_config` atomically syncs `feature_flags.json` and `deep_sniff_hosts.txt`; `translate_event` adds `deep-sniff-hit` / `deep-sniff-diag` / `deep-sniff-saved`. No new third-party packages beyond existing PySide6 / ffmpeg.
+- **Validation**: new `tests/test_v47_features.py` with 19 tests (default flags/config, rule normalization/validation, record filtering/sorting, live-part grouping, thumbnail cache/ffmpeg fallback, incremental log, notification event mapping, worker history success/failure/skipped live kind, deep-sniff rules/injection/routing/report/upload/host check/switch, GUI notification poll regression); full pytest **642 passed** (623 in v4.6.0), `pyflakes` / `compileall` clean; offscreen `--smoke` passed in Chinese and English, and an offscreen GUI integration script verified 6 tabs, record filtering/preview/live parts, thumbnails, settings save/reset, toggling all three switches off/on, and notifications (2 shown, deduplicated, none after disabling). Functional-inspiration credits are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
+---
+
+### What's New in v4.6.0 (vs v4.5.0: selective TLS passthrough, body/magic sniffing, HLS ad state machine, live self-healing retries, manual HLS key repair and audit hardening)
+
+> This release was functionally inspired by cat-catch (GPL-3.0 — functional inspiration only, not a code source; no code copied), res-downloader (Apache-2.0) and N_m3u8DL-RE (MIT); all new code was written independently. Adds 5 default-ON hot-switchable feature flags (13 → 18 total).
+
+- **Selective TLS decryption (`selective_mitm`)**: a new `BrowserCapture.tls_clienthello` hook sets `ignore_connection=True` for matching hosts so mitmproxy tunnels the raw TLS stream instead of intercepting it, preventing breakage for certificate-pinned, OS-update, login and payment hosts/apps. Built-in passthrough covers Google sign-in/APIs, Apple/iCloud, Microsoft/Windows Update, Mozilla and common ad/analytics hosts. Advanced Settings adds a "TLS passthrough hosts" field (`example.com`, `*.example.com`, `!host` to force decryption; later rules win), written to `captureRoot/tls_passthrough.txt` and hot-reloaded on the next TLS handshake (no auto-save restart); passthrough logs are deduplicated per host for 10 minutes.
+- **Extensionless / text / JSON media sniffing (`media_body_sniff`)**: limited body sniffing for extensionless, `text/plain`, `application/json` and `application/octet-stream` 200/206 responses up to 16 MiB — detects `#EXTM3U` (master vs media playlist, live hint), `<MPD`, MP4/fMP4/WebM/FLV magic, and up to 4 media URLs inside JSON (skipping ad/analytics paths). Responses already identified by URL suffix or Content-Type are never read for sniffing; TS segments are not treated as videos. `_MEDIA_EXT_RE` covers mp4/m4v/m3u8/mpd/webm/flv/mov/mkv.
+- **Large-media streaming and memory protection**: `responseheaders` marks large/AV responses with `resp.stream=True` and `dy_streamed`; 8–16 MiB unknown octet-stream stays sniffable, while >16 MiB and **chunked / no-Content-Length binary, untyped or media-suffix responses** are streamed directly so mitmproxy never buffers a whole video in RAM/temp disk.
+- **HLS ad state machine and strict missing fragments (`hls_ad_filter` / `hls_strict_fragments`)**: ad removal uses a state machine that keeps `#EXT-X-KEY` / `#EXT-X-MAP` state tags while dropping CUE-OUT…CUE-IN and keyword-matched ad segments (content keys after ads still override correctly), handles UTF-8 BOM playlists and absolutizes segment and `URI="..."` attributes. VOD HLS adds yt-dlp `--abort-on-unavailable-fragments` so missing fragments fail and trigger repair/fallback instead of silently producing partial videos (live streams unaffected).
+- **Live segment failure recovery (`live_segment_recover`)**: retryable failures (expired signatures, transient 403/404/timeouts, disconnects) get up to 3 attempts: page-based jobs re-resolve the live source between attempts, recompute cookies for the actual stream URL, strip cookies when multiple inputs span different registrable domains, and back off via `DY_LIVE_RETRY_DELAY` (default 0.8s, capped 5s). Timed and unlimited recordings share a stderr-drain thread plus output-growth watchdog (timed mode also has a hard deadline) so ffmpeg cannot hang forever.
+- **Manual HLS key repair and remux (`hls_manual_repair`, new `src/hls_repair.py`)**: when the primary yt-dlp path fails on a direct `.m3u8`, the built-in repairer takes over — master playlist picks the highest bandwidth, supports `EXT-X-KEY` (AES-128/NONE), `EXT-X-MAP`, `EXT-X-BYTERANGE`, media-sequence-derived IV, key rotation and segment retries. Advanced Settings adds HLS custom key / IV fields (32-hex, Base64 or 16-byte text; custom key overrides only when the playlist declares encryption, otherwise tried only if the payload does not look like media). Decrypted data is validated by TS/fMP4/ADTS magic; wrong keys fail loudly. Output is remuxed to faststart MP4 with ffmpeg (no re-encode), keeping a playable `.ts` on failure. Headers are passed through (sanitized in Safe mode); proxy policy is strict (non-HTTP(S) upstream proxy is refused instead of silently leaking the real IP); cross-host redirects strip Cookie/Authorization/Origin; the >1 GB confirmation rule is honored and repair is not started again after the main path was cancelled/timed out; invalid repair outputs are deleted.
+- **Audit fixes in the new code**: known media skips body sniffing (prevents loading chunked `.mp4`/octet-stream into memory); chunked binary is streamed; live refresh re-strips cross-domain cookies via the shared `_strip_cross_domain_cookie`; `hls_repair` refuses unsupported proxies rather than falling back to direct, does not force custom-key decryption on unencrypted segments, parses whitespace-padded 16-byte keys consistently, always rejects truncated BYTERANGE responses (with retries), retries `EXT-X-MAP`, strips credentials on cross-host redirects; `_save_direct_job` skips repair after cancellation/timeout and validates/cleans repair output with `_quick_file_ok`; ad filtering keeps KEY/MAP state and strips BOM; Settings text matches actual sniffing behavior; unused imports and redundant checks removed.
+- **Config and UI**: `APP_VERSION = "4.6.0"`; `DEFAULT_CONFIG` adds `tls_passthrough`, `hls_custom_key`, `hls_custom_iv` with validation; worker env adds `DY_TLS_PASSTHROUGH` / `DY_HLS_CUSTOM_KEY` / `DY_HLS_CUSTOM_IV`; Settings card 5 adds TLS passthrough input and password-style HLS key/IV fields with save/reset/hot-reload handling; Chinese/English event translations add `tls-passthrough` and `hls-repair-saved`.
+- **Validation**: new `tests/test_v46_features.py` with 33 tests (config/validation, TLS rule matching/hot reload, clienthello passthrough, streaming boundaries/chunked, magic/JSON sniffing, known-media skip, ad KEY/MAP state and BOM, VOD abort args, live refresh/retry/non-retry/flag/cross-domain cookie, HLS parsing and local HTTP end-to-end repair, AES-128 and custom key, wrong key, BYTERANGE/MAP, proxy refusal, redirect credential stripping, >1 GB confirm and skip after main-path decline, output validation cleanup); full suite **623 passed**, `pyflakes`/`compileall` clean. Real portable-runtime `cryptography` + real `ffmpeg.exe` end-to-end test with AES-128 TS segments (successful remux to a decodable MP4; large-file callback refusal produces no file) and a real mitmproxy 12.3.2 addon load smoke test confirming `tls_clienthello` / `responseheaders` hooks. Functional-inspiration credits (not code sources) are recorded in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ### What's New in v4.5.0 (vs v4.4.2: universal page fallback, browser-login retry, offline-site labels, native live-link recording and UI layout fix)
 
@@ -472,16 +617,20 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the full itemized list.
 - **Site adapters**: 160 named sites (91 overseas) grouped by category, each with dedicated cookie domains, auth-cookie priorities, Origin / Referer and media CDN domains. v4.4.0 has ported every remaining lux extractor and DLR live platform (`src/extra_extractors.py`); comprehensive/video sites keep yt-dlp full extractors first and fall back to native parsers (Bilibili/Tencent/AcFun/Weibo/Xiaohongshu/Xigua/YouTube/TikTok now all have secondary fallbacks), while live-only sites plus Douyin/Kuaishou/Haokan are native-first. Unlisted ordinary sites playing standard media streams can still be captured by generic sniffing or yt-dlp link download.
 - **Exit cleanup**: by default closing the window stops background auto-save, terminates this app's child processes and releases its ports, restoring normal networking. Only this app's own processes and ports are touched; the system proxy and other proxy tools are never modified.
 - **Bilingual UI**: switch between Simplified Chinese and English without restarting.
-- **Reliability**: resumable downloads, 429/5xx backoff retries, timeout process-tree cleanup, video integrity validation, automatic YouTube anti-bot channel fallback; 8-way fragment concurrency, multi-connection range download for large files and lower-quality live stream retries in Normal mode.
-- **Feature switches (all on by default)**: 13 independent switches in Settings (fragment concurrency, range parts, live backups, metadata/thumbnail, Safe mode rate limit / task delay / header sanitizing / log redaction / temporary cookies / strict live fallback / no re-download on upgrade, HLS ad-segment filtering, per-site extractors); applied live on save without interrupting running tasks.
+- **Reliability**: resumable downloads, 429/5xx backoff retries, timeout process-tree cleanup, video integrity validation, automatic YouTube anti-bot channel fallback; 8-way fragment concurrency, multi-connection range download for large files, lower-quality live stream retries, strict VOD HLS fragment errors, live source refresh with backoff retry, and built-in remux repair after direct HLS failure in Normal mode.
+- **Extensionless sniffing and safe passthrough**: limited body sniffing for extensionless / text/plain / JSON / octet-stream responses (HLS/DASH/MP4/WebM/FLV magic and JSON media URLs); TLS passthrough by default for certificate-pinned, OS-update, login and payment hosts to prevent connectivity breakage, with custom rules or `!host` forced decryption in Advanced Settings.
+- **Capture records and live replay (v4.7.0)**: a new "Capture records" tab filters saved/failed records by keyword, site, kind, status and recent days; the preview shows a thumbnail, metadata and live segments, and double-clicking a segment replays it.
+- **Desktop notifications (v4.7.0)**: system-tray notifications for save complete/failure, live recording start/finish and link download completion; can be disabled in Settings.
+- **Page-level deep-sniff POC (v4.7.0)**: read-only script injected only on whitelisted sites to collect DOM / Resource Timing / fetch / XHR media clues and diagnose MSE / MediaRecorder / WebRTC; 10 built-in POC hosts plus custom hosts, on by default and switchable.
+- **Feature switches (all on by default)**: 21 independent switches in Settings (original 18 plus v4.7.0 capture history, desktop notifications and page-level deep sniff; fragment concurrency, range parts, live backups, metadata/thumbnail, Safe mode rate limit / task delay / header sanitizing / log redaction / temporary cookies / strict live fallback / no re-download on upgrade, HLS ad-segment filtering, strict HLS fragment errors, manual HLS key repair, selective TLS decryption, body sniffing, live segment recovery, per-site extractors); applied live on save without interrupting running tasks. Switching during a download only affects tasks created afterwards; in-flight tasks keep their start-time snapshot.
 
 ### Supported Sources
 
 | Category | Count | Examples |
 | --- | ---: | --- |
-| China video platforms | 22 | Bilibili, Xigua, Tencent Video, iQIYI, Youku, Mango TV, AcFun, CCTV, and more |
-| China short video & social | 12 | Douyin, Kuaishou, Weibo, Xiaohongshu, Zhihu Video, Toutiao Video, and more |
-| Global video platforms | 34 | YouTube, X, Vimeo, Dailymotion, Twitch, Rumble, Kick, Tubi, SOOP, CHZZK, Showroom, TwitCasting, 17LIVE, LangLive, Picarto, Shopee Live, and more |
+| China video platforms | 32 | Bilibili, Xigua, Tencent Video, iQIYI, Youku, Mango TV, AcFun, CCTV, and more |
+| China short video & social | 30 | Douyin, Kuaishou, Weibo, Xiaohongshu, Zhihu Video, Toutiao Video, and more |
+| Global video platforms | 48 | YouTube, X, Vimeo, Dailymotion, Twitch, Rumble, Kick, Tubi, SOOP, CHZZK, Showroom, TwitCasting, 17LIVE, LangLive, Picarto, Shopee Live, and more |
 | Global short video & social | 13 | TikTok, Instagram, Facebook, Reddit, VK, Pinterest, Threads, and more |
 | News & media video | 26 | BBC, CNN, NBC News, Reuters, Sky News, DW, Al Jazeera, TED, ESPN, and more |
 | TV, courses & more | 11 | Arte, ARD Mediathek, ZDF, France.tv, RTVE, SVT Play, NRK TV, Udemy, and more |
@@ -496,6 +645,18 @@ See [`docs/User Guide (EN).txt`](docs/User%20Guide%20%28EN%29.txt) for the compl
   - **Timed recording**: custom 1–180 minutes;
   - **Do not record live streams**.
 - Supports sniffed HLS / DASH / FLV live streams and live pages such as YouTube, Twitch, Kick, Douyu, Huya, and others.
+- Retryable failures (expired signatures, transient 403/404, disconnects) refresh the live source and retry with backoff (up to 3 attempts); segmented recording keeps previously saved parts. Both timed and unlimited recording use an output-idle watchdog so a stuck ffmpeg cannot wait forever.
+
+### Capture Records, Desktop Notifications and Page-Level Deep Sniff (v4.7.0)
+
+- **Capture records tab**: sits after Link download and filters by keyword / site / kind / status / recent 1, 3, 7 or 30 days; the preview panel supports cached thumbnails (ffmpeg frame grab), failure reason, a live-segment list with double-click replay, and Play / Open folder / Copy path / Open source / Clear history. Turning the Capture records switch off stops worker/addon history writes and hides records in the page.
+- **Desktop notifications**: system-tray notifications on save complete, save failure, live start/finish and link download finish/failure; after disabling, backlog events are not replayed, and the tray icon is hidden on exit.
+- **Page-level deep sniff (POC)**: Advanced Settings offers "Page deep-sniff hosts" (e.g. `example.com, *.foo.com, !v.qq.com` or a pasted URL); empty uses the 10 built-in POC hosts (Xigua, iQiyi, Tencent Video, Youku, Mango TV, Yangshipin, France24, Tencent News, Xiaohongshu, Weibo). A read-only script is injected only into whitelisted HTML to capture DOM video/source, Resource Timing, fetch/XHR media URLs and diagnose MSE / MediaRecorder / WebRTC; MediaRecorder Blobs up to 48 MB are uploaded automatically on stop. Rules are saved to `captureRoot/deep_sniff_hosts.txt` and hot-reloaded for the next page load; XHR fragments are not captured, CSP nonces are reused, and strict-dynamic pages without a nonce are skipped. Report/upload endpoints validate page host ownership and cap body size; media URLs are deduplicated into the download worker queue.
+
+### Advanced Repair and Passthrough (v4.6.0)
+
+- **TLS passthrough**: Advanced Settings accepts entries such as `bank.example.com, *.paypal.com, !youtube.com` (`!host` forces decryption); changes apply on the next TLS handshake after saving, or edit `captureRoot/tls_passthrough.txt` for hot reload.
+- **Manual HLS key repair**: when the primary path fails on a direct `.m3u8`, use "HLS custom key / HLS custom IV" in Settings (32-hex, Base64 or 16-byte text) to repair AES-128-encrypted playlists or playlists missing a KEY line. Supports master-playlist highest bandwidth, `EXT-X-MAP`, `BYTERANGE`, segment retries, automatic MP4 remux, and `.ts` fallback. DRM/SAMPLE-AES is unsupported; the repair path also honors the >1 GB download confirmation rule.
 
 ### Running and Building
 
@@ -547,9 +708,9 @@ The primary engine is yt-dlp. The list is split into **code sources** and **func
 
 | Project | License | Functional inspiration |
 | --- | --- | --- |
-| putyy/res-downloader | Apache-2.0 | Multi-threaded chunked download direction → `_download_direct_parallel` range parts |
-| xifangczy/cat-catch | GPL-3.0 | **Functional inspiration only, not a code source; no code copied**: media sniffing and multi-threaded chunk download direction → fragment concurrency, feature switch list |
-| nilaoda/N_m3u8DL-RE | MIT | Multi-threaded HLS/DASH fragment direction → `--concurrent-fragments` |
+| putyy/res-downloader | Apache-2.0 | Multi-threaded chunked download direction → `_download_direct_parallel` range parts; v4.6.0 selective MITM / sensitive-host passthrough and resource-type classification direction; v4.7.0 page-level deep-sniff and media-clue classification direction |
+| xifangczy/cat-catch | GPL-3.0 | **Functional inspiration only, not a code source; no code copied**: media sniffing and multi-threaded chunk download direction → fragment concurrency, feature switch list; v4.6.0 extensionless/text response sniffing and manual HLS key/IV repair direction; v4.7.0 capture records/filter/preview, desktop notifications and page-level deep-sniff (DOM/Resource Timing/fetch-XHR/MSE/MediaRecorder/WebRTC clues) direction |
+| nilaoda/N_m3u8DL-RE | MIT | Multi-threaded HLS/DASH fragment direction → `--concurrent-fragments`; v4.6.0 HLS ad-segment filtering, KEY/MAP state preservation and segment repair direction |
 | BBDown | MIT | Bilibili quality/channel switching direction, audio/subtitle language selection direction |
 
 > cat-catch (xifangczy/cat-catch) is listed here only as functional inspiration. It is **not a code source or code attribution for this project**, and none of its source code was ported, copied or adapted.

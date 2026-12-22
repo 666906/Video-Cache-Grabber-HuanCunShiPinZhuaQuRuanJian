@@ -1,5 +1,5 @@
-缓存视频抓取软件 v4.5.0（便携版）使用说明
-Cache Video Capture v4.5.0 (Portable) — Bilingual User Guide
+缓存视频抓取软件 v4.9.0（便携版）使用说明
+Cache Video Capture v4.9.0 (Portable) — Bilingual User Guide
 ============================================================
 
 【作者水印 / Author Watermark】作者：Glum Ghost (666906) · GitHub：https://github.com/666906（欢迎关注 / Follow） · 邮箱：1909572420@qq.com
@@ -7,6 +7,14 @@ Cache Video Capture v4.5.0 (Portable) — Bilingual User Guide
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 一、中文说明
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+【v4.9.0 新增摘要】设置页「功能开关」置顶新增「高级功能总开关」：一键总控高级抓取选项卡片与下载器推荐参数，关闭后界面停用并变橙色提示，后台统一按推荐默认值执行且保留已保存配置，重新开启即恢复；新增下载器推荐参数（分片并发 6 路、重试 7 次、超时 30 秒、退避 500ms、直链并行连接 3 路、最小分片 1MB），可在高级抓取选项逐项调整或点「恢复推荐参数」，仅功能/参数启发自猫抓（m3u8Thread=6 等，非代码出处）/ res-downloader（DownNumber=3、MinPartSize=1MB）/ N_m3u8DL-RE（重试 7 次），安全模式保持更保守策略；资源过滤默认屏蔽 `ts,m4s,srt,vtt,ass`；功能开关 25 → 26 个，全部默认开启可热关闭；详见 THIRD_PARTY_NOTICES.md。
+
+【v4.8.0 新增摘要】新增第 7 个页签「任务中心」：统一管理自动抓取、深度嗅探与链接任务，支持筛选及开始/暂停/继续/取消/重试/移除/清空已结束/打开文件与复制链接；新增逐任务控制（worker 控制线程，取消活动任务会终止下载进程并清理未完成分片，不阻塞后续任务）；设置页新增「自动入队 / 手动入队」模式和资源过滤（扩展名/MIME 白黑名单、体积上下限、URL 包含/排除正则，非法规则保存时拦截）；识别记录支持多选、复制链接、重试失败、移除记录（不删视频文件）；支持任意网页一次性深度嗅探授权与 m3u8 响应缓存（离线解析清单并提取 KEY 线索）；链接下载改为多链接顺序队列（暂停等待/继续/取消/清空等待）；功能开关 21 → 25 个，全部默认开启可热关闭；功能启发自猫抓（cat-catch，仅功能启发、非代码出处、未复制代码）/ res-downloader / N_m3u8DL-RE，详见 THIRD_PARTY_NOTICES.md。
+
+【v4.7.0 新增摘要】新增「识别记录」页签：按关键词/站点/类型/状态/最近天数过滤已保存与失败记录，右侧预览缩略图、完整信息和直播分段列表（双击回看），支持播放/打开文件夹/复制路径/打开来源/清空记录，停留在本页时新记录自动刷新；新增桌面通知：保存完成/失败、直播开始/完成、链接下载完成/失败弹出系统托盘通知；新增页面级深度嗅探 POC（默认仅对内置 10 个 POC 站点，可在高级选项追加/排除域名）：只读脚本采集 DOM/Resource Timing/fetch/XHR 媒体线索，诊断 MSE/MediaRecorder/WebRTC，MediaRecorder 停止时 ≤48MB Blob 自动上传保存；功能开关 18 → 21 个，全部默认开启可热关闭；本轮修复通知轮询解包顺序、CAPTURE_ROOT 环境变量优先级、直播历史归类/回看分组、深度嗅探上传来源校验、缩略图并发临时文件与记录刷新签名竞态等问题。功能启发自猫抓（cat-catch，仅功能启发、非代码出处、未复制 GPL 代码）/ res-downloader，详见 THIRD_PARTY_NOTICES.md。
+
+【v4.6.0 新增摘要】选择性 TLS 透传（证书固定/系统更新/登录支付域直连隧道，防断网，可在高级选项追加规则或 !host 强制解密）；无后缀/文本/JSON 响应有限正文嗅探（HLS/DASH/MP4/WebM/FLV 魔数与 JSON 媒体直链，8–16MiB 边界与 chunked 流式保护）；HLS 广告状态机（保留 KEY/MAP，支持 BOM）与 VOD 缺片严格报错；直播失败自动刷新源并退避重试（最多 3 次，限时/不限时空闲看门狗）；直链 HLS 失败后内置修复器（手动密钥/IV、AES-128、EXT-X-MAP、BYTERANGE、分片重试、ffmpeg 重封装 MP4 / 回退 TS）；功能开关 13 → 18 个，全部默认开启可热关闭；功能启发自猫抓（cat-catch，非代码出处、未复制 GPL 代码）/ res-downloader / N_m3u8DL-RE，详见 THIRD_PARTY_NOTICES.md。
 
 【v4.5.0 修复摘要】通用页面兜底扩展到所有可用非纯直播注册站点（支持内嵌 JSON 状态 / data-src / contentUrl / MPD）；链接下载在没有 Cookie jar 且 yt-dlp 失败后，Windows 下自动用 Edge/Chrome 登录 Cookie 重试；半次元和连接直播标注为已停运（可用 158 站）；网页视频页改为可滚动布局并精简文案，修复控件重叠挤压。
 
@@ -23,6 +31,7 @@ Cache Video Capture v4.5.0 (Portable) — Bilingual User Guide
 - 自动保存：开启/停止、已保存视频、打开文件夹、检查与日志。
 - 网页视频：选择 Edge / Chrome / 哔哩哔哩客户端，查看状态和保存记录（灰色未开启，绿色运行中）。
 - 链接下载：粘贴链接下载；默认自动识别剪贴板中的抖音链接。
+- 识别记录（v4.7.0）：按关键词/站点/类型/状态/最近 1、3、7、30 天过滤记录；右侧预览缩略图、完整信息与直播分段列表，双击分段回看；支持播放、打开文件夹、复制路径、打开来源、清空记录。
 - 功能介绍：软件内功能说明。
 - 设置：界面语言、保存位置、程序路径、服务端口、画质、直播录制、抓取模式、清晰度替换等。
 
@@ -32,7 +41,7 @@ Cache Video Capture v4.5.0 (Portable) — Bilingual User Guide
 - Edge / Chrome：识别网页视频、Cookie、播放器接口与媒体流；支持 B站分 P、DASH（.mpd）。
 - 清晰度切换：默认用高清新版替换旧低清；设置关闭「清晰度升级时自动替换旧视频」后，旧文件改名为「原名_旧版」保留。
 - 切换视频：站内跳转、推荐流、合集/分 P/剧集切换分别保存，旧分片不会混入新视频，同一视频不重复保存。
-- 直播：支持 HLS / DASH / FLV 直播流及 YouTube、Twitch、Kick、斗鱼、虎牙等直播页。默认不限时录到直播结束；可设限时 1–180 分钟或不录制。断流或约 2 分钟无新数据自动保存；输出 MP4，失败则保留可播放的 .ts。付费 DRM、加密直播、验证码/登录限制不支持。
+- 直播：支持 HLS / DASH / FLV 直播流及 YouTube、Twitch、Kick、斗鱼、虎牙等直播页。默认不限时录到直播结束；可设限时 1–180 分钟或不录制。断流或约 2 分钟无新数据自动保存；输出 MP4，失败则保留可播放的 .ts。录制中遇到签名过期、偶发 403/404、网络中断等可重试错误时自动刷新直播源并退避重试（最多 3 次尝试），分段录制保留已保存的分段；限时与不限时录制均带空闲看门狗。付费 DRM、加密直播、验证码/登录限制不支持。
 - 链接下载：抖音分享链接保存无水印原片；其他站点用内置 yt-dlp + ffmpeg 合并 H.264/AAC。
 - 共 160 个网站分类适配（海外 91 个）（完整名单见下）；未列出的普通网站只要播放标准媒体流也会自动嗅探。部分站点需先在浏览器登录；海外站点需先连接电脑上的外部网络（软件不修改系统代理）。不绕过 DRM、付费内容、登录或验证码。
 
@@ -73,7 +82,15 @@ Cache Video Capture v4.5.0 (Portable) — Bilingual User Guide
 - 安全模式直播降档更保守：直播失败时最多只降档尝试 1 个备选流。
 - 安全模式不因切清晰度重复下载：安全模式下把同一视频切到更高清晰度时不再额外下载/替换已保存版本。
 - 开关生效方式：点「保存设置」后立即写入开关文件；正在进行的任务沿用开始时的设置，之后新建的任务按新开关执行，无需重启软件，也不会打断正在进行的下载或录制。反复开关不会产生重复任务或损坏配置。
-- HLS 广告分片过滤（v4.0.0 新增，默认开）：录制/下载 HLS 时剔除 CUE-OUT～CUE-IN 广告段分片与命中广告关键词的分片，过滤失败自动回退原始地址重试，不影响正常保存。
+- HLS 广告分片过滤（v4.0.0 新增，默认开）：录制/下载 HLS 时剔除 CUE-OUT～CUE-IN 广告段分片与命中广告关键词的分片，保留广告段的 KEY/MAP 状态标签并支持带 BOM 清单；过滤失败自动回退原始地址重试，不影响正常保存。
+- HLS 缺片严格报错（v4.6.0，默认开）：VOD HLS 下载缺片时直接报错并回退/进入修复，不再静默跳过缺失分片生成残缺视频（直播流不受影响）。
+- HLS 手动密钥修复与重封装（v4.6.0，默认开）：直链 HLS 主通道失败时启用内置修复器，支持手动密钥/IV、EXT-X-MAP、BYTERANGE、分片重试、AES-128 解密与 ffmpeg 重封装（不处理 DRM）；同样遵守 >1GB 下载询问。
+- 选择性 TLS 解密（v4.6.0，默认开）：内置透传证书固定/系统更新/登录支付类域名，避免个别站点或软件因证书校验失败断网；可在高级选项追加透传域名，!host 强制解密；关闭后恢复全部 TLS 解密。
+- 无后缀/文本/JSON 媒体正文嗅探（v4.6.0，默认开）：对无后缀、text/plain、application/json、octet-stream 响应做有限正文嗅探，识别 #EXTM3U、<MPD、MP4/WebM/FLV 魔数以及 JSON 里的媒体直链（TS 分片不按视频嗅探；已知媒体不读正文）。
+- 直播分段失败自动刷新与退避重试（v4.6.0，默认开）：直播录制遇到签名过期、偶发 403/404/超时或断流时，自动刷新直播源并退避重试（最多 3 次尝试）；限时/不限时录制均启用空闲看门狗，避免卡死。
+- 识别记录（v4.7.0，默认开）：保存成功、失败和直播关闭跳过时写入下载历史；关闭后 worker/插件不再写新历史，记录页隐藏旧记录并提示已关闭；可在「识别记录」页过滤、预览缩略图与直播分段回看。
+- 桌面通知（v4.7.0，默认开）：保存完成、保存失败、直播开始/录制完成、链接下载完成/失败时弹出系统托盘通知（一轮最多 4 条、不重复）；关闭后不补弹积压通知，退出时隐藏托盘图标。
+- 页面级深度嗅探（v4.7.0，默认开）：仅对白名单站点 HTML 注入只读脚本，采集 DOM video/source、Resource Timing、fetch/XHR 媒体地址并诊断 MSE/MediaRecorder/WebRTC；内置 10 个 POC 站点（西瓜、爱奇艺、腾讯视频、优酷、芒果TV、央视频、France24、腾讯新闻、小红书、微博），可在高级选项追加域名或用 !host 排除；上报/上传校验页面域名归属并限制体积，媒体地址去重入队，MediaRecorder ≤48MB Blob 自动保存；有 CSP nonce 会复用，无 nonce 的 strict-dynamic 页面自动跳过注入。
 - 站点专用提取器（v4.4.1，默认开）：按站点选择最强提取方案，只读取站点公开页面/接口本来就发送给普通播放器的媒体地址，不破解 DRM、不绕过付费墙/登录/验证码；未命中或原生直链下载失败会自动回退 yt-dlp 通用解析，原本能下的链接不会变差。
   · 走 yt-dlp 上游完整提取器（v4.4.0 中全部海外注册站也保持 yt-dlp 第一优先）：哔哩哔哩（WBI、DASH 1080P+/4K、多 P、番剧、字幕，保留本软件 backupUrl 高速 CDN 补丁）、腾讯视频（cKey 多档 HLS/MP4 + 字幕）、AcFun（多清晰度 m3u8 + 番剧）、微博、小红书、西瓜视频、YouTube（多客户端/JS 挑战/字幕/直播）、TikTok（web/app API 多清晰度）、Twitch、Vimeo、Dailymotion、Reddit 等海外站点；虎牙视频也走 yt-dlp。
   · 海外站点二级原生兜底（v4.4.0 移植）：yt-dlp 失败后自动调用海外适配层（移植自 lux / Douyin_TikTok_Download_API / DouyinLiveRecorder 的页面/接口解析）：17 个海外视频专属解析器（YouTube、X/Twitter、Facebook、Instagram、TikTok、Vimeo、Reddit、Pinterest、Tumblr、VK、Odysee、BitChute、Rumble、Threads、OK.ru、Kwai、Triller）+ 11 个海外直播处理器（YouTube、Twitch、TikTok、SOOP、CHZZK、Showroom、TwitCasting、17LIVE、LangLive、Picarto、Shopee Live）+ 全部海外注册站的通用页面兜底（JSON-LD VideoObject / og:video / video 标签 / m3u8 / mp4）；Threads、OK.ru、Kwai、Triller 以及 LangLive、Shopee Live 改原生优先。TikTok 签名模块 X-Dynosaur / X-Gnarly / X-Bogus 已与上游逐字节校验一致；海外直播保持 yt-dlp 优先、失败后再原生兜底。
@@ -95,6 +112,9 @@ Cache Video Capture v4.5.0 (Portable) — Bilingual User Guide
 - 直播分段录制：设置每段时长（1–720 分钟，0=不分段）；每段录满即封装保存为 原名_part01.mp4、原名_part02.mp4… 并写入下载历史，直到直播结束或达到总时长上限。
 - 保存队列暂停 / 继续：首页「⏸ 暂停保存队列」暂停派发新的自动保存任务与开播监控（正在进行的任务不受影响），点「▶ 继续保存队列」恢复；状态保存在 captureRoot\queue_pause.json。
 - 开播监控：在设置页粘贴直播间或直播页网址点「添加监控」，后台默认每 60 秒检测一次，开播即自动录制，结束后冷却 5 分钟再检测下一次开播；最多 50 个监控项。
+- TLS 透传域名（v4.6.0）：填写 bank.example.com、*.paypal.com 等（逗号/换行分隔）；!host 表示强制解密并覆盖先前规则；留空只用内置保护名单。保存后写入 captureRoot\tls_passthrough.txt，下一次 TLS 握手即生效，无需重启自动保存；命中透传的域名不拆 TLS、直接透明转发，避免证书固定站点或软件断网。
+- HLS 手动密钥 / HLS 手动 IV（v4.6.0）：直链 .m3u8 主通道失败且「HLS 手动密钥修复与重封装」开启时使用；支持 32 位 Hex、Base64 或 16 字节文本；清单有加密（AES-128）时手动密钥覆盖清单密钥，清单未声明加密时仅在内容不像媒体时兜底尝试；不处理 DRM/SAMPLE-AES。留空则使用清单内的密钥地址。
+- 页面深度嗅探域名（v4.7.0）：填写 example.com、*.example.com 等追加站点，!ixigua.com 可排除内置站点，也可直接粘贴整条网址（自动取域名）；留空只用内置 10 个 POC 站点。保存后写入 captureRoot\deep_sniff_hosts.txt，下一次页面加载即生效（受「页面级深度嗅探」总开关控制）；只向白名单站点 HTML 注入只读脚本，不抓取 XHR 片段，不改系统代理。
 - 生效方式：「站点黑白名单 / 命名模板 / 音轨字幕 / 时间段 / 直播从头 / 分段 / 广告关键词」在点「保存设置」后会自动重载下载进程生效；「暂停/继续保存队列」与「开播监控」即时生效。
 
 【常见问题】
@@ -112,6 +132,19 @@ Cache Video Capture v4.5.0 (Portable) — Bilingual User Guide
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 English Guide
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+[v4.7.0 Highlights]
+- Capture records tab: filter saved/failed records by keyword/site/kind/status/recent 1/3/7/30 days; preview thumbnails, metadata and live segments; double-click a segment to replay; Play / Open folder / Copy path / Open source / Clear history; auto-refreshes while open.
+- Desktop notifications (on): save complete/failure, live start/finish and link download finish/failure via system tray; at most 4 per poll, no duplicates, disabled switch skips backlog, tray icon hidden on exit.
+- Page-level deep-sniff POC (on): read-only script only on 10 built-in POC hosts (Xigua, iQiyi, Tencent Video, Youku, Mango TV, Yangshipin, France24, Tencent News, Xiaohongshu, Weibo) plus advanced host rules (`example.com`, `*.example.com`, `!host`, or a pasted URL); collects DOM/Resource Timing/fetch-XHR media clues, diagnoses MSE/MediaRecorder/WebRTC, uploads MediaRecorder Blobs ≤48 MB; page host ownership validated; CSP nonce reused; strict-dynamic without nonce skipped.
+- Feature switches now total 21 (all default ON, hot-switchable; 3 new in v4.7.0); bug fixes include notification poll tuple order, `DY_CAPTURE_ROOT` priority, live history kind/replay grouping, deep-upload origin validation, concurrent thumbnail temp files and record refresh signature race.
+
+[v4.6.0 Highlights]
+- Selective TLS passthrough (`selective_mitm`, on): certificate-pinned / OS-update / login / payment hosts are tunneled untouched (built-in list + custom rules in Advanced Settings, `!host` forces decryption; stored in `captureRoot\tls_passthrough.txt`, applied on the next TLS handshake without restarting auto-save).
+- Extensionless / text / JSON body sniffing (`media_body_sniff`, on): detects HLS/DASH/MP4/WebM/FLV magic and JSON media URLs in responses ≤16 MiB; known media types are never read for sniffing, chunked binary responses are streamed directly to protect memory.
+- HLS (`hls_ad_filter` / `hls_strict_fragments` / `hls_manual_repair`, on): ad filter now preserves KEY/MAP state and handles BOM; VOD HLS fails on missing fragments (`--abort-on-unavailable-fragments`); direct HLS failures fall back to the built-in repairer with manual key/IV (32-hex, Base64 or 16-byte text), master-playlist best bandwidth, EXT-X-MAP, BYTERANGE, retries, AES-128 and ffmpeg remux to MP4 (or playable `.ts`). No DRM/SAMPLE-AES. Repair also honors the >1 GB confirmation rule and refuses unsupported upstream proxy protocols.
+- Live recovery (`live_segment_recover`, on): retryable live failures refresh the page live source and retry with backoff (up to 3 attempts); segmented recordings keep saved parts; timed/unlimited recordings share an idle watchdog. Cross-domain input streams always have cookies stripped.
+- Feature switches now total 18 (all default ON, hot-switchable; 5 new in v4.6.0). v4.6.0 uses cat-catch (GPL-3.0), res-downloader (Apache-2.0) and N_m3u8DL-RE (MIT) as functional inspiration only — cat-catch is not a code source and no code was copied; details in THIRD_PARTY_NOTICES.md.
 
 [Quick Start]
 1. Copy the whole portable folder (not just the exe) to a writable folder such as Desktop, D: or Documents, then double-click "缓存视频抓取软件.exe".
@@ -133,7 +166,7 @@ English Guide
 - Edge / Chrome: detects web videos, cookies, player APIs and media streams; supports Bilibili parts and DASH (.mpd).
 - Quality switching: a higher-quality copy replaces the old lower-quality file by default. Turn off "Replace old video automatically when quality is upgraded" to keep the old copy renamed with "_旧版".
 - Switching videos: jumps, recommendations, collections, parts and episodes are saved separately; in-flight segments never mix into the new video and duplicates are avoided.
-- Live streams: HLS / DASH / FLV streams and supported live pages (YouTube, Twitch, Kick, Douyu, Huya, etc.). Default records until the live ends; or set a 1–180 minute limit / disable live recording. Stops on stream end, disconnect, or about 2 minutes without new data; saves MP4, falling back to playable .ts if remuxing fails. Paid DRM, encrypted live streams, captcha/login walls are unsupported.
+- Live streams: HLS / DASH / FLV streams and supported live pages (YouTube, Twitch, Kick, Douyu, Huya, etc.). Default records until the live ends; or set a 1–180 minute limit / disable live recording. Stops on stream end, disconnect, or about 2 minutes without new data; saves MP4, falling back to playable .ts if remuxing fails. Retryable failures refresh the live source with backoff (up to 3 attempts) and segmented recordings keep saved parts; both timed and unlimited modes have an output-idle watchdog. Paid DRM, encrypted live streams, captcha/login walls are unsupported.
 - Link download: Douyin share links save the watermark-free original; other sites use built-in yt-dlp + ffmpeg to merge H.264/AAC.
 - 160 sites (91 overseas) are categorized and adapted (full list below); unlisted sites playing standard media streams are also captured by generic sniffing. Some sites require signing in to the browser; overseas sites need an available external network connection on this PC (the app never edits system proxy settings). DRM, paid content, logins and captchas are never bypassed.
 
@@ -153,7 +186,8 @@ English Guide
 - Unticked browsers are not touched; Auto mode only reopens ticked browsers that are already open, and Manual mode acts only when you click "Reopen selected browsers". Toggle Edge, Chrome and the Bilibili desktop app on the Web video tab.
 
 [Settings, Logs & Data]
-- Options: interface language, video/link save folders, Douyin/Bilibili app paths, service port (a free port is chosen automatically if occupied), video quality (H.264+AAC first / best), capture mode (Normal / Safe), live recording (Unlimited / Timed 1–180 minutes / Disabled), replace on quality upgrade, auto-recover, clipboard detection, stop and restore normal networking on exit.
+- Options: interface language, video/link save folders, Douyin/Bilibili app paths, service port (a free port is chosen automatically if occupied), video quality (H.264+AAC first / best), capture mode (Normal / Safe), live recording (Unlimited / Timed 1–180 minutes / Disabled), replace on quality upgrade, auto-recover, clipboard detection, stop and restore normal networking on exit, 18 feature switches (all ON by default), plus Advanced Settings (site allow/deny list, filename template, download history, audio/subtitle languages, time range, live-from-start, playlist range, live segments, live monitor, advanced ad keywords, TLS passthrough hosts, HLS custom key / IV).
+- v4.6.0 advanced fields: "TLS passthrough hosts" accepts `example.com`, `*.example.com`, `!host` (force decryption; later rules win); saved to `captureRoot\tls_passthrough.txt` and hot-reloaded on the next TLS handshake. "HLS custom key / IV" accepts 32-hex, Base64 or 16-byte text and is used by the built-in HLS repairer when the primary direct-HLS path fails; it overrides only when the playlist declares AES-128, otherwise it is tried only if the content does not look like media; DRM/SAMPLE-AES is unsupported and the >1 GB confirmation rule still applies.
 - Exit cleanup: with "Stop auto-save and restore normal networking when exiting" checked (default), closing the window stops background guards, the capture worker, web/Bilibili tasks (including yt-dlp/ffmpeg child processes) and releases every port owned by the app (including stale old-port workers). If unchecked, auto-save intentionally keeps running in the background.
 - Changes restart the save worker as needed; clients and browsers follow their own Auto/Manual reopen modes (auto-recover still works in Manual mode).
 - Checks & Log: run checks, recover network, copy results, open data folder, refresh and view the live log.

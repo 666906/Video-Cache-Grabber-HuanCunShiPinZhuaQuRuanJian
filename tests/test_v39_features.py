@@ -153,7 +153,7 @@ def test_build_ytdlp_args_normal_parallel_and_metadata(tmp_path):
     cfg = dict(core.DEFAULT_CONFIG)
     cfg["capture_mode"] = "normal"
     args = core.build_ytdlp_args("https://example.com/v", cfg, str(tmp_path))
-    assert args[args.index("--concurrent-fragments") + 1] == "8"
+    assert args[args.index("--concurrent-fragments") + 1] == "6"
     assert "--write-info-json" in args and "--write-thumbnail" in args
     assert "--limit-rate" not in args
 
@@ -341,7 +341,8 @@ def test_download_direct_safe_mode_sanitizes_and_falls_back_to_raw_headers(monke
 # ======================================================================
 def test_parallel_parts_for_bounds():
     assert bw._parallel_parts_for(0) == []
-    assert bw._parallel_parts_for(4 * 1024 * 1024) == [] or len(bw._parallel_parts_for(4 * 1024 * 1024)) == 2
+    # v4.9.0 推荐参数：目标 1MB/段、默认最多 3 连接 → 4MB 文件切成 3 段
+    assert len(bw._parallel_parts_for(4 * 1024 * 1024)) == 3
     parts = bw._parallel_parts_for(9 * 1024 * 1024)
     assert 2 <= len(parts) <= 4
     assert parts[0][0] == 0 and parts[-1][1] == 9 * 1024 * 1024 - 1
@@ -864,7 +865,7 @@ def _arg_val(args, flag):
 
 def test_run_ytdlp_normal_parallel_and_metadata(monkeypatch, tmp_path):
     args = _capture_ytdlp_args(monkeypatch, tmp_path, safe=False)
-    assert _arg_val(args, "--concurrent-fragments") == "8"
+    assert _arg_val(args, "--concurrent-fragments") == "6"
     assert "--write-info-json" in args and "--write-thumbnail" in args
     assert "--limit-rate" not in args
 
@@ -948,7 +949,7 @@ def _capture_bili_args(monkeypatch, tmp_path, safe):
 
 def test_run_bili_ytdlp_normal_args(monkeypatch, tmp_path):
     args = _capture_bili_args(monkeypatch, tmp_path, safe=False)
-    assert _arg_val(args, "--concurrent-fragments") == "8"
+    assert _arg_val(args, "--concurrent-fragments") == "6"
     assert "--write-info-json" in args and "--write-thumbnail" in args
     assert "--limit-rate" not in args
     assert "--load-info-json" in args
