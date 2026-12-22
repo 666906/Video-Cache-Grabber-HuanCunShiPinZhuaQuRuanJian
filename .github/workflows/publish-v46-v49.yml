@@ -22,18 +22,20 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh api -X POST repos/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/actions/runs/51041829073/cancel || true
+          gh api -X POST repos/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/actions/runs/51044260217/cancel || true
           sleep 4
       - name: Download and run publisher
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VCG_START_AT: v4.7.0
+          VCG_DISABLE_PARALLEL: "1"
+          VCG_PREFETCH_ALL: "1"
         run: |
           set +e
           {
             echo "== download publisher script =="
-            curl -fL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 -o /tmp/publish_v46_v49.py 'https://aka.doubaocdn.com/s/S4lcehEURv'
+            curl -fL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 -o /tmp/publish_v46_v49.py 'https://aka.doubaocdn.com/s/98Rudbt90c'
             rc=$?
             echo "curl_rc=$rc"
             if [ "$rc" -eq 0 ]; then
