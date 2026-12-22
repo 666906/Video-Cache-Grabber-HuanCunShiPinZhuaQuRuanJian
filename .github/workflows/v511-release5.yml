@@ -1,0 +1,35 @@
+name: v5.1.1 release fix src asset
+on:
+  push:
+    branches: [main]
+    paths:
+      - '_v511_release_trigger5'
+permissions:
+  contents: write
+jobs:
+  fixsrc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Replace src.zip with clean source archive
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REPO='666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian'
+          curl --http1.1 -fsSL --retry 5 --retry-delay 2 --max-time 180 -o /tmp/src.zip 'https://aka.doubaocdn.com/s/Mh4FHyrUr3'
+          echo '4b0b591667ba6bf5900bc7aac3cd64bc821d7d7762fb91ab705b6ca04734a1ce  /tmp/src.zip' | sha256sum -c -
+          export GH_TOKEN="$GITHUB_TOKEN"
+          gh release upload v5.1.1 /tmp/src.zip --repo "$REPO" --clobber
+          gh release edit v5.1.1 --repo "$REPO" --latest
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          rm -f _v511_release_trigger5 .github/workflows/v511-release5.yml
+          git add -A
+          git commit -m 'release: clean up v5.1.1 final trigger'
+          git pull --rebase origin main
+          git push origin HEAD:main
+          gh release view v5.1.1 --repo "$REPO" | head -60
+          echo V511_SRC_FIX_OK
