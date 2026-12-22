@@ -435,7 +435,7 @@ v4.1.0 的 12 个手写「简化版」原生提取器在 `run_link_download` 与
 
 #### 普通模式新增（借鉴开源项目思路）
 
-- **HLS/DASH 分片并发**（借鉴 N_m3u8DL-RE / 猫抓）：yt-dlp 增加 `--concurrent-fragments 8`（普通模式）/ `1`（安全模式），覆盖 `build_ytdlp_args`、worker `_run_ytdlp`、`_run_bili_ytdlp`；开关关闭或安全模式统一 1 路。
+- **HLS/DASH 分片并发**（功能启发自 N_m3u8DL-RE / 猫抓，非代码出处，仅参考功能方向、代码独立编写）：yt-dlp 增加 `--concurrent-fragments 8`（普通模式）/ `1`（安全模式），覆盖 `build_ytdlp_args`、worker `_run_ytdlp`、`_run_bili_ytdlp`；开关关闭或安全模式统一 1 路。
 - **直链大文件多连接 Range 分片**（借鉴 putyy/res-downloader 的 FileDownloader 多线程分片思路，代码重写）：首包完整响应 200、`Accept-Ranges: bytes`、文件 ≥8MB 且普通模式时，把文件切成 2–4 段（每段 ≥2MB）并行请求 Range，逐段校验 `Content-Range` 与字节数、每片最多重试 4 次；任一分片失败或服务端忽略 Range 时自动回退单连接断点续传（不丢已下载内容、不重复整包）；下载完成后同样做 MP4 结构校验与原子改名；安全模式永不启用。
 - **直播备选流降档重试**（借鉴 ihmily/DouyinLiveRecorder）：`_ytdlp_live_info` 返回 `alternates`（按高度 / 码率从高到低、剔除主用流与重复项，最多 5 个）；首选流录制失败（非超时、非"无新数据"、非缺 ffmpeg）时依次重试最多 3 个备选（安全模式最多 1 个）。
 - **元数据与封面**：普通模式 yt-dlp 增加 `--write-info-json --write-thumbnail`，下载视频时顺带保存元数据与封面（安全模式不保存）。
@@ -452,9 +452,10 @@ v4.1.0 的 12 个手写「简化版」原生提取器在 `run_link_download` 与
 - 新增 `tests/test_v39_features.py`（31 项）：开关默认全开/规整/读写往返/环境变量下发、yt-dlp 参数（普通 / 安全 / 关闭开关）、worker 热加载与任务快照隔离、请求头消毒与 403 回退原生头、分片方案边界、多连接 Range 集成与服务端忽略 Range 回退、安全模式永不并发、直播备选流（普通 / 开关关闭 / 安全模式最多 1 个）、任务延迟、临时 Cookie 清理、URL/文本/日志/错误文案脱敏、插件 safe_no_upgrade。
 - 全量测试 295 项通过（原 264 项 + 新增 31 项）；`compileall`、`pyflakes` 通过。
 
-#### 致谢 / 借鉴的开源项目
+#### 代码来源与功能启发致谢
 
-putyy/res-downloader（Apache-2.0）、xifangczy/cat-catch（GPL-3.0）、ihmily/DouyinLiveRecorder（GPL-3.0）、nilaoda/N_m3u8DL-RE（MIT）、Douyin_TikTok_Download_API（MIT）、yt-dlp（Unlicense）、BBDown（MIT）。
+- **代码来源（按上游许可证移植/改造）**：Douyin_TikTok_Download_API（Apache-2.0）、DouyinLiveRecorder（MIT）、lux（MIT）、yt-dlp（Unlicense）。
+- **功能启发（非代码出处，仅参考功能方向、未复制代码）**：putyy/res-downloader（Apache-2.0）、xifangczy/cat-catch（GPL-3.0）、nilaoda/N_m3u8DL-RE（MIT）、BBDown（MIT）。其中猫抓（cat-catch）仅作为功能启发，不是本项目的代码出处或代码来源。
 
 ### English
 
@@ -488,9 +489,10 @@ putyy/res-downloader（Apache-2.0）、xifangczy/cat-catch（GPL-3.0）、ihmily
 
 - New `tests/test_v39_features.py` (31 tests); full suite 295 passed; `compileall` and `pyflakes` pass.
 
-#### Acknowledgements
+#### Code Sources and Functional Inspiration
 
-putyy/res-downloader (Apache-2.0), xifangczy/cat-catch (GPL-3.0), ihmily/DouyinLiveRecorder (GPL-3.0), nilaoda/N_m3u8DL-RE (MIT), Douyin_TikTok_Download_API (MIT), yt-dlp (Unlicense), BBDown (MIT).
+- **Code sources (ported/adapted under upstream licenses)**: Douyin_TikTok_Download_API (Apache-2.0), DouyinLiveRecorder (MIT), lux (MIT), yt-dlp (Unlicense).
+- **Functional inspiration (not code sources; feature direction only, no code copied)**: putyy/res-downloader (Apache-2.0), xifangczy/cat-catch (GPL-3.0), nilaoda/N_m3u8DL-RE (MIT), BBDown (MIT). cat-catch is listed only as functional inspiration and is not a code source for this project.
 
 ## v3.7.8（2026-12-21）
 
