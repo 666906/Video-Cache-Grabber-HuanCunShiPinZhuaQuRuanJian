@@ -9,7 +9,7 @@ permissions:
   actions: write
 jobs:
   publish:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -18,13 +18,12 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-      - name: Cancel stalled slow runs
+      - name: Cancel superseded runs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh api -X POST repos/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/actions/runs/51049995401/cancel || true
-          gh api -X POST repos/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/actions/runs/51045374085/cancel || true
-          sleep 4
+          gh api -X POST repos/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/actions/runs/51056010290/cancel || true
       - name: Download and run publisher
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -35,11 +34,15 @@ jobs:
           set +e
           {
             echo "== download publisher script =="
-            curl -fL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 -o /tmp/publish_v46_v49.py 'https://aka.doubaocdn.com/s/98Rudbt90c'
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 20 --max-time 120 -o /tmp/publish_v46_v49.py 'https://aka.doubaocdn.com/s/98Rudbt90c'
             rc=$?
             echo "curl_rc=$rc"
             if [ "$rc" -eq 0 ]; then
               wc -c /tmp/publish_v46_v49.py
+              sed -i 's/    sync_main_to_v490(v49_source)/    print("[skip] main already synced")/' /tmp/publish_v46_v49.py
+              sed -i 's/"--max-time", "1200"/"--max-time", "300", "--speed-time", "25", "--speed-limit", "50000"/' /tmp/publish_v46_v49.py
+              echo "== patched lines =="
+              grep -n 'skip\] main already synced\|speed-limit' /tmp/publish_v46_v49.py || true
               echo "== run publisher =="
               python3 -u /tmp/publish_v46_v49.py
               rc=$?
