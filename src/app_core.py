@@ -54,7 +54,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "5.1.0"
+APP_VERSION = "5.1.1"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -219,6 +219,12 @@ def _runtime_dir():
     env = os.environ.get("DY_RUNTIME_DIR")
     if env:
         cands.append(env)
+    # 便携版布局：<便携根>\runtime\engine\vc_cli.py 直接用 runtime\python.exe 运行时，
+    # 运行环境是 engine 的上一级 runtime 目录（否则 has_ytdlp/ffmpeg 会全部找不到）。
+    _parent = os.path.dirname(APP_DIR)
+    if (os.path.basename(APP_DIR).lower() == "engine"
+            and os.path.isfile(os.path.join(_parent, "python.exe"))):
+        cands.append(_parent)
     cands += [os.path.join(APP_DIR, "runtime"), os.path.join(APP_DIR, "pyenv")]
     for d in cands:
         if (os.path.isfile(os.path.join(d, "python.exe"))
@@ -3435,6 +3441,38 @@ def _visible_window_pids():
         return None
 
 
+def _visible_hwnds_for_pids(pids):
+    """返回当前桌面上属于给定 PID 集合的可见顶层窗口句柄（用于 WM_CLOSE 正常关闭）。"""
+    if os.name != "nt" or not pids:
+        return []
+    try:
+        import ctypes
+        import ctypes.wintypes as _wt
+        user32 = ctypes.windll.user32
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, _wt.HWND, _wt.LPARAM)
+        out = []
+
+        def _cb(hwnd, lparam):
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                pid = _wt.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if int(pid.value) in pids:
+                    r = _wt.RECT()
+                    user32.GetWindowRect(hwnd, ctypes.byref(r))
+                    if r.right > r.left and r.bottom > r.top:
+                        out.append(int(hwnd))
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        return out
+    except Exception:
+        return []
+
+
 def _cmdline_of(p):
     try:
         return " ".join(p.cmdline() or [])
@@ -3582,22 +3620,289 @@ def selected_browsers(cfg):
     return res
 
 
+_CLIP_SUPPRESS_UNTIL = 0.0
+
+
+def clipboard_suppressed():
+    """内部自动读取标签页 URL 期间暂时屏蔽剪贴板监听，避免把内部复制误当成用户复制链接。"""
+    try:
+        return time.time() < float(_CLIP_SUPPRESS_UNTIL or 0)
+    except Exception:
+        return False
+
+
+def _clipboard_get_text():
+    try:
+        import ctypes
+        u32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
+        k32.GlobalLock.restype = ctypes.c_void_p
+        k32.GlobalLock.argtypes = [ctypes.c_void_p]
+        k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        u32.GetClipboardData.restype = ctypes.c_void_p
+        u32.GetClipboardData.argtypes = [ctypes.c_uint]
+        for _ in range(20):
+            if u32.OpenClipboard(None):
+                try:
+                    h = u32.GetClipboardData(13)  # CF_UNICODETEXT
+                    if not h:
+                        return ""
+                    p = k32.GlobalLock(h)
+                    if not p:
+                        return ""
+                    try:
+                        return ctypes.wstring_at(p)
+                    finally:
+                        k32.GlobalUnlock(h)
+                finally:
+                    u32.CloseClipboard()
+            time.sleep(0.02)
+    except Exception:
+        pass
+    return ""
+
+
+def _clipboard_set_text(text):
+    try:
+        import ctypes
+        u32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
+        k32.GlobalAlloc.restype = ctypes.c_void_p
+        k32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+        k32.GlobalLock.restype = ctypes.c_void_p
+        k32.GlobalLock.argtypes = [ctypes.c_void_p]
+        k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        u32.SetClipboardData.restype = ctypes.c_void_p
+        u32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+        data = (str(text or "") + "\x00").encode("utf-16-le")
+        for _ in range(20):
+            if u32.OpenClipboard(None):
+                try:
+                    u32.EmptyClipboard()
+                    h = k32.GlobalAlloc(0x0002, len(data))
+                    if h:
+                        p = k32.GlobalLock(h)
+                        if p:
+                            ctypes.memmove(p, data, len(data))
+                            k32.GlobalUnlock(h)
+                            u32.SetClipboardData(13, h)
+                finally:
+                    u32.CloseClipboard()
+                return True
+            time.sleep(0.02)
+    except Exception:
+        pass
+    return False
+
+
+def _send_vk_combo(vks, hold=0.05):
+    try:
+        import ctypes
+        u32 = ctypes.windll.user32
+        for vk in vks:
+            u32.keybd_event(int(vk), 0, 0, 0)
+            time.sleep(0.02)
+        time.sleep(hold)
+        for vk in reversed(vks):
+            u32.keybd_event(int(vk), 0, 2, 0)
+            time.sleep(0.02)
+        return True
+    except Exception:
+        return False
+
+
+def _collect_browser_tab_urls(key, log=None):
+    """重启浏览器前采集当前窗口标签页 URL（Ctrl+L / Ctrl+C 方式，只读不修改页面）。
+    重启后把 URL 作为启动参数重新打开，避免 Edge 忽略 --restore-last-session 导致标签页丢失。
+    采集期间自动屏蔽剪贴板监听；结束后原样恢复用户剪贴板文本。返回 URL 列表。"""
+    global _CLIP_SUPPRESS_UNTIL
+    if os.name != "nt":
+        return []
+    urls = []
+    try:
+        procs = get_browser_procs(key)
+        pids = set()
+        for p in procs:
+            try:
+                if int(getattr(p, "pid", 0) or 0) > 0:
+                    pids.add(int(p.pid))
+            except Exception:
+                pass
+        hwnds = _visible_hwnds_for_pids(pids)
+        win_list = []
+        try:
+            import ctypes
+            import ctypes.wintypes as _wt
+            u32 = ctypes.windll.user32
+            for h in hwnds:
+                r = _wt.RECT()
+                try:
+                    u32.GetWindowRect(h, ctypes.byref(r))
+                except Exception:
+                    continue
+                w, hh = r.right - r.left, r.bottom - r.top
+                # 只采集真正的浏览器主窗口；排除“还原页面/提示气泡/下拉建议”等小窗口
+                if w >= 600 and hh >= 400:
+                    win_list.append(h)
+        except Exception:
+            win_list = []
+        if not win_list:
+            return []
+        _CLIP_SUPPRESS_UNTIL = time.time() + 60.0
+        old_clip = _clipboard_get_text()
+        try:
+            import ctypes
+            import ctypes.wintypes as _wt
+            u32 = ctypes.windll.user32
+            k32 = ctypes.windll.kernel32
+            u32.GetWindowThreadProcessId.restype = _wt.DWORD
+            u32.GetWindowThreadProcessId.argtypes = [_wt.HWND, ctypes.POINTER(_wt.DWORD)]
+            for hwnd in win_list:
+                try:
+                    if u32.IsIconic(hwnd):
+                        u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                    fg = u32.GetForegroundWindow()
+                    if fg != hwnd:
+                        tid_fg = u32.GetWindowThreadProcessId(fg, None)
+                        tid_cur = k32.GetCurrentThreadId()
+                        try:
+                            u32.AttachThreadInput(tid_cur, tid_fg, True)
+                        except Exception:
+                            pass
+                        try:
+                            u32.BringWindowToTop(hwnd)
+                            u32.SetForegroundWindow(hwnd)
+                        finally:
+                            try:
+                                u32.AttachThreadInput(tid_cur, tid_fg, False)
+                            except Exception:
+                                pass
+                        if u32.GetForegroundWindow() != hwnd:
+                            try:
+                                u32.ShowWindow(hwnd, 6)   # SW_MINIMIZE
+                                u32.ShowWindow(hwnd, 9)   # SW_RESTORE → 前台
+                            except Exception:
+                                pass
+                    time.sleep(0.3)
+                    first = None
+                    seen = set()
+                    for _i in range(30):
+                        _send_vk_combo([0x11, 0x4C])  # Ctrl+L 选中地址栏
+                        time.sleep(0.18)
+                        _send_vk_combo([0x11, 0x43])  # Ctrl+C
+                        cur = ""
+                        for _j in range(6):
+                            time.sleep(0.09)
+                            cur = (_clipboard_get_text() or "").strip()
+                            if cur:
+                                break
+                        low = cur.lower()
+                        if not (cur and len(cur) < 4000 and any(low.startswith(p) for p in (
+                                "http://", "https://", "file://", "edge://", "chrome://", "about:"))):
+                            _send_vk_combo([0x1B])  # 地址栏没读到：Esc 关掉可能的弹窗后结束该窗口
+                            time.sleep(0.15)
+                            break
+                        if first is None:
+                            first = cur
+                        if cur in seen:
+                            break
+                        seen.add(cur)
+                        if low.startswith(("http://", "https://", "file://")):
+                            urls.append(cur)
+                        _send_vk_combo([0x11, 0x09])  # Ctrl+Tab 下一个标签
+                        time.sleep(0.45)
+                except Exception:
+                    continue
+        finally:
+            try:
+                _clipboard_set_text(old_clip)
+            except Exception:
+                pass
+            _CLIP_SUPPRESS_UNTIL = time.time() + 1.5  # 剪贴板恢复后再多屏蔽一会，防止恢复文本被误判
+        # 去重保持顺序
+        out = []
+        seen2 = set()
+        for u in urls:
+            if u not in seen2:
+                seen2.add(u)
+                out.append(u)
+        if log:
+            try:
+                log(f"已记录 {len(out)} 个标签页，重启后自动恢复")
+            except Exception:
+                pass
+        return out[:24]
+    except Exception as _e:
+        if log:
+            try:
+                log(f"记录标签页失败：{_e}")
+            except Exception:
+                pass
+        return []
+    finally:
+        try:
+            _CLIP_SUPPRESS_UNTIL = max(_CLIP_SUPPRESS_UNTIL, time.time() + 0.5)
+        except Exception:
+            pass
+
+
 def _close_browser(key, log=None):
-    """先尝试正常关闭（保留会话），残留进程再强制清理。只操作指定浏览器。"""
+    """先正常关闭（保留会话/标签页），残留进程再强制清理。只操作指定浏览器。
+    优先向当前桌面的可见顶层窗口发送 WM_CLOSE：浏览器会像用户点右上角关闭一样把标签页
+    写入会话文件，下次带 --restore-last-session 启动才能恢复标签页；taskkill /T 会直接
+    连子进程一起干掉，Edge 来不及写会话文件，重开后就只剩“新建标签页 + 还原页面气泡”。"""
     log = log or (lambda s: None)
     procs = get_browser_procs(key)
     if not procs:
         return True
     name = BROWSER_NAMES.get(key, key)
     log(f"正在关闭 {name}（{len(procs)} 个进程，稍后会恢复标签页/登录状态）…")
-    mains = get_browser_main_procs(key)
-    if mains:
+    # 1) 正常关闭：向当前桌面的所有本浏览器可见顶层窗口发 WM_CLOSE，多等一会儿让会话落盘
+    try:
+        pids = set()
+        for p in procs:
+            try:
+                if int(getattr(p, "pid", 0) or 0) > 0:
+                    pids.add(int(p.pid))
+            except Exception:
+                pass
+        hwnds = _visible_hwnds_for_pids(pids)
+        if hwnds:
+            import ctypes.wintypes as _wt
+            _u32 = ctypes.windll.user32
+            # 必须显式声明 64 位 HWND 参数类型：不声明时 ctypes 按 32 位 int 传参，
+            # 跨进程 PostMessageW 可能直接失败（返回 0），浏览器就等不到 WM_CLOSE，
+            # 最终仍走 taskkill 被当成异常关闭，标签页无法恢复。
+            try:
+                _u32.PostMessageW.argtypes = [_wt.HWND, _wt.UINT, _wt.WPARAM, _wt.LPARAM]
+                _u32.PostMessageW.restype = _wt.BOOL
+            except Exception:
+                pass
+            sent = 0
+            for hwnd in hwnds:
+                try:
+                    if _u32.PostMessageW(hwnd, 0x0010, 0, 0):  # WM_CLOSE
+                        sent += 1
+                except Exception:
+                    pass
+            log(f"已向 {name} 的 {sent} 个窗口发送正常关闭请求，等待其保存会话…")
+            t0 = time.time()
+            while time.time() - t0 < 8.0:
+                if not get_browser_procs(key):
+                    time.sleep(0.35)  # 给浏览器收尾/写会话文件留一点时间
+                    return True
+                time.sleep(0.2)
+    except Exception:
+        pass
+    # 2) 仍有残留（后台驻留/关闭被拦截）：按主进程温和结束，再强清
+    if get_browser_procs(key):
         try:
-            _run_capture(["taskkill", "/PID", str(mains[0].pid), "/T"], timeout=6, allow_shutdown=True)
+            _run_capture(["taskkill", "/PID", str(get_browser_main_procs(key)[0].pid), "/T"],
+                         timeout=6, allow_shutdown=True)
         except Exception:
             pass
     t0 = time.time()
-    while time.time() - t0 < 2.2:
+    while time.time() - t0 < 2.5:
         if not get_browser_procs(key):
             return True
         time.sleep(0.2)
@@ -3644,14 +3949,24 @@ def restart_browser(cfg, key, with_proxy, log=None, exe=None, launch_if_missing=
         return False, f"未找到 {name} 浏览器"
     if not launch_if_missing and not browser_is_open(key):
         return True, f"{name} 当前未运行，未自动启动"
+    tab_urls = []
     if get_browser_procs(key):
+        # Edge 在本机忽略 --restore-last-session，先采集当前窗口标签页 URL，重启后直接作为参数打开
+        try:
+            tab_urls = _collect_browser_tab_urls(key, log)
+        except Exception:
+            tab_urls = []
         _close_browser(key, log)
         time.sleep(0.55)
         if get_browser_procs(key):
             # 再等一轮
             time.sleep(0.8)
     port = int(cfg.get("port", 8080))
-    restore_args = ["--restore-last-session", "--no-first-run", "--no-default-browser-check"]
+    restore_args = ["--no-first-run", "--no-default-browser-check"]
+    if tab_urls:
+        restore_args += tab_urls
+    else:
+        restore_args.append("--restore-last-session")
     args = [exe]
     if with_proxy:
         args += [f"--proxy-server=http://{PROXY_HOST}:{port}", "--disable-quic"]
@@ -7555,6 +7870,63 @@ def _link_cookie_jar_for(url):
         return ""
 
 
+def _apply_link_postprocess(filepath, url, cfg, on_line=None, cancel_event=None):
+    """链接下载（GUI/CLI/API/MCP）成功后统一执行 v5.1.0 后处理与 B 站弹幕保存。
+    返回 (最终文件路径, 附加说明)；任何失败都保留源文件，绝不让后处理失败吞掉已下载文件。"""
+    if not filepath or not os.path.isfile(filepath):
+        return filepath, ""
+    try:
+        import postprocess as _pp
+    except Exception:
+        return filepath, ""
+    raw = {
+        "container": cfg.get("post_container", "auto"),
+        "audio_only": cfg.get("post_audio_only", False),
+        "video_codec": cfg.get("post_video_codec", "copy"),
+        "audio_codec": cfg.get("post_audio_codec", "copy"),
+        "audio_bitrate": cfg.get("post_audio_bitrate", "192k"),
+        "burn_subtitles": cfg.get("burn_subtitles", ""),
+        "embed_subtitles": cfg.get("embed_subtitles", False),
+        "embed_cover": cfg.get("embed_cover", False),
+        "embed_metadata": cfg.get("embed_metadata", False),
+        "bili_danmaku": cfg.get("bili_danmaku", False),
+        "remove_source": cfg.get("remove_source", False),
+    }
+    try:
+        opts = _pp.normalize_options(raw, env={})
+    except Exception:
+        return filepath, ""
+    notes = []
+    # 1) B 站弹幕（与网页捕获路径一致：生成 .danmaku.xml / .danmaku.ass）
+    if opts.get("bili_danmaku"):
+        try:
+            base, _ = os.path.splitext(filepath)
+            extra = _pp.save_bilibili_danmaku(base, url=url,
+                                              log=(lambda s: on_line(s)) if on_line else None)
+            if extra:
+                notes.append("已保存 B 站弹幕（%d 个文件）" % len(extra))
+        except Exception as e:
+            notes.append("弹幕保存跳过：" + repr(e)[:120])
+    # 2) 转码/音频提取/字幕/封面/元数据（与网页捕获路径共用 postprocess_file）
+    info_path = os.path.splitext(filepath)[0] + ".info.json"
+    info = info_path if os.path.isfile(info_path) else {"webpage_url": url}
+    out_file = filepath
+    try:
+        res = _pp.postprocess_file(
+            filepath, opts=opts, info=info,
+            ffmpeg=FFMPEG if os.path.isfile(FFMPEG) else "",
+            cancel=cancel_event,
+            log=(lambda s: on_line(s)) if on_line else None)
+        if res.get("ok") and res.get("changed") and res.get("output"):
+            out_file = res["output"]
+            notes.append("后处理完成：" + os.path.basename(out_file))
+        elif not res.get("ok") and res.get("error"):
+            notes.append("后处理跳过（保留原文件）：" + str(res.get("error"))[:160])
+    except Exception as e:
+        notes.append("后处理异常（保留原文件）：" + repr(e)[:120])
+    return out_file, "；".join(notes)
+
+
 def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=None, proc_holder=None):
     """下载一个链接（阻塞，必须在后台线程调用）。返回 (ok, message, filepath)。
     v4.2.0：每次下载生成独立的临时 Cookie jar（只含该站关联域），结束后立即删除。"""
@@ -7576,6 +7948,15 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
         ok, msg, fp = _run_link_download_impl(url, cfg, on_line=on_line, on_progress=on_progress,
                                               cancel_event=cancel_event, proc_holder=proc_holder,
                                               cookie_jar=cookie_jar)
+        # v5.1.1：链接下载（GUI/CLI/API/MCP）成功后也执行后处理转码/音频提取/字幕/封面/元数据与 B 站弹幕；
+        # 之前只有网页捕获 worker 执行后处理，链接下载完全忽略这些设置。
+        if ok and fp and os.path.isfile(fp):
+            _pp_fp, _pp_note = _apply_link_postprocess(fp, url, cfg or {}, on_line=on_line,
+                                                       cancel_event=cancel_event)
+            if _pp_fp:
+                fp = _pp_fp
+            if _pp_note:
+                msg = ((msg or "") + "\n" + _pp_note).strip()[:900]
         # v5.0.0：非标准媒体兜底（公众号文章/普通音乐页/图片图集；视频号仅做明确提示）
         if (not ok and feature_on(cfg, "alt_media_adapters") and _alt_media is not None
                 and not (cancel_event is not None and cancel_event.is_set())):

@@ -1,5 +1,29 @@
 # Changelog
 
+## v5.1.1（2026-12-23）
+
+> 对比基准：v5.1.0。基于虚拟桌面真实联网全功能测试的缺陷修复与回归。
+
+### 修复
+
+- **浏览器重启/恢复后保留全部标签页**（`src/app_core.py`、`src/douyin_helper.py`）：
+  - 新增 `_collect_browser_tab_urls`：关闭前定位浏览器主窗口（按可见窗口尺寸过滤气泡/下拉小窗），前台聚焦后通过 `Ctrl+L` / `Ctrl+C` 只读采集各标签页 URL（最多 24 个），采集结束原样恢复用户剪贴板文本。
+  - 新增 `clipboard_suppressed` 与剪贴板全局抑制窗口；采集及剪贴板恢复后约 1.5 秒内 `clip_tick` 不响应剪贴板变化，避免把内部采集的 URL 当成用户复制链接而触发下载。
+  - `restart_browser` 有采集结果时以 URL 作为启动参数直接恢复标签页，不再依赖本机 Edge 无效的 `--restore-last-session`；无采集结果时保留回退。
+  - 覆盖启动/停止自动保存、手动「重新打开所选浏览器」、正常退出恢复普通模式三条路径。
+  - 修复采集窗口矩形过滤因 `ctypes` 未导入导致返回空列表的问题；采集异常写入日志。
+- **B 站弹幕接口 deflate 解压**（`src/postprocess.py`）：`_decode_http_body` 支持 gzip、zlib deflate 与 raw deflate；`_http_get_bytes` 按 `Content-Encoding` 解压后再解析 XML，B 站弹幕 `.danmaku.xml` / `.danmaku.ass` 在链接下载与自动保存两条路径均能生成。
+- **链接下载成功后统一执行后处理与弹幕**（`src/app_core.py`）：新增 `_apply_link_postprocess`，`run_link_download` 成功后映射 `post_*` 配置并调用弹幕与 `postprocess_file`；失败保留源文件并返回说明；GUI/CLI/API/MCP 统一生效。
+- **便携版 CLI runtime 识别**（`src/app_core.py`）：`_runtime_dir` 识别 `runtime\engine` 的父目录 `runtime`，直接运行 `runtime\engine\vc_cli.py` 可找到 yt-dlp/ffmpeg。
+
+### 测试
+
+- 新增 `tests/test_v511_realtest_fixes.py`（10 项）：deflate raw/zlib 解压、压缩弹幕 XML 保存、链接后处理映射与失败保留、`run_link_download` 调用后处理、WM_CLOSE 关闭浏览器、`runtime` 目录识别、重启带采集标签页（不传旧 restore 参数）、无标签回退、采集 ctypes 导入与剪贴板抑制。
+- 全量 pytest：**784 passed**。
+- 虚拟桌面真实联网测试：Edge 双标签（B 站 + TED）启动自动保存后自动采集并在代理模式恢复 2 个标签；B 站视频 + 弹幕（mp4/xml/ass/info/jpg）与 TED 直链（25.74MB / 84.91MB）成功保存；抖音客户端打开后自动接管并保存 140.9MB 视频；B 站网页与抖音客户端并发保存；停止自动保存及正常退出后 Edge 以普通模式重启且两个标签页完整保留、无代理参数。
+
+---
+
 ## v5.1.0（2026-12-23）
 
 > 对比基准：v5.0.5。补齐此前盘点的功能缺口 1/3/4/5/6/7/9：活跃任务暂停续传与全局调度限速、深层媒体嗅探与 MSE/MediaRecorder 补强、后处理转码/音频/字幕/弹幕/封面、多账号登录态与请求头管理、批量自动化与定时/目录监控/持久化队列、直播分段合并与弹幕记录及回看兜底；同步接入 GUI、CLI、API、MCP，并保持下载核心既有路径回退兼容。

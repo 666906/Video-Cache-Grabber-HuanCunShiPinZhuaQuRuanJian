@@ -9,12 +9,22 @@
 > This project is for personal, educational and non-commercial use only. **Any commercial use is strictly prohibited** without prior written permission, including resale, paid distribution, paid services, advertising or monetization, commercial deployment, and integration into commercial products.
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
-![Version](https://img.shields.io/badge/version-v5.1.0-green)
+![Version](https://img.shields.io/badge/version-v5.1.1-green)
 ![License](https://img.shields.io/badge/license-Non--Commercial-red)
 
 ---
 
 ## 中文
+
+### v5.1.1 更新摘要（真实联网测试修复）
+
+- **浏览器重启保留标签页**：关闭前通过地址栏只读采集当前窗口所有标签页 URL（采集期间自动屏蔽剪贴板监听并在结束后恢复原剪贴板），重启后作为启动参数直接恢复全部标签页；无 URL 时才回退 `--restore-last-session`。启动/停止自动保存、手动重开、正常退出恢复普通模式均生效，且继续只重启用户已打开的浏览器，不拉起 Chrome/Edge 另一个浏览器。
+- **B 站弹幕修复**：弹幕接口返回 `Content-Encoding: deflate`（raw deflate）时正确解压，链接下载与自动保存均可生成 `.danmaku.xml` 与 `.danmaku.ass`。
+- **链接下载统一后处理**：GUI/CLI/API/MCP 链接下载成功后统一执行后处理与 B 站弹幕保存，失败保留源文件。
+- **便携版 CLI 修复**：`runtime\engine\vc_cli.py` 能识别上级 `runtime` 目录中的 Python/yt-dlp/ffmpeg。
+- **验证**：`tests/test_v511_realtest_fixes.py` 10 项回归 + 全量 **784 passed**；虚拟桌面真实联网测试覆盖 Edge 双标签（B站+TED）重启恢复与代理抓取、B 站弹幕、TED 高清直链、抖音客户端自动接管保存、B站网页与抖音客户端同时保存、启动/停止自动保存及正常退出恢复普通浏览器。
+
+---
 
 ### v5.1.0 更新摘要（功能缺口 1/3/4/5/6/7/9 全量补齐）
 
@@ -474,6 +484,16 @@
 ---
 
 ## English
+
+### What's New in v5.1.1 (live network test fixes)
+
+- **Keep browser tabs across restarts**: before closing, the app collects every tab URL of the user's open window via the address bar (read-only; clipboard watching is suppressed during harvesting and the original clipboard text is restored afterwards), then relaunches the browser with those URLs as arguments. `--restore-last-session` is only a fallback when no URL is captured. Applies to start/stop auto-save, manual reopen and normal-exit restore to plain mode; still only touches browsers the user already has open and never launches Chrome/Edge unprompted.
+- **Bilibili danmaku fixed**: `Content-Encoding: deflate` (raw deflate) responses from the danmaku endpoint are now decoded, so `.danmaku.xml` and `.danmaku.ass` are produced by both link downloads and auto-save.
+- **Link-download post-processing**: GUI/CLI/API/MCP link downloads now run the unified post-processing and Bilibili danmaku step after success; the source file is preserved on failure.
+- **Portable CLI runtime fix**: `runtime\engine\vc_cli.py` now recognizes the parent `runtime` directory containing Python/yt-dlp/ffmpeg.
+- **Verification**: 10 regressions in `tests/test_v511_realtest_fixes.py` plus full suite **784 passed**; virtual-desktop live tests covered Edge two-tab (Bilibili + TED) restart/restore with proxy capture, Bilibili danmaku, TED high-bitrate direct stream, Douyin desktop client auto-takeover capture, concurrent Bilibili web + Douyin client saves, start/stop auto-save and normal exit restoring the plain browser.
+
+---
 
 ### What's New in v5.1.0 (feature gaps 1/3/4/5/6/7/9 delivered)
 

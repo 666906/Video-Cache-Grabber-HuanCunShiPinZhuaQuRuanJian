@@ -430,10 +430,43 @@ def _bili_headers():
     }
 
 
+def _decode_http_body(data, encoding=""):
+    """urllib 不会自动解压 Content-Encoding；弹幕接口实际返回 raw deflate（0x7c 0xda 开头）,
+    不解压会把压缩字节当 XML 保存/判定为空，导致 B 站弹幕永远保存失败。"""
+    enc = str(encoding or "").lower().strip()
+    if not data:
+        return data
+    try:
+        if enc == "gzip" or data[:2] == b"\x1f\x8b":
+            import gzip
+            return gzip.decompress(data)
+        if enc == "deflate":
+            import zlib
+            try:
+                return zlib.decompress(data)
+            except Exception:
+                return zlib.decompress(data, -15)
+        if enc == "br":
+            try:
+                import brotli
+                return brotli.decompress(data)
+            except Exception:
+                return data
+    except Exception:
+        return data
+    return data
+
+
 def _http_get_bytes(url, timeout=15, headers=None):
     req = urllib.request.Request(url, headers=headers or _bili_headers())
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+        data = resp.read()
+        enc = ""
+        try:
+            enc = resp.headers.get("Content-Encoding") or ""
+        except Exception:
+            enc = ""
+    return _decode_http_body(data, enc)
 
 
 def extract_bvid_cid(url="", bvid="", cid=""):

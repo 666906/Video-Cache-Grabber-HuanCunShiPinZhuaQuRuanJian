@@ -5741,6 +5741,9 @@ class MainWindow(QMainWindow):
                     self.last_clip = QApplication.clipboard().text() or ""
                 except Exception:
                     self.last_clip = ""
+            elif core.clipboard_suppressed():
+                # 内部采集/恢复标签页 URL 期间不响应剪贴板，避免把内部 Ctrl+C 当成用户复制链接
+                pass
             elif not self.cfg.get("clipboard_watch", True):
                 # 关闭剪贴板识别期间仍同步当前剪贴板，避免重新开启时把之前复制的旧链接当成新复制的自动下载
                 try:
