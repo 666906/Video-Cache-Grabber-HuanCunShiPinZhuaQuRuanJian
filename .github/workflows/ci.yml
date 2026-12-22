@@ -1,3 +1,5 @@
+# CI: compile, lint and test source and tests on Windows.
+
 name: CI
 
 on:
