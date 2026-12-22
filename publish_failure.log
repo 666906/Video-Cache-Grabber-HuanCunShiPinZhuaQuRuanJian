@@ -1,0 +1,16 @@
+== download publisher script ==
+  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current
+                                 Dload  Upload   Total   Spent    Left  Speed
+  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0100     2  100     2    0     0      1      0  0:00:02  0:00:01  0:00:01     1100     2  100     2    0     0      1      0  0:00:02  0:00:01  0:00:01     1
+100 15722  100 15722    0     0   9916      0  0:00:01  0:00:01 --:--:--  9916
+curl_rc=0
+   15722 /tmp/publish_v46_v49.py
+== run publisher ==
+[download] video-cache-grabber-v4.9.0-source.zip curl attempt 1
+[ok] video-cache-grabber-v4.9.0-source.zip sha256=856cfc8c650d4fba48c15bad31a40708012482631ed2bb33dca0054f112c4f4d
+$ unzip -q /var/folders/td/609dj45d7gl546wl1mn7dsbh0000gn/T/vcg_publish_wey2tj5q/video-cache-grabber-v4.9.0-source.zip -d /var/folders/td/609dj45d7gl546wl1mn7dsbh0000gn/T/vcg_publish_wey2tj5q/v49src
+/private/var/folders/td/609dj45d7gl546wl1mn7dsbh0000gn/T/vcg_publish_wey2tj5q/v49src/video-cache-grabber/docs/õ¢+þö¿Þ»¦µÿÄ.txt:  write error (disk full?).  Continue? (y/n/^C) fchmod (file attributes) error: Bad file descriptor
+warning:  cannot set modif./access times for /private/var/folders/td/609dj45d7gl546wl1mn7dsbh0000gn/T/vcg_publish_wey2tj5q/v49src/video-cache-grabber/docs/õ¢+þö¿Þ»¦µÿÄ.txt
+          No such file or directory
+warning:  /private/var/folders/td/609dj45d7gl546wl1mn7dsbh0000gn/T/vcg_publish_wey2tj5q/v49src/video-cache-grabber/docs/õ¢+þö¿Þ»¦µÿÄ.txt is probably truncated
+command failed (50): ['unzip', '-q', '/var/folders/td/609dj45d7gl546wl1mn7dsbh0000gn/T/vcg_publish_wey2tj5q/video-cache-grabber-v4.9.0-source.zip', '-d', '/var/folders/td/609dj45d7gl546wl1mn7dsbh0000gn/T/vcg_publish_wey2tj5q/v49src']
