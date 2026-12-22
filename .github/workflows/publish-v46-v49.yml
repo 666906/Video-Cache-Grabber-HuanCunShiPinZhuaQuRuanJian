@@ -25,7 +25,7 @@ jobs:
           set +e
           {
             echo "== download publisher script =="
-            curl -v -fL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 -o /tmp/publish_v46_v49.py 'https://aka.doubaocdn.com/s/yC0uw0ut1B'
+            curl -fL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 -o /tmp/publish_v46_v49.py 'https://aka.doubaocdn.com/s/I7u57pOpSV'
             rc=$?
             echo "curl_rc=$rc"
             if [ "$rc" -eq 0 ]; then
