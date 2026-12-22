@@ -14,6 +14,8 @@
 不修改系统代理。
 """
 import argparse
+import ctypes
+import ctypes.wintypes as _wt
 import os
 import re
 import socket
@@ -24,6 +26,91 @@ import psutil
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 BROWSER_PROC = {"edge": "msedge.exe", "chrome": "chrome.exe"}
+_BROWSER_WINDOWLESS = ("--no-startup-window", "--headless", "--crashpad-handler", "--type=")
+
+
+def _visible_window_pids():
+    """返回拥有可见顶层窗口的 PID 集合；非 Windows 或枚举失败返回 None。"""
+    if os.name != "nt":
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        try:
+            dwmapi = ctypes.windll.dwmapi
+        except Exception:
+            dwmapi = None
+        pids = set()
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, _wt.HWND, _wt.LPARAM)
+
+        def _cb(hwnd, _lparam):
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                if dwmapi is not None:
+                    cloaked = ctypes.c_int(0)
+                    try:
+                        if (dwmapi.DwmGetWindowAttribute(_wt.HWND(hwnd), 14, ctypes.byref(cloaked),
+                                                         ctypes.sizeof(cloaked)) == 0
+                                and cloaked.value):
+                            return True
+                    except Exception:
+                        pass
+                title_len = int(user32.GetWindowTextLengthW(hwnd) or 0)
+                cls_buf = ctypes.create_unicode_buffer(128)
+                try:
+                    user32.GetClassNameW(hwnd, cls_buf, 128)
+                except Exception:
+                    pass
+                if title_len <= 0 and "Chrome_WidgetWin" not in cls_buf.value:
+                    return True
+                pid = _wt.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value:
+                    pids.add(int(pid.value))
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        return pids
+    except Exception:
+        return None
+
+
+def browser_had_visible_window(main_procs, cmdline_fn, visible_pids=None):
+    """判断即将被清理的浏览器进程里是否有“用户真正打开的窗口”。
+    只有确实有可见窗口才在服务退出后自动重启；后台/启动增强残留进程只清理、不拉起窗口。"""
+    eligible = [p for p in (main_procs or [])
+                if not any(f in str(cmdline_fn(p) or "").lower() for f in _BROWSER_WINDOWLESS)]
+    if not eligible:
+        return False
+    if visible_pids is None:
+        return True
+    for p in eligible:
+        try:
+            pid = int(getattr(p, "pid", 0) or 0)
+        except Exception:
+            pid = 0
+        if pid > 0 and pid in visible_pids:
+            return True
+    return False
+
+def douyin_had_visible_window(main_procs, cmdline_fn, visible_pids=None):
+    """抖音客户端是否确有用户可见窗口；仅托盘/后台驻留时只清理，不自动重启弹窗。"""
+    eligible = [p for p in (main_procs or []) if "--type=" not in str(cmdline_fn(p) or "")]
+    if not eligible:
+        return False
+    if visible_pids is None:
+        return True
+    for p in eligible:
+        try:
+            pid = int(getattr(p, "pid", 0) or 0)
+        except Exception:
+            pid = 0
+        if pid > 0 and pid in visible_pids:
+            return True
+    return False
+
 
 _PROXY_PORT_RE = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)(?!\d)", re.I)
 
@@ -324,9 +411,14 @@ def main():
                    and _port_ours_or_dead(proxy_port_from_cmdline(cmdline(p)))]
         if not proxied:
             return False
+        visible = _visible_window_pids()
+        was_open = douyin_had_visible_window(proxied, cmdline, visible)
         log(f"发现 {len(proxied)} 个自动保存模式抖音主进程、共 {len(procs)} 个抖音进程，正在结束…")
         kill_all(procs, 4.0)
         time.sleep(0.7)
+        if not was_open:
+            log("抖音仅有后台/托盘进程，已清理；不会自动拉起抖音窗口。")
+            return True
         exe = args.douyin_exe
         if not os.path.isfile(exe):
             log(f"找不到抖音程序，未重启：{exe}")
@@ -344,6 +436,7 @@ def main():
         did = False
         paths = {"edge": _detect_browser_path(args.browser_edge, "edge"),
                  "chrome": _detect_browser_path(args.browser_chrome, "chrome")}
+        visible = _visible_window_pids()
         for key, proc_name in BROWSER_PROC.items():
             procs = procs_by_name(proc_name)
             if not procs:
@@ -352,6 +445,7 @@ def main():
                        and _port_ours_or_dead(proxy_port_from_cmdline(cmdline(p)))]
             if not proxied:
                 continue
+            was_open = browser_had_visible_window(proxied, cmdline, visible)
             did = True
             log(f"发现 {len(proxied)} 个自动保存模式 {key} 进程，正在关闭并恢复为普通联网…")
             kill_all(procs, 4.0)
@@ -360,6 +454,9 @@ def main():
             left = procs_by_name(proc_name)
             if left:
                 kill_all(left, 2.0)
+            if not was_open:
+                log(f"{key} 仅有后台残留进程，已清理；不会自动拉起浏览器窗口。")
+                continue
             exe = paths.get(key) or ""
             if not os.path.isfile(exe):
                 log(f"找不到 {key} 程序，无法自动重启：{exe}")

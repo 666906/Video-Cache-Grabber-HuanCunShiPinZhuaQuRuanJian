@@ -373,8 +373,9 @@ class _Ctx:
         self.log = log or (lambda s: None)
 
     def proxy_for(self):
-        """国内站点默认直连（避免本机代理/断网误伤），海外站点用调用方给的代理。"""
-        return self.proxy if self.site_id in _OVERSEAS else ""
+        """遵循调用方按代理模式算好的出站代理：智能分流下国内站点调用方传入空串（直连），
+        全部走上游模式下调用方传入上游代理；本方法不再按站点强制直连，避免覆盖显式代理模式。"""
+        return self.proxy
 
     def http(self, referer="", ua="", mobile=False, proxy=None, cookie=None):
         h = {"User-Agent": ua or (_MOBILE_UA if mobile else _DESKTOP_UA)}
@@ -694,7 +695,7 @@ def _ex_douyin(url, ctx):
     if not res.get("skipped"):
         ctx.log("抖音签名详情接口未命中：%s，改用分享页解析" % (res.get("error") or "未知"))
     try:
-        item = _ds._douyin_share_item(aid, ctx.log)
+        item = _ds._douyin_share_item(aid, ctx.log, proxy=ctx.proxy_for())
         engine = "douyin_share"
     except Exception as e:
         return _fail(site, "抖音详情接口与分享页均未命中：%s" % str(e)[:100])

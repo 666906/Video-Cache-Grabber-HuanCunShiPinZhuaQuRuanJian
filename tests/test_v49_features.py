@@ -33,9 +33,9 @@ def _clear_worker_flags():
 # 默认值 / 版本 / 校验
 # ----------------------------------------------------------------------
 def test_v49_version_flags_and_recommended_defaults():
-    assert core.APP_VERSION == "4.9.0"
+    assert core.APP_VERSION == "5.0.5"
     flags = core.DEFAULT_FEATURE_FLAGS
-    assert len(flags) == 26
+    assert len(flags) == 29
     assert list(flags.keys())[0] == "advanced_features"
     assert flags["advanced_features"] is True
     assert core.DEFAULT_CONFIG["feature_flags"]["advanced_features"] is True

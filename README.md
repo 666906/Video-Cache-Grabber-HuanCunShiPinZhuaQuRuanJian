@@ -9,12 +9,83 @@
 > This project is for personal, educational and non-commercial use only. **Any commercial use is strictly prohibited** without prior written permission, including resale, paid distribution, paid services, advertising or monetization, commercial deployment, and integration into commercial products.
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
-![Version](https://img.shields.io/badge/version-v4.9.0-green)
+![Version](https://img.shields.io/badge/version-v5.0.5-green)
 ![License](https://img.shields.io/badge/license-Non--Commercial-red)
 
 ---
 
 ## 中文
+
+### v5.0.5 更新摘要（全量逻辑审计与同类隐患清零）
+
+- **客户端状态与可见窗口统一**：`snapshot()` 新增 `douyin_visible` / `bili_visible` / `browser_visible_counts` / `browser_visible_total`；浏览器、哔哩哔哩客户端的界面“运行中”改为只认真正可见顶层窗口，并新增 `has_background` 区分托盘/后台驻留，不再把启动增强或托盘残留误显示为“运行中/已连接”。
+- **只重启真正打开的客户端**：`restart_douyin()`、`restart_bili_client()` 支持 `launch_if_missing=False`，托盘/后台残留只清理、不弹窗；`restart_selected_clients()` 只重启当前打开的客户端，两个都未打开时明确提示“不会自动拉起未打开的客户端”；停止/清理/紧急恢复与后台守卫 `restore_douyin()` 同样不拉起托盘残留或未打开客户端。
+- **不再误删未完成下载**：worker 启动清理只删除内部 `ytstream_*.part`，保存目录中可见 `.part/.ytdl/.tmp/.part-frag/.temp.` 全部保留（可能属于用户可续传任务或其他程序）；单任务失败仍只清理本次新增临时文件。
+- **任务重放不覆盖终态**：`_task_main_dispatch()` 先判定旧记录是否已处理，再走手动等待/暂挂/取消分支；重放历史失败/已保存/已取消任务不会重新挂起或覆盖记录。
+- **大文件确认可即时取消**：yt-dlp/B站快速通道与 HLS/DASH 修复的确认等待合并任务取消信号与超时停止信号，取消后立即解除等待并按取消/超时正确分类；提示动态显示实际阈值；CLI 对用户取消、大文件拒绝、磁盘不足不再自动重试。
+- **验证**：新增 `tests/test_v505_logic_audit.py` 9 条回归；全量 pytest、静态检查、便携版重打包、部署桌面与 `--smoke` 验证通过。按约定暂不上传 GitHub。
+
+---
+
+### v5.0.4 更新摘要（浏览器误重启/误拉起修复）
+
+- **只认“真正打开的浏览器窗口”**：`browser_is_open()` 改为枚举 Windows 可见顶层窗口（并排除 `--no-startup-window` / `--headless` / `--crashpad-handler` 等无窗口后台进程），Edge 启动增强、Chrome 后台模式等残留进程不再被误判为“用户已打开”，避免未打开的浏览器被自动重启并恢复出旧标签页（例如 x.com）。
+- **绝不自动拉起未打开的浏览器**：`restart_browser()` 默认 `launch_if_missing=False`；`start_capture` 的自动重启、停止/退出时的 `restore_browsers_plain`、手动「重新打开所选浏览器」按钮统一改为只操作当前有可见窗口的浏览器；未打开的浏览器直接跳过并提示，不再同时拉起 Edge 和 Chrome。后台残留浏览器进程只清理、不弹出窗口。
+- **后台守卫同样受限**：`worker_guard.restore_browsers()` 仅重启原本有可见窗口的代理浏览器；只有后台残留进程时只结束进程、绝不拉起窗口。
+- **深度嗅探不再误开另一个浏览器**：`open_url_for_deep_sniff()` 优先使用当前已打开的浏览器；若已打开的浏览器未走抓流服务，提示先点「重新打开所选浏览器」，不会再因为 Chrome 未打开而自动启动 Chrome；仅当没有任何浏览器窗口时才打开所选列表中的第一个。
+- **界面与提示**：网页视频页说明与按钮提示明确“仅重启当前已打开的浏览器，不会拉起未打开的浏览器”，新增中英文错误提示。
+- **验证**：新增 `tests/test_v504_browser_window_guard.py` 11 条回归；全量 pytest **746 passed**，`compileall` / `pyflakes` 零告警，便携版打包与 `--smoke` 通过。按约定暂不上传 GitHub。
+
+---
+
+### v5.0.3 更新摘要（抖音重复下载修复 + 代理模式隐患清零）
+
+- **抖音不再双链路重复下载**：浏览器 worker 等待桌面端保存的时间由固定 6 秒改为普通 15 秒 / 安全 30 秒，并识别桌面端隐藏 `.part` 与 `auto_log` 的 `fresh-h264`/`matched` 活跃信号自动延长等待（最长 30 分钟，覆盖 >1GB 确认弹窗），桌面端保存完成或判定跳过后自动清理浏览器链路遗留的同视频 `.part`；worker 启动时清理上次被强杀残留的可见 `.part/.ytdl/.part-frag` 与 `ytstream_*.part`，桌面端启动时也会清理遗留的隐藏 `.<id>.part`。
+- **按代理模式做健康检查**：`all via upstream` 只验证经上游的外网链路，不再用百度做门槛误杀海外节点；`smart` 同时验证国内直连与经上游外网，上游不可用才回退直连；自检探测增加总时长上限，避免代理失效时长时间卡启动。
+- **状态判定与切换安全**：路由文件缺失时能识别智能分流内置 router（不再误当外部上游）；`upstream_needs_refresh` 与 `refresh_capture_upstream` 对未知/脱敏状态一致按 fail-safe 刷新；应用新设置启动失败时自动回滚旧设置，回滚也失败则恢复普通联网，避免浏览器/抖音指向死端口断网。
+- **凭据脱敏与兼容迁移**：路由状态、fallback 文件与日志不再写入带认证上游的账号密码，只保存脱敏地址 + SHA-256 指纹；旧版明文 fallback / route 文件读取时就地脱敏迁移。`socks5/socks5h` 上游已支持（含用户名密码认证与 CONNECT），`upstream` 空上游明确拒绝启动；智能分流上游已明确拒绝（407/403）时绝不绕过代理改走直连。
+- **验证**：新增 `tests/test_v503_fixes.py` 11 条回归；全量 pytest **736 passed**，`compileall` / `pyflakes` 零告警，桌面便携版打包与 `--smoke` 通过。按约定本版本暂不上传 GitHub。
+
+---
+
+### v5.0.2 更新摘要（三档代理模式与旧策略冲突修复）
+
+- **站点提取器不再覆盖代理选择**：`site_extractors._Ctx.proxy_for()` 统一返回调用方按模式算好的上游（智能分流下国内站点传空串即直连，全部走上游下国内站点也真正走上游）；抖音共享页回退遵循同一策略。
+- **抖音分享链路遵循代理模式**：分享页解析、短链跳转、详情接口与原片下载全部透传代理参数，不再硬编码强制直连；无上游时仍显式直连。
+- **链接下载/探测/抖音 worker 统一解析**：新增 `resolve_link_proxy()`，智能分流按站点分流、仅直连永远直连、全部走上游缺少上游时返回明确中英文错误并拒绝静默直连；yt-dlp、非标准媒体兜底、CLI 探测、抖音 worker 全部共用。
+- **全部走上游绝不静默回退**：抓流服务缺少上游时提前拒启；HTTPS 自检失败不再回退直连；上游刷新检测不到或切换失败时停机清理恢复普通联网，仅智能分流保留上游不可用时的直连回退豁免。
+- **B站保护保留**：全部走上游下 B站官方 CDN 仍直连；本机/局域网地址任何模式都直连；安全模式下 B站页面/接口直连与 B站客户端快速通道直连保护不变。
+- **验证**：更新受影响的旧测试并新增 `tests/test_v502_proxy_conflicts.py` 14 条；全量 pytest、`compileall` / `pyflakes`、桌面便携版 `--smoke` 均通过。
+
+---
+
+### v5.0.1 更新摘要（显式三档网络代理模式：智能分流 / 全部走上游 / 仅直连）
+
+- **设置页新增「网络代理」三档**：`smart` 智能分流（默认推荐：本机/局域网/国内直连，海外与未知站点走上游代理）、`upstream` 全部走上游（全局：除本机/局域网外所有站点都经上游代理）、`direct` 仅直连（完全忽略外部上游代理）。保存设置后若自动保存正在运行，会自动重启后台保存服务立即切换，不弹新窗口、不改系统代理；「恢复默认」回到智能分流。
+- **智能分流如何工作**：`src/worker_mitm.py` 按 `DY_PROXY_MODE` 接管 mitmdump 启动参数；`smart` 模式在 worker 内启动仅监听 `127.0.0.1` 的 HTTP/CONNECT 分流器（`src/proxy_policy.py`、`src/proxy_router.py`），mitmproxy 仍照常做 TLS 解密与网页/直播嗅探，出站则由分流器按域名选择直连或上游，因此不依赖 Hiddify 自身规则模式，也不影响漏抓能力。
+- **带认证上游修复**：mitmproxy 的 `upstream:` 地址不接受 `user:pass@`，全局模式自动拆出 `--upstream-auth`；智能/全局模式的本地分流器同样支持代理认证，上游不可达时明确返回错误而不静默误判。
+- **全通道统一**：浏览器/抖音/直播抓取（mitmproxy）、浏览器保存 worker（页面/直链/yt-dlp/HLS/DASH）、链接下载、非标准媒体、抖音 addon 内部探测/下载、CLI（新增 `--proxy-mode smart|upstream|direct`）全部按同一策略选路；无上游的 yt-dlp/urllib 请求继续保持显式 `--proxy ""` / `ProxyHandler({})`，避免系统代理隐式接管。安全模式下 B站页面/接口仍直连，B站官方 CDN 始终直连以防节点风控；本机/局域网地址任何模式都直连。
+- **热切换与状态可观测**：worker 写 `capture/mitm_route.json`（含 PID、端口、实际模式与上游），主程序用 PID/端口双重校验忽略残留文件；模式变化会触发后台保存服务自动重启；诊断页与状态栏显示当前代理模式，仅直连时「海外网站」明确显示「○ 仅直连」。
+- **验证**：新增 `tests/test_v501_proxy_mode.py` 16 条；全量 pytest **712 passed**；真实 mitmdump + 三档本地分流器集成测试通过（不访问真实外网）；离屏 GUI 设置页冒烟通过；`compileall` / `pyflakes` 零告警。
+
+---
+
+### v5.0.0 更新摘要（对比 v4.9.0：专业下载核心 + 全站适配补强 + 外部自动化能力 + 体验修复）
+
+> 范围为劣势清单第一、二大类中未排除的项目：不做多平台/非 Edge·Chrome 内核/上游适配器依赖/后处理/直播常驻 CLI/插件系统/手机·局域网，也不做第三、四、五大类。新增 3 个默认开启、可热关闭的开关（总数 26 → 29）：`dash_manual_repair`、`alt_media_adapters`、`deep_sniff_auto`。
+
+- **清晰度 / 编码 / 格式自选（`src/format_policy.py`）**：设置页新增「清晰度上限」（自动/2160p/1440p/1080p/720p/480p/360p/仅音频）、「编码」（自动/H.264/H.265/VP9/AV1）和「自定义格式表达式」（填写后优先于清晰度/编码，校验字符集并拒绝注入）。统一贯穿 yt-dlp 链接下载、B站快速通道、浏览器直链/页面嗅探任务、HLS 主清单选流与 DASH 选流；默认配置生成的 yt-dlp 选择器与 v4.9.0 逐字符一致，老用户升级不改变默认行为。所选清晰度/编码站点不提供时给出可执行中文提示。
+- **DASH (MPD) 修复器（`src/dash_repair.py`）**：直链 `.mpd` 的 yt-dlp 主通道失败后自动回退；支持静态/动态检查、ContentProtection DRM 识别拒绝（不做任何解密绕过）、多 Period 检查、各层 BaseURL、SegmentTemplate（`$Number$`/`$Time$`/`$Bandwidth$`/`$RepresentationID$` + SegmentTimeline 及 `r=-1` 估算）、SegmentList、单文件 BaseURL；按清晰度上限/编码/带宽选流，分片三次重试、大文件确认、进度回调、ffmpeg 无损封装（无 ffmpeg 时单轨直出）。
+- **HLS 清晰度选择与 DRM 识别（`src/hls_repair.py`）**：主清单变体按「清晰度上限」选流并保留降档回退；识别 `SAMPLE-AES`、非 `identity` 的 `KEYFORMAT` 与 Widevine/FairPlay/PlayReady 字样，命中时明确拒绝并报错，不尝试绕过。
+- **页面深度嗅探增强（`src/browser_addon.py`）**：内置深度嗅探域名从 10 个扩到约 40 个（B站/b23、抖音/快手/好看、搜狐/乐视/PPTV/咪咕、AcFun、知乎、斗鱼/虎牙/网易/腾讯、视频号/公众号、央视/人民/澎湃、YouTube/Twitch/Vimeo/Dailymotion/TikTok/Facebook/Instagram/X/Twitter/Reddit 等）；`deep_sniff_auto` 开启时，未列入白名单但 HTML 含 `<video>/<source>/mpegurl/.m3u8/.mpd/video-mp4/blob:/mediasource` 线索的页面也自动注入；JSON 嗅探支持 `\/`、`\u0026`、`&amp;` 与嵌套 JSON 字符串；正文嗅探识别 HLS/DASH 的 DRM 标记并跳过入队。
+- **MediaRecorder 大文件分片上传**：JS 端上限 48MB → 256MB，按 8MB 顺序分片发送；addon 侧单请求 ≤16MB、总量 ≤512MB，临时 `.part` + 元数据 JSON 按 `upload_id` 原子拼装，保存后写历史。
+- **直链返回内容校验收紧（`src/browser_worker.py`）**：拒绝 HTML/JSON 错误页伪装成媒体、MP4 要求 `ftyp` 位于文件头盒边界、支持 ts/mp3/aac/ogg/opus、未知扩展名拒绝文本头；直链响应 Content-Type 为 HTML/JSON/纯文本直接判失败。
+- **非标准媒体兜底（`src/alt_media.py`）**：公众号文章、普通音乐页（网易云/QQ音乐/酷狗/酷我/咪咕等）、图片图集（微博/小红书 note/图虫/500px/pexels/unsplash 等）在 yt-dlp 失败后自动提取 JSON-LD、og/twitter meta、video/audio/source/img（含 data-src、srcset 最大图）与脚本转义媒体地址并下载（图片/音频/视频自动编号、HTML 伪装拒绝、HLS 交给修复器）。视频号因接口加密且需登录，不伪造接口，只给明确提示并依赖内置浏览器播放时的网络层/深度嗅探（域名已加入白名单）。
+- **CLI / 本地 HTTP API / MCP（`src/vc_cli.py`、`src/vc_api.py`、`src/vc_mcp.py`）**：CLI 提供 `version`、`formats`、`download`、`batch`（`--jobs 1-6`、`--limit`、`--priority` 优先列表、`--retries`、`--report` 报告）、`retry-failed`（读取报告集中重试失败链接）、`media`、`serve`、`mcp`；HTTP API 默认仅监听 `127.0.0.1:8765`，支持可选令牌（`X-VCG-Token` 或 `Authorization: Bearer`）、`/health`、`/v1/config`、`/v1/formats`、`/v1/download`（最多 2 个同步并发）、`/v1/tasks`；MCP stdio 暴露 `vcg_version`、`vcg_formats`、`vcg_download`、`vcg_tasks`。
+- **交互与体验修复**：运行中修改清晰度/编码/自定义格式会热重载 worker；「恢复默认」同步重置三项；编码下拉加宽避免文字截断；高级总开关标题更新为 v5.0.0；中文/英文提示补充所选格式不可用、HLS/DASH DRM 不支持等可执行说明。
+- **验证**：新增 `tests/test_v50_features.py` 21 条（含本地 HTTP 服务实测 DASH 修复、图集下载、HTTP API 鉴权与下载、MediaRecorder 分片拼装、CLI 批量优先级/重试/报告/集中重试、MCP 协议、GUI 静态与离屏保存/恢复默认）；全量 pytest **696 passed**；`compileall` / `pyflakes` 零告警；离屏 GUI `--smoke` 7 页签通过。功能启发声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+
+---
 
 ### v4.9.0 更新摘要（对比 v4.8.0：高级功能总开关 + 参照开源同类软件挑选的下载器推荐默认参数）
 
@@ -270,7 +341,7 @@
 ### 主要功能
 
 - **自动保存**：在抖音电脑客户端、哔哩哔哩电脑客户端和 Edge / Chrome 中正常播放视频时自动保存。
-- **客户端 / 浏览器重启方式**：客户端与浏览器分别支持「自动重启 / 手动重启」（均默认自动）；自动模式只重开开启时已运行的所选应用，不会主动弹出未打开的抖音或浏览器；未打开的浏览器在你之后打开时点「重新打开所选浏览器」接入保存；浏览器保留配置、登录和标签页。
+- **客户端 / 浏览器重启方式**：客户端与浏览器分别支持「自动重启 / 手动重启」（均默认自动）；自动模式与手动「重新打开所选浏览器」都只重开当前确实有可见窗口的所选浏览器，未打开的浏览器绝不主动拉起；后台残留浏览器进程只清理不弹窗；浏览器保留配置、登录和标签页。
 - **链接下载**：支持抖音分享链接无水印原片，以及其他网站的视频链接解析下载。
 - **清晰度升级**：播放中切换到更高清晰度时自动用高清新版替换低清版本；可在设置中关闭替换并保留旧版。
 - **切换视频跟踪**：站内跳转、推荐流、合集、分 P、剧集切换时分别保存，旧视频的分片不会混入新视频。
@@ -390,6 +461,77 @@
 ---
 
 ## English
+
+### What's New in v5.0.5 (full logic audit and same-class bug fixes)
+
+- **Client state now uses real visible windows**: `snapshot()` adds `douyin_visible`, `bili_visible`, `browser_visible_counts` and `browser_visible_total`; browser/Bilibili "running" in the UI now counts only processes with a real visible top-level window, with `has_background` separating tray/background leftovers so Edge Startup Boost or tray-resident clients are no longer shown as running/connected.
+- **Only genuinely open clients are restarted**: `restart_douyin()` and `restart_bili_client()` support `launch_if_missing=False` — tray/background-only processes are cleaned up without opening a window; `restart_selected_clients()` restarts only currently open clients and returns a clear "closed clients will not be launched automatically" error when neither is open; stop/cleanup/emergency restore and the background guard `restore_douyin()` follow the same rule.
+- **No more deleting unfinished downloads**: stale-partial cleanup on worker startup now removes only internal `ytstream_*.part` files; visible `.part/.ytdl/.tmp/.part-frag/.temp.` in the save folder are preserved because they may belong to a resumable task or another program. Per-task failure cleanup still removes only temporary files created by that task.
+- **Replayed jobs no longer overwrite terminal states**: `_task_main_dispatch()` checks `_should_skip()` before cancel/hold/paused handling, so replaying old saved/failed/cancelled jobs at worker startup no longer re-holds them or overwrites their records.
+- **Large-file confirmation can be cancelled promptly**: confirmation waits in yt-dlp/Bilibili fast path and HLS/DASH repair now combine the job cancel event with the timeout stop signal, so cancellation breaks the wait immediately and is classified correctly; prompts show the actual threshold dynamically; CLI no longer retries user cancellation, large-file denial or disk-full errors.
+- **Verification**: added 9 regressions in `tests/test_v505_logic_audit.py`; full pytest, static checks, portable rebuild, desktop deployment and `--smoke` passed. Not uploaded to GitHub per agreement.
+
+---
+
+### What's New in v5.0.4 (fix unintended browser restart/launch)
+
+- **Only genuinely open browser windows count**: `browser_is_open()` now enumerates visible top-level Windows windows (excluding windowless background processes such as `--no-startup-window`, `--headless` and `--crashpad-handler`). Edge Startup Boost / Chrome background leftovers are no longer mistaken for an open browser, so a browser you did not open is never restarted and does not restore old tabs such as x.com.
+- **Closed browsers are never launched automatically**: `restart_browser()` now defaults to `launch_if_missing=False`; auto-restart in `start_capture`, `restore_browsers_plain` during stop/exit, and the manual "Reopen selected browsers" button all operate only on browsers with a visible window. Closed browsers are skipped with a clear message instead of launching Edge and Chrome together. Background-only leftovers are terminated without opening a window.
+- **Background guard follows the same rule**: `worker_guard.restore_browsers()` relaunches only browsers that originally had a visible window; background-only proxied leftovers are cleaned up without launching a window.
+- **Deep sniff no longer opens the other browser**: `open_url_for_deep_sniff()` prefers an already-open browser; if the open browser is not using the capture proxy it asks you to click "Reopen selected browsers" first, instead of launching closed Chrome. Only when no browser window is open does it launch the first selected browser.
+- **UI copy and hints**: the Web video tab now states that only currently open browsers are restarted and closed browsers are never launched, with new bilingual messages.
+- **Verification**: added 11 regressions in `tests/test_v504_browser_window_guard.py`; full pytest **746 passed**, `compileall` / `pyflakes` clean, portable build and `--smoke` passed. Not uploaded to GitHub per agreement.
+
+---
+
+### What's New in v5.0.3 (Douyin duplicate-download fix + proxy hardening)
+
+- **No more duplicate Douyin downloads across the two pipelines**: the browser worker now waits 15s (Safe mode 30s) instead of a fixed 6s for the desktop capture, extends the wait while the desktop shows a hidden `.part` or an active `fresh-h264`/`matched` event in `auto_log` (up to 30 minutes, covering the >1GB confirmation dialog), and removes leftover visible `.part` files for the same video once the desktop result is found or skipped. Workers clean stale visible `.part/.ytdl/.part-frag` and `ytstream_*.part` on startup; the desktop addon cleans stale hidden `.<id>.part` files.
+- **Mode-specific health checks**: All-via-upstream only probes overseas connectivity through the upstream (no more Baidu gate that falsely rejects overseas nodes); Smart split verifies both domestic direct and overseas-through-upstream and only falls back to direct when the upstream is genuinely unavailable; probes have an overall deadline so a dead proxy cannot stall startup for minutes.
+- **Safer state detection and switching**: a missing route file no longer mistakes Smart split's internal router for an external upstream; `upstream_needs_refresh` and `refresh_capture_upstream` both treat unknown/redacted state as fail-safe refresh; if a settings change fails to start, the old settings are rolled back automatically (and plain networking is restored if rollback also fails) so browsers/Douyin never point at a dead port.
+- **Credential redaction and migration**: route state, fallback files and logs store only redacted proxy URLs plus SHA-256 hashes; legacy plaintext fallback/route files are scrubbed on read. `socks5/socks5h` upstreams (with username/password auth and CONNECT) are supported; All-via-upstream refuses to start without an upstream; Smart split never bypasses an explicit upstream rejection (407/403) to go direct.
+- **Verification**: added 11 regression tests in `tests/test_v503_fixes.py`; full pytest **736 passed**, `compileall` / `pyflakes` clean, portable desktop build and `--smoke` passed. Per agreement this release is not uploaded to GitHub yet.
+
+---
+
+### What's New in v5.0.2 (proxy-mode conflict fixes against legacy policies)
+
+- **Site extractors no longer override proxy selection**: `site_extractors._Ctx.proxy_for()` now returns the caller-computed upstream for every site (Smart split still shows direct for domestic sites because the caller passes an empty proxy; All-via-upstream now really proxies domestic sites too); the Douyin share-page fallback follows the same rule.
+- **Douyin share pipeline follows the proxy mode**: share-page parsing, short-link resolution, detail APIs and original-file streaming all pass the proxy explicitly instead of hard-coding a direct-only opener; with no upstream they still use an explicit direct opener.
+- **Unified link/download/probe/Douyin-worker resolution**: new `resolve_link_proxy()` — Smart split picks by site, Direct only always stays direct, All-via-upstream returns a clear bilingual error and refuses silent direct fallback when no upstream is available; yt-dlp, non-standard-media fallback, CLI probing and the Douyin worker share it.
+- **All-via-upstream never silently falls back**: capture refuses to start without an upstream; HTTPS self-check failures no longer fall back to direct; upstream refresh stops/cleans up instead of going direct when the upstream is missing or switching fails. Only Smart split keeps the direct-fallback exemption.
+- **Bilibili protections kept**: Bilibili official CDNs stay direct even in All-via-upstream; local/LAN hosts are always direct; Safe-mode Bilibili direct pages/APIs and the Bilibili desktop fast-path stay unchanged.
+- **Verification**: updated affected legacy tests and added 14 tests in `tests/test_v502_proxy_conflicts.py`; full pytest, `compileall` / `pyflakes` and the portable desktop `--smoke` all pass.
+
+---
+
+### What's New in v5.0.1 (explicit three-mode network proxy: Smart split / All via upstream / Direct only)
+
+- **New "Proxy mode" selector in Settings**: `smart` (default: local/LAN/domestic direct, overseas and unknown sites via the upstream proxy), `upstream` (global: every non-local request uses the upstream proxy) and `direct` (never use an external upstream proxy). Saving while auto-save is running restarts the background save service immediately with no new windows and no system-proxy edits; Reset defaults returns to Smart split.
+- **How smart split works**: `src/worker_mitm.py` prepares mitmdump arguments from `DY_PROXY_MODE`. In smart mode it starts a loopback-only HTTP/CONNECT splitter inside the worker (`src/proxy_policy.py`, `src/proxy_router.py`); mitmproxy keeps doing TLS interception and page/live sniffing, while the splitter routes outbound traffic by hostname. This does not depend on Hiddify's own rule mode and does not reduce capture coverage.
+- **Authenticated upstream fix**: mitmproxy rejects `user:pass@` inside `upstream:` specs, so global mode now splits credentials into `--upstream-auth`; the local splitter used by smart/global modes also handles proxy auth and returns explicit errors when the upstream is unreachable instead of silently misrouting.
+- **One policy across every channel**: browser/Douyin/live sniffing (mitmproxy), the browser save worker (pages/direct URLs/yt-dlp/HLS/DASH), link downloads, non-standard media, Douyin addon probing/downloads and the CLI (`--proxy-mode smart|upstream|direct`) all share the same decision. Requests without an upstream keep explicit `--proxy ""` / `ProxyHandler({})` so system proxy settings cannot hijack direct traffic. In Safe mode, Bilibili pages/APIs stay direct, and Bilibili CDNs always stay direct to avoid proxy-node risk control; local/LAN hosts are always direct in every mode.
+- **Hot switching and observability**: the worker writes `capture/mitm_route.json` (PID, port, effective mode and upstream); the main app validates PID and port to ignore stale files. Mode changes restart the background save service automatically; diagnostics and the status bar show the mode, and Direct-only shows "○ Direct only" for Overseas.
+- **Verification**: `tests/test_v501_proxy_mode.py` 16 tests; full pytest **712 passed**; real mitmdump + three-mode local splitter integration passed without touching the external internet; offscreen GUI Settings smoke passed; `compileall` / `pyflakes` clean.
+
+---
+
+### What's New in v5.0.0 (vs v4.9.0: professional download core + broader adapters + automation interfaces + UX fixes)
+
+> Scope: only the non-excluded items in disadvantages categories 1–2 (no multi-platform, no non-Chromium browsers, no upstream-adapter dependency, no post-processing, no always-on live CLI, no plugin system, no mobile/LAN, and nothing from categories 3–5). Three new hot-switchable flags (all ON by default; 26 → 29): `dash_manual_repair`, `alt_media_adapters`, `deep_sniff_auto`.
+
+- **Resolution / codec / custom format (`src/format_policy.py`)**: Settings now offer Max resolution (Auto / 2160p / 1440p / 1080p / 720p / 480p / 360p / Audio only), Codec (Auto / H.264 / H.265 / VP9 / AV1) and an optional custom yt-dlp format expression (validated charset; overrides the two selects). Shared by link downloads, the Bilibili fast path, browser/direct/HLS/DASH jobs; default settings generate byte-identical selectors to v4.9.0. If the chosen resolution/codec is unavailable, an actionable hint is appended to the error.
+- **DASH (MPD) repairer (`src/dash_repair.py`)**: fallback after the yt-dlp direct-`.mpd` path fails; rejects DRM ContentProtection (no decryption bypass), checks dynamic/multi-Period, supports BaseURL at each level, SegmentTemplate (`$Number$`/`$Time$`/`$Bandwidth$`/`$RepresentationID$` + SegmentTimeline incl. `r=-1`), SegmentList and single-file BaseURL; selects video/audio by resolution cap/codec/bandwidth; 3 retries per segment, large-file confirmation, progress callback, lossless ffmpeg mux (single-track direct without ffmpeg).
+- **HLS resolution picking & DRM detection (`src/hls_repair.py`)**: master-playlist variants are chosen by the resolution cap with lower-quality fallbacks; detects `SAMPLE-AES`, non-identity `KEYFORMAT` and Widevine/FairPlay/PlayReady strings and refuses with a clear error (never attempts to bypass).
+- **Deep sniffing (`src/browser_addon.py`)**: built-in hosts expanded from 10 to ~40 (Bilibili/b23, Douyin/Kuaishou/Haokan, Sohu/LeTV/PPTV/Migu, AcFun, Zhihu, Douyu/Huya/NetEase/Tencent, WeChat Channels/Articles, CCTV/People/ThePaper, YouTube/Twitch/Vimeo/Dailymotion/TikTok/Facebook/Instagram/X/Twitter/Reddit, etc.). With `deep_sniff_auto`, pages outside the allowlist are also injected when their HTML contains `<video>/<source>/mpegurl/.m3u8/.mpd/video-mp4/blob:/mediasource` hints. JSON sniffing handles `\/`, `\u0026`, `&amp;` and nested JSON strings; HLS/DASH body sniffing marks DRM and skips enqueueing.
+- **MediaRecorder chunked upload**: JS limit 48MB → 256MB, 8MB sequential chunks; addon side ≤16MB per request and ≤512MB total, assembled atomically by `upload_id` from `.part` + metadata JSON and written to history.
+- **Stricter direct-file validation (`src/browser_worker.py`)**: rejects HTML/JSON error pages masquerading as media, requires MP4 `ftyp` at the leading box boundary, supports ts/mp3/aac/ogg/opus, rejects text headers for unknown extensions; HTML/JSON/plain-text Content-Type on direct responses is fatal.
+- **Non-standard media fallback (`src/alt_media.py`)**: WeChat articles, common music pages (NetEase/QQ/Kugou/Kuwo/Migu etc.) and image galleries (Weibo/Xiaohongshu notes/Tuchong/500px/Pexels/Unsplash etc.) fall back after yt-dlp failure, extracting JSON-LD, og/twitter meta, video/audio/source/img (data-src, largest srcset), and escaped script media URLs; numbering avoids overwrites, HTML masquerades are rejected, HLS goes to the repairer. WeChat Channels use encrypted, login-gated APIs, so the app never fakes one: it prints a clear hint and relies on network layer/deep sniffing while playing in the built-in browser (host is on the allowlist).
+- **CLI / local HTTP API / MCP (`src/vc_cli.py`, `src/vc_api.py`, `src/vc_mcp.py`)**: CLI `version`, `formats`, `download`, `batch` (`--jobs 1-6`, `--limit`, `--priority`, `--retries`, `--report`), `retry-failed` (rerun only failed URLs from a report), `media`, `serve`, `mcp`; HTTP API binds `127.0.0.1:8765` by default with optional token (`X-VCG-Token` or `Authorization: Bearer`), endpoints `/health`, `/v1/config`, `/v1/formats`, `/v1/download` (max 2 synchronous), `/v1/tasks`; MCP stdio exposes `vcg_version`, `vcg_formats`, `vcg_download`, `vcg_tasks`.
+- **UX fixes**: changing resolution/codec/custom format while running hot-reloads the worker; Reset defaults also resets those three controls; widened codec combo; advanced-master-switch title updated to v5.0.0; clearer Chinese/English hints for unavailable formats and DRM streams.
+- **Verification**: `tests/test_v50_features.py` 21 tests (local HTTP DASH repair/gallery/API/auth, MediaRecorder chunk assembly, CLI batch priority/retries/report/retry-failed, MCP protocol, GUI checks); full pytest **696 passed**; `compileall` / `pyflakes` clean; offscreen `--smoke` passes 7 tabs. See `THIRD_PARTY_NOTICES.md` for inspiration-only notices.
+
+---
 
 ### What's New in v4.9.0 (vs v4.8.0: Advanced features master switch + recommended downloader parameters picked from open-source peers)
 

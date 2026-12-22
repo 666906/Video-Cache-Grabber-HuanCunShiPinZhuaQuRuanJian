@@ -82,7 +82,7 @@ def _jobs():
 # 1. 配置与校验
 # ======================================================================
 def test_v46_defaults_flags_and_config_fields():
-    assert core.APP_VERSION == "4.9.0"
+    assert core.APP_VERSION == "5.0.5"
     flags = core.DEFAULT_FEATURE_FLAGS
     for name in ("hls_strict_fragments", "hls_manual_repair", "selective_mitm",
                  "media_body_sniff", "live_segment_recover", "hls_ad_filter"):

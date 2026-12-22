@@ -82,15 +82,25 @@ def needs_confirm(size_bytes):
     return th > 0 and size > th
 
 
+def threshold_text():
+    """当前确认阈值的可读文本；默认 1 GB，测试/覆盖阈值时如实显示，避免提示里写死 1 GB。"""
+    th = threshold_bytes()
+    for unit, size in (("TB", 1024 ** 4), ("GB", 1024 ** 3), ("MB", 1024 ** 2), ("KB", 1024)):
+        if th >= size and th % size == 0:
+            return "%d %s" % (th // size, unit)
+    return format_size(th)
+
+
 def declined_message(size_bytes, reason="denied"):
     sz = format_size(size_bytes)
     if reason == "cancelled":
         return "已取消下载"
+    lim = threshold_text()
     if reason == "timeout":
-        return "等待用户确认超时（文件约 %s，超过 1 GB），已取消下载" % sz
+        return "等待用户确认超时（文件约 %s，超过 %s），已取消下载" % (sz, lim)
     if reason == "auto-deny":
-        return "用户取消下载（文件约 %s，超过 1 GB）" % sz
-    return "用户取消下载（文件约 %s，超过 1 GB）" % sz
+        return "用户取消下载（文件约 %s，超过 %s）" % (sz, lim)
+    return "用户取消下载（文件约 %s，超过 %s）" % (sz, lim)
 
 
 def request_confirmation(size_bytes, title="", site="", kind="", timeout=None, cancel_event=None):

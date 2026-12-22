@@ -231,7 +231,7 @@ def test_restart_browser_uses_plain_fallback_during_shutdown(tmp_path, monkeypat
     monkeypatch.setattr(core.subprocess, "Popen",
                         lambda args, **kw: launched.append(list(args)) or type("P", (), {"pid": 1})())
     core.begin_shutdown()
-    ok, msg = core.restart_browser(cfg, "edge", with_proxy=True, exe=str(exe))
+    ok, msg = core.restart_browser(cfg, "edge", with_proxy=True, exe=str(exe), launch_if_missing=True)
     assert ok is False and "普通模式" in msg
     assert len(launched) == 1
     assert launched[0][0] == str(exe)

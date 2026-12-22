@@ -43,7 +43,7 @@ def _snapshot_stub(monkeypatch, cfg, bili_running=False):
     monkeypatch.setattr(core, "_launch_mitm_worker",
                         lambda c, up, log=None: (True, "", type("P", (), {"pid": 555})()))
     monkeypatch.setattr(core, "ensure_ca_trusted", lambda log=None: (True, "证书测试"))
-    monkeypatch.setattr(core, "test_proxy_https", lambda p: (True, "HTTPS 自检通过 (200)"))
+    monkeypatch.setattr(core, "test_proxy_https", lambda p, *a, **k: (True, "HTTPS 自检通过 (200)"))
     monkeypatch.setattr(core, "clear_upstream_fallback", lambda: None)
     monkeypatch.setattr(core, "douyin_proxied_on_port", lambda c: False)
     monkeypatch.setattr(core, "count_estab", lambda p: 0)
@@ -131,25 +131,43 @@ def test_restart_selected_clients_both_and_respects_bili_capture(tmp_path, monke
     d.write_bytes(b"")
     b.write_bytes(b"")
     calls = []
+    open_state = {"douyin": True, "bili": True}
 
+    monkeypatch.setattr(core, "douyin_is_open", lambda c: open_state["douyin"])
+    monkeypatch.setattr(core, "bili_is_open", lambda c=None: open_state["bili"])
+    monkeypatch.setattr(core, "get_douyin_procs", lambda c: [])
     monkeypatch.setattr(core, "restart_douyin",
                         lambda cfg, with_proxy, log=None, launch_if_missing=True:
                         calls.append(("douyin", bool(with_proxy), bool(launch_if_missing))) or (True, "ok"))
     monkeypatch.setattr(core, "restart_bili_client",
-                        lambda cfg, log=None, exe=None:
-                        calls.append(("bili", exe)) or (True, "ok"))
+                        lambda cfg, log=None, exe=None, launch_if_missing=True:
+                        calls.append(("bili", exe, bool(launch_if_missing))) or (True, "ok"))
     cfg = _cfg(tmp_path, douyin_exe=str(d), bili_exe=str(b), bili_capture=True)
     res, errs = core.restart_selected_clients(cfg, lambda s: None)
     assert [r[0] for r in res] == ["抖音", "哔哩哔哩客户端"]
     assert errs == []
-    assert calls[0] == ("douyin", True, True)  # 手动按钮明确点击，可启动未运行的客户端
-    assert calls[1] == ("bili", str(b))
+    assert calls[0] == ("douyin", True, False)  # 只重启已打开客户端，未打开的不拉起
+    assert calls[1] == ("bili", str(b), False)
 
     calls.clear()
     cfg2 = dict(cfg, bili_capture=False)
     res2, errs2 = core.restart_selected_clients(cfg2, lambda s: None)
     assert [r[0] for r in res2] == ["抖音"] and errs2 == []
-    assert calls == [("douyin", True, True)]
+    assert calls == [("douyin", True, False)]
+
+    # 只打开的客户端才会被重启；另一个不会因为配置里启用就被同时拉起
+    calls.clear()
+    open_state.update(douyin=True, bili=False)
+    res3, errs3 = core.restart_selected_clients(cfg, lambda s: None)
+    assert [r[0] for r in res3] == ["抖音"] and errs3 == []
+    assert calls == [("douyin", True, False)]
+
+    # 两个都未打开：不启动任何应用，并给出明确提示
+    calls.clear()
+    open_state.update(douyin=False, bili=False)
+    res4, errs4 = core.restart_selected_clients(cfg, lambda s: None)
+    assert res4 == [] and calls == []
+    assert errs4 and "不会自动拉起未打开的客户端" in errs4[0]
 
 
 def test_start_capture_auto_mode_does_not_restart_open_bili(tmp_path, monkeypatch):

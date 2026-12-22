@@ -154,7 +154,7 @@ def test_engine_selection_map_and_native_lists():
     assert sites["huya"].get("native", {}).get("live") is True
     assert sr.has_native_extractor("acfun") is True and sr.has_native_extractor("iqiyi") is True
     assert sr.has_native_extractor("sohu") is False
-    assert core.APP_VERSION == "4.9.0"
+    assert core.APP_VERSION == "5.0.5"
 
 
 def test_ytdlp_sites_never_run_native_extractor(monkeypatch):
@@ -510,13 +510,13 @@ def test_douyin_native_falls_back_to_share_page(monkeypatch):
     monkeypatch.setattr(dw, "extract_video_result", lambda *a, **k: {"ok": False, "skipped": True})
     share_item = {"desc": "分享页标题", "author": {"nickname": "分享作者"},
                   "video": {"play_addr": {"url_list": ["https://v.example/playwm/s.mp4"], "width": 720, "height": 1280, "data_size": 7}}}
-    monkeypatch.setattr(ds, "_douyin_share_item", lambda aid, log, depth=0, cookie="": share_item)
+    monkeypatch.setattr(ds, "_douyin_share_item", lambda aid, log, depth=0, cookie="", proxy=None: share_item)
     r = sx.extract("https://www.douyin.com/video/7121925069625937165", log=logs.append)
     assert r["ok"] is True and r["engine"] == "douyin_share" and r["title"] == "分享页标题"
     assert r["author"] == "分享作者" and sx.best_stream(r)["url"] == "https://v.example/play/s.mp4"
     assert sx.best_stream(r)["height"] == 720
     # 图文作品（分享页没有视频地址）
-    monkeypatch.setattr(ds, "_douyin_share_item", lambda aid, log, depth=0, cookie="": {"desc": "图文", "video": {}})
+    monkeypatch.setattr(ds, "_douyin_share_item", lambda aid, log, depth=0, cookie="", proxy=None: {"desc": "图文", "video": {}})
     r2 = sx.extract("https://www.douyin.com/video/7121925069625937165", log=logs.append)
     assert r2["ok"] is False and "图文" in r2["error"]
     # 分享页异常

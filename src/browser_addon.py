@@ -257,13 +257,23 @@ def _tls_should_bypass(host):
 #   · WebRTC 仅上报诊断，不尝试重编码录制（不兼容且资源占用不可控）。
 # ----------------------------------------------------------------------
 _DEFAULT_DEEP_SNIFF_HOSTS = (
+    # 国内主流视频/短视频/直播/新闻视频站点
     "ixigua.com", "iqiyi.com", "v.qq.com", "youku.com", "mgtv.com", "yangshipin.cn",
-    "france24.com", "news.qq.com", "xiaohongshu.com", "weibo.com",
+    "bilibili.com", "b23.tv", "douyin.com", "kuaishou.com", "haokan.baidu.com",
+    "sohu.com", "le.com", "pptv.com", "imgo.tv", "acfun.cn", "zhihu.com",
+    "weibo.com", "xiaohongshu.com", "douyu.com", "huya.com", "163.com", "qq.com",
+    "channels.weixin.qq.com", "mp.weixin.qq.com",
+    "france24.com", "news.qq.com", "thepaper.cn", "people.com.cn", "cctv.com",
+    # 海外主流视频/短视频/直播站点
+    "youtube.com", "youtu.be", "twitch.tv", "vimeo.com", "dailymotion.com",
+    "tiktok.com", "facebook.com", "instagram.com", "x.com", "twitter.com", "reddit.com",
 )
 DEEP_SNIFF_RULES_FILE = os.path.join(ROOT, "deep_sniff_hosts.txt")
 _DEEP_SNIFF_CACHE = {"key": "init", "rules": None, "logged": {}, "diag": {}}
-_DEEP_SNIFF_MAX_UPLOAD = 48 * 1024 * 1024
+_DEEP_SNIFF_MAX_UPLOAD = 16 * 1024 * 1024          # 单个分片请求上限（JS 端按 8MB 切片）
+_DEEP_SNIFF_MAX_TOTAL_UPLOAD = 512 * 1024 * 1024    # MediaRecorder 兜底单文件上限
 _DEEP_SNIFF_MAX_REPORT = 128 * 1024
+_DEEP_UPLOAD_DIR = os.path.join(ROOT, "deep_uploads")
 
 
 def _load_deep_sniff_rules():
@@ -376,12 +386,27 @@ def _deep_sniff_extract_nonce(csp, body):
     return nonce
 
 
+def _deep_sniff_body_has_video_hint(body):
+    """判断未列入白名单的 HTML 页面是否明显包含视频线索（用于可选自动深度嗅探）。"""
+    try:
+        sample = bytes(body or b"")[:2 * 1024 * 1024].lower()
+    except Exception:
+        return False
+    return any(tok in sample for tok in (
+        b"<video", b"<source", b"mpegurl", b".m3u8", b".mpd", b"video/mp4", b"video/webm",
+        b"blob:", b"mediasource", b"mediaRecorder".lower(),
+    ))
+
+
 def _deep_sniff_inject(flow, url):
-    """向命中白名单的 HTML 页面注入同源只读深度嗅探脚本（字节级插入，兼容 GBK 等编码）。"""
+    """向命中白名单（或带视频线索且启用了 auto 模式）的 HTML 页面注入同源只读深度嗅探脚本。"""
     try:
         if flow.metadata.get("dy_synth"):
             return False
-        if not _deep_sniff_allowed(flow.request.host):
+        host = flow.request.host
+        allowed = _deep_sniff_allowed(host)
+        auto_ok = (not allowed) and _flag("deep_sniff_auto") and _flag("page_deep_sniff") and _flag("advanced_features")
+        if not allowed and not auto_ok:
             return False
         resp = flow.response
         if resp is None or resp.status_code not in (200, 206) or getattr(resp, "stream", False):
@@ -398,6 +423,10 @@ def _deep_sniff_inject(flow, url):
         body = resp.content or b""
         if not body or len(body) > 12 * 1024 * 1024 or b"__dy_deep_sniff.js" in body:
             return False
+        if not allowed:
+            if not _deep_sniff_body_has_video_hint(body):
+                return False
+            host = host or ""
         csp = resp.headers.get("content-security-policy") or ""
         nonce = _deep_sniff_extract_nonce(csp, body)
         if csp and not nonce:
@@ -445,7 +474,8 @@ _DEEP_SNIFF_JS = r"""(function () {
   window.__dyDeepSniffLoaded = true;
   var REPORT = "/__dy_deep_report";
   var UPLOAD = "/__dy_deep_upload";
-  var MAX_UPLOAD = 48 * 1024 * 1024;
+  var MAX_UPLOAD = 256 * 1024 * 1024;
+  var UPLOAD_CHUNK = 8 * 1024 * 1024;
   var nativeFetch = (typeof window.fetch === "function") ? window.fetch.bind(window) : null;
   var seen = {};
   var pending = [];
@@ -501,18 +531,50 @@ _DEEP_SNIFF_JS = r"""(function () {
     dirty = false;
     postJson({ page: location.href, title: document.title || "", urls: urls, signals: signals });
   }
+  function makeUploadId() {
+    try {
+      var a = new Uint8Array(16);
+      if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(a);
+      else for (var i = 0; i < 16; i++) a[i] = Math.floor(Math.random() * 256);
+      var s = "";
+      for (var j = 0; j < 16; j++) s += ("0" + a[j].toString(16)).slice(-2);
+      return s;
+    } catch (e) { return String(Date.now()) + Math.floor(Math.random() * 1e9); }
+  }
   function uploadBlob(blob, ext) {
     if (!nativeFetch || !blob || blob.size < 1024 || blob.size > MAX_UPLOAD) return;
     try {
       var qs = "ext=" + encodeURIComponent(ext || "webm") +
         "&page=" + encodeURIComponent(location.href) +
         "&title=" + encodeURIComponent(String(document.title || "").slice(0, 120));
-      nativeFetch(UPLOAD + "?" + qs, {
-        method: "POST",
-        headers: { "Content-Type": blob.type || "video/webm" },
-        body: blob,
-        credentials: "same-origin"
-      }).catch(function () {});
+      var mime = blob.type || "video/webm";
+      if (blob.size <= UPLOAD_CHUNK) {
+        nativeFetch(UPLOAD + "?" + qs, {
+          method: "POST",
+          headers: { "Content-Type": mime },
+          body: blob,
+          credentials: "same-origin"
+        }).catch(function () {});
+        return;
+      }
+      var uid = makeUploadId();
+      var totalChunks = Math.ceil(blob.size / UPLOAD_CHUNK);
+      (function sendNext(idx) {
+        if (idx >= totalChunks) return;
+        var boundary = Math.min(blob.size, (idx + 1) * UPLOAD_CHUNK);
+        var part = blob.slice(idx * UPLOAD_CHUNK, boundary, mime);
+        var url = UPLOAD + "?" + qs + "&upload_id=" + uid + "&chunk_index=" + idx +
+          "&chunks=" + totalChunks + "&final=" + (idx === totalChunks - 1 ? "1" : "0");
+        nativeFetch(url, {
+          method: "POST",
+          headers: { "Content-Type": mime },
+          body: part,
+          credentials: "same-origin"
+        }).then(function (r) {
+          if (!r || !r.ok) return;
+          sendNext(idx + 1);
+        }).catch(function () {});
+      })(0);
     } catch (e) {}
   }
   function scanDom() {
@@ -896,6 +958,22 @@ def _deep_sniff_append_history(rec):
         pass
 
 
+def _deep_sniff_cleanup_uploads(max_age=86400):
+    try:
+        if not os.path.isdir(_DEEP_UPLOAD_DIR):
+            return
+        now = time.time()
+        for n in os.listdir(_DEEP_UPLOAD_DIR):
+            fp = os.path.join(_DEEP_UPLOAD_DIR, n)
+            try:
+                if os.path.isfile(fp) and now - os.path.getmtime(fp) > max_age:
+                    os.remove(fp)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 def _deep_sniff_handle_upload(flow):
     host = _deep_sniff_host_for_request(flow)
     tmp = ""
@@ -910,11 +988,9 @@ def _deep_sniff_handle_upload(flow):
 
         raw = flow.request.content or b""
         size = len(raw)
-        if size < 1024:
-            _deep_synth_response(flow, 400, b'{"ok":false,"error":"empty"}', "application/json; charset=utf-8")
-            return
-        if size > _DEEP_SNIFF_MAX_UPLOAD:
-            _deep_synth_response(flow, 413, b'{"ok":false,"error":"too_large"}', "application/json; charset=utf-8")
+        if size <= 0 or size > _DEEP_SNIFF_MAX_UPLOAD:
+            _deep_synth_response(flow, 413 if size > _DEEP_SNIFF_MAX_UPLOAD else 400,
+                                 b'{"ok":false,"error":"too_large_or_empty"}', "application/json; charset=utf-8")
             return
         ct = (flow.request.headers.get("content-type") or "").split(";")[0].strip().lower()
         if not ct.startswith(("video/", "audio/")):
@@ -930,6 +1006,118 @@ def _deep_sniff_handle_upload(flow):
             page_url = ""
         title = _clean_title(q1("title", "")) or (time.strftime("%Y%m%d_%H%M%S") + "_" + ("录屏" if get_language_zh() else "recording"))
         site_label = _site_label(host)
+
+        upload_id = q1("upload_id", "").strip().lower()
+        if upload_id:
+            # v5.0.0 分片上传：MediaRecorder 长录制按 8MB 逐片上传，避免单请求过大拖垮 mitmproxy/内存
+            if not re.match(r"^[a-f0-9]{8,40}$", upload_id):
+                _deep_synth_response(flow, 400, b'{"ok":false,"error":"bad_upload_id"}', "application/json; charset=utf-8")
+                return
+            try:
+                chunk_index = int(q1("chunk_index", "-1"))
+                chunks = int(q1("chunks", "0"))
+            except Exception:
+                chunk_index, chunks = -1, 0
+            if chunks < 1 or chunks > 512 or chunk_index < 0 or chunk_index >= chunks:
+                _deep_synth_response(flow, 400, b'{"ok":false,"error":"bad_chunk"}', "application/json; charset=utf-8")
+                return
+            is_final = q1("final", "0") == "1"
+            os.makedirs(_DEEP_UPLOAD_DIR, exist_ok=True)
+            _deep_sniff_cleanup_uploads()
+            part = os.path.join(_DEEP_UPLOAD_DIR, upload_id + ".part")
+            meta_p = os.path.join(_DEEP_UPLOAD_DIR, upload_id + ".json")
+            total = size
+            err_status, err_body = 0, b""
+            with _LOCK:
+                if chunk_index == 0:
+                    if os.path.exists(part):
+                        try:
+                            os.remove(part)
+                        except Exception:
+                            pass
+                    with open(part, "wb") as wf:
+                        wf.write(raw)
+                    with open(meta_p, "w", encoding="utf-8") as mf:
+                        json.dump({"ext": ext, "page_url": page_url, "title": title,
+                                   "site_label": site_label, "chunks": chunks, "total": size}, mf, ensure_ascii=False)
+                else:
+                    if not os.path.isfile(part) or not os.path.isfile(meta_p):
+                        err_status, err_body = 409, b'{"ok":false,"error":"upload_not_found"}'
+                    else:
+                        try:
+                            with open(meta_p, "r", encoding="utf-8") as mf:
+                                meta = json.load(mf)
+                        except Exception:
+                            meta = {}
+                        prev = os.path.getsize(part)
+                        total = prev + size
+                        if total > _DEEP_SNIFF_MAX_TOTAL_UPLOAD:
+                            err_status, err_body = 413, b'{"ok":false,"error":"too_large"}'
+                        else:
+                            with open(part, "ab") as wf:
+                                wf.write(raw)
+                            try:
+                                meta["total"] = total
+                                with open(meta_p, "w", encoding="utf-8") as mf:
+                                    json.dump(meta, mf, ensure_ascii=False)
+                            except Exception:
+                                pass
+            if err_status:
+                _deep_synth_response(flow, err_status, err_body, "application/json; charset=utf-8")
+                return
+            if not is_final:
+                body = json.dumps({"ok": True, "received": chunk_index + 1, "total": total}).encode("utf-8")
+                _deep_synth_response(flow, 200, body, "application/json; charset=utf-8")
+                return
+            # 最后一片：校验大小并移动到最终输出目录
+            if chunk_index != chunks - 1:
+                _deep_synth_response(flow, 400, b'{"ok":false,"error":"final_before_last"}', "application/json; charset=utf-8")
+                return
+            if total < 1024:
+                try:
+                    os.remove(part)
+                    os.remove(meta_p)
+                except Exception:
+                    pass
+                _deep_synth_response(flow, 400, b'{"ok":false,"error":"empty"}', "application/json; charset=utf-8")
+                return
+            if total > _DEEP_SNIFF_MAX_TOTAL_UPLOAD:
+                try:
+                    os.remove(part)
+                    os.remove(meta_p)
+                except Exception:
+                    pass
+                _deep_synth_response(flow, 413, b'{"ok":false,"error":"too_large"}', "application/json; charset=utf-8")
+                return
+            try:
+                os.makedirs(OUT, exist_ok=True)
+                stamp = time.strftime("%Y%m%d_%H%M%S")
+                safe_site = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff-]", "_", site_label or "web")[:20]
+                fname = "deep_%s_%s_%s.%s" % (
+                    safe_site, stamp,
+                    hashlib.sha1((page_url + upload_id).encode("utf-8", "replace")).hexdigest()[:6], ext)
+                fp = os.path.join(OUT, fname)
+                os.replace(part, fp)
+                try:
+                    os.remove(meta_p)
+                except Exception:
+                    pass
+            except Exception as e:
+                _log({"t": time.strftime("%H:%M:%S"), "event": "deep-sniff-failed", "host": host,
+                      "title": title, "err": "保存失败：" + repr(e)[:160]})
+                _deep_synth_response(flow, 500, b'{"ok":false,"error":"write_failed"}', "application/json; charset=utf-8")
+                return
+            rec = {"ts": time.time(), "title": title, "file": fp, "bytes": total, "site": site_label,
+                   "kind": "web", "url": page_url, "status": "saved", "via": "deep-sniff-recorder"}
+            _deep_sniff_append_history(rec)
+            _log({"t": time.strftime("%H:%M:%S"), "event": "deep-sniff-saved", "host": host,
+                  "site": site_label, "title": title, "file": fp, "bytes": total})
+            _deep_synth_response(flow, 200, b'{"ok":true}', "application/json; charset=utf-8")
+            return
+
+        if size < 1024:
+            _deep_synth_response(flow, 400, b'{"ok":false,"error":"empty"}', "application/json; charset=utf-8")
+            return
         try:
             os.makedirs(OUT, exist_ok=True)
             stamp = time.strftime("%Y%m%d_%H%M%S")
@@ -1033,12 +1221,52 @@ def _sniff_json_media_urls(data, base_url=""):
     seen = set()
     nodes = [0]
 
+    def _clean_candidate(s):
+        # 兼容被二次转义的 JSON/JS 字符串：https:\/\/、\u0026、&amp;
+        try:
+            s = s.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
+        except Exception:
+            pass
+        return s.strip()
+
+    def _consider_string(s):
+        if len(out) >= 4:
+            return
+        s = _clean_candidate(s)
+        if not (8 <= len(s) <= 4096):
+            return
+        cand = ""
+        if re.match(r"^https?://", s, re.I):
+            cand = s
+        elif s.startswith("//"):
+            scheme = urllib.parse.urlparse(base_url).scheme or "https"
+            cand = scheme + ":" + s
+        elif s.startswith("/") and _MEDIA_URL_LONG_RE.search(s.split("#", 1)[0]):
+            try:
+                cand = urllib.parse.urljoin(base_url, s)
+            except Exception:
+                cand = ""
+        if not cand or cand in seen or not _looks_like_media_url(cand):
+            return
+        low = cand.lower()
+        if any(x in low for x in ("/ad/", "/ads/", "doubleclick", "googleads", "pagead", "tracking")):
+            return
+        info = _media_url_kind(cand)
+        if not info:
+            return
+        seen.add(cand)
+        out.append((cand, info[0], info[1]))
+
     def walk(v, depth=0):
         if len(out) >= 4 or depth > 10 or nodes[0] > 6000:
             return
         nodes[0] += 1
         if isinstance(v, dict):
-            for val in v.values():
+            # 优先走播放地址/流地址键，命中后可更早拿到主视频而不是封面/广告
+            items = list(v.items())
+            items.sort(key=lambda kv: 0 if re.search(
+                r"(?:play|stream|video|media|url|src|m3u8|mp4|dash|hls)", str(kv[0]), re.I) else 1)
+            for _k, val in items:
                 if len(out) >= 4:
                     break
                 walk(val, depth + 1)
@@ -1049,29 +1277,16 @@ def _sniff_json_media_urls(data, base_url=""):
                 walk(val, depth + 1)
         elif isinstance(v, str):
             s = v.strip()
-            if not (8 <= len(s) <= 4096):
-                return
-            cand = ""
-            if re.match(r"^https?://", s, re.I):
-                cand = s
-            elif s.startswith("//"):
-                scheme = urllib.parse.urlparse(base_url).scheme or "https"
-                cand = scheme + ":" + s
-            elif s.startswith("/") and _MEDIA_URL_LONG_RE.search(s.split("#", 1)[0]):
+            # 嵌套 JSON 字符串（部分接口把播放信息二次序列化成字符串）
+            if len(s) >= 8 and s[0] in "{[" and len(s) <= _SNIFF_JSON_MAX_BODY:
                 try:
-                    cand = urllib.parse.urljoin(base_url, s)
+                    nested = json.loads(s)
+                    if isinstance(nested, (dict, list)):
+                        walk(nested, depth + 1)
+                        return
                 except Exception:
-                    cand = ""
-            if not cand or cand in seen or not _looks_like_media_url(cand):
-                return
-            low = cand.lower()
-            if any(x in low for x in ("/ad/", "/ads/", "doubleclick", "googleads", "pagead", "tracking")):
-                return
-            info = _media_url_kind(cand)
-            if not info:
-                return
-            seen.add(cand)
-            out.append((cand, info[0], info[1]))
+                    pass
+            _consider_string(s)
 
     try:
         walk(obj)
@@ -1091,9 +1306,26 @@ def _sniff_media_bytes(data, ct="", url=""):
         sample = data[:300000]
         is_master = b"#EXT-X-STREAM-INF" in sample
         live_hint = (not is_master) and (b"#EXT-X-ENDLIST" not in sample)
-        return {"kind": "hls", "ext": ".m3u8", "live_hint": live_hint}
+        info = {"kind": "hls", "ext": ".m3u8", "live_hint": live_hint}
+        # DRM 识别（仅标记，不尝试解密）：SAMPLE-AES / 非 identity KEYFORMAT
+        s_up = sample.upper()
+        if b"SAMPLE-AES" in s_up or b"KEYFORMAT=" in s_up:
+            for _line in sample.splitlines():
+                _lu = _line.strip().upper()
+                if not _lu.startswith(b"#EXT-X-") or b"KEY" not in _lu:
+                    continue
+                if b"SAMPLE-AES" in _lu:
+                    info["drm"] = "SAMPLE-AES"
+                    break
+                if b"KEYFORMAT=" in _lu and b"KEYFORMAT=\"IDENTITY\"" not in _lu and b"KEYFORMAT=IDENTITY" not in _lu:
+                    info["drm"] = "non-identity KEYFORMAT"
+                    break
+        return info
     if b"<MPD" in head or (stripped.startswith(b"<?xml") and b"<MPD" in data[:65536]):
-        return {"kind": "dash", "ext": ".mpd", "live_hint": False}
+        info = {"kind": "dash", "ext": ".mpd", "live_hint": False}
+        if b"<ContentProtection" in data[:65536] or b"<contentprotection" in data[:65536].lower():
+            info["drm"] = "ContentProtection"
+        return info
     if len(data) >= 12 and data[4:8] == b"ftyp":
         brand = data[8:12]
         return {"kind": "progressive", "ext": ".mov" if brand == b"qt  " else ".mp4", "live_hint": False}
@@ -2745,6 +2977,10 @@ def _handle_direct_media(flow, url, ct, path_low):
         sniff_live = False
         sniffed_size = None
         if sniff_kind in ("hls", "dash", "progressive"):
+            if sniff.get("drm"):
+                _log({"t": time.strftime("%H:%M:%S"), "event": "drm-skipped", "host": host,
+                      "kind": sniff_kind, "why": str(sniff.get("drm"))[:80]})
+                return
             is_hls = sniff_kind == "hls"
             is_dash = sniff_kind == "dash"
             is_video = sniff_kind == "progressive"

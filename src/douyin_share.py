@@ -66,6 +66,38 @@ def _url_host(u):
         return ""
 
 
+def _active_proxy_for(url=""):
+    """按主程序下发的显式代理模式（DY_PROXY_MODE / DY_UPSTREAM_PROXY）选择出站上游。
+    智能分流下抖音域名直连；全部走上游时抖音请求也走上游；仅直连时永远直连。"""
+    mode = str(os.environ.get("DY_PROXY_MODE") or "smart").strip().lower()
+    if mode not in ("smart", "upstream", "direct"):
+        mode = "smart"
+    if mode == "direct":
+        return ""
+    up = str(os.environ.get("DY_UPSTREAM_PROXY") or "").strip()
+    if not up:
+        return ""
+    try:
+        import proxy_policy as _pp
+        return up if _pp.should_use_upstream(url=url, mode=mode) else ""
+    except Exception:
+        if mode == "upstream":
+            h = _url_host(url)
+            if not h or h in ("localhost", "::1") or h.startswith("127."):
+                return ""
+            return up
+        return ""
+
+
+def _build_url_opener(proxy, ctx):
+    if proxy:
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
+            urllib.request.HTTPSHandler(context=ctx))
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                       urllib.request.HTTPSHandler(context=ctx))
+
+
 def _replace_playwm_url(u):
     """只替换 URL 路径中的 playwm（或 playwm. 主机前缀），保留签名/查询串里的同名子串不被破坏。"""
     try:
@@ -144,7 +176,9 @@ def _decode_body(raw, headers=None):
     return raw
 
 
-def _http_get_text(url, log=None, limit=2_000_000, timeout=15):
+def _http_get_text(url, log=None, limit=2_000_000, timeout=15, proxy=None):
+    if proxy is None:
+        proxy = _active_proxy_for(url)
     req = urllib.request.Request(url, headers={
         "User-Agent": DOUYIN_MOBILE_UA,
         "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
@@ -152,8 +186,7 @@ def _http_get_text(url, log=None, limit=2_000_000, timeout=15):
         "Accept-Encoding": "gzip, deflate",
     })
     ctx = _ssl_context()
-    openers = [urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx)]
-    with urllib.request.build_opener(*openers).open(req, timeout=timeout) as r:
+    with _build_url_opener(proxy, ctx).open(req, timeout=timeout) as r:
         final = r.geturl()
         raw = _decode_body(r.read(limit), r.headers)
         enc = "utf-8"
@@ -164,14 +197,14 @@ def _http_get_text(url, log=None, limit=2_000_000, timeout=15):
         return final, raw.decode(enc, "replace")
 
 
-def _resolve_douyin_id(url, log=None):
+def _resolve_douyin_id(url, log=None, proxy=None):
     log = log or (lambda s: None)
     aid = douyin_aweme_id(url)
     if aid:
         return aid
     log("正在解析抖音短链接…")
     try:
-        final, body = _http_get_text(url, log, limit=300_000, timeout=12)
+        final, body = _http_get_text(url, log, limit=300_000, timeout=12, proxy=proxy)
     except Exception as e:
         log(f"短链接解析失败：{e}")
         return ""
@@ -185,7 +218,7 @@ def _resolve_douyin_id(url, log=None):
     return m.group(1) if m else ""
 
 
-def _douyin_share_item(aweme_id, log=None, depth=0, cookie=""):
+def _douyin_share_item(aweme_id, log=None, depth=0, cookie="", proxy=None):
     """取抖音作品 dict（含 desc / video.play_addr）。
 
     v4.2.0：浏览器 Cookie 里带 UIFID（打开过抖音就有）时，优先走 DTDA 移植的官方
@@ -193,11 +226,13 @@ def _douyin_share_item(aweme_id, log=None, depth=0, cookie=""):
     没有 UIFID 或接口失败，自动回退 iesdouyin 分享页 _ROUTER_DATA 解析。
     """
     log = log or (lambda s: None)
+    if proxy is None:
+        proxy = _active_proxy_for("https://www.douyin.com/")
     if cookie:
         try:
             import douyin_web as _dw
             if _dw.cookie_has_uifid(cookie):
-                res = _dw.extract_video_item(aweme_id, cookie=cookie, log=log)
+                res = _dw.extract_video_item(aweme_id, cookie=cookie, proxy=proxy, log=log)
                 if res.get("ok") and isinstance(res.get("item"), dict):
                     log("抖音视频：官方 web 详情接口命中（ABogus 签名）")
                     return res["item"]
@@ -206,12 +241,12 @@ def _douyin_share_item(aweme_id, log=None, depth=0, cookie=""):
         except Exception as e:
             log(f"抖音 web 详情接口异常（{type(e).__name__}），回退分享页")
     share_url = f"https://www.iesdouyin.com/share/video/{aweme_id}/"
-    final, html = _http_get_text(share_url, log, limit=2_500_000, timeout=15)
+    final, html = _http_get_text(share_url, log, limit=2_500_000, timeout=15, proxy=proxy)
     m = re.search(r"window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*</script>", html, re.S)
     if not m:
         m2 = re.search(r"/(?:share/)?video/(\d{15,25})", final or "")
         if m2 and str(m2.group(1)) != str(aweme_id) and depth < 2:
-            return _douyin_share_item(m2.group(1), log, depth + 1, cookie=cookie)
+            return _douyin_share_item(m2.group(1), log, depth + 1, cookie=cookie, proxy=proxy)
         raise RuntimeError("分享页里没有找到视频数据（页面结构可能已变化）")
     obj = json.loads(m.group(1))
     found = []
@@ -281,7 +316,7 @@ def mp4_quick_ok(path):
 
 
 def _stream_download_url(url, part_path, total_hint, on_progress=None, cancel_event=None, timeout=30,
-                         title="", site=""):
+                         title="", site="", proxy=None):
     """流式下载到 .part；返回 (ok, err, total_bytes)。注意不要带 Referer（会触发 CDN 403）。
     不设固定大小上限：超过 1 GB 时询问用户确认，磁盘空间不足时直接报错。"""
     on_progress = on_progress or (lambda p: None)
@@ -322,9 +357,10 @@ def _stream_download_url(url, part_path, total_hint, on_progress=None, cancel_ev
         _ok, _err = _ask_large(total)
         if not _ok:
             return False, _err, total
+    if proxy is None:
+        proxy = _active_proxy_for(url)
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
-                                              urllib.request.HTTPSHandler(context=ctx))
+        opener = _build_url_opener(proxy, ctx)
         with opener.open(req, timeout=timeout) as r:
             try:
                 cl = int(r.headers.get("Content-Length") or 0)
@@ -381,25 +417,28 @@ def _stream_download_url(url, part_path, total_hint, on_progress=None, cancel_ev
 
 
 # [Author Watermark] Glum Ghost (666906) · GitHub: https://github.com/666906 · 欢迎关注 / Follow on GitHub
-def download_douyin_share(url, out_dir, on_line=None, on_progress=None, cancel_event=None, cookie=""):
+def download_douyin_share(url, out_dir, on_line=None, on_progress=None, cancel_event=None, cookie="", proxy=None):
     """抖音链接原生下载。返回 (handled, ok, message, filepath)。
-    handled=False 表示无法从分享页解析（可交给 yt-dlp 再试）。"""
+    handled=False 表示无法从分享页解析（可交给 yt-dlp 再试）。
+    proxy=None 时按 DY_PROXY_MODE / DY_UPSTREAM_PROXY 自动选择；显式传空串表示直连。"""
     on_line = on_line or (lambda s: None)
     on_progress = on_progress or (lambda p: None)
     cancel_event = cancel_event or threading.Event()
     if not is_douyin_video_url(url):
         return False, False, "", ""
     os.makedirs(out_dir, exist_ok=True)
-    aid = _resolve_douyin_id(url, on_line)
+    if proxy is None:
+        proxy = _active_proxy_for(url)
+    aid = _resolve_douyin_id(url, on_line, proxy=proxy)
     if not aid:
         on_line("未能从链接里识别出抖音视频 ID")
         return False, False, "", ""
     on_line(f"识别到抖音视频 ID：{aid}")
     try:
         if cookie:
-            item = _douyin_share_item(aid, on_line, cookie=cookie)
+            item = _douyin_share_item(aid, on_line, cookie=cookie, proxy=proxy)
         else:
-            item = _douyin_share_item(aid, on_line)
+            item = _douyin_share_item(aid, on_line, proxy=proxy)
     except Exception as e:
         on_line(f"抖音分享页解析失败：{e}")
         return False, False, "", ""
@@ -463,7 +502,8 @@ def download_douyin_share(url, out_dir, on_line=None, on_progress=None, cancel_e
         on_line(f"尝试地址 {idx + 1}/{len(cands)}：{_url_host(u) or '未知主机'}")
         _DL_CTX.active = True
         try:
-            ok, err, _total = _stream_download_url(u, part, cand_hints.get(u, 0), on_progress, cancel_event)
+            ok, err, _total = _stream_download_url(u, part, cand_hints.get(u, 0), on_progress, cancel_event,
+                                                       proxy=proxy)
         finally:
             _DL_CTX.active = False
         if cancel_event.is_set():

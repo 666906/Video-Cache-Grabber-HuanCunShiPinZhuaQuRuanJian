@@ -124,7 +124,7 @@ def test_stream_download_url_cancel(monkeypatch, tmp_path):
 
 def test_download_douyin_share_watermark_only_refused(monkeypatch, tmp_path):
     aid = "7123456789012345678"
-    monkeypatch.setattr(ds, "_douyin_share_item", lambda aid, log, depth=0: {
+    monkeypatch.setattr(ds, "_douyin_share_item", lambda aid, log, depth=0, proxy=None: {
         "aweme_id": aid, "desc": "Title #tag",
         "video": {"play_addr": {"url_list": ["https://cdn.example/aweme/v1/PLAYWM/?video_id=1"]}},
     })
@@ -148,8 +148,8 @@ def test_download_douyin_share_success_and_candidate_fallback(monkeypatch, tmp_p
                                           "data_size": len(good)}}],
         },
     }
-    monkeypatch.setattr(ds, "_douyin_share_item", lambda aid, log, depth=0: item)
-    def fake_stream(url, part, hint, on_progress=None, cancel_event=None, timeout=30):
+    monkeypatch.setattr(ds, "_douyin_share_item", lambda aid, log, depth=0, proxy=None: item)
+    def fake_stream(url, part, hint, on_progress=None, cancel_event=None, timeout=30, proxy=None):
         if "bad.mp4" in url:
             return False, "HTTP 403", 0
         with open(part, "wb") as f:
@@ -173,8 +173,8 @@ def test_download_douyin_share_all_candidates_invalid_removes_part(monkeypatch, 
     aid = "7123456789012345678"
     item = {"aweme_id": aid, "desc": "Bad", "video": {
         "play_addr": {"url_list": ["https://cdn.example/a.mp4"]}}}
-    monkeypatch.setattr(ds, "_douyin_share_item", lambda aid, log, depth=0: item)
-    def fake_stream(url, part, hint, on_progress=None, cancel_event=None, timeout=30):
+    monkeypatch.setattr(ds, "_douyin_share_item", lambda aid, log, depth=0, proxy=None: item)
+    def fake_stream(url, part, hint, on_progress=None, cancel_event=None, timeout=30, proxy=None):
         with open(part, "wb") as f:
             f.write(b"not an mp4" * 1000)
         return True, "", 10000

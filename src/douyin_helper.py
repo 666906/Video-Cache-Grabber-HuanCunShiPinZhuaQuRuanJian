@@ -756,10 +756,10 @@ class MainWindow(QMainWindow):
 
         desc = QLabel(T(
             "播放 Edge/Chrome 网页视频或哔哩哔哩客户端视频时自动保存，不修改系统代理。\n"
-            "自动重启（默认）只重开已打开的所选浏览器，未打开的不弹出；手动模式点「重新打开所选浏览器」才重开（保留登录和标签页）。\n"
+            "自动重启（默认）只重开当前已打开的所选浏览器，未打开的绝不拉起；手动模式点「重新打开所选浏览器」也只重启已打开的浏览器（保留登录和标签页）。\n"
             "播放中切换清晰度自动保留更高清版本，切换视频分别保存、不混流；部分内容需要先登录对应账号（付费 DRM 除外）。",
             "Saves web videos played in Edge/Chrome and Bilibili desktop videos automatically; never changes the system proxy.\n"
-            "Auto (default) reopens only selected browsers already running (closed browsers are never launched); Manual reopens only via \"Reopen selected browsers\" (sign-ins and tabs kept).\n"
+            "Auto (default) reopens only selected browsers that currently have an open window; closed browsers are never launched. Manual mode's \"Reopen selected browsers\" also restarts open browsers only (sign-ins and tabs kept).\n"
             "Quality changes keep the higher-quality copy; switching videos saves each separately without mixing streams. Some content needs sign-in (paid DRM excluded)."))
         desc.setObjectName("infoText")
         desc.setTextFormat(Qt.PlainText)
@@ -910,8 +910,8 @@ class MainWindow(QMainWindow):
         row.addWidget(self._btn(T("保存选项", "Save options"), self.save_browser_options, kind="green", bold=True))
         self.btn_restart_browsers = self._btn(T("重新打开所选浏览器", "Reopen selected browsers"), self.restart_browsers_now, kind="outline")
         row.addWidget(self.btn_restart_browsers)
-        hint = QLabel(T("重开时保留登录状态和标签页；有未保存的网页请先保存。",
-                        "Sign-ins and tabs are kept when reopening; save unsaved pages first."))
+        hint = QLabel(T("仅重启当前已打开的浏览器，不会拉起未打开的浏览器；重开时保留登录状态和标签页；有未保存的网页请先保存。",
+                        "Only browsers with an open window are restarted; closed browsers are never launched. Sign-ins and tabs are kept; save unsaved pages first."))
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         row.addWidget(hint, 1)
@@ -1013,7 +1013,9 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "lbl_browser_runtime"):
             return
         up = snap.get("upstream") or {}
-        if up.get("url"):
+        if up.get("direct"):
+            up_html = _off_span(T("○ 仅直连", "○ Direct only"))
+        elif up.get("url"):
             up_html = _ok_span(T("● 已连接", "● Connected"))
         elif up.get("stale"):
             up_html = _warn_span(T("⚠ 代理异常", "⚠ Proxy abnormal"))
@@ -1180,7 +1182,7 @@ class MainWindow(QMainWindow):
                 pass
 
     def restart_clients_now(self):
-        """手动重启所选客户端（抖音 + 已启用的哔哩哔哩客户端）。"""
+        """手动重启当前已打开的抖音/哔哩哔哩客户端（未打开或仅后台驻留的绝不自动拉起）。"""
         if self.busy:
             return
         has_douyin = core._is_douyin_exe(self.cfg.get("douyin_exe") or "")
@@ -1192,8 +1194,8 @@ class MainWindow(QMainWindow):
             return
         if not core.snapshot(self.cfg).get("running"):
             QMessageBox.information(self, T("自动保存未开启", "Auto-save is not running"),
-                                    T("请先回首页点「开启自动保存」，再点「重新打开所选客户端」。",
-                                      "Click \"Start auto-save\" on the home page first, then click \"Reopen selected clients\"."))
+                                    T("请先回首页点「开启自动保存」，并自行打开要抓取的客户端后再点「重新打开所选客户端」（未打开的不会自动拉起）。",
+                                      "Click \"Start auto-save\" on the home page, open the client you want to capture, then click \"Reopen selected clients\" (closed apps are never launched automatically)."))
             return
         cfg = dict(self.cfg)
 
@@ -1201,8 +1203,11 @@ class MainWindow(QMainWindow):
             res, errs = core.restart_selected_clients(cfg, log)
             ok_names = [n for n, ok, _m in res if ok]
             if not res:
-                return False, T("没有可重启的客户端：请先在「设置」识别抖音或哔哩哔哩客户端。",
-                                "No client to reopen: detect Douyin or the Bilibili app in Settings first.")
+                detail = errs[0] if errs else T("没有可重启的客户端：请先在「设置」识别抖音或哔哩哔哩客户端。",
+                                                 "No client to reopen: detect Douyin or the Bilibili app in Settings first.")
+                if get_language() == "en":
+                    detail = core.localize_ui_message(detail, lang="en")
+                return False, detail
             if get_language() == "en":
                 errs = [core.localize_ui_message(e, lang="en") for e in errs]
                 ok_names = [core.localize_ui_message(n, lang="en") for n in ok_names]
@@ -1235,11 +1240,12 @@ class MainWindow(QMainWindow):
         def job(log):
             res, errs = core.restart_selected_browsers(cfg, True, log)
             ok_names = [n for n, ok, _m in res if ok]
-            if not res:
-                return False, T("没有可重启的浏览器：请勾选并保存 Edge/Chrome。",
-                                "No browser to reopen: select and save Edge/Chrome.")
             if get_language() == "en":
                 errs = [core.localize_ui_message(e, lang="en") for e in errs]
+            if not res:
+                detail = errs[0] if errs else T("没有可重启的浏览器：请勾选并保存 Edge/Chrome。",
+                                                "No browser to reopen: select and save Edge/Chrome.")
+                return False, detail
             if not errs:
                 return True, T("已重新打开浏览器：", "Browsers reopened: ") + T("、", ", ").join(ok_names)
             return False, T("部分浏览器启动失败：", "Some browsers failed to start: ") + T("；", "; ").join(errs[:2])
@@ -1386,7 +1392,9 @@ class MainWindow(QMainWindow):
             bili_html = _off_span(T("— 未识别", "— Not detected"))
 
         up = snap.get("upstream") or {}
-        if up.get("url"):
+        if up.get("direct"):
+            up_html = _off_span(T("○ 仅直连", "○ Direct only"))
+        elif up.get("url"):
             up_html = _ok_span(T("● 已连接", "● Connected"))
         elif up.get("stale"):
             up_html = _warn_span(T("⚠ 代理异常", "⚠ Proxy abnormal"))
@@ -3326,12 +3334,71 @@ class MainWindow(QMainWindow):
         g3.addLayout(pf, 1, 1)
 
         g3.addWidget(QLabel(T("视频画质", "Video quality")), 2, 0)
+        _quality_box = QWidget()
+        _qb = QVBoxLayout(_quality_box)
+        _qb.setContentsMargins(0, 0, 0, 0)
+        _qb.setSpacing(4)
         self.cmb_fmt = QComboBox()
         self.cmb_fmt.addItems([T("优先原画（H.264+AAC，兼容性最好）", "Prefer original (H.264+AAC, best compatibility)"),
                                T("最佳画质（自动选择）", "Best quality (auto select)")])
         self.cmb_fmt.setCurrentIndex(0 if self.cfg.get("link_format", "h264") == "h264" else 1)
         self.cmb_fmt.setFixedWidth(340)
-        g3.addWidget(self.cmb_fmt, 2, 1, Qt.AlignLeft)
+        _qb.addWidget(self.cmb_fmt, 0, Qt.AlignLeft)
+        _ql_row = QHBoxLayout()
+        _ql_row.setContentsMargins(0, 0, 0, 0)
+        _ql_row.setSpacing(8)
+        _ql_row.addWidget(QLabel(T("清晰度上限", "Max resolution")))
+        self.cmb_quality = QComboBox()
+        for _val, _zh, _en in (
+            ("best", "自动（最高可用）", "Auto (highest available)"),
+            ("2160", "2160p (4K)", "2160p (4K)"),
+            ("1440", "1440p (2K)", "1440p (2K)"),
+            ("1080", "1080p (Full HD)", "1080p (Full HD)"),
+            ("720", "720p (HD)", "720p (HD)"),
+            ("480", "480p", "480p"),
+            ("360", "360p", "360p"),
+            ("audio", "仅音频", "Audio only"),
+        ):
+            self.cmb_quality.addItem(T(_zh, _en), _val)
+        try:
+            _qi = max(0, self.cmb_quality.findData(core._fmt_policy.norm_quality(self.cfg.get("video_quality", "best"))))
+        except Exception:
+            _qi = 0
+        self.cmb_quality.setCurrentIndex(_qi)
+        self.cmb_quality.setFixedWidth(190)
+        _ql_row.addWidget(self.cmb_quality)
+        _ql_row.addWidget(QLabel(T("编码", "Codec")))
+        self.cmb_codec = QComboBox()
+        for _val, _zh, _en in (
+            ("auto", "自动", "Auto"),
+            ("h264", "H.264 / AVC（兼容最好）", "H.264 / AVC (most compatible)"),
+            ("h265", "H.265 / HEVC（更小）", "H.265 / HEVC (smaller)"),
+            ("vp9", "VP9", "VP9"),
+            ("av1", "AV1", "AV1"),
+        ):
+            self.cmb_codec.addItem(T(_zh, _en), _val)
+        try:
+            _ci = max(0, self.cmb_codec.findData(core._fmt_policy.norm_codec(self.cfg.get("video_codec", "auto"))))
+        except Exception:
+            _ci = 0
+        self.cmb_codec.setCurrentIndex(_ci)
+        self.cmb_codec.setFixedWidth(280)
+        _ql_row.addWidget(self.cmb_codec)
+        _ql_row.addStretch(1)
+        _qb.addLayout(_ql_row)
+        self.edt_custom_format = QLineEdit(str(self.cfg.get("custom_format", "") or ""))
+        self.edt_custom_format.setPlaceholderText(T("自定义格式表达式（可选，留空按上面选择；例如 bv*[height<=1080]+ba/b）",
+                                                    "Custom format expression (optional; empty uses above; e.g. bv*[height<=1080]+ba/b)"))
+        self.edt_custom_format.setMaximumWidth(520)
+        self.edt_custom_format.setToolTip(T("高级：直接作为 yt-dlp 的 -f 参数，填写后优先于清晰度/编码选项",
+                                             "Advanced: passed directly as yt-dlp -f; overrides resolution/codec when filled"))
+        _qb.addWidget(self.edt_custom_format, 0, Qt.AlignLeft)
+        _qhint = QLabel(T("清晰度上限只在站点提供多档时生效；“仅音频”适合音乐/播客；没有 ffmpeg 时会退化为单文件直出。",
+                          "Max resolution applies when multiple renditions exist; Audio only suits music/podcasts; without ffmpeg it falls back to a single progressive file."))
+        _qhint.setObjectName("hint")
+        _qhint.setWordWrap(True)
+        _qb.addWidget(_qhint)
+        g3.addWidget(_quality_box, 2, 1)
 
         g3.addWidget(QLabel(T("抓取模式", "Capture mode")), 3, 0)
         mode_box = QWidget()
@@ -3353,7 +3420,40 @@ class MainWindow(QMainWindow):
         mb.addWidget(hint_m)
         g3.addWidget(mode_box, 3, 1)
 
-        g3.addWidget(QLabel(T("直播流录制", "Live recording")), 4, 0)
+        g3.addWidget(QLabel(T("网络代理", "Proxy mode")), 4, 0)
+        proxy_box = QWidget()
+        pxb = QVBoxLayout(proxy_box)
+        pxb.setContentsMargins(0, 0, 0, 0)
+        pxb.setSpacing(2)
+        self.cmb_proxy_mode = QComboBox()
+        for _val, _zh, _en in (
+            ("smart", "智能分流（默认推荐）：国内直连，海外走上游代理",
+             "Smart split (default): domestic direct, overseas via upstream proxy"),
+            ("upstream", "全部走上游（全局）：除本机外全部经上游代理",
+             "All via upstream (global): every non-local request uses the upstream proxy"),
+            ("direct", "仅直连：完全不用上游代理",
+             "Direct only: never use an upstream proxy"),
+        ):
+            self.cmb_proxy_mode.addItem(T(_zh, _en), _val)
+        try:
+            _pmi = max(0, self.cmb_proxy_mode.findData(core._norm_proxy_mode(self.cfg.get("proxy_mode", "smart"))))
+        except Exception:
+            _pmi = 0
+        self.cmb_proxy_mode.setCurrentIndex(_pmi)
+        self.cmb_proxy_mode.setFixedWidth(520)
+        pxb.addWidget(self.cmb_proxy_mode, 0, Qt.AlignLeft)
+        hint_px = QLabel(T("网页视频与抖音仍先连本软件本机端口，由软件完成嗅探后再按这里选择的模式出站；"
+                           "保存设置后若自动保存正在运行，会自动重启服务并立即切换（不会弹出新窗口）。"
+                           "「全部走上游」下 B站 CDN 仍保持直连以避免节点风控；本机/局域网地址任何模式都直连。",
+                           "Web video and Douyin still connect to this app's local port first; after sniffing, outbound traffic follows the mode selected here. "
+                           "Saving while auto-save is running restarts the service and switches immediately without opening new windows. "
+                           "In global mode, Bilibili CDNs stay direct to avoid proxy-node risk control; local/LAN addresses are always direct."))
+        hint_px.setObjectName("hint")
+        hint_px.setWordWrap(True)
+        pxb.addWidget(hint_px)
+        g3.addWidget(proxy_box, 4, 1)
+
+        g3.addWidget(QLabel(T("直播流录制", "Live recording")), 5, 0)
         live_box = QWidget()
         lb = QVBoxLayout(live_box)
         lb.setContentsMargins(0, 0, 0, 0)
@@ -3408,7 +3508,7 @@ class MainWindow(QMainWindow):
         hint_live.setObjectName("hint")
         hint_live.setWordWrap(True)
         lb.addWidget(hint_live)
-        g3.addWidget(live_box, 4, 1)
+        g3.addWidget(live_box, 5, 1)
 
         self.chk_replace_old = QCheckBox(T("清晰度升级时自动替换旧视频", "Replace old video automatically when quality is upgraded"))
         self.chk_watchdog = QCheckBox(T("启用自动恢复（推荐）", "Enable auto-recovery (recommended)"))
@@ -3434,7 +3534,7 @@ class MainWindow(QMainWindow):
             (self.chk_close_douyin, T("推荐开启：退出本软件时直接把抖音关掉，而不是以普通模式重新打开；不勾选则退出时把已接管的抖音恢复为普通联网。",
                                      "Recommended: close Douyin entirely when the app exits instead of reopening it in normal mode. If off, a captured Douyin is restored to normal networking instead.")),
         ]
-        r = 5
+        r = 6
         for chk, desc in opts:
             box = QWidget()
             vb = QVBoxLayout(box)
@@ -3472,7 +3572,7 @@ class MainWindow(QMainWindow):
         _cur_flags = core.feature_flags_from_cfg(self.cfg)
         _flag_rows = [
             ("advanced_features",
-             T("高级功能总开关（v4.9.0）", "Advanced features master switch (v4.9.0)"),
+             T("高级功能总开关（v5.0.5）", "Advanced features master switch (v5.0.5)"),
              T("总控下方「高级抓取选项」和推荐下载参数：关闭后界面停用并统一按推荐默认值执行（站点名单、命名模板、音轨/字幕、时间段、直播分段/开播监控、合集、广告关键词、TLS 透传、HLS 手动密钥、深度嗅探白名单、手动入队模式、资源过滤规则均不生效），已保存的配置会保留，重新开启立即恢复。",
                "Master switch for Advanced capture options and the recommended download parameters below. When off, those controls are disabled and the app runs with the recommended defaults (site filter, filename template, audio/subtitles, sections, live segment/monitor, playlist, ad keywords, TLS passthrough, HLS custom key, deep-sniff hosts, manual queue mode and resource-filter rules are inactive); saved values are kept and restore when switched back on.")),
             ("concurrent_fragments",
@@ -3531,6 +3631,14 @@ class MainWindow(QMainWindow):
              T("HLS 手动密钥修复与重封装", "HLS manual key repair and remux"),
              T("直链 HLS 主通道失败时启用内置修复器：支持手动密钥/IV、EXT-X-MAP、分片重连、AES-128 解密与 ffmpeg 重封装（不处理 DRM）。",
                "When the main path fails on direct HLS, use the built-in repairer: manual key/IV, EXT-X-MAP, segment retries, AES-128 decryption and ffmpeg remux (no DRM).")),
+            ("dash_manual_repair",
+             T("DASH(MPD) 修复与清晰度选择（v5.0.0）", "DASH (MPD) repair and quality selection (v5.0.0)"),
+             T("直链 DASH(MPD) 主通道失败时启用内置修复器：解析 BaseURL/SegmentTemplate/SegmentTimeline/SegmentList，按清晰度上限与编码偏好选择音视频流并调用 ffmpeg 封装；识别到 ContentProtection(DRM) 或直播清单时明确拒绝/提示。",
+               "When the main path fails on direct DASH (MPD), use the built-in repairer: parse BaseURL/SegmentTemplate/SegmentTimeline/SegmentList, pick video/audio by resolution cap and codec preference, then remux with ffmpeg; ContentProtection (DRM) and dynamic live manifests are explicitly rejected/hinted.")),
+            ("alt_media_adapters",
+             T("公众号/音乐页/图片图集适配（v5.0.0）", "WeChat article / music page / image gallery adapters (v5.0.0)"),
+             T("常规下载失败后兜底解析微信公众号文章、普通音乐页和图片图集（公开 HTML/JSON-LD 里的真实媒体地址）；视频号页面接口加密需登录，仅做明确提示并依赖浏览器播放时的网络层/深度嗅探捕获。",
+               "Fallback after a regular download fails: parse public media URLs in WeChat Official Account articles, music pages and image galleries. WeChat Channels pages are encrypted/login-gated, so they show a clear hint and rely on network/deep sniff while playing in the browser.")),
             ("selective_mitm",
              T("选择性 TLS 解密（敏感域名走直连隧道）", "Selective TLS decryption (sensitive hosts bypass MITM)"),
              T("内置透传证书固定/系统更新类域名，避免个别站点或软件因证书校验失败断网；可在高级选项追加透传域名，!host 可强制解密。",
@@ -3559,6 +3667,10 @@ class MainWindow(QMainWindow):
              T("页面级深度嗅探（MSE/MediaRecorder/JS 线索，v4.7.0）", "Page-level deep sniff (MSE/MediaRecorder/JS hints, v4.7.0)"),
              T("对白名单视频站点的 HTML 页面注入轻量只读脚本：采集 video/src、资源时序、fetch/XHR 媒体链接，诊断 MSE / MediaRecorder / WebRTC 线索并通过已有抓取通道保存；仅对高级选项中列出的域名生效，不改写站点请求，不录制 WebRTC 画面。",
                "Inject a lightweight read-only script into allowlisted video-site HTML pages to collect video/src, resource timing and fetch/XHR media links, diagnose MSE / MediaRecorder / WebRTC hints and save via the existing capture pipeline. Applies only to hosts listed in Advanced options, never rewrites site requests and does not record WebRTC video.")),
+            ("deep_sniff_auto",
+             T("自动深度嗅探（未在白名单但含视频线索的页面，v5.0.0）", "Auto deep sniff (pages with video hints outside allowlist, v5.0.0)"),
+             T("未列入白名单的 HTML 页面若明显包含 <video>/<source>/.m3u8/.mpd/MediaSource 等线索，也自动注入同一份只读深度嗅探脚本；仍受「页面级深度嗅探」与「高级功能总开关」控制，不修改页面请求、不记录键盘/密码。",
+               "HTML pages outside the allowlist that clearly contain <video>/<source>/.m3u8/.mpd/MediaSource hints also get the same read-only deep-sniff script. Still gated by Page-level deep sniff and the Advanced master switch; never alters page requests or records keystrokes/passwords.")),
             ("task_center",
              T("任务中心与逐任务控制（v4.8.0）", "Task center and per-task control (v4.8.0)"),
              T("统一记录浏览器自动保存、深度嗅探和链接下载任务，提供进度、取消、重试、等待中任务暂挂/继续与历史清理。关闭后不再写入新任务记录，已保存的视频文件不受影响。",
@@ -4238,7 +4350,13 @@ class MainWindow(QMainWindow):
             "restore_on_exit": bool(self.chk_restore.isChecked()),
             "close_douyin_on_exit": bool(self.chk_close_douyin.isChecked()),
             "link_format": "h264" if self.cmb_fmt.currentIndex() == 0 else "best",
+            "video_quality": (self.cmb_quality.currentData() if hasattr(self, "cmb_quality") else self.cfg.get("video_quality", "best")),
+            "video_codec": (self.cmb_codec.currentData() if hasattr(self, "cmb_codec") else self.cfg.get("video_codec", "auto")),
+            "custom_format": (self.edt_custom_format.text().strip()
+                              if hasattr(self, "edt_custom_format") else self.cfg.get("custom_format", "")),
             "capture_mode": "safe" if self.cmb_mode.currentIndex() == 1 else "normal",
+            "proxy_mode": (self.cmb_proxy_mode.currentData()
+                           if hasattr(self, "cmb_proxy_mode") else core._norm_proxy_mode(self.cfg.get("proxy_mode", "smart"))),
             "replace_old_on_upgrade": bool(self.chk_replace_old.isChecked()),
             "live_record_minutes": live_minutes,
             "language": sel_lang,
@@ -4412,10 +4530,11 @@ class MainWindow(QMainWindow):
         running = core.snapshot(old_cfg)["running"]
         hard_keys = ("save_dir", "port", "use_watchdog", "douyin_exe", "bili_exe",
                      "browser_capture", "browser_edge", "browser_chrome", "browser_auto_reopen",
-                     "client_auto_reopen", "bili_capture", "capture_mode")
+                     "client_auto_reopen", "bili_capture", "capture_mode", "proxy_mode")
         need_restart = any(old_cfg.get(k) != new_cfg.get(k) for k in hard_keys)
         need_worker_reload = any(old_cfg.get(k) != new_cfg.get(k)
-                                 for k in ("link_format", "replace_old_on_upgrade", "live_record_minutes",
+                                 for k in ("link_format", "video_quality", "video_codec", "custom_format",
+                                           "replace_old_on_upgrade", "live_record_minutes",
                                            "filename_template", "audio_langs", "subtitle_langs", "subtitle_mode",
                                            "download_sections", "live_from_start", "live_segment_minutes",
                                            "ad_filter_keywords", "site_filter_mode", "site_filter_list",
@@ -4549,8 +4668,19 @@ class MainWindow(QMainWindow):
         if hasattr(self, "cmb_language"):
             self.cmb_language.setCurrentIndex(0)
         self.cmb_fmt.setCurrentIndex(0)
+        if hasattr(self, "cmb_quality"):
+            self.cmb_quality.setCurrentIndex(max(0, self.cmb_quality.findData(
+                core._fmt_policy.norm_quality(d.get("video_quality", "best")))))
+        if hasattr(self, "cmb_codec"):
+            self.cmb_codec.setCurrentIndex(max(0, self.cmb_codec.findData(
+                core._fmt_policy.norm_codec(d.get("video_codec", "auto")))))
+        if hasattr(self, "edt_custom_format"):
+            self.edt_custom_format.setText(str(d.get("custom_format", "") or ""))
         if hasattr(self, "cmb_mode"):
             self.cmb_mode.setCurrentIndex(0)
+        if hasattr(self, "cmb_proxy_mode"):
+            self.cmb_proxy_mode.setCurrentIndex(max(0, self.cmb_proxy_mode.findData(
+                core._norm_proxy_mode(d.get("proxy_mode", "smart")))))
         d_live = int(d.get("live_record_minutes", -1))
         if hasattr(self, "cmb_live"):
             if d_live < 0:

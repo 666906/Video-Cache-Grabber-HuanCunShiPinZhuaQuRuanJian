@@ -1,5 +1,165 @@
 # Changelog
 
+## v5.0.5（2026-12-22）
+
+> 对比基准：v5.0.4。全量复查进程/窗口判定、自动重启/停止恢复、生命周期清理、任务重放、下载确认与 CLI 重试等逻辑，修复与 v5.0.4 浏览器误重启同类的逻辑缺陷；不新增功能开关。
+
+### 修复功能
+
+- **客户端可见窗口状态统一**（`src/app_core.py`）：`snapshot()` 新增 `douyin_visible` / `bili_visible` / `browser_visible_counts` / `browser_visible_total`；`browsers_ui[*]["running"]`、`bili_info["running"]`、`bili_running` 改为“确有可见顶层窗口”口径，并新增 `has_background`。Edge 启动增强、Chrome 后台模式、抖音/哔哩哔哩仅托盘驻留时，界面不再误显示“运行中/已连接”；旧统计字段保留兼容。
+- **只重启真正打开的客户端**（`src/app_core.py`、`src/worker_guard.py`、`src/douyin_helper.py`）：
+  - 新增 `_procs_have_visible_window()`、`douyin_is_open()`、`bili_is_open()`；`restart_douyin()` / `restart_bili_client()` 新增 `launch_if_missing` 语义，`launch_if_missing=False` 时仅有托盘/后台进程只清理、绝不弹窗，未运行也不启动；恢复无法枚举窗口的环境时保守退回旧判定。
+  - `restart_selected_clients()` 只重启当前确实打开的客户端，未打开的跳过；两个都未打开时明确报错“不会自动拉起未打开的客户端”，与界面文案一致。`stop_capture` / `_cleanup_proxy` / `emergency_restore` 恢复普通联网全部传 `launch_if_missing=False`；后台守卫 `restore_douyin()` 托盘驻留只清理不重启。
+  - `worker_guard.douyin_had_visible_window()` 区分主进程/渲染子进程与可见窗口。
+- **启动清理不再误删未完成下载**（`src/browser_worker.py`）：`_cleanup_stale_output_partials()` 只清理内部 `ROOT` 目录的 `ytstream_*.part`；保存目录中可见 `.part/.ytdl/.tmp/.part-frag/.temp.` 可能是用户上次未完成、可续传的任务或其他程序的文件，全部保留。单任务失败仍由 `_cleanup_partial_files()` 清理本次新增临时文件。
+- **历史任务重放不再覆盖终态**（`src/browser_worker.py`）：`_task_main_dispatch()` 把 `_should_skip()` 判断提前到 cancel/hold/paused 分支之前，worker 启动重放历史时已保存/失败/取消的旧任务不会重新进入 `_HELD_JOBS`、不会覆盖终态记录；`_JOB_SPECS` 仍保留供重试。
+- **大文件确认可被取消及时打断**（`src/browser_worker.py`、`src/download_confirm.py`、`src/app_core.py`）：
+  - 新增 `_AnyEvent` 把任务取消事件与大文件确认超时停止信号合并；yt-dlp/B站快速通道等待确认、HLS/DASH 修复通道确认均传入 `cancel_event`，用户取消或 20 分钟定时器杀进程时立即解除 300 秒等待，并按取消/超时正确分类；修复进度回调中补 `_check_cancel()`，取消异常不被 `except Exception` 吞掉。
+  - 新增 `threshold_text()`，大文件确认与拒绝提示动态显示当前阈值（默认 `1 GB`，覆盖 `DY_LARGE_CONFIRM_BYTES` 时如实显示）；`_run_link_download()` 先判断用户取消再判断大文件拒绝，避免误报。
+- **CLI 自动重试分类**（`src/vc_cli.py`）：`_download_one()` 对用户取消、大文件拒绝/等待确认超时、磁盘空间不足不再做无意义重试；普通网络错误仍按 `--retries` 重试。
+- **版本与测试**：`APP_VERSION` 升至 `5.0.5`，高级功能总开关标题同步；新增 `tests/test_v505_logic_audit.py` 9 条，更新 `test_client_reopen.py` 与 `test_v503_fixes.py` 的旧断言；已发布 GitHub Release v5.0.5（源码同步 main，便携版与源码压缩包随 Release 分发）。
+
+### 验证
+
+- 新增专项 9 条通过；全量 pytest：**755 passed**；`compileall` / `pyflakes` 零告警；PyInstaller 6.22.3 重新打包 v5.0.5 便携版并部署到桌面，离屏 `--smoke` 通过（`SMOKE_OK tabs=7 state=off diag_lines=22 exe=D:\douyin\douyin.exe`）。
+
+## v5.0.4（2026-12-22）
+
+> 对比基准：v5.0.3。修复浏览器自动重启/手动重开误拉起未打开的浏览器、并把旧会话标签（如 x.com）重新打开的问题；不新增功能开关。
+
+### 修复功能
+
+- **可见窗口判定**（`src/app_core.py`、`src/worker_guard.py`）：新增 `_visible_window_pids()`，通过 Windows `EnumWindows` 枚举当前桌面可见顶层窗口（过滤 cloaked 窗口），`browser_is_open()` 仅在浏览器进程确实拥有可见窗口、且命令行不带 `--no-startup-window` / `--headless` / `--crashpad-handler` 时返回 True；Edge 启动增强、Chrome 后台模式等无窗口残留进程不再被误判为已打开。
+- **自动重启绝不拉起未打开浏览器**（`src/app_core.py`）：`restart_browser()` 默认改为 `launch_if_missing=False`；`start_capture()` 两处自动重启循环先确认浏览器有可见窗口，且只有“已打开且已走当前端口”才算已连接；`restart_selected_browsers()` 只重启当前有可见窗口的所选浏览器，未打开的直接跳过并在全部未打开时返回明确提示，不再同时拉起 Edge 和 Chrome。
+- **停止/恢复普通联网不弹窗**（`src/app_core.py`）：`restore_browsers_plain()` 遇到仅有后台残留的代理浏览器进程时只调用 `_close_browser()` 清理，不重启窗口；仍有可见窗口的浏览器才按原逻辑恢复普通模式。
+- **后台守卫限制**（`src/worker_guard.py`）：新增 `browser_had_visible_window()`；`restore_browsers()` 只重启清理前拥有可见窗口的代理浏览器，后台残留只清理不拉起。
+- **深度嗅探不再误开另一个浏览器**（`src/app_core.py`）：`open_url_for_deep_sniff()` 优先选择已打开且已走代理的浏览器；若已打开浏览器未走代理则直接报错提示先重开，不再因为 Chrome 未打开而启动 Chrome；仅在没有任何浏览器窗口时打开所选列表第一个浏览器。
+- **界面文案**（`src/douyin_helper.py`）：网页视频页说明与按钮提示改为“仅重启当前已打开的浏览器，不会拉起未打开的浏览器”，手动按钮未检测到打开浏览器时显示明确错误；中英文本地化同步。
+- **版本与测试**：`APP_VERSION` 升至 `5.0.4`，高级功能总开关标题同步；新增 `tests/test_v504_browser_window_guard.py` 11 条，更新旧版本断言及 `test_no_auto_launch.py` 的窗口桩；未上传 GitHub。
+
+### 验证
+
+- 全量 pytest：**746 passed**；`compileall` / `pyflakes` 零告警；PyInstaller 重新打包 v5.0.4 便携版并部署到桌面，离屏 `--smoke` 通过。
+
+## v5.0.3（2026-12-22）
+
+> 对比基准：v5.0.2。修复抖音同一视频被桌面端与浏览器链路重复下载、残留 `.mp4.part`，并清零上一轮静态审查列出的代理模式隐患；不新增功能开关。
+
+### 修复功能
+
+- **抖音重复下载与 `.part` 残留**（`src/browser_worker.py`、`src/capture_addon.py`）：
+  - `_DOUYIN_WAIT_SEC` 由固定 6 秒改为普通 15 秒 / 安全 30 秒，新增 `_DOUYIN_WAIT_MAX_SEC = 1800`；`_wait_douyin_desktop_save()` 通过桌面端隐藏 `.<aweme_id>.part` 与 `auto_log` 中该视频的 `fresh-h264`/`matched` 活跃信号（`saved`/`skip-saved`/`skip-large`/`failed` 视为结束）自动延长等待，避免桌面端下载 20-40 秒时浏览器提前开下。
+  - 新增 `_cleanup_douyin_visible_partials()`，在跳过/命中桌面端成品、抓流后发现重复时清理浏览器链路遗留的 `_<id后8位>[( _n)].<ext>.part/.ytdl`（含 `.f137.mp4.part` 这类多段扩展名），保留桌面端隐藏 `.part`。
+  - 新增 `_cleanup_stale_output_partials()`，浏览器 worker 启动时清理上次被强杀遗留的可见 `.part/.ytdl/.tmp/.part-frag/.temp.` 与 `ytstream_*.part`；`capture_addon` 模块加载时清理遗留隐藏 `.<id>.part`，避免旧残留被误判为“桌面端正在下载”。
+  - `_event()` / `capture_addon._log()` 自动补写 `ts`，旧日志兼容回退文件 mtime。
+- **按模式健康检查**（`src/app_core.py`）：新增 `_check_capture_proxy_health()`：`upstream` 只验证经上游的外网链路（不再用百度门槛误杀海外节点），`smart` 验证国内直连 + 外网链路，`direct` 只验证国内直连；`start_capture` 与 `refresh_capture_upstream` 统一改用；`test_overseas_through_proxy`/`test_upstream_foreign` 多探针并增加总时长与单探针超时上限；`_curl_code` 强制剥离 `NO_PROXY` 等环境代理变量。
+- **状态判定与切换回滚**（`src/app_core.py`）：
+  - `active_mitm_state()` 校验路由文件 mode；路由缺失时若 upstream 指向同一 PID 监听的回环端口，识别为内置 router 并返回 `upstream_unknown=True`，不再误判为外部 upstream；`active_mitm_upstream()` 通过脱敏地址 + 指纹恢复带凭据上游；`upstream_needs_refresh()`/`refresh_capture_upstream()` 对状态缺失/未知统一 fail-safe，且刷新条件不再因 `upstream_unknown` 且 desired 为空而提前返回。
+  - `refresh_capture_upstream()` 状态读不到时按当前设置重建，候选上游按模式做健康自检；日志提示切换会中断网页任务并自动重排。
+  - `restart_capture_for_settings()` 新设置启动失败时自动 `start_capture(old_cfg)` 回滚；回滚也失败则 `_cleanup_proxy(old_cfg)` 恢复普通联网，不再让浏览器/抖音指向死端口断网。
+  - `_run_link_download_impl()` 与 `vc_cli._probe_url()` 捕获 `resolve_link_proxy` 异常后明确报错，不再静默回退直连。
+- **凭据脱敏与旧文件迁移**（`src/proxy_policy.py`、`src/worker_mitm.py`、`src/app_core.py`）：新增 `norm_proxy_url()/redact_proxy_url()/proxy_url_hash()`；`mitm_route.json` 与 fallback 文件只保存脱敏地址 + SHA-256 指纹；读取旧版明文 fallback / route 文件时就地脱敏迁移；抖音 worker、链接下载、紧急恢复日志中的上游地址统一脱敏。
+- **上游协议与防绕过**（`src/worker_mitm.py`、`src/proxy_router.py`）：
+  - `prepare_mitm_args()` 在 `upstream` 模式缺少上游时抛 `ValueError`（worker 返回退出码 2），绝不静默直连；`smart` 启动内置分流器时启用 `fallback_direct=True`。
+  - `proxy_router` 新增 `socks5/socks5h` 上游支持（无认证与用户名/密码认证、CONNECT 与 HTTP 转发）；`upstream` + socks5 复用内置分流器（`fallback_direct=False`）；IPv6 上游 URL 加方括号；智能分流在上游连不上时回退直连并记住该域名 10 分钟；上游明确返回非 2xx（如 407/403）时透传应答，不绕过代理改走直连。
+- **版本与测试**：`APP_VERSION` 升至 `5.0.3`，高级功能总开关标题同步；更新受影响的旧测试 mock/断言（`test_v501_proxy_mode.py` 及代理健康检查相关 mock），新增 `tests/test_v503_fixes.py` 11 条；未上传 GitHub。
+
+### 验证
+
+- 全量 pytest：**736 passed**；`compileall` / `pyflakes` 零告警；PyInstaller 重新打包 v5.0.3 便携版并部署到桌面，离屏 `--smoke` 通过。
+
+## v5.0.2（2026-12-22）
+
+> 对比基准：v5.0.1。修复显式三档代理模式（`smart/upstream/direct`）与旧代理策略、旧实现之间的冲突；不新增功能开关。
+
+### 修复功能
+
+- **站点提取器代理覆盖冲突**（`src/site_extractors.py`）：`_Ctx.proxy_for()` 旧逻辑对国内站点强制返回直连，导致全部走上游模式下调用方传入的上游被吞掉；现统一返回调用方按模式算好的 `self.proxy`（智能分流下国内站点调用方传空串仍直连，全部走上游下国内站点也真正走上游）。`_ex_douyin` 共享页回退也按 `ctx.proxy_for()` 透传。
+- **抖音分享链路强制直连冲突**（`src/douyin_share.py`）：新增 `_active_proxy_for()`（读取 `DY_PROXY_MODE`/`DY_UPSTREAM_PROXY` 并调用 `proxy_policy.should_use_upstream`）与 `_build_url_opener(proxy, ctx)`，`_http_get_text`、`_resolve_douyin_id`、`_douyin_share_item`、`_stream_download_url`、`download_douyin_share` 均支持 `proxy` 参数并透传；不再对所有请求硬编码 `ProxyHandler({})` 强制直连，无上游时仍使用显式直连 opener。`_douyin_share_item` 把 `proxy` 传给 `douyin_web.extract_video_item` 与分享页请求。
+- **链接下载/抖音 worker/CLI 统一解析**（`src/app_core.py`、`src/vc_cli.py`）：新增 `resolve_link_proxy(url, cfg)` —— `smart` 国内直连/海外且有上游走上游/无上游直连；`direct` 永远直连；`upstream` 必须检测到上游，否则返回明确中英文错误，绝不静默直连。`run_link_download` 开头即校验，`_run_link_download_impl` 的 `alt_media` 兜底与 yt-dlp 子进程 env 统一使用解析出的代理；`_run_douyin_worker(cfg=None)` 解析并下发 `DY_PROXY_MODE`/`DY_UPSTREAM_PROXY`，缺失上游时直接报错；`vc_cli._probe_url` 同样改用 `resolve_link_proxy`，缺失上游时报错。
+- **抓流服务启动与热刷新不再静默回退**（`src/app_core.py`）：`start_capture` 在 `upstream` 模式且无上游时提前失败并给出明确提示（不启动服务、不改系统）；HTTPS 自检失败后的直连回退仅 `smart` 允许，`upstream` 只失败并清理。`upstream_needs_refresh` 在 `upstream` 缺少上游时一律返回 True；`refresh_capture_upstream` 在 `upstream` 模式候选只含真实上游，缺失或切换失败时停机清理并恢复普通联网，绝不尝试直连；直连回退豁免仅对 `smart` 生效；`direct` 切换成功文案改为“已切换为「仅直连」模式…”。
+- **B站保护补齐**（`src/capture_addon.py`）：`_probe_proxy_for` 增加 B站/CDN 域名直连保护（`bilibili.com`/`b23.tv`/`bilivideo.com`/`bilivideo.cn`/`hdslb.com`/`biliapi.com`/`biliapi.net`），全部走上游模式下 B站官方 CDN 仍直连；既有 `browser_worker._run_bili_ytdlp` 客户端快速通道直连保护保持不变。
+- **版本与测试**：`APP_VERSION` 升至 `5.0.2`，高级功能总开关标题同步；更新旧测试 mock/断言（`test_douyin_share.py`、`test_v42_upstream_engines.py`、`test_v441_audit_fixes.py`、版本断言），新增 `tests/test_v502_proxy_conflicts.py` 14 条覆盖三档代理冲突点；未上传 GitHub。
+
+### 验证
+
+- 全量 pytest：**725 passed**；新增 `tests/test_v502_proxy_conflicts.py` 14 条，并同步调整受影响的旧测试断言/mock。
+- `compileall` / `pyflakes` 零告警；桌面便携版 `--smoke` 与 CLI `--proxy-mode` 检查通过；已同步部署桌面便携版。
+
+## v5.0.1（2026-12-22）
+
+> 对比基准：v5.0.0。新增显式三档网络代理模式（设置页「网络代理」）：`smart` 智能分流（默认推荐）、`upstream` 全部走上游（全局）、`direct` 仅直连。功能开关数量不变（仍 29 个，默认开启）。
+
+### 新增文件
+
+- `src/proxy_policy.py`：唯一分流策略。`norm_proxy_mode()/is_valid_proxy_mode()/should_use_upstream()`；本机/局域网/内网域名与 IP 在任何模式下都直连；`smart` 先按 `site_registry` 与海外站点表判断，再匹配 `.cn` 与国内视频/CDN 域名兜底，未识别域名走上游；`upstream` 除本机/局域网外全部走上游；`direct` 全部直连。
+- `src/proxy_router.py`：仅监听 `127.0.0.1` 的小型 HTTP/CONNECT 分流代理（标准库实现）。支持 HTTP absolute-form 转发、CONNECT 隧道、上游 Basic 认证、HTTPS 上游代理、非 200 透传、WebSocket Upgrade 连接头保留、双向半关闭与空闲超时；无上游时全部直连。
+- `tests/test_v501_proxy_mode.py`：16 条测试，覆盖三档策略、本地分流代理（HTTP/CONNECT、认证、上游不可达）、路由文件 PID/端口校验、热切换、worker 环境、browser_worker/CLI/状态栏与 GUI 静态接线。
+
+### 修改功能
+
+- **worker 与 mitmproxy 启动**：`worker_mitm.py` 重写为按 `DY_PROXY_MODE` 决定启动参数——`direct` 剥离 `--mode upstream:`；`upstream` 使用 `--mode upstream:<无凭据地址>` 并在需要时追加 `--upstream-auth`；`smart` 启动内置分流器并让 mitmproxy 指向 `http://127.0.0.1:<router_port>`。worker 将实际模式/上游/分流端口写入 `capture/mitm_route.json`，退出时按 PID 清理。
+- **主程序**：`app_core.py` 新增 `proxy_mode` 配置（默认 `smart`）、读取/保存/运行设置规整与校验；`_worker_env()` 下发 `DY_PROXY_MODE`，仅直连时清空 `DY_UPSTREAM_PROXY`；`_launch_mitm_worker()` 不再硬编码追加 `--mode upstream`；新增 `_read_mitm_route()/active_mitm_state()`，`active_mitm_upstream()` 优先读取带 PID/端口校验的路由状态，`upstream_needs_refresh()/refresh_capture_upstream()` 同时比较模式与实际上游；链接下载与非标准媒体改用按配置模式的 `_link_should_use_upstream()`；`snapshot()` 增加 `proxy_mode`，仅直连时忽略系统代理信息并返回直连标记；`run_diagnostics()` 增加「代理模式」行并按模式调整代理检测；版本号 5.0.1。
+- **浏览器/下载 worker**：`browser_worker.py` 读取 `DY_PROXY_MODE`，`_proxy_for_request()/_proxy_for_media_url()` 改为按模式与域名分流；安全模式 B站直连、B站 CDN 始终直连的既有保护保留；事件日志记录 `proxy_mode`。
+- **抖音 addon**：`capture_addon.py` 内部探测/原片下载 `_open()` 改为通过 `_probe_proxy_for()/_opener_for()` 遵循显式代理模式（默认直连 opener 仍保留缓存）。
+- **GUI**：设置页抓取模式下方新增「网络代理」下拉（三档及中英文说明），保存写入 `proxy_mode` 并加入热重启键列表，恢复默认回到智能分流；状态页/网页视频状态在仅直连时显示「仅直连」；高级功能总开关标题更新为 v5.0.1。
+- **CLI**：新增 `--proxy-mode smart|upstream|direct`（支持别名规整与非法值报错）；`_probe_url()` 改为按配置模式判断上游，并始终显式传 `--proxy <url或空串>`，同时从子进程环境移除 `HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY` 等变量。
+- **文档**：中英文 README、CHANGELOG、使用说明与英文用户指南补充 v5.0.1 代理模式说明；未上传 GitHub。
+
+### 本轮自测发现并修复的问题
+
+- 真实 mitmdump 集成测试发现 `upstream:http://user:pass@host:port` 会被 mitmproxy 拒绝（`Invalid server specification`）→ 全局模式自动拆分地址并使用 `--upstream-auth`；智能/全局模式均由本地分流器处理认证。
+- 分流器对 `https://` 绝对地址的普通代理请求曾返回 `200 Connection Established`（协议语义错误）→ 改为明确 `400 Use CONNECT for HTTPS targets`。
+- 分流器普通 HTTP 转发最初对任一方 EOF 即关闭整条连接，客户端半关闭会截断响应，且强制 `Connection: close` 会破坏 WebSocket 升级 → 改为双向半关闭中继，并在存在 `Upgrade` 时保留升级语义。
+- 分流器关闭逻辑在服务线程未启动时可能阻塞 → `close()` 先检查线程存活。
+- `capture_addon.py` 内部探测/下载原片一直强制直连，未遵循显式代理模式 → 统一走 `_probe_proxy_for()`。
+- 仅直连模式下状态栏仍显示系统代理「已连接」造成误解 → `snapshot()` 忽略系统代理并返回直连标记，界面显示「仅直连」。
+- 移除 `app_core.py` 中因策略迁移而不再使用的 `ipaddress` 导入。
+
+### 验证
+
+- 新增 `tests/test_v501_proxy_mode.py` 16 条；全量 pytest **712 passed**。
+- 真实 mitmdump + `worker_mitm.py` + 本地分流器集成测试：smart（海外经带认证假上游、本机直连）、upstream（国内域名也经假上游）、direct（不向假上游发任何请求）全部通过；未访问真实外网。
+- 离屏 PySide6 GUI 冒烟：设置页三档下拉文本/数据/宽度与切换正常；`compileall`、`pyflakes` 零告警。
+
+## v5.0.0（2026-12-22）
+
+> 对比基准：v4.9.0。只处理劣势清单第一、二大类中用户未排除的项目（不做一1/一2/一10/二12/二15/二16/二17，也不做第三、四、五大类）；核心目标是补齐“专业下载核心 + 全站适配补强 + 外部自动化接口 + 影响体验的小问题”。功能开关 26 → 29（`dash_manual_repair`、`alt_media_adapters`、`deep_sniff_auto`，均默认开启）；测试 675 → 696 条全通过。功能方向/参数启发自 cat-catch、res-downloader、N_m3u8DL-RE、yt-dlp 等（仅启发，新代码独立实现，未复制源码），声明见 THIRD_PARTY_NOTICES.md。
+
+### 新增文件
+
+- `src/format_policy.py`：统一清晰度上限 / 编码 / 自定义 `-f` 策略；`selector()` 默认参数与 v4.9.0 逐字符一致；`pick_hls_variant()` 按高度上限选流并保留降档回退；`describe()` 给界面/CLI 用。
+- `src/dash_repair.py`：DASH(MPD) 解析与下载修复；拒绝 DOCTYPE/ENTITY、ContentProtection DRM、动态 MPD 与多 Period；支持各层 BaseURL、SegmentTemplate（`$Number$`/`$Time$`/`$Bandwidth$`/`$RepresentationID$`、SegmentTimeline、`r=-1` 估算、分片上限 20000）、SegmentList；`pick_representations()` 按清晰度/编码/带宽选流；`repair_dash_to_file()` 分片三次重试、大文件确认、进度回调、ffmpeg 无损封装、无 ffmpeg 单轨直出、结果头校验。
+- `src/alt_media.py`：识别视频号/公众号/音乐页/图片图集；从 JSON-LD、og/twitter meta、video/audio/source/img（data-src、srcset 最大图）与脚本转义地址（同时扫描原文与反转义副本）提取媒体；`download_media()` 原子写入、按 MIME/魔数校验、图片/音频/视频重名编号、HLS 交给修复器；视频号不伪造加密接口，只给明确提示。
+- `src/vc_cli.py`：CLI `version` / `formats` / `download` / `batch`（`--jobs 1-6`、`--limit`、`--priority`、`--retries`、`--report`）/ `retry-failed`（读取报告集中重试失败链接）/ `media` / `serve` / `mcp`。
+- `src/vc_api.py`：本地 HTTP API（默认 `127.0.0.1:8765`，可选令牌 `X-VCG-Token` 或 `Authorization: Bearer`，最多 2 个并发同步下载，请求体 ≤1MB，仅 http/https，统一 JSON 错误）。
+- `src/vc_mcp.py`：MCP stdio（行分隔 JSON-RPC 2.0，兼容 Content-Length 帧），暴露 `vcg_version`、`vcg_formats`、`vcg_download`、`vcg_tasks`；stdout 仅输出 JSON-RPC。
+
+### 修改功能
+
+- **清晰度/编码/自定义格式**：`DEFAULT_CONFIG` 新增 `video_quality`（默认 best）、`video_codec`（默认 auto）、`custom_format`（默认空）；`validate_config` 校验；`_worker_env` 下发 `DY_VIDEO_QUALITY` / `DY_VIDEO_CODEC` / `DY_CUSTOM_FORMAT`；`build_ytdlp_args`、worker 三处选择器、HLS 修复、DASH 选流全部接入；设置页新增清晰度上限、编码、自定义格式三个控件并支持保存/恢复默认/热重载。
+- **DASH 回退**：`browser_worker._save_direct_job` 的 `.mpd` 直链主通道失败且开关开启、非取消/超时/DRM 错误时调用 `dash_repair.repair_dash_to_file`。
+- **HLS 修复增强**：`detect_hls_drm()` 识别 `SAMPLE-AES*`、非 identity `KEYFORMAT`、Widevine/FairPlay/PlayReady 字样；`repair_hls_to_file(..., preferred_quality=...)` 在缓存主清单与网络分支都按清晰度选择并做 DRM 预检；**不做解密绕过**。
+- **深度嗅探**：内置域名 10 → 约 40 个；新增 `_deep_sniff_body_has_video_hint()` 与 `deep_sniff_auto` 自动注入；`_sniff_json_media_urls` 清洗 `\/`、`\u0026`、`&amp;`、遍历 play/stream/video/media/url 键并支持嵌套 JSON 字符串；`_sniff_media_bytes` 返回 DRM 标记；命中 DRM 记录 `drm-skipped` 且不入队。
+- **MediaRecorder 分片上传**：前端上限 48MB → 256MB、8MB 顺序分片；后端单请求 ≤16MB、总量 ≤512MB、`upload_id` 原子拼装 `.part`、写历史；保留旧单次上传兼容。
+- **直链校验**：`_quick_file_ok` 拒绝 HTML/JSON 错误页与 `</html>` 结尾、MP4 检查 `ftyp` 头盒边界、支持 ts/mp3/aac/ogg/opus、拒绝 `.m3u8/.mpd` 伪装与未知扩展名文本头；`_download_direct` 遇到 HTML/JSON/纯文本 Content-Type 直接失败。
+- **非标准媒体兜底**：`run_link_download` 在普通下载失败且 `alt_media_adapters` 开启时调用 `alt_media` 抓取/下载，写下载历史并返回首个文件；视频号给出明确提示。
+- **交互/UX 修复**：运行中修改清晰度/编码/自定义格式触发 worker 热重载；恢复默认重置三项；编码下拉宽度 230 → 280；高级总开关标题更新为 v5.0.0；所选清晰度/编码站点不提供时在错误后追加中文可执行提示；补齐中英文 README/CHANGELOG/使用说明与第三方功能启发声明。
+
+### 本轮自测发现并修复的问题
+
+- `alt_media` 只扫描 HTML 原文时，JS/JSON 转义的 `https:\/\/mpvideo.qpic.cn\/...mp4` 会在第一个 `\/` 处截断，视频号/公众号脚本内视频漏提 → 同时扫描反转义副本并新增回归。
+- `dash_repair` 使用 `el or []` 触发 ElementTree 真值弃用告警（未来会改变语义）→ 改为显式 `el is not None`。
+- CLI 批量新增报告/重试时确认失败结果也带 `attempts` 字段，集中重试只重跑失败 URL。
+- 运行中修改清晰度/编码最初不会热重载 worker（只改了配置文件，后台仍用旧环境变量）→ 纳入 `need_worker_reload` 键列表并离屏 GUI 实测。
+- 「恢复默认」最初漏掉清晰度/编码/自定义格式三项 → 已补齐并实测。
+
+### 验证
+
+- 新增 `tests/test_v50_features.py` 21 条：版本/默认值/校验、格式策略组合、worker 环境变量与 yt-dlp 参数、GUI 控件静态检查、HLS DRM/清晰度、DASH 解析/选流/本地 HTTP 实测修复、深度嗅探域名/自动注入/DRM/JSON 嗅探、MediaRecorder 分片拼装、非标准媒体分类/提取/下载/视频号提示、CLI 参数/批量优先级/重试/报告/集中重试、MCP 协议与工具调用、HTTP API 鉴权与下载、直链 HTML 伪装拒绝、格式不可用提示、UX 重置/热重载静态守卫。
+- 全量 pytest **696 passed**；`compileall` / `pyflakes` 通过；离屏 GUI `--smoke` 7 页签、设置保存与恢复默认通过（测试数据目录为临时目录）。
+- 本轮未上传 GitHub（遵循此前“先不要上传版本到 github”的要求）。
+
 ## v4.9.0（2026-12-22）
 
 > 对比基准：v4.8.0。为「高级抓取选项」增加总开关，并参照猫抓（cat-catch，GPL-3.0，仅功能/参数启发、非代码出处，未复制代码）、res-downloader（Apache-2.0）、N_m3u8DL-RE（MIT）挑出适合本软件的下载器推荐参数作为默认值，统一贯穿 app_core / browser_worker / browser_addon / 设置界面；新增代码均为独立重写。功能开关 25 → 26；测试 665 → 675 条全通过。

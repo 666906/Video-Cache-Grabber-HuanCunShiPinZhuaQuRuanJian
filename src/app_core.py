@@ -21,7 +21,6 @@ import base64
 import ctypes
 import hashlib
 import ctypes.wintypes as _wt
-import ipaddress
 import itertools
 import json
 import os
@@ -39,7 +38,10 @@ import winreg
 
 import douyin_share as _douyin_share
 import download_confirm as _download_confirm
+import format_policy as _fmt_policy
+import alt_media as _alt_media
 import i18n as _i18n
+import proxy_policy as _proxy_policy
 import site_registry as _site_registry
 try:
     import site_extractors as _site_extractors
@@ -52,7 +54,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "4.9.0"
+APP_VERSION = "5.0.5"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -277,6 +279,7 @@ DEEP_SNIFF_RULES_FILE = os.path.join(CAPTURE_ROOT, "deep_sniff_hosts.txt")
 DEEP_SNIFF_ONCE_FILE = os.path.join(CAPTURE_ROOT, "deep_sniff_once.json")
 RESOURCE_FILTER_FILE = os.path.join(CAPTURE_ROOT, "resource_filter.json")
 UPSTREAM_FALLBACK = os.path.join(CAPTURE_ROOT, "upstream_fallback.json")
+MITM_ROUTE = os.path.join(CAPTURE_ROOT, "mitm_route.json")
 AUTOLOG = os.path.join(CAPTURE_ROOT, "auto_log.jsonl")
 SAVED = os.path.join(CAPTURE_ROOT, "saved_aweme.json")
 CATALOG = os.path.join(CAPTURE_ROOT, "catalog.json")
@@ -315,6 +318,8 @@ DEFAULT_FEATURE_FLAGS = {
     "hls_ad_filter": True,           # HLS(m3u8) 广告分片过滤（按 #EXT-X-CUE-OUT/IN 与广告 URL 关键词剔除）
     "hls_strict_fragments": True,    # VOD HLS 缺片直接报错，不静默跳过缺失分片生成残缺视频
     "hls_manual_repair": True,       # HLS 直链主通道失败时启用内置修复（手动 key/IV、分片重连、重封装）
+    "dash_manual_repair": True,      # v5.0.0：DASH(MPD) 直链主通道失败时启用内置修复（SegmentTemplate/List、清晰度选择、ffmpeg 封装）
+    "alt_media_adapters": True,      # v5.0.0：常规下载失败后尝试公众号文章/普通音乐页/图片图集等非标准媒体兜底（视频号仅提示+嗅探）
     "selective_mitm": True,          # 选择性 TLS 解密：证书固定/敏感域名走直连隧道，其余照常抓流
     "media_body_sniff": True,        # 无后缀/文本/JSON 响应的有限正文嗅探（HLS/DASH/媒体魔数/JSON 直链）
     "live_segment_recover": True,    # 直播分段失败自动刷新直播源、退避重试与限时/不限时空闲看门狗
@@ -323,6 +328,7 @@ DEFAULT_FEATURE_FLAGS = {
     "capture_history": True,         # 识别记录：保存/失败/跳过写入下载历史，支持记录页过滤与预览
     "desktop_notifications": True,   # 桌面通知：保存完成、直播开始/录制完成、保存失败
     "page_deep_sniff": True,         # 页面级深度嗅探 POC：选定站点 HTML 注入轻量脚本，捕获 DOM/perf/fetch/XHR/MSE/MediaRecorder/WebRTC 线索
+    "deep_sniff_auto": True,         # v5.0.0：未列入白名单但 HTML 明显含 <video>/m3u8/mpd 线索的页面也自动注入只读深度嗅探脚本
     # ---- v4.8.0：任务中心/资源过滤/记录管理/深度嗅探缓存（全部默认开启，可按项关闭） ----
     "task_center": True,             # 统一任务中心与链接多任务队列（逐任务取消/重试/暂挂，候选资源手动开始）
     "resource_filter": True,         # 资源过滤规则：后缀/MIME/大小/URL 正则，只影响之后新嗅探的候选
@@ -448,7 +454,13 @@ DEFAULT_CONFIG = {
     "clipboard_watch": True,
     "restore_on_exit": True,
     "link_format": "h264",
+    # v5.0.0：清晰度 / 编码 / 自定义 yt-dlp 格式表达式（默认保持 v4.9.0 行为）
+    "video_quality": "best",     # best/2160/1440/1080/720/480/360/audio
+    "video_codec": "auto",       # auto/h264/h265/vp9/av1
+    "custom_format": "",         # 留空=按上面两项生成；非空优先（高级用户手动 -f）
     "capture_mode": "normal",   # normal=普通模式（方便抓取，默认）；safe=安全模式（保守、少请求）
+    # v5.0.1：显式网络代理模式。smart=智能分流（国内直连、海外走上游）；upstream=全部走上游；direct=仅直连
+    "proxy_mode": "smart",
     "replace_old_on_upgrade": True,   # 清晰度升级时自动替换旧视频；False=保留旧视频，高清版另存一份
     "live_record_minutes": -1,   # 直播录制：-1=不限时（录到直播结束）；0=不录制；1-180=最长录制分钟数
     "language": "zh",   # zh=简体中文；en=English
@@ -507,6 +519,34 @@ AD_FILTER_DEFAULT_KEYWORDS = ("/ad/", "/ads/", "/advert", "preroll", "midroll", 
 
 def _norm_capture_mode(v):
     return "safe" if str(v or "").strip().lower() in ("safe", "安全", "安全模式") else "normal"
+
+
+def _norm_proxy_mode(v):
+    return _proxy_policy.norm_proxy_mode(v)
+
+
+def _redact_proxy_url(v):
+    try:
+        return _proxy_policy.redact_proxy_url(v)
+    except Exception:
+        return ""
+
+
+def _proxy_url_hash(v):
+    try:
+        return _proxy_policy.proxy_url_hash(v)
+    except Exception:
+        return ""
+
+
+def _proxy_url_same(a, a_hash, b):
+    """比较两个上游地址（a 可能只保存了脱敏显示地址 + 指纹）。"""
+    b = _norm_upstream_url(b)
+    if not b:
+        return not _norm_upstream_url(a) and not a_hash
+    if a_hash:
+        return a_hash == _proxy_url_hash(b)
+    return _norm_upstream_url(a) == b
 
 
 def _norm_link_format(v):
@@ -895,8 +935,16 @@ def load_config(path=None):
                     if isinstance(v, str):
                         if k == "capture_mode":
                             cfg[k] = _norm_capture_mode(v)
+                        elif k == "proxy_mode":
+                            cfg[k] = _norm_proxy_mode(v)
                         elif k == "link_format":
                             cfg[k] = _norm_link_format(v)
+                        elif k == "video_quality":
+                            cfg[k] = _fmt_policy.norm_quality(v)
+                        elif k == "video_codec":
+                            cfg[k] = _fmt_policy.norm_codec(v)
+                        elif k == "custom_format":
+                            cfg[k] = _fmt_policy.norm_custom_format(v)
                         elif k == "language":
                             cfg[k] = _norm_language(v)
                         elif k in ("douyin_exe", "bili_exe"):
@@ -974,7 +1022,11 @@ def save_config(cfg, path=None):
     data = {k: cfg.get(k, DEFAULT_CONFIG[k]) for k in DEFAULT_CONFIG}
     data["feature_flags"] = normalize_feature_flags(data.get("feature_flags"))
     data["capture_mode"] = _norm_capture_mode(data.get("capture_mode"))
+    data["proxy_mode"] = _norm_proxy_mode(data.get("proxy_mode"))
     data["link_format"] = _norm_link_format(data.get("link_format"))
+    data["video_quality"] = _fmt_policy.norm_quality(data.get("video_quality"))
+    data["video_codec"] = _fmt_policy.norm_codec(data.get("video_codec"))
+    data["custom_format"] = _fmt_policy.norm_custom_format(data.get("custom_format"))
     data["language"] = _norm_language(data.get("language"))
     data["site_filter_mode"] = _norm_site_filter_mode(data.get("site_filter_mode"))
     data["site_filter_list"] = normalize_site_list(data.get("site_filter_list"))
@@ -1090,8 +1142,25 @@ def validate_config(cfg, require_douyin=False):
         errs.append(_i18n.pickf(lg, "找不到哔哩哔哩客户端：{bexe}", "Bilibili desktop app not found: {bexe}", bexe=bexe))
     if cfg.get("link_format") not in ("h264", "best"):
         errs.append(_i18n.pick(lg, "下载格式选项非法", "Invalid download format option"))
+    if _fmt_policy.norm_quality(cfg.get("video_quality", "best")) != str(cfg.get("video_quality", "best") or "").strip().lower():
+        # 允许中文/别名输入在保存时规整；只有显式给了无法识别的值时在下面报错
+        pass
+    _raw_q = str(cfg.get("video_quality", "best") or "").strip().lower()
+    if _raw_q not in ("", "best", "auto", "max", "source") and _raw_q not in _fmt_policy.QUALITY_CHOICES:
+        errs.append(_i18n.pick(lg, "清晰度选项非法（可选：best/2160/1440/1080/720/480/360/audio）",
+                               "Invalid quality option (use best/2160/1440/1080/720/480/360/audio)"))
+    _raw_c = str(cfg.get("video_codec", "auto") or "").strip().lower()
+    if _raw_c not in ("", "auto") and _raw_c not in _fmt_policy.CODEC_CHOICES:
+        errs.append(_i18n.pick(lg, "视频编码选项非法（可选：auto/h264/h265/vp9/av1）",
+                               "Invalid video codec option (use auto/h264/h265/vp9/av1)"))
+    if str(cfg.get("custom_format", "") or "").strip() and not _fmt_policy.norm_custom_format(cfg.get("custom_format")):
+        errs.append(_i18n.pick(lg, "自定义格式表达式格式不正确（示例：bv*[height<=1080]+ba/b；不允许换行、引号、分号）",
+                               "Invalid custom format expression (e.g. bv*[height<=1080]+ba/b; no newlines, quotes, or semicolons)"))
     if cfg.get("capture_mode", "normal") not in ("normal", "safe"):
         errs.append(_i18n.pick(lg, "抓取模式选项非法", "Invalid capture mode option"))
+    if not _proxy_policy.is_valid_proxy_mode(cfg.get("proxy_mode", "smart")):
+        errs.append(_i18n.pick(lg, "代理模式选项非法（可选：smart/upstream/direct）",
+                               "Invalid proxy mode option (use smart/upstream/direct)"))
     try:
         live_m = int(cfg.get("live_record_minutes", -1))
         if live_m != -1 and not (0 <= live_m <= 180):
@@ -1251,6 +1320,14 @@ def save_runtime_settings(cfg):
         _adv_on = feature_on(cfg, "advanced_features") if _ff_present else True
         if "link_format" in cfg:
             data["link_format"] = _norm_link_format(cfg.get("link_format"))
+        if "video_quality" in cfg:
+            data["video_quality"] = _fmt_policy.norm_quality(cfg.get("video_quality"))
+        if "video_codec" in cfg:
+            data["video_codec"] = _fmt_policy.norm_codec(cfg.get("video_codec"))
+        if "custom_format" in cfg:
+            data["custom_format"] = _fmt_policy.norm_custom_format(cfg.get("custom_format"))
+        if "proxy_mode" in cfg:
+            data["proxy_mode"] = _norm_proxy_mode(cfg.get("proxy_mode"))
         if "sniff_queue_mode" in cfg or (_ff_present and not _adv_on):
             data["sniff_queue_mode"] = (_norm_sniff_queue_mode(cfg.get("sniff_queue_mode"))
                                          if _adv_on else "auto")
@@ -2209,6 +2286,9 @@ def snapshot(cfg):
         "browser_proxied_counts": {"edge": 0, "chrome": 0},
         "browser_ports": {"edge": [], "chrome": []},
     }
+    douyin_main_pids = []
+    bili_main_pids = []
+    browser_pids = {"edge": [], "chrome": []}
     proc_to_key = {v: k for k, v in BROWSER_PROC.items()}
     try:
         proc_iter = psutil.process_iter(["pid", "name", "cmdline"])
@@ -2251,6 +2331,10 @@ def snapshot(cfg):
                 out["douyin_all"] += 1
                 if "--type=" not in cmd:
                     out["douyin_main"] += 1
+                    try:
+                        douyin_main_pids.append(int(info["pid"]))
+                    except Exception:
+                        pass
                     m = _LOCAL_PROXY_RE.search(cmd)
                     if m:
                         out["douyin_proxied"] += 1
@@ -2263,10 +2347,18 @@ def snapshot(cfg):
                 out["bili_all"] += 1
                 if "--type=" not in cmd:
                     out["bili_main"] += 1
+                    try:
+                        bili_main_pids.append(int(info["pid"]))
+                    except Exception:
+                        pass
                 continue
             bkey = proc_to_key.get(name)
             if bkey:
                 out["browser_proc_counts"][bkey] += 1
+                try:
+                    browser_pids[bkey].append(int(info["pid"]))
+                except Exception:
+                    pass
                 # 启动增强/无窗口后台进程（--no-startup-window / --headless）不算用户已打开浏览器
                 if ("--type=" not in cmd and "--no-startup-window" not in low
                         and "--headless" not in low):
@@ -2278,6 +2370,27 @@ def snapshot(cfg):
                             out["browser_ports"][bkey].append(int(m.group(1)))
                         except Exception:
                             pass
+    # 与 browser_is_open() 保持同一口径：只有拥有可见顶层窗口的进程才算“用户真的打开了应用”。
+    # Edge 启动增强 / Chrome 后台模式 / 客户端最小化到托盘时可能只剩无窗口后台进程，
+    # 不能让界面显示“运行中/已连接”，也不能让自动重启误把已关闭的应用弹出来。
+    try:
+        visible_pids = _visible_window_pids()
+    except Exception:
+        visible_pids = None
+
+    def _visible_count(pids, has_main=True):
+        if not has_main or not pids:
+            return 0
+        if visible_pids is None:
+            return len(pids)
+        return sum(1 for pid in set(pids) if pid in visible_pids)
+
+    out["douyin_visible"] = _visible_count(douyin_main_pids, out["douyin_main"] > 0)
+    out["bili_visible"] = _visible_count(bili_main_pids, out["bili_main"] > 0)
+    out["browser_visible_counts"] = {
+        k: _visible_count(browser_pids[k], out["browser_main_counts"][k] > 0)
+        for k in ("edge", "chrome")
+    }
     listening = port_listening(port)
     pinfo = _classify_system_proxy(port)
     risk = bool(pinfo.get("risky"))
@@ -2313,7 +2426,9 @@ def snapshot(cfg):
         browsers_ui[key] = {
             "key": key, "name": name, "exe": installed.get(key, ""),
             "installed": bool(installed.get(key)),
-            "running": out["browser_main_counts"][key] > 0,
+            "running": out["browser_visible_counts"][key] > 0,
+            "has_background": (out["browser_main_counts"][key] > 0
+                               and out["browser_visible_counts"][key] <= 0),
             "proxied": bool(prox_ports),
             "proxied_on_port": int(port) in prox_ports,
             "proxy_ports": prox_ports,
@@ -2324,9 +2439,14 @@ def snapshot(cfg):
         bili_info = {}
     if not isinstance(bili_info, dict):
         bili_info = {}
-    bili_info["running"] = out["bili_main"] > 0
+    bili_info["running"] = out["bili_visible"] > 0
+    bili_info["has_background"] = out["bili_main"] > 0 and out["bili_visible"] <= 0
     bili_info["watching"] = bool(bili_info.get("watching") and out["browser_worker_pids"])
+    _pmode = _norm_proxy_mode(cfg.get("proxy_mode", "smart"))
     upstream = _upstream_from_info(pinfo)
+    if _pmode == "direct":
+        upstream = {"url": "", "source": "", "desc": "仅直连模式（不使用外部网络代理）",
+                    "stale": False, "direct": True}
     out.update({
         "state": state, "running": running, "listening": listening, "port": port,
         "conns": count_estab(port) if listening else 0,
@@ -2337,12 +2457,16 @@ def snapshot(cfg):
         "proxy_risky": risk,
         "proxy_external": bool(pinfo.get("external")),
         "proxy_owner": pinfo.get("owner") or "",
+        "proxy_mode": _pmode,
         "upstream": upstream,
         "browser_proxied": browser_proxied_total,
         "browsers": browsers_ui,
         "browser_main_total": sum(out["browser_main_counts"].values()),
+        "browser_visible_total": sum(out["browser_visible_counts"].values()),
+        "douyin_visible": out["douyin_visible"],
+        "bili_visible": out["bili_visible"],
         "bili": bili_info,
-        "bili_running": out["bili_main"] > 0,
+        "bili_running": out["bili_visible"] > 0,
         "bili_watching": bili_info["watching"],
     })
     return out
@@ -2368,8 +2492,14 @@ def _save_upstream_fallback(desired, chosen):
     try:
         os.makedirs(CAPTURE_ROOT, exist_ok=True)
         tmp = UPSTREAM_FALLBACK + ".tmp.%d" % os.getpid()
+        # v5.0.3：不把带认证代理的密码明文落入 fallback 文件，只留脱敏地址 + 指纹
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"desired": _norm_upstream_url(desired), "chosen": _norm_upstream_url(chosen)}, f)
+            json.dump({
+                "desired": _redact_proxy_url(desired),
+                "chosen": _redact_proxy_url(chosen),
+                "desired_hash": _proxy_url_hash(desired),
+                "chosen_hash": _proxy_url_hash(chosen),
+            }, f)
         os.replace(tmp, UPSTREAM_FALLBACK)
     except Exception:
         pass
@@ -2381,8 +2511,24 @@ def _read_upstream_fallback():
         with open(UPSTREAM_FALLBACK, "r", encoding="utf-8") as f:
             d = json.load(f)
         if isinstance(d, dict):
-            return {"desired": _norm_upstream_url(d.get("desired")),
-                    "chosen": _norm_upstream_url(d.get("chosen"))}
+            raw_des = str(d.get("desired") or "").strip()
+            raw_cho = str(d.get("chosen") or "").strip()
+            dh = str(d.get("desired_hash") or "")
+            ch = str(d.get("chosen_hash") or "")
+            # 兼容旧版明文文件并顺带脱敏迁移（旧版可能把带账号密码的上游直接写进文件）
+            if raw_des and not dh:
+                dh = _proxy_url_hash(raw_des)
+            if raw_cho and not ch:
+                ch = _proxy_url_hash(raw_cho)
+            if "@" in raw_des or "@" in raw_cho or (raw_des and not d.get("desired_hash")):
+                try:
+                    _save_upstream_fallback(raw_des, raw_cho)
+                except Exception:
+                    pass
+            return {"desired": _norm_upstream_url(_redact_proxy_url(raw_des)),
+                    "chosen": _norm_upstream_url(_redact_proxy_url(raw_cho)),
+                    "desired_hash": dh,
+                    "chosen_hash": ch}
     except Exception:
         pass
     return None
@@ -2409,14 +2555,51 @@ def _upstream_from_mitm_cmd(cmd):
     return ""
 
 
-def active_mitm_upstream(port):
-    """返回当前监听端口的视频保存服务实际使用的上游代理 URL（直连为空串）；无法判断时返回 None。"""
+def _read_mitm_route(pid=None):
+    """读取 worker_mitm 写出的实际选路状态；PID/端口不匹配时返回 None（忽略残留文件）。"""
+    try:
+        with open(MITM_ROUTE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return None
+        if pid is not None and int(data.get("pid") or 0) != int(pid):
+            return None
+        # 兼容旧版明文路由文件：顺手脱敏迁移，避免代理账号密码继续留在 capture/mitm_route.json
+        up_raw = str(data.get("upstream") or "")
+        if up_raw and "@" in up_raw:
+            data = dict(data)
+            data["upstream_hash"] = _proxy_url_hash(up_raw)
+            data["upstream"] = _redact_proxy_url(up_raw)
+            try:
+                tmp = "%s.tmp.%d" % (MITM_ROUTE, os.getpid())
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False)
+                os.replace(tmp, MITM_ROUTE)
+            except Exception:
+                pass
+        return data
+    except Exception:
+        return None
+
+
+def active_mitm_state(port):
+    """返回当前监听端口的保存服务实际选路状态 {upstream, mode, router_port}；无法判断返回 None。
+
+    v5.0.3：路由文件缺失/损坏时不再把智能分流的内部 router 误判为外部 upstream；
+    若同一进程同时监听 mitm 端口和 upstream 指向的回环端口，识别为内置分流器。
+    """
     if psutil is None:
         return None
     try:
+        port = int(port)
         pid = 0
-        for c in psutil.net_connections(kind="tcp"):
-            if c.status == psutil.CONN_LISTEN and c.laddr and int(c.laddr.port) == int(port) and c.pid:
+        conns = []
+        try:
+            conns = list(psutil.net_connections(kind="tcp") or [])
+        except Exception:
+            conns = []
+        for c in conns:
+            if c.status == psutil.CONN_LISTEN and c.laddr and int(c.laddr.port) == port and c.pid:
                 pid = int(c.pid)
                 break
         if not pid:
@@ -2426,9 +2609,87 @@ def active_mitm_upstream(port):
         low = " ".join(cmd).lower()
         if "worker_mitm.py" not in low and "mitmdump" not in low:
             return None
-        return _upstream_from_mitm_cmd(cmd)
+        route = _read_mitm_route(pid)
+        if route:
+            rport = 0
+            try:
+                rport = int(route.get("port") or 0)
+            except Exception:
+                rport = 0
+            if not rport or rport == port:
+                mode = str(route.get("mode") or "")
+                if mode in _proxy_policy.PROXY_MODES:
+                    return {
+                        "upstream": _norm_upstream_url(route.get("upstream")),
+                        "mode": mode,
+                        "router_port": int(route.get("router_port") or 0),
+                        "upstream_hash": str(route.get("upstream_hash") or ""),
+                    }
+        upstream = _upstream_from_mitm_cmd(cmd)
+        if upstream:
+            # 兼容无路由文件的旧版本：若 upstream 指回本进程自己监听的另一个回环端口，
+            # 说明这是 worker_mitm 内置分流器，而不是用户外部代理，不能当成 upstream 模式。
+            internal_router = False
+            try:
+                u = urllib.parse.urlsplit(upstream if "://" in upstream else "http://" + upstream)
+                uhost = (u.hostname or "").lower()
+                uport = int(u.port or 0)
+                if uhost in ("127.0.0.1", "localhost", "::1") and uport and uport != port:
+                    for c in conns:
+                        if (c.status == psutil.CONN_LISTEN and c.laddr
+                                and int(c.laddr.port) == uport and c.pid
+                                and int(c.pid) == pid):
+                            internal_router = True
+                            break
+                if internal_router:
+                    return {"upstream": "", "mode": "smart", "router_port": uport,
+                            "upstream_unknown": True}
+            except Exception:
+                pass
+            return {
+                "upstream": upstream,
+                "mode": "upstream",
+                "router_port": 0,
+            }
+        return {
+            "upstream": "",
+            "mode": "",
+            "router_port": 0,
+        }
     except Exception:
         return None
+
+
+def active_mitm_upstream(port):
+    """返回当前监听端口的视频保存服务实际使用的上游代理 URL（直连为空串）；无法判断时返回 None。"""
+    st = active_mitm_state(port)
+    if st is None:
+        return None
+    shown = _norm_upstream_url(st.get("upstream"))
+    up_hash = str(st.get("upstream_hash") or "")
+    if not up_hash:
+        return shown
+    # 路由文件只保存脱敏地址 + 指纹：用当前检测到的完整地址比对指纹，匹配时恢复带凭据的地址
+    try:
+        det = _norm_upstream_url(detect_upstream_proxy(port).get("url"))
+        if det and _proxy_url_hash(det) == up_hash:
+            return det
+    except Exception:
+        pass
+    fb = _read_upstream_fallback()
+    if fb:
+        if fb.get("chosen_hash") == up_hash and fb.get("chosen") and "@" in fb.get("chosen", ""):
+            return _norm_upstream_url(fb.get("chosen"))
+        if fb.get("desired_hash") == up_hash and fb.get("desired") and "@" in fb.get("desired", ""):
+            return _norm_upstream_url(fb.get("desired"))
+    return shown
+
+
+def _desired_upstream_url(cfg, port=None):
+    """按当前代理模式计算期望上游：仅直连模式始终为空，其余模式使用检测到的外部代理。"""
+    if _norm_proxy_mode((cfg or {}).get("proxy_mode", "smart")) == "direct":
+        return ""
+    return _norm_upstream_url(detect_upstream_proxy(port).get("url"))
 
 
 def worker_upstream_now(port):
@@ -2451,23 +2712,42 @@ def upstream_needs_refresh(cfg, snap=None):
             snap = snapshot(cfg)
         if not snap.get("running"):
             return False
-        actual = active_mitm_upstream(port)
-        if actual is None:
-            return False
-        actual = _norm_upstream_url(actual)
-        desired = _norm_upstream_url(detect_upstream_proxy(port).get("url"))
+        state = active_mitm_state(port)
+        if state is None:
+            # 拿不到实际选路状态时按“需要刷新”处理（fail-safe），避免换了模式却继续跑旧路径
+            return True
+        if state.get("upstream_unknown"):
+            # 旧版无路由文件且内置分流器真实上游不可见：刷新一次让新版本写入准确状态
+            return True
+        actual_mode = str(state.get("mode") or "")
+        desired_mode = _norm_proxy_mode(cfg.get("proxy_mode", "smart"))
+        if actual_mode != desired_mode:
+            return True
+        actual = _norm_upstream_url(state.get("upstream"))
+        actual_hash = str(state.get("upstream_hash") or "")
+        desired = _desired_upstream_url(cfg, port)
         fb = _read_upstream_fallback()
         # 代理彻底关闭后清掉旧的降级标记：下次重新打开同一代理时允许重新尝试，而不是一直卡在直连
-        if fb and fb.get("desired") and not desired:
+        if fb and (fb.get("desired") or fb.get("desired_hash")) and not desired:
             clear_upstream_fallback()
             fb = None
-        if actual == desired:
+        # v5.0.2：「全部走上游」模式没有可用上游时不允许沿用旧的“回退直连”豁免
+        if desired_mode == "upstream" and not desired:
+            return True
+        if _proxy_url_same(actual, actual_hash, desired):
             return False
-        if fb and fb.get("desired") == desired and fb.get("chosen") == actual:
-            return False
+        # 回退直连只允许用于智能分流：smart 节点不可用时降级直连并记住该状态，避免反复重启
+        if desired_mode == "smart" and fb:
+            fb_desired_ok = ((fb.get("desired_hash") and fb.get("desired_hash") == _proxy_url_hash(desired))
+                             or (not fb.get("desired_hash") and _norm_upstream_url(fb.get("desired")) == desired))
+            fb_chosen_ok = ((fb.get("chosen_hash") and fb.get("chosen_hash") == actual_hash)
+                            or (not fb.get("chosen_hash") and _norm_upstream_url(fb.get("chosen")) == actual))
+            if fb_desired_ok and fb_chosen_ok:
+                return False
         return True
     except Exception:
-        return False
+        # 状态探测异常时同样按需要刷新处理，不能在“不知道当前模式”时假装正常
+        return True
 
 
 def refresh_capture_upstream(cfg, log=None):
@@ -2481,14 +2761,24 @@ def refresh_capture_upstream(cfg, log=None):
     snap = snapshot(cfg)
     if not snap.get("running"):
         return True, ""
-    actual = active_mitm_upstream(port)
-    if actual is None:
-        return True, ""
-    actual = _norm_upstream_url(actual)
-    desired = _norm_upstream_url(detect_upstream_proxy(port).get("url"))
-    if actual == desired:
+    state = active_mitm_state(port)
+    if state is None:
+        # 读不到选路状态时不能静默认为“无需切换”；按当前配置重建，避免模式已改却仍跑旧路径
+        log("无法读取当前保存服务的选路状态，按当前设置重建网络路径…")
+        state = {"upstream": "", "mode": "", "router_port": 0, "state_unknown": True}
+    actual_mode = str(state.get("mode") or "")
+    desired_mode = _norm_proxy_mode(cfg.get("proxy_mode", "smart"))
+    actual = _norm_upstream_url(state.get("upstream"))
+    actual_hash = str(state.get("upstream_hash") or "")
+    desired = _desired_upstream_url(cfg, port)
+    if (not state.get("state_unknown") and not state.get("upstream_unknown")
+            and actual_mode == desired_mode
+            and _proxy_url_same(actual, actual_hash, desired)
+            and not (desired_mode == "upstream" and not desired)):
         return True, ""
     log("检测到网络代理状态变化，正在自动切换保存服务的网络路径…")
+    if snap.get("browser_worker_pids"):
+        log("正在重启网页保存任务；正在下载/录制的任务会中断并自动重新排队，未完成的临时文件会自动清理")
     # 先停掉自动恢复与下载 worker，避免切换期间被误判为服务异常；浏览器和抖音保持运行
     for key, to in (("watchdog_pids", 3.0), ("douyin_watcher_pids", 3.0), ("browser_worker_pids", 3.0)):
         pids = snap.get(key) or []
@@ -2511,18 +2801,28 @@ def refresh_capture_upstream(cfg, log=None):
             pass
         return False, f"切换网络路径失败：端口 {port} 仍被占用；已停止保存服务并恢复普通联网"
     candidates = []
-    for u in (desired, actual, ""):
-        nu = _norm_upstream_url(u)
-        if nu not in candidates:
-            candidates.append(nu)
-    chosen = None
     last_err = ""
+    if desired_mode == "upstream":
+        # 全部走上游：只允许选当前期望的上游；没有可用上游或该上游不可用时停机恢复普通联网，绝不降级直连
+        if desired:
+            candidates = [desired]
+        else:
+            last_err = ("当前为「全部走上游」模式，但没有检测到可用的上游网络代理"
+                        "（Hiddify/系统代理未开启或端口不可用）")
+            log("⚠ " + last_err)
+    else:
+        # 智能分流/仅直连：仍允许尝试旧上游或回退直连（与旧版行为一致）
+        for u in (desired, actual, ""):
+            nu = _norm_upstream_url(u)
+            if nu not in candidates:
+                candidates.append(nu)
+    chosen = None
     for up in candidates:
         ok_m, err_m, proc_m = _launch_mitm_worker(cfg, up, log)
         if not ok_m:
             last_err = err_m
             continue
-        ok_t, tmsg = test_proxy_https(port)
+        ok_t, tmsg = _check_capture_proxy_health(port, desired_mode, up, timeout=12)
         log(tmsg)
         if ok_t:
             chosen = up
@@ -2581,6 +2881,8 @@ def refresh_capture_upstream(cfg, log=None):
             if not ok_b:
                 log("⚠ " + bmsg)
     _ensure_aux(cfg, log)
+    if desired_mode == "direct":
+        return True, "已切换为「仅直连」模式（所有请求直连），请刷新当前网页继续播放"
     if desired and not chosen:
         return True, "检测到外部网络代理不可用，已切回直连保存（国内站点可继续使用；海外站点暂不可用），请刷新当前网页"
     if not desired and not chosen:
@@ -2731,6 +3033,13 @@ def restart_douyin(cfg, with_proxy, log=None, launch_if_missing=True):
     procs = get_douyin_procs(cfg)
     if not procs and not launch_if_missing:
         return True, "抖音当前未运行，未自动启动"
+    if procs and not launch_if_missing and not _procs_have_visible_window(procs):
+        # 仅托盘/后台驻留时不能为了接管而弹出窗口；清理后台进程，等用户自己打开新窗口再接管。
+        log(f"检测到抖音仅有后台/托盘进程（{len(procs)} 个），正在清理，不自动弹出窗口…")
+        _kill_pids([p.pid for p in procs], timeout=6.0)
+        if not _wait_no_douyin(cfg, 6.0):
+            return False, "抖音后台进程没有完全关闭，请手动关闭抖音后重试。"
+        return True, "抖音当前未打开窗口，已清理后台进程，未自动弹出"
     if procs:
         log(f"正在关闭抖音（{len(procs)} 个进程）…")
         _kill_pids([p.pid for p in procs], timeout=6.0)
@@ -2829,8 +3138,9 @@ def _wait_no_bili(timeout=8.0):
     return not get_bili_procs()
 
 
-def restart_bili_client(cfg, log=None, exe=None):
-    """关闭并重新打开哔哩哔哩电脑客户端（保持普通联网；保存靠日志监听，不需要代理）。"""
+def restart_bili_client(cfg, log=None, exe=None, launch_if_missing=True):
+    """关闭并重新打开哔哩哔哩电脑客户端（保持普通联网；保存靠日志监听，不需要代理）。
+    launch_if_missing=False 时只处理当前有可见窗口的客户端，绝不拉起未打开/仅后台驻留的客户端。"""
     log = log or (lambda s: None)
     exe = exe or cfg.get("bili_exe") or ""
     if not _is_bili_exe(exe):
@@ -2838,6 +3148,14 @@ def restart_bili_client(cfg, log=None, exe=None):
     if not _is_bili_exe(exe):
         return False, f"找不到哔哩哔哩客户端：{exe or '未识别'}"
     procs = get_bili_procs(cfg)
+    if not procs and not launch_if_missing:
+        return True, "哔哩哔哩客户端当前未运行，未自动启动"
+    if procs and not launch_if_missing and not _procs_have_visible_window(procs):
+        log(f"检测到哔哩哔哩客户端仅有后台进程（{len(procs)} 个），正在清理，不自动弹出窗口…")
+        _kill_pids([p.pid for p in procs], timeout=6.0)
+        if not _wait_no_bili(6.0):
+            return False, "哔哩哔哩客户端后台进程没有完全关闭，请手动关闭后重试。"
+        return True, "哔哩哔哩客户端当前未打开窗口，已清理后台进程，未自动弹出"
     if procs:
         log(f"正在关闭哔哩哔哩客户端（{len(procs)} 个进程）…")
         _kill_pids([p.pid for p in procs], timeout=6.0)
@@ -2922,11 +3240,92 @@ def detect_browsers():
     return {"edge": detect_browser_exe("edge"), "chrome": detect_browser_exe("chrome")}
 
 
+def _visible_window_pids():
+    """返回当前桌面会话中拥有可见顶层窗口的 PID 集合；无法枚举时返回 None。
+    用于区分“用户真的打开了浏览器窗口”和 Edge 启动增强/Chrome 后台模式等无窗口残留进程。"""
+    if os.name != "nt":
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        try:
+            dwmapi = ctypes.windll.dwmapi
+        except Exception:
+            dwmapi = None
+        pids = set()
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, _wt.HWND, _wt.LPARAM)
+
+        def _cb(hwnd, _lparam):
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                if dwmapi is not None:
+                    cloaked = ctypes.c_int(0)
+                    try:
+                        if (dwmapi.DwmGetWindowAttribute(_wt.HWND(hwnd), 14, ctypes.byref(cloaked),
+                                                         ctypes.sizeof(cloaked)) == 0
+                                and cloaked.value):
+                            return True
+                    except Exception:
+                        pass
+                title_len = int(user32.GetWindowTextLengthW(hwnd) or 0)
+                cls_buf = ctypes.create_unicode_buffer(128)
+                try:
+                    user32.GetClassNameW(hwnd, cls_buf, 128)
+                except Exception:
+                    pass
+                if title_len <= 0 and "Chrome_WidgetWin" not in cls_buf.value:
+                    return True
+                pid = _wt.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value:
+                    pids.add(int(pid.value))
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        return pids
+    except Exception:
+        return None
+
+
 def _cmdline_of(p):
     try:
         return " ".join(p.cmdline() or [])
     except Exception:
         return ""
+
+
+def _procs_have_visible_window(procs):
+    """给定进程列表中是否有主进程拥有可见顶层窗口。
+    无法枚举窗口（非 Windows / 测试替身）时退回“有主进程即视为已打开”。"""
+    mains = [p for p in (procs or []) if "--type=" not in _cmdline_of(p)]
+    if not mains:
+        return False
+    visible = _visible_window_pids()
+    if visible is None:
+        return True
+    pids = set()
+    for p in mains:
+        try:
+            pid = int(getattr(p, "pid", 0) or 0)
+        except Exception:
+            pid = 0
+        if pid > 0:
+            pids.add(pid)
+    if not pids:
+        return True
+    return bool(pids & visible)
+
+
+def douyin_is_open(cfg):
+    """抖音是否有用户可见窗口（仅托盘/后台驻留不算已打开）。"""
+    return _procs_have_visible_window(get_douyin_procs(cfg))
+
+
+def bili_is_open(cfg=None):
+    """哔哩哔哩客户端是否有用户可见窗口。"""
+    return _procs_have_visible_window(get_bili_procs(cfg))
 
 
 def get_browser_procs(key):
@@ -2956,15 +3355,32 @@ def get_browser_main_procs(key):
 
 
 def browser_is_open(key):
-    """浏览器当前是否有用户窗口在运行。
-    自动重启模式用它判断“已经打开才重开”：Edge 启动增强等无窗口后台进程
-    （--no-startup-window / --headless / --crashpad-handler）不算打开，避免未打开浏览器却被主动弹出窗口。"""
+    """浏览器当前是否有用户窗口在运行（有可见顶层窗口才算“已打开”）。
+    自动重启模式用它判断“已经打开才重开”：Edge 启动增强、Chrome 后台模式等无窗口残留进程
+    （--no-startup-window / --headless / --crashpad-handler）绝不算打开，避免未打开的浏览器被主动弹出窗口。"""
+    candidates = []
     for p in get_browser_main_procs(key):
         low = _cmdline_of(p).lower()
         if any(f in low for f in ("--no-startup-window", "--headless", "--crashpad-handler")):
             continue
+        candidates.append(p)
+    if not candidates:
+        return False
+    visible = _visible_window_pids()
+    if visible is None:
         return True
-    return False
+    pids = set()
+    for p in get_browser_procs(key):
+        try:
+            pid = int(getattr(p, "pid", 0) or 0)
+        except Exception:
+            pid = 0
+        if pid > 0:
+            pids.add(pid)
+    if not pids:
+        # 测试替身或无法读取 PID 时退回命令行判断
+        return True
+    return bool(pids & visible)
 
 
 def browser_proxied_on_port(key, port):
@@ -3070,11 +3486,10 @@ def _close_browser(key, log=None):
     return not get_browser_procs(key)
 
 
-def restart_browser(cfg, key, with_proxy, log=None, exe=None, launch_if_missing=True):
+def restart_browser(cfg, key, with_proxy, log=None, exe=None, launch_if_missing=False):
     """关闭并用默认用户配置重新打开浏览器（保留登录态与标签页）。
     with_proxy=True 时只给浏览器加 --proxy-server 和 --disable-quic，不改系统代理。
-    launch_if_missing=False 时只重开已经打开的浏览器，未打开时绝不主动启动（自动重启模式用）。
-    """
+    默认 launch_if_missing=False：只重开已经有可见窗口的浏览器，未打开时绝不主动启动。"""
     log = log or (lambda s: None)
     key = (key or "").lower()
     name = BROWSER_NAMES.get(key, key)
@@ -3131,7 +3546,8 @@ def restart_browser(cfg, key, with_proxy, log=None, exe=None, launch_if_missing=
 
 
 def restore_browsers_plain(cfg, log=None, keys=None):
-    """把仍指向本软件服务端口的浏览器恢复为普通模式（用默认配置重启，保留标签页）。"""
+    """把仍指向本软件服务端口的浏览器恢复为普通模式（用默认配置重启，保留标签页）。
+    只重启确实有可见窗口的浏览器；只有后台残留进程时只清理进程，绝不自动拉起窗口。"""
     log = log or (lambda s: None)
     port = int(cfg.get("port", 8080))
     restored, errors = [], []
@@ -3140,6 +3556,13 @@ def restore_browsers_plain(cfg, log=None, keys=None):
             continue
         exe = detect_browser_exe(key)
         if not exe:
+            continue
+        name = BROWSER_NAMES.get(key, key)
+        if not browser_is_open(key):
+            if _close_browser(key, log):
+                log(f"{name} 仅有后台残留进程，已清理；未自动弹出窗口")
+            else:
+                errors.append(f"{name} 后台残留进程未能完全退出")
             continue
         ok, msg = restart_browser(cfg, key, False, log, exe=exe, launch_if_missing=False)
         if ok:
@@ -3150,36 +3573,58 @@ def restore_browsers_plain(cfg, log=None, keys=None):
 
 
 def restart_selected_browsers(cfg, with_proxy=True, log=None):
-    """手动重启所选浏览器，使其立即走/不走视频保存服务。返回 (results, errors)。"""
+    """手动重启当前确实已打开的所选浏览器，使其立即走/不走视频保存服务。
+    绝不拉起未打开的浏览器：只重启有可见窗口的浏览器，未打开的直接跳过。返回 (results, errors)。"""
     log = log or (lambda s: None)
     res, errs = [], []
     for b in selected_browsers(cfg):
-        ok, msg = restart_browser(cfg, b["key"], with_proxy, log, exe=b["exe"])
+        key = b["key"]
+        if not browser_is_open(key):
+            log(f"{b['name']} 当前未打开，不自动拉起")
+            continue
+        ok, msg = restart_browser(cfg, key, with_proxy, log, exe=b["exe"], launch_if_missing=False)
         res.append((b["name"], ok, msg))
         if not ok:
             errs.append(msg)
+    if not res:
+        errs.append("未检测到已打开的 Edge/Chrome；请先自行打开要抓取的浏览器，不会自动拉起未打开的浏览器")
     return res, errs
 
 
 def restart_selected_clients(cfg, log=None):
-    """手动重启已识别的抖音/哔哩哔哩客户端（明确由用户点击按钮触发，可打开未运行的客户端）。
-    抖音以自动保存模式启动；哔哩哔哩客户端保持普通联网并重新打开。返回 (results, errors)。"""
+    """手动重启当前确实已打开的抖音/哔哩哔哩客户端（与浏览器一致：未打开/仅后台驻留的绝不拉起）。
+    只重启有可见窗口的客户端；抖音以自动保存模式启动，哔哩哔哩客户端保持普通联网并重新打开。
+    返回 (results, errors)。"""
     log = log or (lambda s: None)
     res, errs = [], []
     if _is_douyin_exe(cfg.get("douyin_exe") or ""):
-        ok, msg = restart_douyin(cfg, True, log)
-        res.append(("抖音", ok, msg))
-        if not ok:
-            errs.append(msg)
+        if not douyin_is_open(cfg):
+            log("抖音当前未打开（仅后台驻留也算未打开），不自动拉起")
+        else:
+            ok, msg = restart_douyin(cfg, True, log, launch_if_missing=False)
+            if ok and not _procs_have_visible_window(get_douyin_procs(cfg)) and "未自动弹出" in str(msg):
+                log("抖音当前未打开窗口，未自动拉起")
+            else:
+                res.append(("抖音", ok, msg))
+                if not ok:
+                    errs.append(msg)
     if cfg.get("bili_capture", True):
         bexe = cfg.get("bili_exe") or ""
         if not _is_bili_exe(bexe):
             bexe = ensure_bili_exe(cfg) or bexe
         if _is_bili_exe(bexe):
-            ok, msg = restart_bili_client(cfg, log, exe=bexe)
-            res.append(("哔哩哔哩客户端", ok, msg))
-            if not ok:
-                errs.append(msg)
+            if not bili_is_open(cfg):
+                log("哔哩哔哩客户端当前未打开（仅后台驻留也算未打开），不自动拉起")
+            else:
+                ok, msg = restart_bili_client(cfg, log, exe=bexe, launch_if_missing=False)
+                if ok and "未自动弹出" in str(msg):
+                    log("哔哩哔哩客户端当前未打开窗口，未自动拉起")
+                else:
+                    res.append(("哔哩哔哩客户端", ok, msg))
+                    if not ok:
+                        errs.append(msg)
+    if not res:
+        errs.append("未检测到已打开的抖音/哔哩哔哩客户端；请先自行打开要抓取的客户端，不会自动拉起未打开的客户端")
     return res, errs
 
 
@@ -3420,7 +3865,9 @@ def _worker_env(out_dir, upstream="", cfg=None):
     env["DY_DATA_DIR"] = DATA_DIR
     env["DY_CAPTURE_ROOT"] = CAPTURE_ROOT
     env["DY_TOOL_DIR"] = APP_DIR
-    env["DY_UPSTREAM_PROXY"] = (upstream or "").strip()
+    _pmode = _norm_proxy_mode((cfg or {}).get("proxy_mode", "smart"))
+    env["DY_PROXY_MODE"] = _pmode
+    env["DY_UPSTREAM_PROXY"] = "" if _pmode == "direct" else (upstream or "").strip()
     if out_dir:
         env["DY_OUT_DIR"] = out_dir
     if os.path.isfile(FFMPEG):
@@ -3429,7 +3876,11 @@ def _worker_env(out_dir, upstream="", cfg=None):
     env["DY_BILI_CAPTURE"] = "1" if bili_on else "0"
     fmt = (cfg or {}).get("link_format", "h264")
     env["DY_LINK_FORMAT"] = _norm_link_format(fmt)
-    env["DY_CAPTURE_MODE"] = _norm_capture_mode((cfg or {}).get("capture_mode", "normal"))
+    _raw_cfg = cfg or {}
+    env["DY_VIDEO_QUALITY"] = _fmt_policy.norm_quality(_raw_cfg.get("video_quality", "best"))
+    env["DY_VIDEO_CODEC"] = _fmt_policy.norm_codec(_raw_cfg.get("video_codec", "auto"))
+    env["DY_CUSTOM_FORMAT"] = _fmt_policy.norm_custom_format(_raw_cfg.get("custom_format", ""))
+    env["DY_CAPTURE_MODE"] = _norm_capture_mode(_raw_cfg.get("capture_mode", "normal"))
     env["DY_REPLACE_OLD_ON_UPGRADE"] = ("1" if bool((cfg or {}).get("replace_old_on_upgrade", True)) else "0")
     try:
         # 功能开关：JSON 下发（默认全开）；worker / 插件热加载 feature_flags.json 优先于本环境变量
@@ -3601,63 +4052,122 @@ def _curl_bin():
     return shutil.which("curl.exe") or r"C:\Windows\System32\curl.exe"
 
 
-def test_proxy_https(port, timeout=15):
-    """经本地代理访问 https://www.baidu.com，返回 (ok, 说明)。"""
-    for attempt in range(2):
-        try:
-            p = _run_capture([_curl_bin(), "-s", "--ssl-no-revoke", "-x", f"http://{PROXY_HOST}:{int(port)}",
-                              "-o", "NUL", "-w", "%{http_code}", "--max-time", str(timeout),
-                              "https://www.baidu.com"], timeout=timeout + 5, text=True)
-            code = (p.stdout or "").strip()
-            if code == "200":
-                return True, "HTTPS 自检通过 (200)"
-            err = f"HTTPS 自检返回 {code or '空'}"
-        except Exception as e:
-            err = f"HTTPS 自检失败：{e}"
-        if attempt == 0:
-            time.sleep(0.5)
-    return False, err
+def _clean_proxy_env():
+    """curl 自检时剥掉系统/进程代理环境变量，避免 NO_PROXY/ALL_PROXY 让自检绕过本地服务。"""
+    env = os.environ.copy()
+    for k in list(env.keys()):
+        ku = str(k).upper()
+        if ku in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY") or ku.endswith("_PROXY"):
+            env.pop(k, None)
+    return env
 
 
-def test_direct_net(timeout=10):
+def _curl_code(url, proxy="", timeout=12):
+    args = [_curl_bin(), "-s", "--ssl-no-revoke", "-o", "NUL", "-w", "%{http_code}",
+            "--max-time", str(timeout)]
+    if proxy:
+        args += ["--noproxy", "", "-x", proxy]
+    else:
+        args += ["--noproxy", "*"]
+    args.append(url)
     try:
-        p = _run_capture([_curl_bin(), "-s", "--ssl-no-revoke", "--noproxy", "*", "-o", "NUL",
-                          "-w", "%{http_code}", "--max-time", str(timeout), "https://www.baidu.com"],
-                         timeout=timeout + 5, text=True)
-        code = (p.stdout or "").strip()
-        return code == "200", code or "空"
-    except Exception as e:
-        return False, str(e)
-
-
-def curl_http_code(url, proxy="", timeout=12):
-    """用系统自带 curl 测 URL，返回 (code, err)。proxy 为空时强制直连（不走环境代理）。"""
-    try:
-        args = [_curl_bin(), "-s", "--ssl-no-revoke", "-o", "NUL", "-w", "%{http_code}",
-                "--max-time", str(timeout)]
-        if proxy:
-            args += ["-x", proxy]
-        else:
-            args += ["--noproxy", "*"]
-        args.append(url)
-        p = _run_capture(args, timeout=timeout + 5, text=True)
+        p = _run_capture(args, timeout=timeout + 5, text=True, env=_clean_proxy_env())
         return (p.stdout or "").strip(), ""
     except Exception as e:
         return "", str(e)
 
 
+def test_proxy_https(port, timeout=15):
+    """经本地保存服务访问 https://www.baidu.com（仅用于直连/国内路径自检）。"""
+    proxy = f"http://{PROXY_HOST}:{int(port)}"
+    for attempt in range(2):
+        code, cerr = _curl_code("https://www.baidu.com", proxy=proxy, timeout=timeout)
+        if code == "200":
+            return True, "HTTPS 自检通过 (200)"
+        err = f"HTTPS 自检返回 {code or cerr or '空'}"
+        if attempt == 0:
+            time.sleep(0.5)
+    return False, err
+
+
+def test_overseas_through_proxy(port, timeout=12):
+    """经本地保存服务访问海外探针，验证“本地 mitm + 当前选路 + 上游”整条链路。"""
+    proxy = f"http://{PROXY_HOST}:{int(port)}"
+    probes = (
+        ("https://www.google.com/generate_204", ("200", "204")),
+        ("https://www.cloudflare.com/cdn-cgi/trace", ("200",)),
+        ("https://www.youtube.com/favicon.ico", ("200",)),
+    )
+    last = ""
+    per = max(2.0, min(float(timeout or 8), 8.0))
+    t_all = time.time()
+    for url, allowed in probes:
+        if time.time() - t_all >= float(timeout or per):
+            break
+        code, cerr = _curl_code(url, proxy=proxy, timeout=per)
+        if code in allowed:
+            return True, f"外网链路自检通过 ({code})"
+        last = code or cerr or "无返回"
+    return False, f"外网链路自检失败（{last}）"
+
+
+def _check_capture_proxy_health(port, mode, upstream="", timeout=15):
+    """按代理模式做自检：direct/smart 先验证国内直连路径，upstream 验证经上游的外网路径。
+
+    smart + 有上游时，若外网探针失败即视为上游不可用，让调用方回退直连或换候选上游；
+    upstream 模式不再用百度做门槛，避免海外节点访问百度超时/403 被误判成代理不可用。
+    """
+    m = _norm_proxy_mode(mode)
+    up = _norm_upstream_url(upstream) if m != "direct" else ""
+    if m == "upstream":
+        if not up:
+            return False, "全部走上游模式缺少上游代理"
+        return test_overseas_through_proxy(port, timeout=timeout)
+    ok, msg = test_proxy_https(port, timeout=timeout)
+    if not ok:
+        return False, msg
+    if m == "smart" and up:
+        fok, fmsg = test_overseas_through_proxy(port, timeout=timeout)
+        if not fok:
+            return False, f"智能分流的上游不可用：{fmsg}"
+        return True, f"{msg}；{fmsg}"
+    return True, msg
+
+
+def test_direct_net(timeout=10):
+    code, err = _curl_code("https://www.baidu.com", proxy="", timeout=timeout)
+    return code == "200", code or err or "空"
+
+
+def curl_http_code(url, proxy="", timeout=12):
+    """用系统自带 curl 测 URL，返回 (code, err)。proxy 为空时强制直连（不走环境代理）。"""
+    return _curl_code(url, proxy=proxy, timeout=timeout)
+
+
 def test_upstream_foreign(upstream_url, timeout=12, lang=None):
-    """经外部网络代理（Hiddify）测试外网连通性（Google generate_204）。"""
+    """经外部网络代理（Hiddify）测试外网连通性（Google / Cloudflare / YouTube）。"""
     lg = _i18n.get_language() if lang is None else _norm_language(lang)
     if not upstream_url:
         return False, _i18n.pick(lg, "未检测到外部网络代理", "No external network proxy detected")
-    code, err = curl_http_code("https://www.google.com/generate_204", proxy=upstream_url, timeout=timeout)
-    if code in ("200", "204"):
-        return True, _i18n.pickf(lg, "经外部网络代理访问 Google 正常 ({code})",
-                                 "Google reachable through network proxy ({code})", code=code)
-    return False, _i18n.pickf(lg, "经外部网络代理访问 Google 失败（{c}）",
-                              "Google unreachable through network proxy ({c})",
-                              c=code or err or _i18n.pick(lg, "无返回", "no response"))
+    probes = (
+        ("https://www.google.com/generate_204", ("200", "204")),
+        ("https://www.cloudflare.com/cdn-cgi/trace", ("200",)),
+        ("https://www.youtube.com/favicon.ico", ("200",)),
+    )
+    last = ""
+    per = max(2.0, min(float(timeout or 8), 8.0))
+    t_all = time.time()
+    for url, allowed in probes:
+        if time.time() - t_all >= float(timeout or per):
+            break
+        code, err = curl_http_code(url, proxy=upstream_url, timeout=per)
+        if code in allowed:
+            return True, _i18n.pickf(lg, "经外部网络代理访问外网探针正常 ({code})",
+                                     "External probe reachable through network proxy ({code})", code=code)
+        last = code or err or _i18n.pick(lg, "无返回", "no response")
+    return False, _i18n.pickf(lg, "经外部网络代理访问外网探针失败（{c}）",
+                              "External probe unreachable through network proxy ({c})",
+                              c=last)
 
 
 def _tail_file(path, n=1200):
@@ -3716,6 +4226,9 @@ def _launch_mitm_worker(cfg, up_url, log=None):
     log = log or (lambda s: None)
     port = int(cfg.get("port", 8080))
     up_url = str(up_url or "").strip()
+    pmode = _norm_proxy_mode(cfg.get("proxy_mode", "smart"))
+    if pmode == "direct":
+        up_url = ""
     env = _worker_env(cfg["save_dir"], up_url, cfg)
     try:
         os.makedirs(LOGS_DIR, exist_ok=True)
@@ -3727,8 +4240,8 @@ def _launch_mitm_worker(cfg, up_url, log=None):
     cmd = [PYTHON, "-u", WORKER_MITM, "-q", "-s", ADDON,
            "--listen-host", PROXY_HOST, "--listen-port", str(port),
            "--set", f"confdir={MITM_CONF}"]
-    if up_url:
-        cmd += ["--mode", f"upstream:{up_url}"]
+    # 上游/直连/智能分流的 mitmproxy 启动参数统一由 worker_mitm 依据 DY_PROXY_MODE 生成：
+    # smart 模式下 mitmproxy 会指向 worker 内置的本地分流器，而不是把全部流量塞进上游代理。
     try:
         p = _spawn_process(
             cmd, kind="background", stdout=fo, stderr=fe, stdin=subprocess.DEVNULL, cwd=APP_DIR, env=env,
@@ -3893,7 +4406,7 @@ def start_capture(cfg, log=None):
         browser_restart_errs = []
         if browser_setting_on:
             for key in bkeys:
-                if browser_proxied_on_port(key, port):
+                if browser_is_open(key) and browser_proxied_on_port(key, port):
                     names.append(BROWSER_NAMES[key])
                     continue
                 if browser_auto_reopen:
@@ -3995,14 +4508,26 @@ def start_capture(cfg, log=None):
     changed, notes = clean_system_proxy(port)
     for n in notes:
         log(n)
+    pmode = _norm_proxy_mode(cfg.get("proxy_mode", "smart"))
     upstream = detect_upstream_proxy(port)
     up_url = upstream.get("url") or ""
-    if up_url:
-        log(f"检测到外部网络代理：{upstream.get('desc')}（外网将通过它访问，不改动系统代理）")
+    if pmode == "direct":
+        log("网络代理模式：仅直连（不使用任何外部代理）")
+        up_url = ""
+    elif up_url:
+        if pmode == "upstream":
+            log(f"网络代理模式：全部走上游（所有站点经 {upstream.get('desc')} 访问，不改动系统代理）")
+        else:
+            log(f"网络代理模式：智能分流（国内直连，海外经 {upstream.get('desc')} 访问，不改动系统代理）")
     elif upstream.get("stale"):
         log("提示：" + str(upstream.get("desc") or "系统代理指向的本地代理未运行") + "（不修改系统代理）")
+    if pmode == "upstream" and not up_url:
+        _up_missing = ("当前为「全部走上游」模式，但没有检测到可用的上游网络代理（Hiddify/系统代理未开启或端口不可用）。"
+                       "请先打开代理后重试，或在「设置 → 网络代理」切换为「智能分流」或「仅直连」；系统未改动。")
+        log("⚠ " + _up_missing)
+        return False, _up_missing
 
-    # 5) 启动 mitmproxy worker（便携 runtime 的真实 Python）；有外部网络代理时用 upstream 模式串联 Hiddify
+    # 5) 启动 mitmproxy worker（便携 runtime 的真实 Python）；上游/直连/智能分流由 worker_mitm 按模式接管
     ok_mitm, mitm_err, _mitm_proc = _launch_mitm_worker(cfg, up_url, log)
     if not ok_mitm:
         return False, mitm_err
@@ -4014,12 +4539,13 @@ def start_capture(cfg, log=None):
         _cleanup_proxy(cfg, log)
         return False, cmsg + "，已清理干净，系统和抖音/浏览器都没动。"
 
-    # 7) 经代理做 HTTPS 自检；外网经上游自检仅告警不阻塞（国内站点仍可用）
+    # 7) 按代理模式做自检：upstream 测经上游的外网链路；smart/direct 测国内直连，smart 有上游时再验证外网
     used_direct_fallback = False
-    ok_https, https_msg = test_proxy_https(port)
+    ok_https, https_msg = _check_capture_proxy_health(port, pmode, up_url)
     log(https_msg)
-    if not ok_https and up_url:
-        # 代理端口虽在监听但节点/网络不通时，不让它拖死整个自动保存：切回直连，至少国内站点还能用
+    if not ok_https and up_url and pmode == "smart":
+        # 智能分流下代理节点/网络不通时，不让它拖死整个自动保存：切回直连，至少国内站点还能用
+        # （「全部走上游」模式不允许静默直连，失败时由下方自检失败分支清理并提示用户）
         log(f"⚠ 外部网络代理当前不可用（{https_msg}），尝试切回直连…")
         old_pids = []
         try:
@@ -4065,10 +4591,17 @@ def start_capture(cfg, log=None):
                 ok_https, https_msg = False, err_m2
     if not ok_https:
         _cleanup_proxy(cfg, log)
-        return False, f"视频保存服务自检没通过（{https_msg}），已清理干净，系统和抖音/浏览器都没动。"
-    if up_url:
-        ok_foreign, fmsg = test_upstream_foreign(up_url)
-        log(("外网链路：" if ok_foreign else "⚠ 外网链路异常：") + fmsg)
+        _fail_msg = f"视频保存服务自检没通过（{https_msg}），已清理干净，系统和抖音/浏览器都没动。"
+        if pmode == "upstream":
+            _fail_msg += "当前为「全部走上游」模式，请检查上游代理是否可用，或切换为「智能分流」/「仅直连」后重试。"
+        return False, _fail_msg
+    if up_url and pmode != "direct":
+        if pmode == "upstream":
+            # upstream 的健康检查已经验证过经上游外网链路，不重复打一次
+            pass
+        else:
+            ok_foreign, fmsg = test_upstream_foreign(up_url)
+            log(("外网链路：" if ok_foreign else "⚠ 外网链路异常：") + fmsg)
     if not used_direct_fallback:
         clear_upstream_fallback()
 
@@ -4127,7 +4660,7 @@ def start_capture(cfg, log=None):
         if not bkeys:
             log("未勾选或未安装可用的 Edge/Chrome，网页视频保存本次未启用")
         for key in bkeys:
-            if browser_proxied_on_port(key, port):
+            if browser_is_open(key) and browser_proxied_on_port(key, port):
                 browser_names.append(BROWSER_NAMES[key])
                 continue
             if browser_auto_reopen:
@@ -4501,7 +5034,7 @@ def _cleanup_proxy(cfg, log=None):
             if not os.path.isfile(exe):
                 exe = ensure_douyin_exe(cfg) or exe
             if os.path.isfile(exe):
-                restart_douyin(cfg, False, log)
+                restart_douyin(cfg, False, log, launch_if_missing=False)
     except Exception:
         pass
     try:
@@ -4565,7 +5098,7 @@ def stop_capture(cfg, log=None, restart_douyin_plain=True, restore_browsers=True
             if found:
                 exe = found
         if os.path.isfile(exe):
-            ok, msg = restart_douyin(cfg, False, log)
+            ok, msg = restart_douyin(cfg, False, log, launch_if_missing=False)
             if not ok:
                 errs.append("恢复抖音失败：" + msg)
     restored, berrs = ([], [])
@@ -4620,6 +5153,26 @@ def restart_capture_for_settings(old_cfg, new_cfg, log=None):
     except Exception as e:
         log(f"停止旧保存服务时出错：{e}")
     ok, msg = start_capture(new_cfg, log)
+    if not ok:
+        # v5.0.3：旧服务已停、浏览器/抖音仍指向旧本地端口；新配置启动失败必须回滚，
+        # 否则会留下指向死端口的代理导致浏览器/抖音直接断网。
+        log("⚠ 新设置没有生效：" + str(msg or "未知原因"))
+        if shutdown_requested():
+            return False, str(msg or "新设置未生效")
+        restored_ok, restored_msg = False, ""
+        try:
+            restored_ok, restored_msg = start_capture(dict(old_cfg), log)
+        except Exception as e:
+            restored_msg = repr(e)
+        if restored_ok:
+            log("已自动恢复原自动保存设置，浏览器与抖音保持可联网")
+            return False, (str(msg or "新设置未生效") + "；已自动恢复原设置继续运行")
+        try:
+            _cleanup_proxy(old_cfg, log)
+        except Exception:
+            pass
+        log("⚠ 原自动保存设置恢复失败（" + str(restored_msg or "未知原因") + "），已恢复普通联网")
+        return False, (str(msg or "新设置未生效") + "；原自动保存未能恢复，已恢复普通联网")
     # 被用户取消勾选/关闭网页视频的浏览器要恢复普通联网；仍勾选且端口未变的保持连接、不重启窗口。
     try:
         new_sel = {b["key"] for b in selected_browsers(new_cfg)} if new_cfg.get("browser_capture", True) else set()
@@ -4666,7 +5219,7 @@ def emergency_restore(cfg, log=None):
         log(n)
     pinfo = _classify_system_proxy(port)
     if pinfo.get("external") and pinfo.get("enabled"):
-        log(f"检测到用户自己的外部代理（{pinfo.get('owner') or '本地代理'} {pinfo.get('upstream_url')}），已保留未改动")
+        log(f"检测到用户自己的外部代理（{pinfo.get('owner') or '本地代理'} {_redact_proxy_url(pinfo.get('upstream_url'))}），已保留未改动")
     if not changed and not pinfo.get("external"):
         log("系统代理检查：正常（未启用本地代理）")
     errs = []
@@ -4676,7 +5229,7 @@ def emergency_restore(cfg, log=None):
             found = ensure_douyin_exe(cfg)
             exe = found or exe
         if os.path.isfile(exe):
-            ok, msg = restart_douyin(cfg, False, log)
+            ok, msg = restart_douyin(cfg, False, log, launch_if_missing=False)
             if not ok:
                 errs.append("重启抖音失败：" + msg)
     restored, berrs = restore_browsers_plain(cfg, log)
@@ -5044,6 +5597,12 @@ _UI_MSG_EN_EXACT = {
         "Douyin did not start; open Douyin manually once to confirm the app works.",
     "未知原因": "unknown reason",
     "未知程序": "unknown program",
+    "未检测到已打开的 Edge/Chrome；请先自行打开要抓取的浏览器，不会自动拉起未打开的浏览器":
+        "No running Edge/Chrome window detected; open the browser you want to capture first (closed browsers are never launched automatically)",
+    "未检测到已打开的抖音/哔哩哔哩客户端；请先自行打开要抓取的客户端，不会自动拉起未打开的客户端":
+        "No running Douyin/Bilibili window detected; open the client you want to capture first (closed apps are never launched automatically)",
+    "没有可重启的客户端：请先在「设置」识别抖音或哔哩哔哩客户端。":
+        "No client to reopen: detect Douyin or the Bilibili app in Settings first.",
     "缺少 runtime\\python.exe": "Missing runtime\\python.exe",
     "找不到 certutil.exe": "certutil.exe not found",
     "等待安全警告确认超时": "Timed out waiting for the security warning confirmation",
@@ -5567,26 +6126,29 @@ def open_url_for_deep_sniff(cfg, url, log=None):
     browsers = selected_browsers(cfg)
     if not browsers:
         return False, "「网页视频」未启用或未选择 Edge/Chrome，无法打开深度嗅探页面"
-    proxied = [b for b in browsers if browser_proxied_ours(b["key"], port)]
-    closed = [b for b in browsers if not browser_is_open(b["key"])]
-    pick = proxied[0] if proxied else (closed[0] if closed else None)
-    if pick is None:
-        return False, "所选浏览器正在运行但没有走本软件抓流服务；请先到「网页视频」点「重新打开所选浏览器」，再重试深度嗅探"
+    open_browsers = [b for b in browsers if browser_is_open(b["key"])]
+    proxied_open = [b for b in open_browsers if browser_proxied_ours(b["key"], port)]
+    if proxied_open:
+        pick = proxied_open[0]
+    elif open_browsers:
+        pick = open_browsers[0]
+        return False, (f"检测到 {pick['name']} 正在运行但没有走本软件抓流服务；"
+                       "请到「网页视频」点「重新打开所选浏览器」后重试（不会自动打开其他浏览器）")
+    else:
+        # 用户明确点击“打开深度嗅探页面”且当前没有任何浏览器窗口：只启动所选列表里的第一个浏览器，绝不同时拉起两个
+        pick = browsers[0]
     try:
-        if pick in closed:
-            args = [pick["exe"], f"--proxy-server=http://{PROXY_HOST}:{port}", "--disable-quic",
-                    "--new-window", u]
-            log("正在启动 %s 打开深度嗅探页面（%s）…" % (pick["name"], pick["key"]))
-            _spawn_process(args, allow_shutdown=False, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           creationflags=CREATE_NO_WINDOW, close_fds=True)
-        else:
+        if pick in open_browsers:
             # 已走代理的浏览器进程：再启动一次 exe 并带 URL，会把新窗口/标签交给现有进程（继承其代理参数）
             args = [pick["exe"], "--new-window", u]
             log("正在已走抓流服务的 %s 中新开深度嗅探窗口…" % pick["name"])
-            _spawn_process(args, allow_shutdown=False, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           creationflags=CREATE_NO_WINDOW, close_fds=True)
+        else:
+            args = [pick["exe"], f"--proxy-server=http://{PROXY_HOST}:{port}", "--disable-quic",
+                    "--new-window", u]
+            log("正在启动 %s 打开深度嗅探页面（%s）…" % (pick["name"], pick["key"]))
+        _spawn_process(args, allow_shutdown=False, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       creationflags=CREATE_NO_WINDOW, close_fds=True)
     except Exception as e:
         return False, "打开浏览器失败：%s" % e
     return True, "已用 %s 打开页面；本页正在深度嗅探（30 分钟内同域名自动生效）" % pick["name"]
@@ -6166,15 +6728,29 @@ def terminate_process_tree(proc, timeout=5.0):
             pass
 
 
-def _run_douyin_worker(url, out_dir, on_line, on_progress, cancel_event, proc_holder):
+def _run_douyin_worker(url, out_dir, on_line, on_progress, cancel_event, proc_holder, cfg=None):
     """抖音链接原生下载（无水印）。返回 (handled, ok, msg, path)。
-    handled=False 时表示分享页解析不可用，调用方可以改用 yt-dlp 再试。"""
+    handled=False 时表示分享页解析不可用，调用方可以改用 yt-dlp 再试。
+    v5.0.2：按显式代理模式下发 DY_PROXY_MODE/DY_UPSTREAM_PROXY，全部走上游模式下抖音请求也经上游。"""
     if not os.path.isfile(WORKER_DOWNLOAD):
         on_line(f"缺少抖音下载脚本：{WORKER_DOWNLOAD}")
         return False, False, "", ""
     if cancel_event.is_set() or shutdown_requested():
         return True, False, "已取消", ""
-    _dy_env = _worker_env("")
+    _cfg = cfg or {}
+    _dy_proxy, _dy_perr = resolve_link_proxy(url, _cfg)
+    if _dy_perr:
+        try:
+            on_line(_dy_perr)
+        except Exception:
+            pass
+        return True, False, _dy_perr, ""
+    _dy_env = _worker_env("", _dy_proxy, _cfg)
+    if _dy_proxy:
+        try:
+            on_line(f"检测到可用网络代理，抖音将经它访问：{_redact_proxy_url(_dy_proxy)}")
+        except Exception:
+            pass
     try:
         # v4.2.0：把浏览器采集到的抖音 Cookie（含 UIFID 时）带进下载子进程，
         # 让 download_douyin_share 优先走 ABogus 官方详情接口（多码率无水印），失败再回退分享页
@@ -6261,33 +6837,43 @@ _DIRECT_LINK_DOMAINS = (
 )
 
 
-def _url_should_use_upstream(url):
-    """链接下载：本地地址和国内站点直连；国外站点（YouTube/X 等）在检测到上游代理时走代理。"""
+def _url_should_use_upstream(url, mode=None):
+    """链接下载/非标准媒体：按代理模式判断是否走上游（兼容只看 URL 的旧调用方式）。"""
+    m = _norm_proxy_mode(mode) if mode is not None else "smart"
+    return bool(_proxy_policy.should_use_upstream(url=url, mode=m))
+
+
+def _link_should_use_upstream(url, cfg):
+    """带配置的代理判断；兼容测试把 _url_should_use_upstream 替换成单参数 lambda 的情况。"""
+    mode = _norm_proxy_mode((cfg or {}).get("proxy_mode", "smart"))
     try:
-        host = (urllib.parse.urlparse(str(url or "")).hostname or "").lower().rstrip(".")
+        return bool(_url_should_use_upstream(url, mode=mode))
+    except TypeError:
+        return bool(_url_should_use_upstream(url))
+
+
+def resolve_link_proxy(url, cfg):
+    """按显式代理模式解析链接下载/原生提取使用的上游代理。返回 (proxy_url, error_message)。
+    · smart    ：国内直连（空串）；海外/未知有上游就用，没有则空串（与旧版一致，允许直连尝试）
+    · upstream ：必须走上游；没检测到可用上游时返回明确错误，绝不静默回退直连
+    · direct   ：永远空串（完全直连）"""
+    cfg = cfg or {}
+    if not _link_should_use_upstream(url, cfg):
+        return "", ""
+    try:
+        up = detect_upstream_proxy(int(cfg.get("port", 8080)))
+        proxy = _norm_upstream_url((up or {}).get("url"))
     except Exception:
-        return False
-    if not host or host in ("localhost", "::1") or host.startswith("127."):
-        return False
-    # 局域网 IP、内网主机名等本地资源不应绕到上游代理
-    try:
-        ip = ipaddress.ip_address(host)
-        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
-                or ip.is_reserved or ip.is_unspecified):
-            return False
-    except ValueError:
-        if "." not in host:
-            return False
-        if host.endswith((".local", ".lan", ".internal", ".localhost", ".home.arpa")):
-            return False
-    if _site_extractors is not None:
-        try:
-            return bool(_site_extractors.is_overseas_url(url))
-        except Exception:
-            pass
-    if any(host == d or host.endswith("." + d) for d in _DIRECT_LINK_DOMAINS):
-        return False
-    return True
+        proxy = ""
+    if proxy:
+        return proxy, ""
+    if _norm_proxy_mode(cfg.get("proxy_mode", "smart")) == "upstream":
+        lg = _norm_language(cfg.get("language", "zh"))
+        return "", _i18n.pick(
+            lg,
+            "当前为「全部走上游」模式，但没有检测到可用的上游网络代理：请先打开 Hiddify/系统代理后重试，或在「设置 → 网络代理」切换为「智能分流」或「仅直连」。",
+            "\"All via upstream\" mode requires an available upstream proxy, but none was detected. Start Hiddify/system proxy and retry, or switch Proxy mode to \"Smart split\" or \"Direct only\".")
+    return "", ""
 
 
 def _is_youtube_link(url):
@@ -6368,21 +6954,13 @@ def build_ytdlp_args(url, cfg, out_dir, proxy="", cookie_jar="", unique_names=Fa
                      cookies_from_browser=""):
     fmt = _norm_link_format(cfg.get("link_format", "h264"))
     has_ff = os.path.isfile(FFMPEG)
-    if fmt == "best":
-        if has_ff:
-            selector = "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b[ext=mp4]/b"
-        else:
-            selector = ("b[ext=mp4][acodec!=none]/b[ext=mp4]/"
-                        "b[acodec!=none][ext=mp4]/b[acodec!=none]/b")
-    else:
-        if has_ff:
-            selector = ("bv*[vcodec^=avc1][ext=mp4]+ba[ext=m4a]/"
-                        "b[ext=mp4][vcodec^=avc1]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b")
-        else:
-            selector = ("b[vcodec^=avc1][ext=mp4][acodec!=none]/"
-                        "b[ext=mp4][acodec!=none][vcodec^=avc1]/"
-                        "b[ext=mp4][acodec!=none]/b[vcodec^=avc1][acodec!=none]/"
-                        "b[ext=mp4][vcodec!=none]/b[ext=mp4]/b[acodec!=none]/b")
+    selector = _fmt_policy.selector(
+        link_format=fmt,
+        quality=cfg.get("video_quality", "best"),
+        codec=cfg.get("video_codec", "auto"),
+        has_ffmpeg=has_ff, hls=False,
+        custom_format=cfg.get("custom_format", ""),
+    )
     try:
         _is_live_sel = bool(_site_extractors is not None
                             and _site_extractors.is_live_url(url, _site_extractors.detect_site(url)))
@@ -6805,10 +7383,96 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
         cookie_jar = _link_cookie_jar_for(url)
     except Exception:
         cookie_jar = ""
+    # v5.0.2：全部走上游模式下没有可用上游代理时直接给出明确错误，绝不静默改走直连
+    _pre_proxy, _pre_err = resolve_link_proxy(url, cfg or {})
+    if _pre_err:
+        if on_line:
+            try:
+                on_line(_pre_err)
+            except Exception:
+                pass
+        return False, _pre_err, ""
     try:
-        return _run_link_download_impl(url, cfg, on_line=on_line, on_progress=on_progress,
-                                       cancel_event=cancel_event, proc_holder=proc_holder,
-                                       cookie_jar=cookie_jar)
+        ok, msg, fp = _run_link_download_impl(url, cfg, on_line=on_line, on_progress=on_progress,
+                                              cancel_event=cancel_event, proc_holder=proc_holder,
+                                              cookie_jar=cookie_jar)
+        # v5.0.0：非标准媒体兜底（公众号文章/普通音乐页/图片图集；视频号仅做明确提示）
+        if (not ok and feature_on(cfg, "alt_media_adapters") and _alt_media is not None
+                and not (cancel_event is not None and cancel_event.is_set())):
+            _alt_kind = _alt_media.classify_url(url)
+            if _alt_kind:
+                try:
+                    if on_line:
+                        on_line(_i18n.pickf(
+                            _norm_language(cfg.get("language", "zh")),
+                            "常规下载未命中，尝试非标准媒体适配（{k}）…",
+                            "Regular download missed; trying non-standard media adapter ({k})…",
+                            k=_alt_kind))
+                except Exception:
+                    pass
+                try:
+                    _alt_hdr = {"Referer": url}
+                    try:
+                        _ck = _link_cookie_header(url)
+                        if _ck:
+                            _alt_hdr["Cookie"] = _ck
+                    except Exception:
+                        pass
+                    _alt_proxy = ""
+                    try:
+                        _alt_proxy, _alt_perr = resolve_link_proxy(url, cfg or {})
+                    except Exception:
+                        _alt_proxy, _alt_perr = "", ""
+                    if _alt_perr:
+                        msg = ((msg or "") + "\n" + _alt_perr).strip()[:600]
+                    else:
+                        _alt_res = _alt_media.fetch_and_extract(url, headers=_alt_hdr, proxy=_alt_proxy)
+                        if _alt_res.get("ok"):
+                            _alt_ff = FFMPEG if os.path.isfile(FFMPEG) else ""
+                            _alt_files, _alt_err = _alt_media.download_media(
+                                _alt_res, cfg.get("link_dir") or ".",
+                                headers=_alt_hdr, proxy=_alt_proxy, ffmpeg_path=_alt_ff,
+                                cancel_event=cancel_event,
+                                progress=(lambda d, t: on_progress(100.0 * d / max(1, t))) if on_progress else None)
+                            if _alt_files:
+                                try:
+                                    if on_progress:
+                                        on_progress(100.0)
+                                except Exception:
+                                    pass
+                                for _af in _alt_files:
+                                    try:
+                                        append_download_history({
+                                            "site": _alt_kind, "title": os.path.basename(_af["file"]),
+                                            "file": _af["file"], "bytes": _af.get("bytes") or 0,
+                                            "kind": "link", "url": url})
+                                    except Exception:
+                                        pass
+                                _first = _alt_files[0]["file"]
+                                _alms = _i18n.pickf(
+                                    _norm_language(cfg.get("language", "zh")),
+                                    "下载完成（非标准媒体适配共 {n} 个文件）",
+                                    "Download complete ({n} files via non-standard media adapter)",
+                                    n=len(_alt_files))
+                                return True, _alms, _first
+                            msg = ((msg or "") + "\n" + (_alt_err or "非标准媒体适配未获取到文件")).strip()[:600]
+                        elif _alt_res.get("error"):
+                            msg = ((msg or "") + "\n" + str(_alt_res.get("error"))).strip()[:600]
+                except Exception as _ae:
+                    msg = ((msg or "") + "\n非标准媒体适配异常：" + repr(_ae)[:120]).strip()[:600]
+        # v5.0.0：所选清晰度/编码站点不提供时给出可执行的中文提示，而不是只抛英文 yt-dlp 错误
+        if not ok and msg and "requested format is not available" in msg.lower():
+            try:
+                _flg = _norm_language(cfg.get("language", "zh"))
+                _fhint = _i18n.pick(
+                    _flg,
+                    "提示：该站点没有所选清晰度/编码，请把「清晰度上限」和「编码」改回「自动」，或清空自定义格式后重试。",
+                    "Hint: this site does not offer the selected resolution/codec. Set Max resolution and Codec back to Auto, or clear the custom format, then retry.")
+                if _fhint not in msg:
+                    msg = (msg + "\n" + _fhint)[:900]
+            except Exception:
+                pass
+        return ok, msg, fp
     finally:
         if cookie_jar:
             try:
@@ -7003,7 +7667,7 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
     if is_douyin_video_url(url):
         _line_cb = (lambda s: on_line(_link_text_en(s))) if lg == "en" else on_line
         handled, ok, msg, path = _run_douyin_worker(url, out_dir, _line_cb, on_progress,
-                                                    cancel_event, proc_holder)
+                                                    cancel_event, proc_holder, cfg=cfg)
         if handled:
             if ok and path:
                 on_line("FILE:" + path)
@@ -7020,14 +7684,21 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
             return ok, msg, path
         on_line(_i18n.pick(lg, "分享页解析不可用，改用 yt-dlp 再试…", "Share-page parser unavailable; retrying with yt-dlp…"))
     link_proxy = ""
-    if _url_should_use_upstream(url):
-        try:
-            _up = detect_upstream_proxy(int(cfg.get("port", 8080)))
-            link_proxy = str(_up.get("url") or "")
-        except Exception:
-            link_proxy = ""
-        if link_proxy:
-            on_line(_i18n.pickf(lg, "检测到可用网络代理，国外站点将通过它下载：{p}", "Network proxy detected; overseas sites will download through it: {p}", p=link_proxy))
+    try:
+        _up_proxy, _up_err = resolve_link_proxy(url, cfg or {})
+    except Exception as e:
+        _up_err = ("解析代理配置失败：" + repr(e))
+        return False, _up_err, ""
+    if _up_err:
+        on_line(_up_err)
+        return False, _up_err, ""
+    link_proxy = _up_proxy
+    if link_proxy and _link_should_use_upstream(url, cfg):
+        _shown_proxy = _redact_proxy_url(link_proxy)
+        if _norm_proxy_mode((cfg or {}).get("proxy_mode", "smart")) == "upstream":
+            on_line(_i18n.pickf(lg, "当前为「全部走上游」模式，将通过上游代理下载：{p}", "\"All via upstream\" mode: downloading through the upstream proxy: {p}", p=_shown_proxy))
+        else:
+            on_line(_i18n.pickf(lg, "检测到可用网络代理，国外站点将通过它下载：{p}", "Network proxy detected; overseas sites will download through it: {p}", p=_shown_proxy))
     # v4.5.0：直播链接优先走站点原生直播提取 + ffmpeg 录制（B站/斗鱼/虎牙等），
     # 失败或未命中再回退 yt-dlp，避免 B站 fmp4 被跳过、斗鱼房间号提取失败。
     try:
@@ -7141,7 +7812,7 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
     _plans = [p for p in (native_args, base_args) if p is not None]
     if _overseas_fallback:
         _plans.append("__overseas_fallback__")
-    env = _worker_env("")
+    env = _worker_env("", link_proxy, cfg)
     pct_re = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
     rc = None
     _last_err = ""
@@ -7289,9 +7960,9 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                 large_state["checked"] = True
                 try:
                     on_line(_i18n.pickf(
-                        lg, "检测到文件约 {s}（超过 1 GB），等待确认是否继续下载…",
-                        "File is about {s} (over 1 GB); waiting for confirmation…",
-                        s=_download_confirm.format_size(_sz)))
+                        lg, "检测到文件约 {s}（超过 {lim}），等待确认是否继续下载…",
+                        "File is about {s} (over {lim}); waiting for confirmation…",
+                        s=_download_confirm.format_size(_sz), lim=_download_confirm.threshold_text()))
                 except Exception:
                     pass
                 _allow, _why_c = _download_confirm.maybe_pause_and_confirm(
@@ -7341,12 +8012,12 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
             finally:
                 if proc_holder is not None:
                     proc_holder.pop("proc", None)
-            if large_state["declined"]:
-                _cleanup_partial_files(out_dir, before_files)
-                return False, large_state["declined"], ""
             if cancel_event.is_set() or shutdown_requested():
                 _cleanup_partial_files(out_dir, before_files)
                 return False, _i18n.pick(lg, "已取消", "Cancelled"), ""
+            if large_state["declined"]:
+                _cleanup_partial_files(out_dir, before_files)
+                return False, large_state["declined"], ""
             done_files = []
             for _fp in (filepaths or ([filepath] if filepath else [])):
                 if _fp and not os.path.isabs(_fp):
@@ -7660,7 +8331,22 @@ def run_diagnostics(cfg, lang=None):
                srv=pinfo.get("server") or P("（空）", "(empty)")))
 
     upstream = detect_upstream_proxy(port)
-    if upstream.get("url"):
+    _pmode = _norm_proxy_mode(cfg.get("proxy_mode", "smart"))
+    add(P("代理模式", "Proxy mode"), True, {
+        "direct": P("仅直连：完全不用外部上游代理（本机/国内/海外均直连）",
+                    "Direct only: never use an upstream proxy (local/domestic/overseas all direct)"),
+        "upstream": P("全部走上游（全局）：除本机/局域网外，所有站点都经上游代理访问",
+                      "All via upstream (global): every non-local request goes through the upstream proxy"),
+        "smart": P("智能分流：本机/局域网/国内直连，海外站点走上游代理",
+                   "Smart split: local/LAN/domestic direct, overseas sites via upstream proxy"),
+    }.get(_pmode))
+    if _pmode == "direct":
+        add(P("海外网站网络", "Overseas site network"), True,
+            P("仅直连模式：不使用外部代理；海外站点是否可达取决于本地网络环境",
+              "Direct-only mode: no upstream proxy is used; overseas reachability depends on the local network"))
+        add(P("外网代理连通性", "External proxy connectivity"), True,
+            P("仅直连模式，已跳过外部代理检测", "Direct-only mode; external proxy check skipped"))
+    elif upstream.get("url"):
         add(P("海外网站网络", "Overseas site network"), True, _upstream_desc(lg, upstream))
         ok_f, msg_f = test_upstream_foreign(upstream["url"], timeout=10, lang=lg)
         add(P("外网代理连通性", "External proxy connectivity"), ok_f, msg_f)

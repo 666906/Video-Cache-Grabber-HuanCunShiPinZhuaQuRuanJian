@@ -83,9 +83,25 @@ _h264_tokens = {}   # h264 URL 路径里的长对象 id(小写) -> aweme_id
 
 def _log(obj):
     try:
+        if isinstance(obj, dict):
+            obj = dict(obj)
+            obj.setdefault("ts", time.time())
         with _lock:
             with open(AUTOLOG, "a", encoding="utf-8") as f:
                 f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _cleanup_hidden_parts():
+    """启动时清掉上次进程被强杀遗留的 .<aweme_id>.part；否则会影响浏览器链路的“正在下载”判断。"""
+    try:
+        for n in os.listdir(OUT):
+            if re.match(r"^\.[0-9]{6,}\.part$", n):
+                try:
+                    os.remove(os.path.join(OUT, n))
+                except Exception:
+                    pass
     except Exception:
         pass
 
@@ -266,6 +282,43 @@ def _ssl_context():
 
 
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=_ssl_context()))
+_OPENER_CACHE = {}
+
+
+def _probe_proxy_for(url):
+    """addon 内部探测/下载抖音原片时也遵循显式代理模式（smart/upstream/direct）。"""
+    up = str(os.environ.get("DY_UPSTREAM_PROXY") or "").strip()
+    mode = str(os.environ.get("DY_PROXY_MODE") or "smart").strip().lower()
+    if not up or mode == "direct":
+        return ""
+    # 与浏览器插件/B站快速通道一致的直连保护：B站/CDN 始终直连，不因全局代理触发节点风控
+    try:
+        _h = (urllib.parse.urlsplit(str(url or "")).hostname or "").lower()
+    except Exception:
+        _h = ""
+    for _d in ("bilibili.com", "b23.tv", "bilivideo.com", "bilivideo.cn", "hdslb.com",
+               "biliapi.com", "biliapi.net"):
+        if _h == _d or _h.endswith("." + _d):
+            return ""
+    try:
+        import proxy_policy as _pp
+        return up if _pp.should_use_upstream(url=url, mode=mode) else ""
+    except Exception:
+        return up if mode == "upstream" else ("" if (urllib.parse.urlsplit(str(url or "")).hostname or "").endswith(".cn") else up)
+
+
+def _opener_for(url):
+    proxy = _probe_proxy_for(url)
+    if not proxy:
+        return _DIRECT_OPENER
+    op = _OPENER_CACHE.get(proxy)
+    if op is None:
+        op = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
+                                         urllib.request.HTTPSHandler(context=_ssl_context()))
+        _OPENER_CACHE[proxy] = op
+    return op
+
+
 def _open(url, rng=None, timeout=30, headers=None):
     h = dict(BASE_HDR)
     if headers:
@@ -273,7 +326,7 @@ def _open(url, rng=None, timeout=30, headers=None):
     if rng:
         h["Range"] = rng
     req = urllib.request.Request(url, headers=h)
-    return _DIRECT_OPENER.open(req, timeout=timeout)
+    return _opener_for(url).open(req, timeout=timeout)
 
 
 def _probe_mp4_duration_ms(url, req_headers=None):
@@ -671,6 +724,7 @@ class Capture:
             _log({"t": time.strftime("%H:%M:%S"), "event": "addon-error", "err": repr(e)[:300]})
 
 
+_cleanup_hidden_parts()
 _log({"t": time.strftime("%H:%M:%S"), "event": "addon-loaded", "pid": os.getpid(),
       "catalog": len(_catalog), "saved": len(_saved)})
 addons = [Capture()]

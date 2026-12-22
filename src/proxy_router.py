@@ -1,0 +1,632 @@
+# -*- coding: utf-8 -*-
+# ============================================================
+#  视频缓存抓取 / Video Cache Grabber
+#  License: Non-Commercial License (see LICENSE)
+#  Author 作者 : Glum Ghost (666906)
+#  GitHub      : https://github.com/666906  (欢迎关注 / Follow)
+#  Email       : 1909572420@qq.com
+#  Watermark   : 本文件保留作者署名与 GitHub 关注信息，请勿删除
+# ============================================================
+"""本地智能分流代理（v5.0.1）。
+
+mitmproxy 的 `--mode upstream:<url>` 是进程级全局设置，无法按域名让国内直连、
+海外走上游。这里在 worker_mitm 进程内启动一个仅监听 127.0.0.1 的小型 HTTP 代理，
+再让 mitmproxy 把 upstream 指向它：
+
+    mitmproxy --mode upstream:http://127.0.0.1:<router_port>
+        └─ 本模块按域名判断 ── 国内/本地：直接连接目标
+                           └─ 海外/未知：CONNECT/请求转发给 Hiddify 等上游
+
+浏览器与抖音客户端仍然先连本软件的 mitmproxy 端口完成 TLS 解密与嗅探；本模块
+只负责 mitmproxy 的出站选路，所以不会漏抓页面/媒体线索，也不依赖 Hiddify 自身
+的规则模式。支持 HTTPS CONNECT 隧道与普通 HTTP 请求（单请求短连接）。
+"""
+import base64
+import select
+import socket
+import socketserver
+import ssl
+import threading
+import time
+import urllib.parse
+import ipaddress
+
+_IO_TIMEOUT = 20.0
+_RELAY_IDLE = 300.0
+_MAX_HEAD = 64 * 1024
+
+
+def _parse_upstream(upstream_url):
+    s = str(upstream_url or "").strip()
+    if not s:
+        raise ValueError("上游代理地址为空")
+    if "://" not in s:
+        s = "http://" + s
+    u = urllib.parse.urlsplit(s)
+    scheme = (u.scheme or "http").lower()
+    if scheme not in ("http", "https", "socks5", "socks5h"):
+        raise ValueError("不支持的代理协议：%s（仅支持 http/https/socks5/socks5h）" % scheme)
+    host = (u.hostname or "").strip()
+    if not host:
+        raise ValueError("上游代理地址无效：%s" % upstream_url)
+    default_port = 443 if scheme == "https" else (1080 if scheme.startswith("socks") else 80)
+    try:
+        port = int(u.port or default_port)
+    except Exception:
+        raise ValueError("上游代理端口无效：%s" % upstream_url)
+    user = urllib.parse.unquote(u.username or "")
+    pwd = urllib.parse.unquote(u.password or "")
+    auth = ""
+    if (user or pwd) and not scheme.startswith("socks"):
+        token = base64.b64encode(("%s:%s" % (user, pwd)).encode("utf-8")).decode("ascii")
+        auth = "Basic " + token
+    host_url = "[%s]" % host if ":" in host else host
+    return {
+        "scheme": scheme, "host": host, "port": port,
+        "auth": auth, "url": "%s://%s:%d" % (scheme, host_url, port),
+        "user": user, "password": pwd,
+    }
+
+
+def _split_host_port(target, default_port):
+    s = str(target or "").strip()
+    if not s:
+        return "", 0
+    if s.startswith("["):
+        end = s.find("]")
+        if end < 0:
+            return "", 0
+        host = s[1:end]
+        rest = s[end + 1:]
+        if rest.startswith(":"):
+            try:
+                return host, int(rest[1:])
+            except Exception:
+                return "", 0
+        return host, int(default_port or 0)
+    if ":" in s:
+        host, port_s = s.rsplit(":", 1)
+        try:
+            return host.strip(), int(port_s)
+        except Exception:
+            return "", 0
+    return s, int(default_port or 0)
+
+
+def _read_head(sock, timeout=None):
+    """读取到 \\r\\n\\r\\n，返回 (head_bytes, leftover_bytes) 或 (b'', b'')。"""
+    if timeout is not None:
+        try:
+            sock.settimeout(timeout)
+        except OSError:
+            pass
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        try:
+            chunk = sock.recv(4096)
+        except OSError:
+            return b"", b""
+        if not chunk:
+            return b"", b""
+        buf += chunk
+        if len(buf) > _MAX_HEAD:
+            return b"", b""
+    head, rest = buf.split(b"\r\n\r\n", 1)
+    return head, rest
+
+
+def _parse_head(head):
+    lines = head.decode("latin-1", "replace").split("\r\n")
+    if not lines:
+        return "", "", "", []
+    first = lines[0].strip().split(" ", 2)
+    if len(first) < 2:
+        return "", "", "", []
+    method = first[0].upper()
+    target = first[1]
+    version = first[2] if len(first) > 2 else "HTTP/1.1"
+    headers = []
+    for line in lines[1:]:
+        if not line or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        headers.append((k.strip(), v.strip()))
+    return method, target, version, headers
+
+
+def _recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        try:
+            chunk = sock.recv(n - len(buf))
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+    return buf
+
+
+def _header_get(headers, name, default=""):
+    low = str(name or "").lower()
+    for k, v in headers:
+        if k.lower() == low:
+            return v
+    return default
+
+
+def _rebuild_head(first_line, headers, extra_headers=None, drop=()):
+    drop_low = {str(x).lower() for x in drop}
+    lines = [first_line]
+    for k, v in headers:
+        if k.lower() in drop_low:
+            continue
+        lines.append("%s: %s" % (k, v))
+    for k, v in (extra_headers or []):
+        if not v:
+            continue
+        drop_low.add(k.lower())
+        lines = [ln for ln in lines if not ln.lower().startswith(k.lower() + ":")]
+        lines.append("%s: %s" % (k, v))
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1", "replace")
+
+
+def _relay(a, b, initial_a_to_b=b"", initial_b_to_a=b"", idle_timeout=_RELAY_IDLE,
+           close_on_any_eof=False):
+    """双向转发 TCP 字节；任一方 EOF 时默认半关闭另一方向，避免截断响应。"""
+    try:
+        if initial_a_to_b:
+            b.sendall(initial_a_to_b)
+        if initial_b_to_a:
+            a.sendall(initial_b_to_a)
+        a.setblocking(False)
+        b.setblocking(False)
+    except OSError:
+        return
+    peers = {a: b, b: a}
+    while peers:
+        try:
+            readable, _, _ = select.select(list(peers.keys()), [], [], idle_timeout)
+        except (OSError, ValueError):
+            return
+        if not readable:
+            return
+        for s in readable:
+            peer = peers.get(s)
+            if peer is None:
+                continue
+            try:
+                data = s.recv(65536)
+            except (BlockingIOError, InterruptedError):
+                continue
+            except OSError:
+                return
+            if not data:
+                if close_on_any_eof:
+                    return
+                try:
+                    peer.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                peers.pop(s, None)
+                continue
+            try:
+                peer.setblocking(True)
+                peer.settimeout(60.0)
+                peer.sendall(data)
+                peer.setblocking(False)
+            except OSError:
+                return
+
+
+class _RouterServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 128
+
+    def __init__(self, addr, handler, router):
+        self.router = router
+        super().__init__(addr, handler)
+
+
+class ProxyRouter:
+    """本地 HTTP 分流代理：upstream_url 为空时全部直连。
+
+    fallback_direct=True（智能分流）时，未收录的域名本来会走上游；若上游连不上或
+    CONNECT 被上游拒绝，则自动再试直连一次，并在 10 分钟内记住该域名直连，避免
+    长尾国内站点被海外节点 403/超时卡死。
+    """
+
+    def __init__(self, upstream_url, classifier, host="127.0.0.1", port=0,
+                 fallback_direct=False):
+        self.upstream = _parse_upstream(upstream_url) if str(upstream_url or "").strip() else None
+        self.classifier = classifier
+        self.fallback_direct = bool(fallback_direct)
+        self._direct_hosts = {}
+        self._direct_lock = threading.Lock()
+        self._closed = False
+        self._server = _RouterServer((host, int(port)), _RouterHandler, self)
+        self._thread = threading.Thread(target=self._server.serve_forever,
+                                        kwargs={"poll_interval": 0.2},
+                                        name="proxy-router", daemon=True)
+
+    @property
+    def port(self):
+        return int(self._server.server_address[1])
+
+    @property
+    def url(self):
+        host, p = self._server.server_address[0], self._server.server_address[1]
+        return "http://%s:%d" % (host, int(p))
+
+    def remember_direct(self, host, ttl=600.0):
+        h = str(host or "").strip().lower().rstrip(".")
+        if not h:
+            return
+        with self._direct_lock:
+            self._direct_hosts[h] = time.time() + float(ttl)
+
+    def _is_temporarily_direct(self, host):
+        h = str(host or "").strip().lower().rstrip(".")
+        now = time.time()
+        with self._direct_lock:
+            until = self._direct_hosts.get(h)
+            if until is None:
+                return False
+            if until <= now:
+                self._direct_hosts.pop(h, None)
+                return False
+            return True
+
+    def should_use_upstream(self, host):
+        if not self.upstream:
+            return False
+        if self._is_temporarily_direct(host):
+            return False
+        try:
+            return bool(self.classifier(host))
+        except Exception:
+            # 分流判断异常时保守走上游，避免海外站点直接失败
+            return True
+
+    def start(self):
+        self._thread.start()
+        return self
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._thread.is_alive():
+                self._server.shutdown()
+        except Exception:
+            pass
+        try:
+            self._server.server_close()
+        except Exception:
+            pass
+
+    def _connect(self, host, port, timeout=_IO_TIMEOUT):
+        sock = socket.create_connection((str(host), int(port)), timeout=timeout)
+        sock.settimeout(None)
+        return sock
+
+    def _connect_upstream(self):
+        up = self.upstream
+        sock = self._connect(up["host"], up["port"], timeout=_IO_TIMEOUT)
+        if up["scheme"] == "https":
+            ctx = ssl.create_default_context()
+            try:
+                sock = ctx.wrap_socket(sock, server_hostname=up["host"])
+            except Exception:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+                raise
+        return sock
+
+    def open_upstream_tunnel(self, target_host, target_port):
+        """打开到目标的隧道：http/https 上游返回连到上游的 TCP/TLS；socks5 上游完成握手后返回。"""
+        up = self.upstream
+        if not up:
+            raise OSError("未配置上游代理")
+        if up["scheme"] in ("socks5", "socks5h"):
+            return self._socks5_connect(up, target_host, int(target_port))
+        return self._connect_upstream()
+
+    def _socks5_connect(self, up, target_host, target_port):
+        """最小 SOCKS5 客户端：支持无认证与用户名/密码认证（RFC 1928/1929），域名交由代理解析。"""
+        sock = self._connect(up["host"], up["port"], timeout=_IO_TIMEOUT)
+        try:
+            sock.settimeout(_IO_TIMEOUT)
+            user = up.get("user") or ""
+            pwd = up.get("password") or ""
+            if user or pwd:
+                sock.sendall(b"\x05\x02\x00\x02")
+            else:
+                sock.sendall(b"\x05\x01\x00")
+            head = _recv_exact(sock, 2)
+            if len(head) != 2 or head[0] != 5:
+                raise OSError("SOCKS5 上游握手响应无效")
+            method = head[1]
+            if method == 0x02:
+                ub = user.encode("utf-8")[:255]
+                pb = pwd.encode("utf-8")[:255]
+                sock.sendall(b"\x01" + bytes([len(ub)]) + ub + bytes([len(pb)]) + pb)
+                ar = _recv_exact(sock, 2)
+                if len(ar) != 2 or ar[1] != 0:
+                    raise OSError("SOCKS5 上游认证失败")
+            elif method != 0x00:
+                raise OSError("SOCKS5 上游不接受认证方式: %d" % method)
+            host = str(target_host or "").strip("[]")
+            port = int(target_port)
+            try:
+                ip = ipaddress.ip_address(host)
+                if ip.version == 4:
+                    addr = b"\x01" + ip.packed
+                else:
+                    addr = b"\x04" + ip.packed
+            except ValueError:
+                hb = host.encode("idna")[:255]
+                addr = b"\x03" + bytes([len(hb)]) + hb
+            sock.sendall(b"\x05\x01\x00" + addr + port.to_bytes(2, "big"))
+            reply = _recv_exact(sock, 4)
+            if len(reply) != 4 or reply[0] != 5 or reply[1] != 0:
+                raise OSError("SOCKS5 上游连接目标失败: %s" % (reply[1] if len(reply) >= 2 else "?"))
+            atyp = reply[3]
+            if atyp == 1:
+                _recv_exact(sock, 4 + 2)
+            elif atyp == 4:
+                _recv_exact(sock, 16 + 2)
+            elif atyp == 3:
+                ln = _recv_exact(sock, 1)
+                if not ln:
+                    raise OSError("SOCKS5 上游响应截断")
+                _recv_exact(sock, ln[0] + 2)
+            else:
+                raise OSError("SOCKS5 上游返回未知地址类型: %d" % atyp)
+            sock.settimeout(None)
+            return sock
+        except Exception:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            raise
+
+
+class _RouterHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        client = self.request
+        try:
+            head, rest = _read_head(client, timeout=_IO_TIMEOUT)
+            if not head:
+                return
+            method, target, version, headers = _parse_head(head)
+            if not method or not target:
+                self._send_error(400, "Bad Request")
+                return
+            if method == "CONNECT":
+                self._handle_connect(client, target, rest)
+            else:
+                self._handle_http(client, method, target, version, headers, rest)
+        except Exception:
+            try:
+                self._send_error(502, "Bad Gateway")
+            except Exception:
+                pass
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def _send_error(self, code, reason):
+        body = ("%d %s" % (code, reason)).encode("ascii", "replace")
+        head = ("HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n"
+                "Connection: close\r\n\r\n" % (code, reason, len(body))).encode("ascii")
+        self.request.sendall(head + body)
+
+    def _handle_connect(self, client, target, rest):
+        host, port = _split_host_port(target, 443)
+        if not host or not (1 <= int(port) <= 65535):
+            self._send_error(400, "Bad CONNECT target")
+            return
+        router = self.server.router
+        if router.should_use_upstream(host):
+            self._connect_via_upstream(client, host, int(port), rest)
+        else:
+            self._connect_direct(client, host, int(port), rest)
+
+    def _connect_direct(self, client, host, port, rest, remember=False):
+        try:
+            out = self.server.router._connect(host, port)
+        except Exception:
+            self._send_error(502, "Bad Gateway")
+            return False
+        try:
+            client.sendall(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: VCG-Router\r\n\r\n")
+            if rest:
+                out.sendall(rest)
+            if remember:
+                self.server.router.remember_direct(host)
+            _relay(client, out)
+            return True
+        finally:
+            try:
+                out.close()
+            except Exception:
+                pass
+
+    def _connect_via_upstream(self, client, host, port, rest):
+        router = self.server.router
+        up = router.upstream
+        if up["scheme"] in ("socks5", "socks5h"):
+            try:
+                out = router.open_upstream_tunnel(host, port)
+            except Exception:
+                if router.fallback_direct:
+                    self._connect_direct(client, host, port, rest, remember=True)
+                    return
+                self._send_error(502, "Upstream proxy unreachable")
+                return
+            try:
+                client.sendall(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: VCG-Router\r\n\r\n")
+                if rest:
+                    out.sendall(rest)
+                _relay(client, out)
+            finally:
+                try:
+                    out.close()
+                except Exception:
+                    pass
+            return
+        authority = ("[%s]:%d" % (host, port)) if ":" in host and not host.startswith("[") else ("%s:%d" % (host, port))
+        lines = [
+            "CONNECT %s HTTP/1.1" % authority,
+            "Host: %s" % authority,
+            "Proxy-Connection: keep-alive",
+        ]
+        if up.get("auth"):
+            lines.append("Proxy-Authorization: %s" % up["auth"])
+        req = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1", "replace")
+        try:
+            out = router._connect_upstream()
+        except Exception:
+            if router.fallback_direct:
+                self._connect_direct(client, host, port, rest, remember=True)
+                return
+            self._send_error(502, "Upstream proxy unreachable")
+            return
+        try:
+            out.sendall(req)
+            resp_head, resp_rest = _read_head(out, timeout=_IO_TIMEOUT)
+            if not resp_head:
+                if router.fallback_direct:
+                    try:
+                        out.close()
+                    except Exception:
+                        pass
+                    out = None
+                    self._connect_direct(client, host, port, rest, remember=True)
+                    return
+                self._send_error(502, "Upstream proxy closed connection")
+                return
+            first = resp_head.split(b"\r\n", 1)[0].decode("latin-1", "replace").strip()
+            parts = first.split(" ", 2)
+            code = 0
+            try:
+                code = int(parts[1]) if len(parts) >= 2 else 0
+            except Exception:
+                code = 0
+            if not (200 <= code < 300):
+                # 上游已明确应答（如 407 认证失败/403）时不能绕过代理改走直连，避免泄露真实 IP
+                client.sendall(resp_head + b"\r\n\r\n" + (resp_rest or b""))
+                return
+            client.sendall(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: VCG-Router\r\n\r\n")
+            if rest:
+                out.sendall(rest)
+            if resp_rest:
+                client.sendall(resp_rest)
+            _relay(client, out)
+        finally:
+            if out is not None:
+                try:
+                    out.close()
+                except Exception:
+                    pass
+
+    def _handle_http(self, client, method, target, version, headers, rest):
+        router = self.server.router
+        url = urllib.parse.urlsplit(target) if "://" in target else None
+        if url is not None:
+            scheme = (url.scheme or "http").lower()
+            host = (url.hostname or "").strip()
+            try:
+                port = int(url.port or (443 if scheme == "https" else 80))
+            except Exception:
+                port = 0
+            path = url.path or "/"
+            if url.query:
+                path += "?" + url.query
+        else:
+            host_hdr = _header_get(headers, "Host")
+            host, port = _split_host_port(host_hdr, 80)
+            scheme = "http"
+            path = target if target.startswith("/") else ("/" + target)
+        if not host or not (1 <= int(port) <= 65535) or scheme not in ("http", "https"):
+            self._send_error(400, "Bad Request target")
+            return
+        if scheme == "https":
+            # 上游代理接收 absolute-form；HTTPS 目标必须先经 CONNECT 建立隧道（见 _handle_connect）
+            self._send_error(400, "Use CONNECT for HTTPS targets")
+            return
+        use_up = router.should_use_upstream(host)
+        up = router.upstream if use_up else None
+        if use_up and not up:
+            use_up = False
+        is_upgrade = bool(_header_get(headers, "Upgrade")) or any(
+            "upgrade" in str(v).lower() for k, v in headers if k.lower() == "connection")
+        conn_hdr = [("Connection", "Upgrade")] if is_upgrade else [("Connection", "close")]
+        fallback_tried = False
+        out = None
+        out_head = None
+        if use_up:
+            is_socks = up["scheme"] in ("socks5", "socks5h")
+            try:
+                if is_socks:
+                    out = router.open_upstream_tunnel(host, int(port))
+                    first = "%s %s %s" % (method, path, version)
+                    out_head = _rebuild_head(first, headers, extra_headers=conn_hdr,
+                                             drop=("Proxy-Connection", "Connection", "Proxy-Authorization"))
+                else:
+                    first = "%s %s %s" % (method, target if "://" in target else ("http://%s:%d%s" % (host, port, path)), version)
+                    extra = [("Proxy-Connection", "close" if not is_upgrade else "keep-alive")] + conn_hdr
+                    if up.get("auth"):
+                        extra.append(("Proxy-Authorization", up["auth"]))
+                    out_head = _rebuild_head(first, headers, extra_headers=extra,
+                                             drop=("Proxy-Connection", "Connection", "Proxy-Authorization"))
+                    out = router._connect_upstream()
+            except Exception:
+                if out is not None:
+                    try:
+                        out.close()
+                    except Exception:
+                        pass
+                out = None
+                out_head = None
+                if not router.fallback_direct:
+                    self._send_error(502, "Upstream proxy unreachable")
+                    return
+                # 智能分流：未收录域名走上游失败时回退直连一次，并记住该域名
+                use_up = False
+                fallback_tried = True
+        if not use_up:
+            first = "%s %s %s" % (method, path, version)
+            out_head = _rebuild_head(first, headers, extra_headers=conn_hdr,
+                                     drop=("Proxy-Connection", "Connection", "Proxy-Authorization"))
+            try:
+                out = router._connect(host, int(port))
+            except Exception:
+                self._send_error(502, "Bad Gateway")
+                return
+            if fallback_tried:
+                router.remember_direct(host)
+        try:
+            out.sendall(out_head + (rest or b""))
+            _relay(client, out, idle_timeout=(_RELAY_IDLE if is_upgrade else 120.0))
+        finally:
+            try:
+                out.close()
+            except Exception:
+                pass
+
+
+def start_proxy_router(upstream_url, classifier, host="127.0.0.1", port=0,
+                       fallback_direct=False):
+    """启动本地分流代理并返回 ProxyRouter 实例（已开始监听）。"""
+    router = ProxyRouter(upstream_url, classifier, host=host, port=port,
+                         fallback_direct=fallback_direct)
+    return router.start()

@@ -330,6 +330,12 @@ def test_proxy_policy_overseas_uses_proxy_domestic_direct(fake_http):
     ex._ex_eporner("https://www.eporner.com/video-abc/test/", ctx_o)
     assert fh.calls and all(c[4] == px for c in fh.calls)
     fh.calls.clear()
-    ctx_d = sx._make_ctx("douyu", "", None, px, 5, None)
-    ex._live_douyu("https://www.douyu.com/123", ctx_d)
+    # v5.0.2：调用方按代理模式决定是否传上游；智能分流对国内站点传空串 -> 直连
+    ctx_d_direct = sx._make_ctx("douyu", "", None, "", 5, None)
+    ex._live_douyu("https://www.douyu.com/123", ctx_d_direct)
     assert fh.calls and all(c[4] == "" for c in fh.calls)
+    fh.calls.clear()
+    # 全部走上游：调用方对国内站点也传入上游 -> 提取器必须遵循，不再被旧逻辑强制改回直连
+    ctx_d_up = sx._make_ctx("douyu", "", None, px, 5, None)
+    ex._live_douyu("https://www.douyu.com/123", ctx_d_up)
+    assert fh.calls and all(c[4] == px for c in fh.calls)

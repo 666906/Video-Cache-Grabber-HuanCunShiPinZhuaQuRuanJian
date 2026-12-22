@@ -29,6 +29,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import format_policy as _fmt_policy
+
 
 class HlsRepairError(Exception):
     pass
@@ -244,6 +246,32 @@ def _redact_url(url):
         return "(url)"
 
 
+def detect_hls_drm(text):
+    """检测清单里的 DRM / 受保护流标记；命中返回可读原因（空串=未发现）。
+
+    仅做识别与明确拒绝，不包含任何解密/绕过实现。
+    """
+    s = str(text or "")
+    if "#EXTM3U" not in s[:4096]:
+        return ""
+    for line in s.splitlines():
+        up = line.strip().upper()
+        if not up.startswith("#EXT-X-"):
+            continue
+        if up.startswith("#EXT-X-SESSION-KEY") or up.startswith("#EXT-X-KEY"):
+            body = line.split(":", 1)[1] if ":" in line else ""
+            attrs = _parse_attrs(body)
+            method = (attrs.get("METHOD") or "").upper()
+            kf = (attrs.get("KEYFORMAT") or "identity").strip().lower()
+            if method.startswith("SAMPLE-AES"):
+                return "SAMPLE-AES/%s" % method
+            if kf and kf != "identity":
+                return "KEYFORMAT=%s" % attrs.get("KEYFORMAT", "")
+        if "FAIRPLAY" in up or "WIDEVINE" in up or "PLAYREADY" in up:
+            return up[:40]
+    return ""
+
+
 def _parse_master(text, base_url):
     """解析主清单，返回 [(bandwidth, resolution, url)]（按出现顺序）。"""
     variants = []
@@ -345,8 +373,8 @@ def _parse_media(text, base_url):
     return {"segments": segs, "has_endlist": has_endlist, "media_sequence": seq}
 
 
-def _load_media_playlist(url, headers, proxy, timeout, depth=0):
-    """抓取主/媒体清单；如果是主清单自动选择最高 BANDWIDTH 变体，返回 (text, final_url)。"""
+def _load_media_playlist(url, headers, proxy, timeout, depth=0, quality="best"):
+    """抓取主/媒体清单；如果是主清单按清晰度偏好选择变体，返回 (text, final_url)。"""
     if depth > 3:
         raise HlsRepairError("主清单嵌套层数过深")
     data, final_url, _rh = _http_get(url, headers, proxy, timeout=timeout, max_bytes=4 * 1024 * 1024)
@@ -356,16 +384,20 @@ def _load_media_playlist(url, headers, proxy, timeout, depth=0):
         text = data.decode("utf-8", "replace")
     if "#EXTM3U" not in text[:4096]:
         raise HlsRepairError("响应不是有效的 HLS(m3u8) 清单")
+    drm = detect_hls_drm(text)
+    if drm:
+        raise HlsRepairError("检测到 DRM/受保护流（%s），本软件仅支持 AES-128 / 无加密流，不做解密破解" % drm)
     if "#EXT-X-STREAM-INF" in text:
         variants = _parse_master(text, final_url)
         variants = [v for v in variants if v[2]]
         if not variants:
             raise HlsRepairError("主清单里没有可用变体")
-        variants.sort(key=lambda x: x[0], reverse=True)
+        _selected, ordered = _fmt_policy.pick_hls_variant(variants, quality)
+        ordered = ordered or sorted(variants, key=lambda x: x[0], reverse=True)
         last_err = None
-        for bw, _res, vurl in variants:
+        for bw, _res, vurl in ordered:
             try:
-                return _load_media_playlist(vurl, headers, proxy, timeout, depth + 1)
+                return _load_media_playlist(vurl, headers, proxy, timeout, depth + 1, quality=quality)
             except Exception as e:
                 last_err = e
                 continue
@@ -605,7 +637,8 @@ def _remux_ts_to_mp4(ffmpeg_path, ts_path, mp4_path):
 
 def repair_hls_to_file(url, dest_mp4, dest_ts="", headers=None, proxy="", custom_key="",
                        custom_iv="", ffmpeg_path="", work_dir="", progress=None,
-                       timeout=20.0, max_segments=20000, confirm_large=None, playlist_text=""):
+                       timeout=20.0, max_segments=20000, confirm_large=None, playlist_text="",
+                       preferred_quality="best"):
     """下载并修复一条 HLS 直链，返回 (output_path, error)。
 
     · 支持 AES-128（清单密钥地址或手动密钥/IV）、EXT-X-MAP、EXT-X-BYTERANGE、主清单自动选最高码率；
@@ -635,13 +668,15 @@ def repair_hls_to_file(url, dest_mp4, dest_ts="", headers=None, proxy="", custom
                 variants = [v for v in variants if v[2]]
                 if not variants:
                     raise HlsRepairError("缓存的主清单里没有可用变体")
-                variants.sort(key=lambda x: x[0], reverse=True)
-                # 主清单里是绝对化后的变体地址；逐个尝试网络拉取，失败再回到原始地址
+                _selected, ordered = _fmt_policy.pick_hls_variant(variants, preferred_quality)
+                ordered = ordered or sorted(variants, key=lambda x: x[0], reverse=True)
+                # 主清单里是绝对化后的变体地址；按清晰度偏好逐个尝试网络拉取
                 loaded = None
                 last_err = None
-                for _bw, _res, vurl in variants:
+                for _bw, _res, vurl in ordered:
                     try:
-                        loaded = _load_media_playlist(vurl, headers or {}, proxy or "", timeout)
+                        loaded = _load_media_playlist(vurl, headers or {}, proxy or "", timeout,
+                                                      quality=preferred_quality)
                         break
                     except Exception as e:
                         last_err = e
@@ -649,7 +684,11 @@ def repair_hls_to_file(url, dest_mp4, dest_ts="", headers=None, proxy="", custom
                     raise HlsRepairError("缓存主清单的变体均无法加载：%s" % (last_err or "未知错误"))
                 text, base_url = loaded
         else:
-            text, base_url = _load_media_playlist(url, headers or {}, proxy or "", timeout)
+            text, base_url = _load_media_playlist(url, headers or {}, proxy or "", timeout,
+                                                  quality=preferred_quality)
+        drm = detect_hls_drm(text)
+        if drm:
+            raise HlsRepairError("检测到 DRM/受保护流（%s），本软件仅支持 AES-128 / 无加密流，不做解密破解" % drm)
         parsed = _parse_media(text, base_url)
         segments = parsed["segments"]
         if not parsed["has_endlist"] and len(segments) > 0:

@@ -48,6 +48,16 @@ except Exception:
     _download_confirm = None
 
 try:
+    import format_policy as _fmt_policy
+except Exception:
+    _fmt_policy = None
+
+try:
+    import proxy_policy as _proxy_policy
+except Exception:
+    _proxy_policy = None
+
+try:
     import site_registry as _site_registry
 except Exception:
     _site_registry = None
@@ -93,6 +103,9 @@ AUTOLOG = os.path.join(ROOT, "auto_log.jsonl")
 LIVE_HINTS = os.path.join(ROOT, "live_hints.json")
 _LIVE_HINT_CACHE = {"ts": 0.0, "mtime": 0.0, "data": {}}
 UPSTREAM = os.environ.get("DY_UPSTREAM_PROXY", "").strip()
+PROXY_MODE = os.environ.get("DY_PROXY_MODE", "smart").strip().lower()
+if PROXY_MODE not in ("smart", "upstream", "direct"):
+    PROXY_MODE = "smart"
 DOUYIN_CAPTURE = os.environ.get("DY_DOUYIN_CAPTURE", "1").strip() != "0"
 # 安全模式：保守少请求（等待更久、退避更慢、重试更少、B站始终直连）
 # 普通模式：方便抓取（等待更短、重试更多更积极、B站失败后允许走通用代理兜底）
@@ -100,7 +113,8 @@ _CAPTURE_MODE = str(os.environ.get("DY_CAPTURE_MODE", "normal") or "normal").str
 if _CAPTURE_MODE not in ("normal", "safe"):
     _CAPTURE_MODE = "normal"
 _SAFE_MODE = _CAPTURE_MODE == "safe"
-_DOUYIN_WAIT_SEC = 30.0 if _SAFE_MODE else 6.0
+_DOUYIN_WAIT_SEC = 30.0 if _SAFE_MODE else 15.0
+_DOUYIN_WAIT_MAX_SEC = 1800.0   # 桌面端确在下载时最长等待 30 分钟（含 >1GB 确认弹窗），避免重复下载
 _BILI_OPEN_DEDUP_SEC = 20.0 if _SAFE_MODE else 6.0
 
 # 普通模式 HLS/DASH 分片并发数 / 安全模式限速与任务间隔（与 app_core.py 中常量保持一致）
@@ -598,7 +612,7 @@ def _log(obj):
 
 
 def _event(ev, **kw):
-    d = {"t": time.strftime("%H:%M:%S"), "event": ev}
+    d = {"t": time.strftime("%H:%M:%S"), "ts": time.time(), "event": ev}
     d.update(kw)
     _log(d)
     try:
@@ -612,6 +626,15 @@ def _event(ev, **kw):
 # ----------------------------------------------------------------------
 class _JobCancelled(BaseException):
     """用户取消当前任务（继承 BaseException，避免被下载/解析里的 except Exception 吞掉继续兜底）。"""
+
+
+class _AnyEvent:
+    """把“任务取消”和“子进程超时”合并成一个可被轮询的取消信号。"""
+    def __init__(self, *events):
+        self._events = [e for e in events if e is not None and hasattr(e, "is_set")]
+
+    def is_set(self):
+        return any(e.is_set() for e in self._events)
 
 
 _CTL_LOCK = threading.RLock()
@@ -1033,6 +1056,14 @@ def _task_main_dispatch(job, key, state, processed, task_id="", force_normal=Fal
         _JOB_SPECS[key] = dict(job)
         if task_id:
             _TASK_ID_BY_JOBKEY[key] = task_id
+    # 先判断该任务是否已有终态/失败处理结果：worker 启动时会从头重放历史任务，若先走
+    # manual_hold / paused / cancel 分支，会把已保存或已取消的旧任务重新改成“等待开始/已取消”，
+    # 甚至加入 _HELD_JOBS 让用户误以为它还没处理完。
+    if _should_skip(processed.get(key), job):
+        with _CTL_LOCK:
+            _APPROVED_KEYS.discard(key)
+        return
+    with _CTL_LOCK:
         ev = _JOB_CANCEL.get(key)
         cancelled = bool(ev is not None and ev.is_set())
         paused = key in _PAUSED_TASKS
@@ -1059,9 +1090,6 @@ def _task_main_dispatch(job, key, state, processed, task_id="", force_normal=Fal
             _DEFERRED_JOBS[key] = dict(job)
         if _task_store is not None and _task_flags_on():
             _task_store.update_task(tid, status="paused", updated=time.time())
-        return
-    rec = processed.get(key)
-    if _should_skip(rec, job):
         return
     with _LIVE_LOCK:
         if key in _LIVE_ACTIVE or key in _LIVE_CLASSIFY_PENDING:
@@ -1159,27 +1187,21 @@ def _ytdlp_path():
     return ""
 
 
-def _format_selector(mode, ffmpeg_available, hls=False):
-    """统一下载格式选择：
+def _format_selector(mode, ffmpeg_available, hls=False, quality="best", codec="auto", custom_format=""):
+    """统一下载格式选择（v5.0.0 委托给 format_policy，默认输出与 v4.9.0 完全一致）：
+    - 支持清晰度上限（2160/1440/1080/720/480/360/audio）、编码偏好与自定义 -f 表达式；
     - 有 ffmpeg：H.264 模式也允许 1080P 级 H.264 视频 + AAC 音频合并进 MP4（比单文件 360P 清晰得多）
     - 没有 ffmpeg：退化为单文件直出，避免下载出分离的音视频碎片
     """
-    if hls:
-        if ffmpeg_available:
-            return "bv*[vcodec^=avc1]+ba/b[ext=mp4]/bv*+ba/b"
-        return "b[ext=mp4]/b"
-    if mode == "best":
-        if ffmpeg_available:
-            return "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b[ext=mp4]/b"
-        return ("b[ext=mp4][acodec!=none]/b[ext=mp4]/"
-                "b[acodec!=none][ext=mp4]/b[acodec!=none]/b")
-    if ffmpeg_available:
-        return ("bv*[vcodec^=avc1][ext=mp4]+ba[ext=m4a]/"
-                "b[ext=mp4][vcodec^=avc1]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b")
-    return ("b[vcodec^=avc1][ext=mp4][acodec!=none]/"
-            "b[ext=mp4][acodec!=none][vcodec^=avc1]/"
-            "b[ext=mp4][acodec!=none]/b[vcodec^=avc1][acodec!=none]/"
-            "b[ext=mp4][vcodec!=none]/b[ext=mp4]/b[acodec!=none]/b")
+    return _fmt_policy.selector(
+        link_format=mode, quality=quality, codec=codec,
+        has_ffmpeg=bool(ffmpeg_available), hls=bool(hls), custom_format=custom_format,
+    )
+
+
+def _format_selector_env(ffmpeg_available, hls=False):
+    """按 worker 环境变量（DY_LINK_FORMAT / DY_VIDEO_QUALITY / DY_VIDEO_CODEC / DY_CUSTOM_FORMAT）生成选择器。"""
+    return _fmt_policy.selector_from_env(os.environ, has_ffmpeg=bool(ffmpeg_available), hls=bool(hls))
 
 
 _MULTI_LEVEL_PUBLIC_SUFFIXES = {
@@ -1985,6 +2007,10 @@ def _download_direct(url, dest, headers=None, timeout=None, max_bytes=None,
             try:
                 with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as r:
                     status = getattr(r, "status", 200)
+                    _ct_direct = str(r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                    if _ct_direct in ("text/html", "application/xhtml+xml", "application/json", "text/plain"):
+                        # 直链返回网页/文本/JSON：明确是错误页/鉴权页，不要下载几 MB 后才发现不是视频
+                        raise _DownloadFatal("直链返回的是 %s 而不是媒体文件（可能过期或被站点拦截）" % _ct_direct)
                     if status == 206:
                         cr = r.headers.get("Content-Range") or ""
                         m = re.search(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", cr)
@@ -2227,21 +2253,53 @@ def _mp4_structure_ok(path):
 
 
 def _quick_file_ok(path, ext):
+    """直链产物快速校验：体积、文件头魔数、明显错误页（HTML/JSON）与尾部署名检查。"""
     try:
         sz = os.path.getsize(path)
         if sz < 30 * 1024:
             return False
         with open(path, "rb") as f:
-            head = f.read(64)
+            head = f.read(512)
+            try:
+                tail = b""
+                f.seek(max(0, sz - 1024))
+                tail = f.read(1024)
+            except Exception:
+                tail = b""
+            tail_low = tail.lstrip(b"\x00 \t\r\n").lower()
+        # 明确是网页/JSON 错误页：无论扩展名如何都拒绝（避免 CDN 返回 200 + HTML 被当成视频保存）
+        head_stripped = head.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+        if head_stripped.startswith((b"<!doctype html", b"<html", b"<head", b"<body")):
+            return False
+        if sz < 256 * 1024 and head_stripped.startswith(b"{") and tail_low.endswith(b"}"):
+            return False
+        if b"</html>" in tail_low[-256:]:
+            return False
         ext = (ext or os.path.splitext(path)[1]).lower()
-        if ext in (".mp4", ".m4v", ".mov"):
-            return (b"ftyp" in head) or (b"moov" in head) or (b"mdat" in head) or (b"ftyp" in head[:32])
+        if ext in (".mp4", ".m4v", ".mov", ".m4a"):
+            # 合法 ISO BMFF 顶层盒：ftyp/moov/mdat 必须出现在文件头盒边界处（不能只在任意位置出现 "ftyp" 文本）
+            if head[4:8] in (b"ftyp", b"moov", b"mdat", b"free", b"wide", b"styp"):
+                return True
+            return head[:4] == b"ftyp"
         if ext in (".webm", ".mkv"):
             # 合法 WebM/Matroska 必须以 EBML 头开始；不能仅凭体积大就放行错误页/截断垃圾文件
             return head[:4] == b"\x1aE\xdf\xa3"
         if ext == ".flv":
             return head[:3] == b"FLV"
-        return sz > 30 * 1024
+        if ext == ".ts":
+            return head[:1] == b"\x47"
+        if ext == ".mp3":
+            return head[:3] == b"ID3" or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)
+        if ext == ".aac":
+            return len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xF0) == 0xF0
+        if ext in (".ogg", ".opus"):
+            return head[:4] == b"OggS"
+        if ext in (".m3u8", ".mpd"):
+            return False
+        # 未知扩展名：至少要求文件头不是文本/JSON
+        if head_stripped[:1] in (b"<", b"{", b"["):
+            return False
+        return True
     except Exception:
         return False
 
@@ -2447,8 +2505,7 @@ def _run_bili_ytdlp(url, title_hint="", site="", referer="", user_agent="", ext_
     jar = _write_cookie_jar()
     out_dir = OUT
     os.makedirs(out_dir, exist_ok=True)
-    fmt = os.environ.get("DY_LINK_FORMAT", "h264") or "h264"
-    selector = _format_selector(fmt, bool(ffmpeg), hls=False)
+    selector = _format_selector_env(bool(ffmpeg), hls=False)
     opts = {
         "quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
         "format": selector, "outtmpl": {"default": _ytdlp_outtmpl_env()},
@@ -2550,9 +2607,12 @@ def _run_bili_ytdlp(url, title_hint="", site="", referer="", user_agent="", ext_
     filepath = ""
     last_progress_log = 0.0
     timed_out = {"v": False}
+    confirm_stop = threading.Event()
+    confirm_cancel = _AnyEvent(_job_cancel_event(getattr(_CURRENT_JOB, "key", "") or ""), confirm_stop)
 
     def _kill_on_timeout():
         timed_out["v"] = True
+        confirm_stop.set()
         _kill_proc_tree(proc)
 
     timer = threading.Timer(1200.0, _kill_on_timeout)
@@ -2568,17 +2628,21 @@ def _run_bili_ytdlp(url, title_hint="", site="", referer="", user_agent="", ext_
                 continue
             if line.startswith("__DY_SIZE__:"):
                 _ok_large, _dmsg = _maybe_confirm_ytdlp_line(
-                    proc, line, large_state, title=title_hint, site=site or "哔哩哔哩", kind="bili")
+                    proc, line, large_state, title=title_hint, site=site or "哔哩哔哩", kind="bili",
+                    cancel_event=confirm_cancel)
                 if not _ok_large:
                     lines.append("__DY_LARGE_DECLINED__:" + _dmsg)
                     _kill_proc_tree(proc)
+                    _check_cancel()
                     break
                 continue
             _ok_large, _dmsg = _maybe_confirm_ytdlp_line(
-                proc, line, large_state, title=title_hint, site=site or "哔哩哔哩", kind="bili")
+                proc, line, large_state, title=title_hint, site=site or "哔哩哔哩", kind="bili",
+                cancel_event=confirm_cancel)
             if not _ok_large:
                 lines.append("__DY_LARGE_DECLINED__:" + _dmsg)
                 _kill_proc_tree(proc)
+                _check_cancel()
                 break
             lines.append(line)
             if len(lines) > 80:
@@ -2628,9 +2692,37 @@ def _run_bili_ytdlp(url, title_hint="", site="", referer="", user_agent="", ext_
     return None, err
 
 
+def _proxy_allowed(url):
+    """按显式代理模式判断该 URL 是否应走上游；本机/内网永远直连。"""
+    if not url:
+        return PROXY_MODE != "direct"
+    if _proxy_policy is not None:
+        try:
+            return bool(_proxy_policy.should_use_upstream(url=url, mode=PROXY_MODE))
+        except Exception:
+            pass
+    if PROXY_MODE == "direct":
+        return False
+    if PROXY_MODE == "upstream":
+        return True
+    try:
+        h = (urllib.parse.urlparse(str(url or "")).hostname or "").lower()
+    except Exception:
+        return False
+    if not h or h in ("localhost", "::1") or h.startswith("127."):
+        return False
+    return not (h.endswith(".cn") or any(h == d or h.endswith("." + d) for d in (
+        "bilibili.com", "bilivideo.com", "hdslb.com", "douyin.com", "iesdouyin.com",
+        "douyinvod.com", "douyincdn.com", "baidu.com", "qq.com", "gtimg.com",
+        "iqiyi.com", "youku.com", "mgtv.com", "weibo.com", "xiaohongshu.com", "kuaishou.com")))
+
+
 def _proxy_for_request(url=""):
-    """普通模式：有上游代理就允许代理兜底（含 B站兜底）；安全模式：B站始终直连，其他站点才用上游。"""
-    if not UPSTREAM:
+    """按显式代理模式返回请求上游：smart 国内直连/海外与未知走上游；upstream 全局走上游；direct 全部直连。
+    安全模式仍保留 B站页面/接口直连，避免代理节点触发地区风控。"""
+    if not UPSTREAM or PROXY_MODE == "direct":
+        return ""
+    if not _proxy_allowed(url):
         return ""
     if _SAFE_MODE and (_is_bili_page_url(url) or _is_bili_host_url(url)):
         return ""
@@ -2638,10 +2730,12 @@ def _proxy_for_request(url=""):
 
 
 def _proxy_for_media_url(url=""):
-    """直链/流媒体下载的代理策略：B站官方 CDN 一律直连；其余有上游代理就走上游。"""
-    if not UPSTREAM:
+    """直链/流媒体下载的代理策略：B站官方 CDN 一律直连；其余按显式代理模式分流。"""
+    if not UPSTREAM or PROXY_MODE == "direct":
         return ""
     if _is_bili_host_url(url):
+        return ""
+    if not _proxy_allowed(url):
         return ""
     return UPSTREAM
 
@@ -2803,9 +2897,12 @@ def _run_ytdlp_once(args, out_dir, site="", title_hint="", progress_key=""):
     timed_out = {"v": False}
     rc = -1
     large_state = {"checked": False}
+    confirm_stop = threading.Event()
+    confirm_cancel = _AnyEvent(_job_cancel_event(getattr(_CURRENT_JOB, "key", "") or ""), confirm_stop)
 
     def _kill_on_timeout():
         timed_out["v"] = True
+        confirm_stop.set()
         _kill_proc_tree(proc)
 
     timer = threading.Timer(1200.0, _kill_on_timeout)
@@ -2819,17 +2916,21 @@ def _run_ytdlp_once(args, out_dir, site="", title_hint="", progress_key=""):
                 continue
             if line.startswith("__DY_SIZE__:"):
                 _ok_large, _dmsg = _maybe_confirm_ytdlp_line(
-                    proc, line, large_state, title=title_hint, site=site, kind="ytdlp")
+                    proc, line, large_state, title=title_hint, site=site, kind="ytdlp",
+                    cancel_event=confirm_cancel)
                 if not _ok_large:
                     lines.append("__DY_LARGE_DECLINED__:" + _dmsg)
                     _kill_proc_tree(proc)
+                    _check_cancel()
                     break
                 continue
             _ok_large, _dmsg = _maybe_confirm_ytdlp_line(
-                proc, line, large_state, title=title_hint, site=site, kind="ytdlp")
+                proc, line, large_state, title=title_hint, site=site, kind="ytdlp",
+                cancel_event=confirm_cancel)
             if not _ok_large:
                 lines.append("__DY_LARGE_DECLINED__:" + _dmsg)
                 _kill_proc_tree(proc)
+                _check_cancel()
                 break
             lines.append(line)
             if len(lines) > 80:
@@ -3006,8 +3107,7 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
     jar = _write_cookie_jar()
     out_dir = OUT
     os.makedirs(out_dir, exist_ok=True)
-    fmt = os.environ.get("DY_LINK_FORMAT", "h264") or "h264"
-    selector = _format_selector(fmt, bool(ffmpeg), hls=(extra_kind == "hls"))
+    selector = _format_selector_env(bool(ffmpeg), hls=(extra_kind == "hls"))
     if _sanitize_active():
         referer = _sanitize_header_value(referer)
         user_agent = _sanitize_header_value(user_agent)
@@ -3426,8 +3526,7 @@ def _ytdlp_live_info(job):
     if _sanitize_active():
         hdr = _sanitize_headers(hdr)
     ffmpeg = _ffmpeg_path()
-    fmt = os.environ.get("DY_LINK_FORMAT", "h264") or "h264"
-    selector = _format_selector(fmt, bool(ffmpeg), hls=True)
+    selector = _format_selector_env(bool(ffmpeg), hls=True)
     base_args = _ytdlp_cmd(ytdlp, url, {}) + [
         "--no-playlist", "--no-warnings", "--skip-download", "--dump-single-json",
         "--encoding", "utf-8", "--socket-timeout", str(_dl_params()["dl_socket_timeout"]), "--retries", "2",
@@ -4716,15 +4815,20 @@ def _save_direct_job(job):
                             return True, ""
                         _confirm_state["asked"] = True
                         allow, why_c = _download_confirm.request_confirmation(
-                            int(est or 0), title=(title or safe)[:120], site=site, kind="hls_repair")
+                            int(est or 0), title=(title or safe)[:120], site=site, kind="hls_repair",
+                            cancel_event=_job_cancel_event(getattr(_CURRENT_JOB, "key", "") or ""))
+                    except _JobCancelled:
+                        raise
                     except Exception:
                         return True, ""
                     if allow:
                         _confirm_state["allowed"] = True
                         return True, ""
+                    _check_cancel()
                     return False, _download_confirm.declined_message(int(est or 0), why_c)
 
                 def _rep_progress(done, total):
+                    _check_cancel()
                     try:
                         if done == 1 or done == total or done % 25 == 0:
                             _event("browser-progress", key=_pkey, kind=job.get("kind") or "direct", site=site,
@@ -4738,7 +4842,8 @@ def _save_direct_job(job):
                     custom_key=_ckey, custom_iv=_civ, ffmpeg_path=_ffmpeg_path(), work_dir=ROOT,
                     progress=_rep_progress, confirm_large=_rep_confirm,
                     timeout=float(_dl_params()["dl_socket_timeout"]),
-                    playlist_text=str(job.get("cached_m3u8") or ""))
+                    playlist_text=str(job.get("cached_m3u8") or ""),
+                    preferred_quality=os.environ.get("DY_VIDEO_QUALITY", "best") or "best")
                 if _repaired and os.path.isfile(_repaired) and _quick_file_ok(_repaired, None):
                     _log({"t": _now_t(), "event": "hls-repair-saved", "key": _pkey,
                           "title": (title or safe)[:60], "file": os.path.basename(_repaired)})
@@ -4755,6 +4860,80 @@ def _save_direct_job(job):
             except Exception as _re:
                 _log({"t": _now_t(), "event": "worker-error",
                       "err": "hls repair failed: " + repr(_re)[:180]})
+        if not fp and ext == ".mpd" and _flag("dash_manual_repair"):
+            # v5.0.0：DASH(MPD) 直链主通道失败后的内置修复通道（SegmentTemplate/List、清晰度/编码选择、ffmpeg 封装）
+            _err_s = str(err or "")
+            _dash_skip = any(_tok in _err_s for _tok in ("已取消下载", "用户取消下载", "等待用户确认超时", "下载超时", "DRM"))
+            if not _dash_skip:
+                try:
+                    import dash_repair as _dash_repair
+                    _d_fields = {"title": safe, "id": keyhash, "site": site, "uploader": "",
+                                 "date": time.strftime("%Y%m%d")}
+                    _d_dest = _unique_path(os.path.join(OUT, _render_save_name(
+                        _d_fields, ".mp4", "%s_%s" % (safe, keyhash))))
+                    _d_hdr = {str(k).lower(): v for k, v in hdr.items() if v is not None}
+                    if _sanitize_active():
+                        _d_hdr = _sanitize_headers(_d_hdr)
+                    try:
+                        _d_proxy = _proxy_for_media_url(url)
+                    except Exception:
+                        _d_proxy = ""
+                    _d_state = {"asked": False, "allowed": False}
+
+                    def _d_confirm(est):
+                        if _download_confirm is None or _d_state["allowed"]:
+                            return True, ""
+                        try:
+                            if not _download_confirm.needs_confirm(int(est or 0)):
+                                return True, ""
+                            if _d_state["asked"]:
+                                return True, ""
+                            _d_state["asked"] = True
+                            allow, why_c = _download_confirm.request_confirmation(
+                                int(est or 0), title=(title or safe)[:120], site=site, kind="dash_repair",
+                                cancel_event=_job_cancel_event(getattr(_CURRENT_JOB, "key", "") or ""))
+                        except _JobCancelled:
+                            raise
+                        except Exception:
+                            return True, ""
+                        if allow:
+                            _d_state["allowed"] = True
+                            return True, ""
+                        _check_cancel()
+                        return False, _download_confirm.declined_message(int(est or 0), why_c)
+
+                    def _d_progress(done, total):
+                        _check_cancel()
+                        try:
+                            if done == 1 or done == total or done % 25 == 0:
+                                _event("browser-progress", key=job.get("key") or "", kind=job.get("kind") or "direct",
+                                       site=site, title=(title or safe)[:60],
+                                       msg="DASH 修复下载中：%d/%d 分片" % (done, total))
+                        except Exception:
+                            pass
+
+                    _repaired, _rerr = _dash_repair.repair_dash_to_file(
+                        url, _d_dest, headers=_d_hdr, proxy=_d_proxy, ffmpeg_path=_ffmpeg_path(),
+                        work_dir=ROOT, progress=_d_progress, confirm_large=_d_confirm,
+                        timeout=float(_dl_params()["dl_socket_timeout"]),
+                        preferred_quality=os.environ.get("DY_VIDEO_QUALITY", "best") or "best",
+                        preferred_codec=os.environ.get("DY_VIDEO_CODEC", "auto") or "auto",
+                        mpd_text=str(job.get("cached_mpd") or ""))
+                    if _repaired and os.path.isfile(_repaired) and _quick_file_ok(_repaired, None):
+                        _log({"t": _now_t(), "event": "dash-repair-saved", "key": job.get("key") or "",
+                              "title": (title or safe)[:60], "file": os.path.basename(_repaired)})
+                        return _repaired, ""
+                    if _repaired and os.path.isfile(_repaired):
+                        try:
+                            os.remove(_repaired)
+                        except Exception:
+                            pass
+                        _rerr = _rerr or "DASH 修复产物校验失败"
+                    if _rerr:
+                        err = ((err or "流媒体下载失败") + "；DASH 修复：" + _rerr).strip("；")
+                except Exception as _de:
+                    _log({"t": _now_t(), "event": "worker-error",
+                          "err": "dash repair failed: " + repr(_de)[:180]})
         if not fp:
             return None, err or "流媒体下载失败"
         return fp, ""
@@ -5182,23 +5361,126 @@ def _douyin_desktop_file(aid, exclude=""):
     return ""
 
 
+def _cleanup_douyin_visible_partials(aid):
+    """跳过/覆盖桌面端已保存的抖音视频时，清掉浏览器链路遗留的同视频 .part 临时文件。"""
+    if not aid or len(aid) < 8:
+        return []
+    removed = []
+    tail = re.escape(str(aid)[-8:])
+    pat = re.compile(r"_" + tail + r"(?:_\d+)?(?:\.[A-Za-z0-9]+)+\.(?:part|ytdl)$", re.I)
+    try:
+        for n in os.listdir(OUT):
+            if n.startswith(".") or not pat.search(n):
+                continue
+            fp = os.path.join(OUT, n)
+            try:
+                if os.path.isfile(fp):
+                    os.remove(fp)
+                    removed.append(n)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    if removed:
+        _log({"t": _now_t(), "ts": time.time(), "event": "douyin-part-cleaned",
+              "aweme_id": aid, "files": removed[:12]})
+    return removed
+
+
+def _douyin_desktop_activity(aid):
+    """判断抖音桌面端是否正在处理同一视频（正在下载/等待确认/已触发但尚未开始写盘）。"""
+    if not aid or len(aid) < 8:
+        return "inactive"
+    try:
+        if os.path.isfile(os.path.join(OUT, "." + str(aid) + ".part")):
+            return "active"
+    except Exception:
+        pass
+    try:
+        with open(AUTOLOG, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 256 * 1024))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+        latest = None
+        for ln in reversed(lines):
+            try:
+                d = json.loads(ln)
+            except Exception:
+                continue
+            if isinstance(d, dict) and str(d.get("aweme_id") or "") == str(aid):
+                latest = d
+                break
+        if latest:
+            ev = str(latest.get("event") or "")
+            if ev in ("saved", "skip-saved", "skip-large", "failed"):
+                return "inactive"
+            if ev in ("fresh-h264", "matched"):
+                ts = _safe_float(latest.get("ts"), 0.0)
+                if ts > 0:
+                    return "active" if time.time() - ts < 600 else "inactive"
+                try:
+                    age = time.time() - os.path.getmtime(AUTOLOG)
+                except Exception:
+                    age = 9999.0
+                return "active" if age < 120 else "inactive"
+    except Exception:
+        pass
+    return "inactive"
+
+
 def _wait_douyin_desktop_save(job, timeout=30.0):
-    """桌面端抖音抓流可能也在保存同一视频：等它先落盘，避免浏览器链路重复下载。"""
+    """桌面端抖音抓流可能也在保存同一视频：等它先落盘，避免浏览器链路重复下载。
+
+    v5.0.3：初始等待扩到 15 秒（普通）/30 秒（安全），一旦看到桌面端隐藏 .part 或
+    auto_log 的 fresh-h264/matched 活跃信号就自动延长等待，直到 saved/failed 或上限。
+    历史 bug：固定等 6 秒，而桌面端下载常需 20-40 秒，导致同一视频被两条链路同时下载。
+    """
     aid = _douyin_aweme_id(job)
     if not aid:
         return ""
     fp = _douyin_desktop_file(aid)
     if fp:
+        _cleanup_douyin_visible_partials(aid)
         return fp
     _event("browser-progress", key=job.get("key"), site="抖音", title=(job.get("title") or "抖音视频")[:60],
            msg="等待抖音自动保存结果（避免重复保存）…")
-    deadline = time.time() + max(0.0, timeout)
+    t_start = time.time()
+    deadline = t_start + max(0.0, float(timeout or 0))
+    hard_deadline = t_start + max(float(_DOUYIN_WAIT_MAX_SEC), max(0.0, float(timeout or 0)))
     while time.time() < deadline:
-        time.sleep(1.5)
+        time.sleep(1.0)
         fp = _douyin_desktop_file(aid)
         if fp:
+            _cleanup_douyin_visible_partials(aid)
             return fp
+        if _douyin_desktop_activity(aid) == "active":
+            deadline = min(hard_deadline, time.time() + 5.0)
     return ""
+
+
+def _cleanup_stale_output_partials():
+    """worker 启动时只清理本模块内部临时目录里的 ytstream_*.part。
+    保存目录中的 .part/.ytdl/.part-frag 可能是用户上次未下载完的任务（可续传）或其它程序的文件，
+    启动时一律保留；单个任务失败时只清理该任务本次新产生的临时文件（_cleanup_partial_files）。"""
+    removed = []
+    try:
+        for n in os.listdir(ROOT):
+            low = n.lower()
+            if low.startswith("ytstream_") and low.endswith(".part"):
+                fp = os.path.join(ROOT, n)
+                try:
+                    if os.path.isfile(fp):
+                        os.remove(fp)
+                        removed.append(n)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    if removed:
+        _log({"t": _now_t(), "ts": time.time(), "event": "stale-parts-cleaned",
+              "count": len(removed), "files": removed[:20]})
+    return removed
 
 
 def _save_extracted_result(res, job, site="", site_id="", title="", hdr=None, label="原生适配"):
@@ -5286,6 +5568,7 @@ def _run_page_job(job):
                         if _douyin_aid_tail_match(n, aid):
                             fp0 = os.path.join(OUT, n)
                             if os.path.getsize(fp0) > 50 * 1024:
+                                _cleanup_douyin_visible_partials(aid)
                                 return fp0, ""
                 except Exception:
                     pass
@@ -5490,6 +5773,10 @@ def process_job(job):
     if kind == "page" and site == "抖音" and DOUYIN_CAPTURE:
         native_fp = _wait_douyin_desktop_save(job, timeout=_DOUYIN_WAIT_SEC)
         if native_fp:
+            try:
+                _cleanup_douyin_visible_partials(_douyin_aweme_id(job))
+            except Exception:
+                pass
             _event("browser-skip", key=key, kind=kind, site=site,
                    title=(title or os.path.basename(native_fp))[:80], file=native_fp,
                    why="抖音桌面端已保存，跳过重复下载")
@@ -5585,6 +5872,10 @@ def process_job(job):
                 try:
                     if os.path.abspath(fp) != os.path.abspath(other):
                         os.remove(fp)
+                except Exception:
+                    pass
+                try:
+                    _cleanup_douyin_visible_partials(aid)
                 except Exception:
                     pass
                 fp = other
@@ -6281,6 +6572,7 @@ def main():
     os.makedirs(ROOT, exist_ok=True)
     os.makedirs(OUT, exist_ok=True)
     _cleanup_stale_live_temps()
+    _cleanup_stale_output_partials()
     try:
         with open(PIDFILE, "w", encoding="utf-8") as f:
             f.write(str(os.getpid()))
@@ -6288,7 +6580,9 @@ def main():
         pass
     atexit.register(lambda: _cleanup_pid())
     atexit.register(_cleanup_live_procs)
-    _event("browser-worker-started", upstream=UPSTREAM or "直连", ffmpeg=bool(_ffmpeg_path()),
+    _event("browser-worker-started",
+           upstream=(UPSTREAM if (UPSTREAM and PROXY_MODE != "direct") else "直连"),
+           proxy_mode=PROXY_MODE, ffmpeg=bool(_ffmpeg_path()),
            ytdlp=bool(_ytdlp_path()), replace_old=bool(REPLACE_OLD_ON_UPGRADE))
     try:
         _start_bili_watcher()
