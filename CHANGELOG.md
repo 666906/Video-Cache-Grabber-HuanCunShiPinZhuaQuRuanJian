@@ -20,8 +20,8 @@
   - 斗鱼接口错误 `data` 为字符串时不再 `.get` 崩溃，返回真实错误原因。
   - yt-dlp 增加 `--trim-filenames 100`，防止直链 URL 作为 id 时 `.info.json` 超过 Windows 路径上限。
   - 新增新浪视频原生适配（`$SCOPE['video'].video_id` → `api.ivideo.sina.com.cn/public/video/play`），真实下载 3,060,030 bytes 成功。
-  - **直播链接原生录制通道**：链接下载遇到直播页时优先调用站点原生直播提取器（B站/斗鱼/虎牙等），取 FLV/HLS 直链后用 ffmpeg 按 `live_record_minutes`（-1 不限时、1-180 限时）录制并封装 MP4；修复 B站直播 yt-dlp 默认选中 `fmp4` 扩展名整条跳过、斗鱼直播 yt-dlp `Unable to extract room id` 的问题；yt-dlp 直播格式选择也改为优先 FLV/MP4/TS、排除 fmp4。真机实测 B站直播 60.8s 3,486,275 bytes、斗鱼直播 64.5s 19,877,681 bytes、虎牙直播 707,794 bytes 均下载成功。
-- **版本与验证**：`APP_VERSION = "4.5.0"`；`tests/test_v45_site_reliability.py` 20 条，全量 **590 passed**，`pyflakes`/`compileall` 零告警；Windows 真机 Edge 实测链接下载通过 B站/YouTube/抖音/微博/AcFun/搜狐/芒果/虎牙/央视/凤凰/好看/网易/今日头条/知乎/新浪等，直播录制通过 B站/斗鱼/虎牙，失败项按停服、地区限制、DRM/付费、需登录、候选失效分类记录（详见 README）。
+  - **直播链接原生录制通道**：链接下载遇到直播页时优先调用站点原生直播提取器（B站/斗鱼/虎牙等），取 FLV/HLS 直链后用 ffmpeg 按 `live_record_minutes`（-1 不限时、1-180 限时）录制并封装为 MP4（失败时保留可播放的 `.ts`）；修复 B站直播 yt-dlp 默认选中 `fmp4` 扩展名整条跳过、斗鱼直播 yt-dlp `Unable to extract room id` 的问题；yt-dlp 直播格式选择也改为优先 FLV/MP4/TS、排除 fmp4。真机实测 B站直播 60.8s 3,486,275 bytes（MP4）、斗鱼直播 64.5s 19,877,681 bytes（MP4）、虎牙直播 707,794 bytes（FLV）均下载成功。
+- **版本与验证**：`APP_VERSION = "4.5.0"`；`tests/test_v45_site_reliability.py` 20 条，全量 **590 passed**，`pyflakes`/`compileall` 零告警；Windows 真机 Edge 实测链接下载通过 B站/YouTube/抖音/微博/AcFun/搜狐/芒果/虎牙/央视/凤凰/好看/网易/今日头条/知乎/新浪等，直播录制通过 B站/斗鱼/虎牙，失败项按停服、地区限制、DRM/付费、需登录、候选失效分类记录；西瓜视频已修复页面 URL 假流误报，但本次候选页无 SSR 流，未计入通过（详见 README）。
 
 ## v4.4.2（2026-12-21）
 

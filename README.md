@@ -31,8 +31,8 @@
   - **斗鱼错误响应容错**：斗鱼接口 `data` 为字符串（如「视频已删除」）时不再在原生兜底里抛 `'str' object has no attribute 'get'`，而是返回真实原因。
   - **Windows 超长文件名保护**：yt-dlp 统一加 `--trim-filenames 100`，修复直链 URL 作为 id 时 `.info.json` 元数据文件名超过 Windows 路径上限导致整次下载失败。
   - **新浪视频 2026 JS 页面原生适配**：从页面 `$SCOPE['video'].video_id` 调公开接口 `api.ivideo.sina.com.cn/public/video/play` 解析多清晰度 mp4，实测 `video.sina.com.cn/p/news/2026-12-22/detail-inkeypit7230556.d.html` 下载成功（3,060,030 bytes）。
-  - **直播链接原生录制**：链接下载遇到直播页先走站点原生直播提取器（B站/斗鱼/虎牙等）取 FLV/HLS 直链，再由 ffmpeg 按 `live_record_minutes` 限时或不限时录制并封装 MP4；修复 yt-dlp 下载 B站直播选中 fmp4 被跳过、斗鱼直播房间号解析失败的问题；yt-dlp 直播格式也改为优先 FLV/MP4/TS。真机实测 B站直播 3,486,275 bytes、斗鱼直播 19,877,681 bytes、虎牙直播 707,794 bytes 均成功落盘。
-- **验证**：新增 `tests/test_v45_site_reliability.py` 20 条（停运标注/计数、浏览器 Cookie 来源判定、yt-dlp 参数互斥与长文件名保护、失败后 Edge Cookie 重试、已有 jar 不重复读取、内嵌 JSON/data-src 通用解析过滤、国内通用兜底与纯直播边界、专属解析失败后的通用二次兜底、Edge/Chrome 双浏览器依次重试、YouTube 非人机验证失败也先试登录态、Cookie 读取失败后继续 YouTube 参数组、西瓜页面 URL 过滤、非媒体响应清理、非 ASCII Cookie、斗鱼错误响应、新浪原生解析、直播格式选择、直播原生录制通道）；全量 **590 passed**，`pyflakes`/`compileall` 零告警；Windows 真机用 Edge + 代理实测链接下载，B站/YouTube/抖音/微博/AcFun/搜狐/芒果/虎牙/央视/凤凰/好看/网易/今日头条/知乎/西瓜（失败已定位为候选页无 SSR 流，不再误报）/新浪等已通过，直播录制通过 B站/斗鱼/虎牙，其余失败按停服、地区限制、DRM/付费、需登录、候选页失效分类记录。
+  - **直播链接原生录制**：链接下载遇到直播页先走站点原生直播提取器（B站/斗鱼/虎牙等）取 FLV/HLS 直链，再由 ffmpeg 按 `live_record_minutes` 限时或不限时录制并封装为 MP4（失败时保留可播放的 `.ts`）；修复 yt-dlp 下载 B站直播选中 fmp4 被跳过、斗鱼直播房间号解析失败的问题；yt-dlp 直播格式也改为优先 FLV/MP4/TS。真机实测 B站直播 3,486,275 bytes（MP4）、斗鱼直播 19,877,681 bytes（MP4）、虎牙直播 707,794 bytes（FLV）均成功落盘。
+- **验证**：新增 `tests/test_v45_site_reliability.py` 20 条（停运标注/计数、浏览器 Cookie 来源判定、yt-dlp 参数互斥与长文件名保护、失败后 Edge Cookie 重试、已有 jar 不重复读取、内嵌 JSON/data-src 通用解析过滤、国内通用兜底与纯直播边界、专属解析失败后的通用二次兜底、Edge/Chrome 双浏览器依次重试、YouTube 非人机验证失败也先试登录态、Cookie 读取失败后继续 YouTube 参数组、西瓜页面 URL 过滤、非媒体响应清理、非 ASCII Cookie、斗鱼错误响应、新浪原生解析、直播格式选择、直播原生录制通道）；全量 **590 passed**，`pyflakes`/`compileall` 零告警；Windows 真机用 Edge + 代理实测链接下载，B站/YouTube/抖音/微博/AcFun/搜狐/芒果/虎牙/央视/凤凰/好看/网易/今日头条/知乎/新浪等已通过（西瓜视频已修复页面 URL 假流误报，但本次候选页无 SSR 流，未计入通过），直播录制通过 B站/斗鱼/虎牙，其余失败按停服、地区限制、DRM/付费、需登录、候选页失效分类记录。
 
 ### v4.4.2 更新摘要（对比 v4.4.1：取消 4GB 固定上限，超 1GB 询问确认 + 磁盘空间保护）
 
