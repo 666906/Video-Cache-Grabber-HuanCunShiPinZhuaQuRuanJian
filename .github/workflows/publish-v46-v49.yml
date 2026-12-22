@@ -22,15 +22,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh api -X POST repos/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/actions/runs/51044260217/cancel || true
+          gh api -X POST repos/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/actions/runs/51045374085/cancel || true
           sleep 4
       - name: Download and run publisher
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VCG_START_AT: v4.7.0
+          VCG_START_AT: v4.8.0
           VCG_DISABLE_PARALLEL: "1"
-          VCG_PREFETCH_ALL: "1"
         run: |
           set +e
           {
