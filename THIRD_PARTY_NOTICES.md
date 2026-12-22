@@ -20,6 +20,17 @@
 - `src/overseas_extractors.py`、`src/extra_extractors.py`：新增/扩展适配层，按 lux / Douyin_TikTok_Download_API / DouyinLiveRecorder 的提取逻辑改写为 Python 标准库实现（`urllib` 请求、流列表整理、HLS 多档解析、TikTok 签名接口、全部剩余视频/直播平台）；不复制上游框架与第三方依赖，每个函数头部/元数据标注来源与改编说明。
 - 以上文件头部均保留来源说明与原作者许可信息。
 
+## 功能启发声明（非代码出处，未复制源代码）
+
+以下项目仅作为功能设计方向的**功能启发**参考，**不是本项目的代码出处或代码来源**；相关实现均为独立编写，未移植、复制或改写其源代码：
+
+| 项目 | 作者/仓库 | 许可 | 功能启发内容（非代码来源） |
+|---|---|---|---|
+| xifangczy/cat-catch（猫抓） | https://github.com/xifangczy/cat-catch | GPL-3.0（仅功能启发，非代码出处，未复制代码） | 媒体流嗅探与多线程分片下载方向（分片并发、功能开关列表） |
+| putyy/res-downloader | https://github.com/putyy/res-downloader | Apache-2.0（仅功能启发，非代码出处，未复制代码） | 多线程分片下载方向 |
+| nilaoda/N_m3u8DL-RE | https://github.com/nilaoda/N_m3u8DL-RE | MIT（仅功能启发，非代码出处，未复制代码） | HLS/DASH 多线程分片方向 |
+| BBDown | https://github.com/nilaoda/BBDown | MIT（仅功能启发，非代码出处，未复制代码） | B站清晰度/通道切换、音轨/字幕语言选择方向 |
+
 ## 非商业声明
 
 本仓库整体仍按根目录 `LICENSE`（Non-Commercial License）分发；上述第三方代码同时受其原许可（Apache-2.0 / MIT / Unlicense）约束。
