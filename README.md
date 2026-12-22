@@ -269,9 +269,11 @@
 └─ .gitignore
 ```
 
-### 致谢与借鉴的开源项目
+### 代码来源与功能启发致谢
 
-本软件主引擎为 yt-dlp，并按各上游许可证直接移植/改造了以下开源项目的代码与方案（版权归原作者所有，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 与 `licenses/`）：
+本软件主引擎为 yt-dlp。以下将**代码来源**与**功能启发**分开列明：代码来源按各上游许可证直接移植/改造（版权归原作者所有，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 与 `licenses/`）；功能启发仅为功能设计方向参考，**不是代码出处/代码来源**，相关实现均为独立编写、未复制源代码。
+
+**代码来源（按许可证移植/改造）**
 
 | 项目 | 许可证 | 使用内容 |
 | --- | --- | --- |
@@ -279,10 +281,17 @@
 | Douyin_TikTok_Download_API | Apache-2.0 | 直接移植 `douyin_sm3.py`、`douyin_abogus.py`、`douyin_websign.py`、`tiktok_sign.py`；基于其 `tokens.py`/`params.py`/`parser.py` 重写标准库版 `douyin_web.py`；抖音视频/直播接口与海外 TikTok 签名详情/直播接口 |
 | DouyinLiveRecorder | MIT | 虎牙直播 `profileRoom` multiLine 排序方案、抖音直播清晰度映射；v4.3.0 海外 11 个直播处理器；v4.4.0 剩余全部直播平台（含 Bigo/PandaTV/WinkTV/FlexTV/PopkonTV/LiveMe/FACEIT/YY/淘宝/京东/百度直播等）及 JS 签名的纯 Python 重写 |
 | lux | MIT | 快手、好看视频提取器；v4.3.0 海外 14 个视频解析器；v4.4.0 剩余全部提取器（Eporner/XVideos/StreamTape/PH/UDN/Zing MP3/pixivision/半次元/极客时间/虎扑/糖豆/秒拍/新片场/喜马拉雅/音悦台 + B站/AcFun/微博/小红书等二级兜底） |
-| putyy/res-downloader | Apache-2.0 | 多线程分片下载思路 → 直链多连接 Range 分片 `_download_direct_parallel` |
-| xifangczy/cat-catch | GPL-3.0 | 媒体流嗅探与多线程分片下载思路（仅思路借鉴）→ 分片并发、功能开关列表 |
-| nilaoda/N_m3u8DL-RE | MIT | HLS/DASH 多线程分片思路 → `--concurrent-fragments` |
-| BBDown | MIT | B站清晰度/通道切换思路、音轨/字幕语言选择（仅思路借鉴） |
+
+**功能启发（非代码出处，仅功能方向参考，未复制源代码）**
+
+| 项目 | 许可证 | 功能启发内容 |
+| --- | --- | --- |
+| putyy/res-downloader | Apache-2.0 | 多线程分片下载方向 → 直链多连接 Range 分片 `_download_direct_parallel` |
+| xifangczy/cat-catch | GPL-3.0 | **仅功能启发、非代码出处，未复制代码**：媒体流嗅探与多线程分片下载方向 → 分片并发、功能开关列表 |
+| nilaoda/N_m3u8DL-RE | MIT | HLS/DASH 多线程分片方向 → `--concurrent-fragments` |
+| BBDown | MIT | B站清晰度/通道切换方向、音轨/字幕语言选择方向 |
+
+> 猫抓（xifangczy/cat-catch）仅作为本项目的功能启发项目列出，**不是本项目的代码出处或代码来源**；本项目未移植、复制或改写其源代码。
 
 ### 贡献与许可
 
@@ -521,9 +530,11 @@ To prepare a source environment:
 └─ .gitignore
 ```
 
-### Acknowledgements
+### Code Sources and Functional Inspiration
 
-The primary engine is yt-dlp. Code and approaches from the following open-source projects are ported/adapted directly under their licenses (copyright remains with the original authors; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and `licenses/`):
+The primary engine is yt-dlp. The list is split into **code sources** and **functional inspiration**: code sources are ported/adapted directly under their upstream licenses (copyright remains with the original authors; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and `licenses/`); functional inspiration means only the feature direction was used as a reference — these projects are **not code sources**, all related code was rewritten independently and no source code was copied.
+
+**Code sources (ported/adapted under upstream licenses)**
 
 | Project | License | Use in this project |
 | --- | --- | --- |
@@ -531,10 +542,17 @@ The primary engine is yt-dlp. Code and approaches from the following open-source
 | Douyin_TikTok_Download_API | Apache-2.0 | Direct ports: `douyin_sm3.py`, `douyin_abogus.py`, `douyin_websign.py`, `tiktok_sign.py`; stdlib rewrite of `douyin_web.py` based on its `tokens.py`/`params.py`/`parser.py`; Douyin video/live APIs and overseas TikTok signed detail/live APIs |
 | DouyinLiveRecorder | MIT | Huya `profileRoom` multiLine sorting, Douyin live quality mapping; v4.3.0 11 overseas live handlers; v4.4.0 all remaining live platforms (Bigo/PandaTV/WinkTV/FlexTV/PopkonTV/LiveMe/FACEIT/YY/Taobao/JD/Baidu Live etc.) with pure-Python JS signature rewrites |
 | lux | MIT | Kuaishou and Haokan extractors; v4.3.0 14 overseas video parsers; v4.4.0 all remaining extractors (Eporner/XVideos/StreamTape/PH/UDN/Zing MP3/pixivision/Bcy/Geekbang/Hupu/Tangdou/Miaopai/Xinpianchang/Ximalaya/YinYuetai + secondary fallbacks for Bilibili/AcFun/Weibo/Xiaohongshu etc.) |
-| putyy/res-downloader | Apache-2.0 | Multi-threaded chunked download idea → `_download_direct_parallel` range parts |
-| xifangczy/cat-catch | GPL-3.0 | Media sniffing and multi-threaded chunk download ideas only → fragment concurrency, feature switch list |
-| nilaoda/N_m3u8DL-RE | MIT | Multi-threaded HLS/DASH fragment idea → `--concurrent-fragments` |
-| BBDown | MIT | Bilibili quality/channel switching ideas, audio/subtitle language selection (ideas only) |
+
+**Functional inspiration (not code sources; feature direction only, no source code copied)**
+
+| Project | License | Functional inspiration |
+| --- | --- | --- |
+| putyy/res-downloader | Apache-2.0 | Multi-threaded chunked download direction → `_download_direct_parallel` range parts |
+| xifangczy/cat-catch | GPL-3.0 | **Functional inspiration only, not a code source; no code copied**: media sniffing and multi-threaded chunk download direction → fragment concurrency, feature switch list |
+| nilaoda/N_m3u8DL-RE | MIT | Multi-threaded HLS/DASH fragment direction → `--concurrent-fragments` |
+| BBDown | MIT | Bilibili quality/channel switching direction, audio/subtitle language selection direction |
+
+> cat-catch (xifangczy/cat-catch) is listed here only as functional inspiration. It is **not a code source or code attribution for this project**, and none of its source code was ported, copied or adapted.
 
 ### Contributing and License
 
