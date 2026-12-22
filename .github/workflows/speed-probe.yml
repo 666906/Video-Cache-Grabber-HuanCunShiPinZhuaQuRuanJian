@@ -1,0 +1,39 @@
+name: CDN speed probe
+on:
+  push:
+    branches: [main]
+    paths:
+      - '_speed_probe_trigger'
+permissions:
+  contents: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe CDN speed
+        run: |
+          {
+            echo "utc=$(date -u +%FT%TZ)"
+            for pair in "v48|https://aka.doubaocdn.com/s/gXTH6LuFZC" "v49|https://aka.doubaocdn.com/s/Y1rwCizDXF"; do
+              name=${pair%%|*}; url=${pair#*|}
+              echo "== $name single h2 4MB =="
+              curl -4 -fsSL --connect-timeout 15 --max-time 25 -r 0-4194303 -o /dev/null -w 'code=%{http_code} bytes=%{size_download} speed=%{speed_download} time=%{time_total}\n' "$url" || true
+              echo "== $name single http1.1 4MB =="
+              curl -4 --http1.1 -fsSL --connect-timeout 15 --max-time 25 -r 0-4194303 -o /dev/null -w 'code=%{http_code} bytes=%{size_download} speed=%{speed_download} time=%{time_total}\n' "$url" || true
+              echo "== $name 8 parallel x 2MB ranges =="
+              t0=$(date +%s%N)
+              for i in 0 1 2 3 4 5 6 7; do
+                s=$((i*2097152)); e=$((s+2097151))
+                curl -4 -fsSL --connect-timeout 15 --max-time 25 -r $s-$e -o /dev/null -w "[p$i] code=%{http_code} bytes=%{size_download} speed=%{speed_download} time=%{time_total}\n" "$url" || true &
+              done
+              wait
+              t1=$(date +%s%N); echo "parallel_elapsed_ms=$(( (t1-t0)/1000000 ))"
+            done
+          } | tee /tmp/speed_probe.txt
+          cp /tmp/speed_probe.txt speed_probe_result.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add speed_probe_result.txt
+          git commit -m "ci: record CDN speed probe result [skip ci]" || true
+          git push origin HEAD:main || true
