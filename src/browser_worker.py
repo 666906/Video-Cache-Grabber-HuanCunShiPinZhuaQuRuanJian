@@ -72,6 +72,295 @@ try:
 except Exception:
     _task_store = None
 
+try:
+    import download_limits as _dl_limits
+except Exception:
+    _dl_limits = None
+
+try:
+    import auth_profiles as _auth_profiles
+except Exception:
+    _auth_profiles = None
+
+try:
+    import postprocess as _postprocess
+except Exception:
+    _postprocess = None
+
+try:
+    import live_extras as _live_extras
+except Exception:
+    _live_extras = None
+
+
+# ---- v5.1.0：运行中任务暂停 / 恢复（协作式 + 子进程挂起） ----
+_PAUSE_LOCK = threading.RLock()
+_PAUSE_EVENTS = {}      # key -> threading.Event（set 表示已暂停）
+_ACTIVE_JOB_KEYS = set()
+_POSTPROCESS_DONE = set()
+_RUNTIME_CFG_CACHE = {"ts": 0.0, "path": "", "data": {}}
+
+
+def _is_paused_key(key):
+    if not key:
+        return False
+    with _PAUSE_LOCK:
+        ev = _PAUSE_EVENTS.get(key)
+        return bool(ev is not None and ev.is_set())
+
+
+def _wait_if_paused(key, cancel=None, poll=0.15):
+    """在耗时循环里调用：任务被暂停时阻塞等待，取消时返回 False 让调用方退出。"""
+    while _is_paused_key(key):
+        if cancel is not None and getattr(cancel, "is_set", lambda: False)():
+            return False
+        time.sleep(poll)
+    if cancel is not None and getattr(cancel, "is_set", lambda: False)():
+        return False
+    return True
+
+
+def _suspend_job_procs(key, suspend=True):
+    """挂起/恢复任务关联的 yt-dlp / ffmpeg 子进程树（psutil 可选）。"""
+    try:
+        import psutil
+    except Exception:
+        return 0
+    with _PROCS_LOCK:
+        procs = list(_ACTIVE_PROCS.get(key) or ())
+    n = 0
+    for proc in procs:
+        try:
+            parent = psutil.Process(proc.pid)
+            children = parent.children(recursive=True) + [parent]
+            for cp in children:
+                if suspend:
+                    cp.suspend()
+                else:
+                    cp.resume()
+            n += 1
+        except Exception:
+            continue
+    return n
+
+
+def _set_pause_key(key, paused):
+    if not key:
+        return None
+    with _PAUSE_LOCK:
+        ev = _PAUSE_EVENTS.get(key)
+        if paused:
+            if ev is None:
+                ev = threading.Event()
+                _PAUSE_EVENTS[key] = ev
+            ev.set()
+        else:
+            if ev is not None:
+                ev.clear()
+                _PAUSE_EVENTS.pop(key, None)
+    return ev
+
+
+def _runtime_setting(key, default=None):
+    """读取 capture/runtime_settings.json（设置页保存后热生效）中的值。"""
+    path = os.path.join(ROOT, "runtime_settings.json")
+    try:
+        mtime = os.path.getmtime(path)
+    except Exception:
+        return default
+    now = time.time()
+    c = _RUNTIME_CFG_CACHE
+    if c.get("path") != path or c.get("ts") != mtime:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            _RUNTIME_CFG_CACHE.update({"ts": mtime, "path": path, "data": data if isinstance(data, dict) else {}})
+        except Exception:
+            _RUNTIME_CFG_CACHE.update({"ts": now, "path": path, "data": {}})
+    return (_RUNTIME_CFG_CACHE.get("data") or {}).get(key, default)
+
+
+def _current_rate_kb():
+    raw = _runtime_setting("global_rate_limit_kb", None)
+    if raw is None:
+        raw = os.environ.get("DY_GLOBAL_RATE_KB", "0")
+    try:
+        kb = float(raw or 0)
+    except Exception:
+        kb = 0.0
+    if kb <= 0 and _SAFE_MODE and _flag("safe_limit_rate"):
+        kb = 1024.0
+    return max(0.0, kb)
+
+
+def _sync_rate_limiter():
+    if _dl_limits is not None:
+        try:
+            return _dl_limits.configure(_current_rate_kb())
+        except Exception:
+            pass
+    return 0.0
+
+
+def _rate_limit_kb_now():
+    kb = _current_rate_kb()
+    if _dl_limits is not None:
+        try:
+            cur = _dl_limits.get_limiter().rate_kb
+            if abs(cur - kb) > 0.5:
+                _dl_limits.configure(kb)
+                cur = kb
+            return cur
+        except Exception:
+            return kb
+    return kb
+
+
+def _auth_profile_for(url, explicit=""):
+    if _auth_profiles is None:
+        return None
+    try:
+        profiles = _auth_profiles.load_profiles()
+    except Exception:
+        return None
+    pid = str(explicit or "").strip()
+    if not pid:
+        rt = _runtime_setting("active_account_profile", None)
+        if rt is not None:
+            pid = str(rt or "").strip()
+    if not pid:
+        pid = os.environ.get("DY_ACTIVE_ACCOUNT_PROFILE", "").strip()
+    return _auth_profiles.find_profile(url, pid, profiles=profiles)
+
+
+def _auth_headers_for(url, explicit="", base_headers=None):
+    """返回合并账号 Cookie/请求头后的 headers 副本。"""
+    hdrs = dict(base_headers or {})
+    prof = _auth_profile_for(url, explicit)
+    if not prof or _auth_profiles is None:
+        return hdrs
+    auth_h = _auth_profiles.headers_for(prof, url)
+    # 已有请求头优先（浏览器抓到的真实 Cookie 通常最新）；账号配置只补充缺失字段
+    for k, v in auth_h.items():
+        lk = k.lower()
+        if lk == "cookie":
+            existing_cookie = next((val for hk, val in hdrs.items() if hk.lower() == "cookie"), "")
+            if existing_cookie:
+                # 幂等合并：保留已有 Cookie（通常更新），只补充账号配置里缺失的键
+                names = {p.split("=", 1)[0].strip() for p in str(existing_cookie).split(";") if "=" in p}
+                extra = [p.strip() for p in str(v).split(";")
+                         if "=" in p and p.split("=", 1)[0].strip() not in names]
+                if extra:
+                    for hk in list(hdrs.keys()):
+                        if hk.lower() == "cookie":
+                            hdrs.pop(hk, None)
+                    hdrs["Cookie"] = str(existing_cookie).rstrip("; ") + "; " + "; ".join(extra)
+            else:
+                hdrs["Cookie"] = v
+        elif not any(hk.lower() == lk for hk in hdrs.keys()):
+            hdrs[k] = v
+    return hdrs
+
+
+def _auth_ytdlp_args(url, explicit=""):
+    """返回 (args, temp_cookie_path)。"""
+    if _auth_profiles is None:
+        return [], ""
+    prof = _auth_profile_for(url, explicit)
+    if not prof:
+        return [], ""
+    try:
+        return _auth_profiles.ytdlp_auth_args(prof)
+    except Exception:
+        return [], ""
+
+
+def _cleanup_auth_temp(path):
+    if not path:
+        return
+    try:
+        if _auth_profiles is not None:
+            _auth_profiles.cleanup_cookie_file(path)
+        elif os.path.isfile(path):
+            os.remove(path)
+    except Exception:
+        pass
+
+
+def _post_opts_now():
+    if _postprocess is None:
+        return {}
+    rt = _runtime_setting("postprocess", None)
+    if isinstance(rt, dict):
+        raw = dict(rt)
+    else:
+        raw = {}
+    env_map = {
+        "container": "DY_PP_CONTAINER", "audio_only": "DY_PP_AUDIO_ONLY",
+        "video_codec": "DY_PP_VIDEO_CODEC", "audio_codec": "DY_PP_AUDIO_CODEC",
+        "audio_bitrate": "DY_PP_AUDIO_BITRATE", "burn_subtitles": "DY_PP_BURN_SUBS",
+        "embed_subtitles": "DY_PP_EMBED_SUBS", "embed_cover": "DY_PP_EMBED_COVER",
+        "embed_metadata": "DY_PP_EMBED_METADATA", "bili_danmaku": "DY_PP_BILI_DANMAKU",
+        "remove_source": "DY_PP_REMOVE_SOURCE",
+    }
+    for k, ek in env_map.items():
+        if k not in raw and ek in os.environ:
+            raw[k] = os.environ.get(ek)
+    return _postprocess.normalize_options(raw)
+
+
+def _apply_postprocess(path, info=None, cancel=None):
+    """对下载产物执行后处理（可选 B 站弹幕），返回最终文件路径列表；失败保留源文件。"""
+    if not path or not os.path.isfile(path):
+        return [path] if path else []
+    try:
+        _ap = os.path.normcase(os.path.abspath(path))
+        if _ap in _POSTPROCESS_DONE:
+            return [path]
+    except Exception:
+        _ap = ""
+    if _ap:
+        try:
+            _POSTPROCESS_DONE.add(_ap)
+            if len(_POSTPROCESS_DONE) > 5000:
+                _POSTPROCESS_DONE.clear()
+        except Exception:
+            pass
+    files = [path]
+    opts = _post_opts_now()
+    if opts.get("bili_danmaku") and _postprocess is not None:
+        try:
+            base, _ = os.path.splitext(path)
+            bvid = cid = ""
+            if isinstance(info, dict):
+                bvid = str(info.get("id") or "") if str(info.get("id") or "").startswith("BV") else ""
+                cid = str(info.get("cid") or "")
+            url = str((info or {}).get("webpage_url") or "") if isinstance(info, dict) else ""
+            extra = _postprocess.save_bilibili_danmaku(base, url=url, bvid=bvid, cid=cid,
+                                                       log=lambda s: _event("worker-log", msg=s))
+            files.extend(extra)
+        except Exception:
+            pass
+    if _postprocess is not None and opts:
+        try:
+            res = _postprocess.postprocess_file(
+                path, opts=opts, info=info if isinstance(info, (dict, str)) else None,
+                ffmpeg=_ffmpeg_path(), cancel=cancel,
+                log=lambda s: _event("worker-log", msg=s))
+            if res.get("ok") and res.get("changed") and res.get("output"):
+                try:
+                    # 同时标记后处理产物，避免外层任务收尾时对同一文件再执行一遍后处理（产生 _post_post）
+                    _out_ap = os.path.normcase(os.path.abspath(res["output"]))
+                    _POSTPROCESS_DONE.add(_out_ap)
+                except Exception:
+                    pass
+                return [res["output"]] + [f for f in files if f != path]
+            if not res.get("ok") and res.get("error"):
+                _event("worker-log", msg="后处理跳过（保留原文件）: " + str(res.get("error"))[:160])
+        except Exception as e:
+            _event("worker-log", msg="后处理异常（保留原文件）: " + repr(e)[:160])
+    return files
+
 
 def _ssl_context():
     """标准 TLS 校验上下文：系统证书库 + certifi 公共根证书补充（避免 Windows 缺根证书报错）。"""
@@ -901,6 +1190,9 @@ def _handle_control_command(cmd, state, processed):
                     if jk in _LIVE_ACTIVE or jk in _LIVE_CLASSIFY_PENDING:
                         active_keys.add(jk)
         for jk in list(keys):
+            if _is_paused_key(jk):
+                _set_pause_key(jk, False)
+                _suspend_job_procs(jk, False)
             _kill_job_procs(jk)
         pending = False
         with _CTL_LOCK:
@@ -1000,22 +1292,49 @@ def _handle_control_command(cmd, state, processed):
             _task_store.update_task(task_id, status="queued", updated=now, err="", why="")
         _MAIN_QUEUE.put((job, use_key, task_id, False))
     elif action == "pause_task":
+        running_keys = []
         with _CTL_LOCK:
-            is_running = any(jk == active_key or jk in _LIVE_ACTIVE or jk in _LIVE_CLASSIFY_PENDING
-                             for jk in keys)
-            if is_running:
-                return
-            for jk in list(keys):
-                _PAUSED_TASKS.add(jk)
-                # 手动等待任务保留 manual_hold 语义（恢复后仍是“等待开始”，不会偷偷自动下载）
-                if jk in _HELD_JOBS:
-                    continue
-                spec = _JOB_SPECS.get(jk)
-                if spec is not None:
-                    _DEFERRED_JOBS.setdefault(jk, dict(spec))
+            for jk in keys:
+                if jk == active_key or jk in _LIVE_ACTIVE or jk in _LIVE_CLASSIFY_PENDING or _is_paused_key(jk):
+                    running_keys.append(jk)
+        if running_keys:
+            # v5.1.0：运行中任务真正暂停 —— 协作式暂停事件 + 挂起 yt-dlp/ffmpeg 子进程；
+            # 恢复时原线程/子进程继续，已写入的分片与 Range 断点保留，不会重新下载。
+            for jk in running_keys:
+                _set_pause_key(jk, True)
+                _suspend_job_procs(jk, True)
+            if _task_store is not None:
+                cur = _task_store.get_task(task_id) or {}
+                _task_store.update_task(task_id, status="paused", updated=now,
+                                        detail="已暂停，点继续恢复（分片/断点保留）",
+                                        live=bool(cur.get("live") or cur.get("status") == "recording"))
+            return
+        for jk in list(keys):
+            _PAUSED_TASKS.add(jk)
+            # 手动等待任务保留 manual_hold 语义（恢复后仍是“等待开始”，不会偷偷自动下载）
+            if jk in _HELD_JOBS:
+                continue
+            spec = _JOB_SPECS.get(jk)
+            if spec is not None:
+                _DEFERRED_JOBS.setdefault(jk, dict(spec))
         if _task_store is not None:
             _task_store.update_task(task_id, status="paused", updated=now, detail="已暂挂，点继续后排队")
     elif action == "resume_task":
+        active_resumed = []
+        for jk in list(keys):
+            if _is_paused_key(jk):
+                _set_pause_key(jk, False)
+                _suspend_job_procs(jk, False)
+                active_resumed.append(jk)
+        if active_resumed:
+            with _CTL_LOCK:
+                for jk in keys:
+                    _PAUSED_TASKS.discard(jk)
+            if _task_store is not None:
+                cur = _task_store.get_task(task_id) or {}
+                _task_store.update_task(task_id, status=("recording" if (cur.get("live") or cur.get("status") == "recording") else "downloading"),
+                                        updated=now, detail="已恢复下载")
+            return
         jobs_to_run = []
         still_held = False
         with _CTL_LOCK:
@@ -1843,7 +2162,8 @@ def _download_direct_parallel(url, dest, base_h, total, timeout=45, page_url="",
 
     errs = []
     lock = threading.Lock()
-    cancel_ev = _job_cancel_event(getattr(_CURRENT_JOB, "key", "") or "")
+    job_key = getattr(_CURRENT_JOB, "key", "") or ""
+    cancel_ev = _job_cancel_event(job_key)
     cancel_flag = {"hit": False}
 
     def _fetch_part(idx, start, end):
@@ -1853,8 +2173,12 @@ def _download_direct_parallel(url, dest, base_h, total, timeout=45, page_url="",
             if cancel_ev is not None and cancel_ev.is_set():
                 cancel_flag["hit"] = True
                 return False
+            if not _wait_if_paused(job_key, cancel_ev):
+                if cancel_ev is not None and cancel_ev.is_set():
+                    cancel_flag["hit"] = True
+                return False
             try:
-                h = dict(base_h)
+                h = _auth_headers_for(url, base_headers=base_h)
                 h["Range"] = "bytes=%d-%d" % (start, end)
                 h["Accept-Encoding"] = "identity"
                 media_proxy = _proxy_for_media_url(url)
@@ -1880,11 +2204,21 @@ def _download_direct_parallel(url, dest, base_h, total, timeout=45, page_url="",
                             if cancel_ev is not None and cancel_ev.is_set():
                                 cancel_flag["hit"] = True
                                 return False
+                            if not _wait_if_paused(job_key, cancel_ev):
+                                if cancel_ev is not None and cancel_ev.is_set():
+                                    cancel_flag["hit"] = True
+                                return False
                             chunk = r.read(min(262144, expect - got))
                             if not chunk:
                                 break
+                            if not _wait_if_paused(job_key, cancel_ev):
+                                if cancel_ev is not None and cancel_ev.is_set():
+                                    cancel_flag["hit"] = True
+                                return False
                             fp.write(chunk)
                             got += len(chunk)
+                            if _dl_limits is not None and _dl_limits.get_limiter().enabled:
+                                _dl_limits.get_limiter().acquire(len(chunk))
                 if got == expect:
                     return True
                 last = "short read %d/%d" % (got, expect)
@@ -1960,9 +2294,13 @@ def _download_direct(url, dest, headers=None, timeout=None, max_bytes=None,
     ad = _site_adapter_for(url=url, site_id=site_id, site=site) or (
         _site_adapter_for(url=page_url, site_id=site_id, site=site) if page_url else None)
     base_h = _direct_base_headers(headers, page_url, ad, url, site_id, site)
+    base_h = _auth_headers_for(url, base_headers=base_h)
     if not any(str(k).lower() == "accept-encoding" for k in base_h):
         base_h["Accept-Encoding"] = "identity"
     raw_fallback_pending = bool(_sanitize_active() and raw_headers != headers)
+    _job_key = getattr(_CURRENT_JOB, "key", "") or ""
+    _cancel_ev_direct = _job_cancel_event(_job_key) if _job_key else None
+    _sync_rate_limiter()
     try:
         limit = int(max_bytes) if max_bytes is not None else 0
     except Exception:
@@ -2072,9 +2410,15 @@ def _download_direct(url, dest, headers=None, timeout=None, max_bytes=None,
                     with open(tmp, mode) as f:
                         while True:
                             _check_cancel()
+                            if not _wait_if_paused(_job_key, _cancel_ev_direct):
+                                if _cancel_ev_direct is not None and _cancel_ev_direct.is_set():
+                                    raise _JobCancelled()
                             chunk = r.read(1024 * 256)
                             if not chunk:
                                 break
+                            if not _wait_if_paused(_job_key, _cancel_ev_direct):
+                                if _cancel_ev_direct is not None and _cancel_ev_direct.is_set():
+                                    raise _JobCancelled()
                             f.write(chunk)
                             size += len(chunk)
                             _written += len(chunk)
@@ -2108,7 +2452,19 @@ def _download_direct(url, dest, headers=None, timeout=None, max_bytes=None,
                                         raise _DownloadFatal(_disk_err)
                             if total is not None and size > total:
                                 raise _DownloadFatal("服务器返回的数据超过声明长度")
-                            if _limit_bps:
+                            if _dl_limits is not None:
+                                _lim = _dl_limits.get_limiter()
+                                _lim_bps = (_lim.rate_kb * 1024.0) if _lim.enabled else 0.0
+                                if _lim_bps > 0 and (_limit_bps <= 0 or _lim_bps <= _limit_bps + 1024):
+                                    _lim.acquire(len(chunk))
+                                elif _limit_bps:
+                                    _due = _written / float(_limit_bps)
+                                    _spent = time.monotonic() - _t_start
+                                    if _due > _spent:
+                                        time.sleep(min(2.0, _due - _spent))
+                                elif _lim_bps > 0:
+                                    _lim.acquire(len(chunk))
+                            elif _limit_bps:
                                 _due = _written / float(_limit_bps)
                                 _spent = time.monotonic() - _t_start
                                 if _due > _spent:
@@ -2129,6 +2485,7 @@ def _download_direct(url, dest, headers=None, timeout=None, max_bytes=None,
                     # 安全模式：消毒后的请求头被站点拒绝 → 自动换回未消毒的原始头重试一次
                     raw_fallback_pending = False
                     base_h = _direct_base_headers(raw_headers, page_url, ad, url, site_id, site)
+                    base_h = _auth_headers_for(url, base_headers=base_h)
                     last_err = "消毒请求头被拒（HTTP %s），已回退原始请求头重试" % e.code
                     continue
                 if e.code == 416 and size > 0:
@@ -2609,8 +2966,15 @@ def _run_bili_ytdlp(url, title_hint="", site="", referer="", user_agent="", ext_
     timed_out = {"v": False}
     confirm_stop = threading.Event()
     confirm_cancel = _AnyEvent(_job_cancel_event(getattr(_CURRENT_JOB, "key", "") or ""), confirm_stop)
+    job_key_to = getattr(_CURRENT_JOB, "key", "") or ""
 
     def _kill_on_timeout():
+        # 暂停期间不计入 20 分钟超时，恢复后继续计时
+        if _is_paused_key(job_key_to) and not confirm_stop.is_set():
+            t2 = threading.Timer(30.0, _kill_on_timeout)
+            t2.daemon = True
+            t2.start()
+            return
         timed_out["v"] = True
         confirm_stop.set()
         _kill_proc_tree(proc)
@@ -2899,8 +3263,15 @@ def _run_ytdlp_once(args, out_dir, site="", title_hint="", progress_key=""):
     large_state = {"checked": False}
     confirm_stop = threading.Event()
     confirm_cancel = _AnyEvent(_job_cancel_event(getattr(_CURRENT_JOB, "key", "") or ""), confirm_stop)
+    job_key_to = getattr(_CURRENT_JOB, "key", "") or ""
 
     def _kill_on_timeout():
+        # 暂停期间不计入 20 分钟超时，恢复后继续计时
+        if _is_paused_key(job_key_to) and not confirm_stop.is_set():
+            t2 = threading.Timer(30.0, _kill_on_timeout)
+            t2.daemon = True
+            t2.start()
+            return
         timed_out["v"] = True
         confirm_stop.set()
         _kill_proc_tree(proc)
@@ -3097,7 +3468,8 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
                   "err": "bili fast path failed, fallback to generic yt-dlp: " + repr(e)[:160]})
             fp = None
         if fp:
-            return fp, ""
+            _pp_files = _apply_postprocess(fp, info={"webpage_url": url, "title": title_hint or ""})
+            return (_pp_files[0] if _pp_files else fp), ""
         if err and any(tag in err for tag in ("用户取消下载", "等待用户确认", "已取消下载", "磁盘空间不足")):
             return None, err
     ytdlp = _ytdlp_path()
@@ -3105,6 +3477,7 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
         return None, "便携运行环境缺少 yt-dlp"
     ffmpeg = _ffmpeg_path()
     jar = _write_cookie_jar()
+    auth_args, auth_tmp = _auth_ytdlp_args(url)
     out_dir = OUT
     os.makedirs(out_dir, exist_ok=True)
     selector = _format_selector_env(bool(ffmpeg), hls=(extra_kind == "hls"))
@@ -3172,15 +3545,21 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
             a += ["--proxy", ""]
         if _SAFE_MODE:
             a += ["--sleep-requests", "0.5"]
-            if _flag("safe_limit_rate"):
-                # 安全模式限速：流量更平滑，降低被站点风控的概率
-                a += ["--limit-rate", SAFE_YTDLP_LIMIT_RATE]
         elif _flag("metadata_sidecar"):
             # 普通模式：顺带保存视频元数据与封面
             a += ["--write-info-json", "--write-thumbnail"]
+        # v5.1.0：全局限速（普通模式自定义 / 安全模式 1MB/s 取更严格值），yt-dlp 子进程同样受限
+        _rate_kb = _rate_limit_kb_now()
+        if _rate_kb > 0 and _dl_limits is not None:
+            a += _dl_limits.ytdlp_rate_args(_rate_kb)
+        elif _SAFE_MODE and _flag("safe_limit_rate"):
+            a += ["--limit-rate", SAFE_YTDLP_LIMIT_RATE]
         a += _extra_ytdlp_args(ffmpeg)
         _sh = list(stream_headers or [])
-        if jar:
+        if auth_args:
+            # 账号配置（Cookie 文件 + 自定义请求头 + UA）优先于浏览器临时 Cookie
+            a += list(auth_args)
+        elif jar:
             a += ["--cookies", jar]
         if user_agent and "--user-agent" not in _sh:
             a += ["--user-agent", user_agent]
@@ -3233,7 +3612,8 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
                     _cleanup_partial_files(out_dir, before)
                     return None, _declined.strip()
                 if rc == 0 and filepath and os.path.isfile(filepath) and os.path.getsize(filepath) >= _min_media_bytes_for_path(filepath):
-                    return filepath, ""
+                    _pp_files = _apply_postprocess(filepath, info={"webpage_url": url, "title": title_hint or ""})
+                    return (_pp_files[0] if _pp_files else filepath), ""
                 # 有时 after_move 没打印（旧版模板差异）：找新增文件
                 if rc == 0:
                     cands = []
@@ -3242,7 +3622,9 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
                         if os.path.isfile(fp) and os.path.getsize(fp) > 30 * 1024 and os.path.splitext(n)[1].lower() in (".mp4", ".mkv", ".webm"):
                             cands.append(fp)
                     if cands:
-                        return max(cands, key=lambda x: os.path.getmtime(x)), ""
+                        _best = max(cands, key=lambda x: os.path.getmtime(x))
+                        _pp_files = _apply_postprocess(_best, info={"webpage_url": url, "title": title_hint or ""})
+                        return (_pp_files[0] if _pp_files else _best), ""
                 recent_text = "\n".join(lines[-20:])
                 can_retry = attempt_i < len(attempts) - 1 and _is_youtube_bot_error(recent_text)
                 _cleanup_partial_files(out_dir, before)
@@ -3257,6 +3639,7 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
                 os.remove(ad_free_path)
         except Exception:
             pass
+        _cleanup_auth_temp(auth_tmp)
 
 def _min_media_bytes_for_path(path):
     e = os.path.splitext(str(path or ""))[1].lower()
@@ -4001,11 +4384,24 @@ def _run_live_ffmpeg_once(urls, dest, hdr, max_sec, transcode_audio=False,
         killed_timeout = False
         killed_cancel = False
         deadline = None if unlimited else (time.monotonic() + float(max_sec) + 75.0)
+        _live_job_key = getattr(_CURRENT_JOB, "key", "") or ""
+        _paused_at = None
         while proc.poll() is None:
             if _is_cancel_requested():
                 killed_cancel = True
                 _kill_proc_tree(proc)
                 break
+            if _live_job_key and _is_paused_key(_live_job_key):
+                if _paused_at is None:
+                    _paused_at = time.monotonic()
+                time.sleep(0.2)
+                continue
+            if _paused_at is not None:
+                _shift = time.monotonic() - _paused_at
+                last_growth += _shift
+                if deadline is not None:
+                    deadline += _shift
+                _paused_at = None
             time.sleep(0.25)
             try:
                 cur_size = os.path.getsize(dest) if os.path.isfile(dest) else 0
@@ -4395,6 +4791,11 @@ def _process_live_job(job, live_info):
                 url, page_url=_page_u, site_id=job.get("site_id") or "", site=site)
     except Exception:
         pass
+    try:
+        _merged_live_hdr = _auth_headers_for(_page_u or url, base_headers=dict(hdr))
+        hdr = {str(k).lower(): v for k, v in _merged_live_hdr.items() if v is not None}
+    except Exception:
+        pass
     _live_raw_hdr = dict(hdr)
     if _sanitize_active():
         # 安全模式：ffmpeg 请求头消毒（去掉 Origin/多余头/控制字符）
@@ -4462,11 +4863,27 @@ def _process_live_job(job, live_info):
         proxy = ""
     err = ""
     fp = ""
+    chat_rec = None
+    chat_files = []
     try:
         os.makedirs(ROOT, exist_ok=True)
         os.makedirs(OUT, exist_ok=True)
         _name_fields = {"title": safe, "id": tag, "site": site or "", "uploader": "",
                         "date": time.strftime("%Y%m%d")}
+        # v5.1.0：直播同时记录弹幕/聊天（B 站直播；轮询公开历史接口，不修改观看页）
+        try:
+            if os.environ.get("DY_LIVE_RECORD_CHAT", "1") != "0" and _live_extras is not None:
+                _chat_url = _page_u or url
+                _rid = _live_extras.bili_live_room_id(_chat_url)
+                if _rid:
+                    _chat_base = os.path.join(OUT, _render_save_name(
+                        _name_fields, "", "%s_直播_%s" % (safe, tag))).rstrip(".")
+                    chat_rec = _live_extras.LiveChatRecorder(
+                        _chat_base, room_id=_rid, url=_chat_url, since_ts=t0,
+                        log=lambda s: _event("worker-log", msg=s))
+                    chat_rec.start()
+        except Exception:
+            chat_rec = None
         seg_sec = (int(LIVE_SEGMENT_SECONDS)
                    if (LIVE_SEGMENT_SECONDS and LIVE_SEGMENT_SECONDS > 0 and _flag("advanced_features")) else 0)
         if seg_sec and (LIVE_MAX_SECONDS < 0 or LIVE_MAX_SECONDS > seg_sec):
@@ -4509,6 +4926,30 @@ def _process_live_job(job, live_info):
             if parts:
                 ok = True
                 fp = parts[-1]
+                # v5.1.0：分段录制结束后自动无损合并（保留原分段；合并失败继续返回最后一段）
+                if (len(parts) >= 2 and os.environ.get("DY_LIVE_MERGE_SEGMENTS", "1") != "0"
+                        and _live_extras is not None and _ffmpeg_path()):
+                    try:
+                        _mext = os.path.splitext(parts[0])[1] or ".mp4"
+                        _merged_out = _unique_path(os.path.join(OUT, _render_save_name(
+                            _name_fields, _mext, "%s_直播_%s" % (safe, tag), suffix="_merged")))
+                        _merged_fp = _live_extras.merge_segments(
+                            parts, _merged_out, ffmpeg=_ffmpeg_path(),
+                            cancel=_job_cancel_event(key))
+                        if _merged_fp and _quick_file_ok(_merged_fp, _mext):
+                            fp = _merged_fp
+                            _history_append(site, title or safe, fp, "live", url, "saved")
+                            _event("browser-progress", key=key, kind=kind, site=site,
+                                   title=(title or safe)[:60], file=fp,
+                                   msg="直播 %d 个分段已合并为：%s" % (len(parts), os.path.basename(fp)))
+                        else:
+                            _event("browser-progress", key=key, kind=kind, site=site,
+                                   title=(title or safe)[:60],
+                                   msg="直播分段合并失败或未生成有效文件，已保留各分段")
+                    except Exception as _me:
+                        _event("browser-progress", key=key, kind=kind, site=site,
+                               title=(title or safe)[:60],
+                               msg="直播分段合并异常，已保留各分段：" + repr(_me)[:100])
             if not ok:
                 err = _live_err_text(ferr, timed_out)
             elif not fp:
@@ -4530,10 +4971,34 @@ def _process_live_job(job, live_info):
         fp = ""
     finally:
         try:
+            if chat_rec is not None:
+                chat_rec.stop(timeout=2.0)
+                for _cp in (chat_rec.jsonl_path, chat_rec.txt_path):
+                    if _cp and os.path.isfile(_cp) and os.path.getsize(_cp) > 0:
+                        chat_files.append(_cp)
+        except Exception:
+            pass
+        try:
             if temp_ts and os.path.exists(temp_ts):
                 os.remove(temp_ts)
         except Exception:
             pass
+    # v5.1.0：直播已结束/无数据时，按开关尝试回看/普通下载兜底（仅页面任务）
+    if not fp and err and kind == "page" and os.environ.get("DY_LIVE_REPLAY_FALLBACK", "1") != "0":
+        _low_err = str(err)
+        if any(_tok in _low_err for _tok in ("没有新数据", "未收到媒体数据", "已结束", "直播流录制结果")):
+            try:
+                _rfp, _rerr = _run_ytdlp(
+                    url, title_hint=title, site=site, referer=_page_u or url,
+                    extra_kind="page", progress_key=key, site_id=job.get("site_id") or "")
+                if _rfp and os.path.isfile(_rfp):
+                    fp = _rfp
+                    err = ""
+                    _event("browser-progress", key=key, kind=kind, site=site,
+                           title=(title or safe)[:60],
+                           msg="直播已结束，已通过回看/普通下载兜底保存：" + os.path.basename(fp))
+            except Exception:
+                pass
     if fp and os.path.isfile(fp):
         try:
             sz = os.path.getsize(fp)
@@ -4582,6 +5047,7 @@ def _live_thread_main(job, live_info, key, state, processed):
             processed[key] = result
             _save_state(state)
     finally:
+        _set_pause_key(key, False)
         _end_task_flags()
         _CURRENT_JOB.key = ""
         with _CTL_LOCK:
@@ -4661,6 +5127,7 @@ def _handle_normal_job(job, key, state, processed, task_id=""):
         _safe_cleanup_cookie_jar()
         _safe_after_task_sleep()
     finally:
+        _set_pause_key(key, False)
         _end_task_flags()
         _CURRENT_JOB.key = ""
         _CURRENT_JOB.task_id = ""
@@ -4764,7 +5231,8 @@ def _cleanup_live_procs():
 
 def _save_direct_job(job):
     url = job.get("url") or ""
-    hdr = job.get("headers") or {}
+    hdr = dict(job.get("headers") or {})
+    hdr = _auth_headers_for(url, base_headers=hdr)
     title = job.get("title") or ""
     site = job.get("site") or "网页视频"
     ext = job.get("ext") or ".mp4"
@@ -5864,6 +6332,13 @@ def process_job(job):
         err = _humanize_error(repr(e))
         fp = None
     if fp and os.path.isfile(fp):
+        if kind in ("direct", "ytstreams"):
+            try:
+                _pp_files = _apply_postprocess(fp, info={"id": job.get("video_id") or "", "webpage_url": job.get("page_url") or job.get("url") or ""})
+                if _pp_files and os.path.isfile(_pp_files[0]):
+                    fp = _pp_files[0]
+            except Exception:
+                pass
         # 抓流期间桌面端恰好也保存了同一个抖音视频：删掉本次多出来的一份
         if site == "抖音":
             aid = _douyin_aweme_id(job)

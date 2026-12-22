@@ -431,7 +431,18 @@ def _http_get(url, headers, proxy, timeout, range_hdr=None, max_bytes=512 * 1024
                 status = getattr(resp, "status", 200)
                 if status not in (200, 206):
                     raise DashRepairError("HTTP %s" % status)
-                data = resp.read(max_bytes + 1)
+                buf = bytearray()
+                while len(buf) <= max_bytes:
+                    chunk = resp.read(min(65536, max_bytes + 1 - len(buf)))
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    try:
+                        from download_limits import acquire as _rl_acquire
+                        _rl_acquire(len(chunk))
+                    except Exception:
+                        pass
+                data = bytes(buf)
                 if len(data) > max_bytes:
                     raise DashRepairError("分片超过大小上限")
                 return data

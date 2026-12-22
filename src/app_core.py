@@ -54,7 +54,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "5.0.5"
+APP_VERSION = "5.1.0"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -506,6 +506,30 @@ DEFAULT_CONFIG = {
     "dl_retry_backoff_ms": 500,
     "dl_parallel_connections": 3,
     "dl_min_part_mb": 1,
+    # ---- v5.1.0：账号/Cookie、全局限速、后处理、自动化、直播增强 ----
+    "active_account_profile": "",       # 账号配置 id；空=按站点域名自动匹配
+    "global_rate_limit_kb": 0,          # 全局总带宽上限 KB/s（0=不限速；安全模式仍受 1MB/s 约束）
+    "max_concurrent_tasks": 1,          # 链接队列并发数（1=顺序；2-4 并行）
+    "post_container": "auto",           # auto/mp4/mkv/webm/mov/mp3/m4a/flac/wav/opus
+    "post_audio_only": False,           # 仅提取音频
+    "post_video_codec": "copy",         # copy/h264/h265/vp9/av1
+    "post_audio_codec": "copy",         # copy/aac/mp3/opus/flac/pcm
+    "post_audio_bitrate": "192k",
+    "burn_subtitles": "",               # 硬字幕烧录：空=关闭；auto=自动找同名字幕；或字幕文件路径
+    "embed_subtitles": False,           # 外挂字幕混入视频容器（软字幕轨）
+    "embed_cover": False,               # 内嵌封面
+    "embed_metadata": False,            # 写入标题/作者/日期等元数据
+    "bili_danmaku": False,              # B 站视频同时保存弹幕 XML+ASS
+    "remove_source": False,             # 后处理成功后删除源文件
+    "auto_resume_failed": False,        # 启动时自动重试上次失败任务（每个任务最多 auto_resume_max 次）
+    "auto_resume_max": 2,
+    "watch_dirs": "",                   # 目录监控（每行一个目录；扫描 .url/.txt/.csv 并导入）
+    "watch_enabled": False,
+    "schedule_enabled": False,          # 启用定时下载计划
+    "live_merge_segments": True,        # 直播分段录制结束后自动无损合并
+    "live_record_chat": True,           # 直播录制同时保存弹幕/聊天记录（支持 B 站）
+    "live_replay_fallback": True,       # 直播源拉流失败时尝试回看/普通下载兜底
+    "keep_monitor_in_tray": False,      # 关闭主窗口时保留托盘与后台开播监控（需手动退出）
 }
 
 SITE_FILTER_MODES = ("off", "blacklist", "whitelist")
@@ -676,6 +700,54 @@ def lang_list_items(v):
 
 def _norm_subtitle_mode(v):
     return "embed" if str(v or "").strip().lower() in ("embed", "内嵌", "嵌入") else "sidecar"
+
+
+def _norm_watch_dirs(v):
+    if isinstance(v, (list, tuple)):
+        parts = [str(x).strip() for x in v]
+    else:
+        parts = [x.strip() for x in re.split(r"[\r\n;]+", str(v or "")) if x.strip()]
+    out = []
+    for p in parts:
+        p = os.path.normpath(p) if p else ""
+        if p and p not in out:
+            out.append(p)
+    return out[:20]
+
+
+def _norm_postprocess_cfg(cfg):
+    """规整后处理配置（委托 postprocess.normalize_options 保持校验一致）。"""
+    try:
+        import postprocess as _pp
+        raw = {
+            "container": cfg.get("post_container", "auto"),
+            "audio_only": cfg.get("post_audio_only", False),
+            "video_codec": cfg.get("post_video_codec", "copy"),
+            "audio_codec": cfg.get("post_audio_codec", "copy"),
+            "audio_bitrate": cfg.get("post_audio_bitrate", "192k"),
+            "burn_subtitles": cfg.get("burn_subtitles", ""),
+            "embed_subtitles": cfg.get("embed_subtitles", False),
+            "embed_cover": cfg.get("embed_cover", False),
+            "embed_metadata": cfg.get("embed_metadata", False),
+            "bili_danmaku": cfg.get("bili_danmaku", False),
+            "remove_source": cfg.get("remove_source", False),
+        }
+        o = _pp.normalize_options(raw, env={})
+        return {
+            "post_container": o["container"],
+            "post_audio_only": bool(o["audio_only"]),
+            "post_video_codec": o["video_codec"],
+            "post_audio_codec": o["audio_codec"],
+            "post_audio_bitrate": o["audio_bitrate"],
+            "burn_subtitles": o["burn_subtitles"],
+            "embed_subtitles": bool(o["embed_subtitles"]),
+            "embed_cover": bool(o["embed_cover"]),
+            "embed_metadata": bool(o["embed_metadata"]),
+            "bili_danmaku": bool(o["bili_danmaku"]),
+            "remove_source": bool(o["remove_source"]),
+        }
+    except Exception:
+        return {}
 
 
 _SECTION_TIME = r"(?:\d{1,3}:)?\d{1,2}:\d{2}(?:\.\d{1,3})?"
@@ -974,6 +1046,22 @@ def load_config(path=None):
                             cfg[k] = _norm_dl_param(k, v)
                         else:
                             cfg[k] = v
+            for _pp in _norm_postprocess_cfg(cfg).items():
+                cfg[_pp[0]] = _pp[1]
+            cfg["watch_dirs"] = "\n".join(_norm_watch_dirs(cfg.get("watch_dirs", "")))
+            cfg["active_account_profile"] = str(cfg.get("active_account_profile") or "").strip()[:64]
+            try:
+                cfg["global_rate_limit_kb"] = max(0, min(10485760, int(float(cfg.get("global_rate_limit_kb") or 0))))
+            except Exception:
+                cfg["global_rate_limit_kb"] = 0
+            try:
+                cfg["max_concurrent_tasks"] = max(1, min(4, int(float(cfg.get("max_concurrent_tasks") or 1))))
+            except Exception:
+                cfg["max_concurrent_tasks"] = 1
+            try:
+                cfg["auto_resume_max"] = max(0, min(10, int(float(cfg.get("auto_resume_max") or 0))))
+            except Exception:
+                cfg["auto_resume_max"] = 2
             if isinstance(data.get("feature_flags"), dict):
                 cfg["feature_flags"] = normalize_feature_flags(data.get("feature_flags"))
     except FileNotFoundError:
@@ -1050,6 +1138,22 @@ def save_config(cfg, path=None):
             data[_k] = max(0, min(1048576, int(float(data.get(_k) or 0))))
         except Exception:
             data[_k] = 0
+    for _pp in _norm_postprocess_cfg(data).items():
+        data[_pp[0]] = _pp[1]
+    data["watch_dirs"] = "\n".join(_norm_watch_dirs(data.get("watch_dirs", "")))
+    data["active_account_profile"] = str(data.get("active_account_profile") or "").strip()[:64]
+    try:
+        data["global_rate_limit_kb"] = max(0, min(10485760, int(float(data.get("global_rate_limit_kb") or 0))))
+    except Exception:
+        data["global_rate_limit_kb"] = 0
+    try:
+        data["max_concurrent_tasks"] = max(1, min(4, int(float(data.get("max_concurrent_tasks") or 1))))
+    except Exception:
+        data["max_concurrent_tasks"] = 1
+    try:
+        data["auto_resume_max"] = max(0, min(10, int(float(data.get("auto_resume_max") or 0))))
+    except Exception:
+        data["auto_resume_max"] = 2
     for _k in DL_PARAM_LIMITS:
         data[_k] = _norm_dl_param(_k, data.get(_k))
     _adv_on = bool(data.get("feature_flags", {}).get("advanced_features", True))
@@ -1168,6 +1272,28 @@ def validate_config(cfg, require_douyin=False):
                                    "Live recording duration must be -1 (unlimited), 0 (disabled) or 1–180 minutes"))
     except Exception:
         errs.append(_i18n.pick(lg, "直播录制时长必须是数字", "Live recording duration must be a number"))
+    # ---- v5.1.0：全局限速 / 并发 / 自动重试 / 后处理校验 ----
+    try:
+        _gr = float(cfg.get("global_rate_limit_kb") or 0)
+        if _gr < 0 or _gr > 10485760:
+            errs.append(_i18n.pick(lg, "全局限速必须在 0–10485760 KB/s 之间（0=不限速）",
+                                   "Global speed limit must be between 0 and 10485760 KB/s (0 = unlimited)"))
+    except Exception:
+        errs.append(_i18n.pick(lg, "全局限速必须是数字", "Global speed limit must be a number"))
+    for _k, _lo, _hi, _zh, _en in (
+        ("max_concurrent_tasks", 1, 4, "链接队列并发数", "Link queue concurrency"),
+        ("auto_resume_max", 0, 10, "失败任务自动重试次数", "Auto-retry failed tasks count"),
+    ):
+        try:
+            _iv = int(cfg.get(_k))
+            if not (_lo <= _iv <= _hi):
+                errs.append(_i18n.pickf(lg, "{label}必须在 {lo}–{hi} 之间", "{label} must be between {lo} and {hi}",
+                                        label=_i18n.pick(lg, _zh, _en), lo=_lo, hi=_hi))
+        except Exception:
+            errs.append(_i18n.pickf(lg, "{label}必须是数字", "{label} must be a number", label=_i18n.pick(lg, _zh, _en)))
+    for _wd in _norm_watch_dirs(cfg.get("watch_dirs", "")):
+        if os.path.exists(_wd) and not os.path.isdir(_wd):
+            errs.append(_i18n.pickf(lg, "目录监控路径不是文件夹：{v}", "Watch folder path is not a folder: {v}", v=_wd[:120]))
     # ---- v4.0.0 高级选项校验（v4.9.0：高级功能总开关关闭时跳过，运行时按推荐默认执行） ----
     if not feature_on(cfg, "advanced_features"):
         return errs
@@ -1328,6 +1454,26 @@ def save_runtime_settings(cfg):
             data["custom_format"] = _fmt_policy.norm_custom_format(cfg.get("custom_format"))
         if "proxy_mode" in cfg:
             data["proxy_mode"] = _norm_proxy_mode(cfg.get("proxy_mode"))
+        _pp_keys = ("post_container", "post_audio_only", "post_video_codec", "post_audio_codec",
+                    "post_audio_bitrate", "burn_subtitles", "embed_subtitles", "embed_cover",
+                    "embed_metadata", "bili_danmaku", "remove_source")
+        if any(k in cfg for k in _pp_keys):
+            data["postprocess"] = _norm_postprocess_cfg(cfg)
+        if "global_rate_limit_kb" in cfg:
+            try:
+                _rate = float(cfg.get("global_rate_limit_kb") or 0)
+                if _rate <= 0:
+                    _rate = 0.0
+                _pf = cfg.get("feature_flags") if isinstance(cfg.get("feature_flags"), dict) else {}
+                if str(cfg.get("capture_mode") or "normal") == "safe" and _pf.get("safe_limit_rate", True):
+                    _rate = min(_rate, 1024.0) if _rate > 0 else 1024.0
+                data["global_rate_limit_kb"] = _rate
+            except Exception:
+                pass
+        for _k in ("active_account_profile", "live_merge_segments", "live_record_chat",
+                   "live_replay_fallback", "auto_resume_failed", "auto_resume_max"):
+            if _k in cfg:
+                data[_k] = cfg.get(_k)
         if "sniff_queue_mode" in cfg or (_ff_present and not _adv_on):
             data["sniff_queue_mode"] = (_norm_sniff_queue_mode(cfg.get("sniff_queue_mode"))
                                          if _adv_on else "auto")
@@ -3947,6 +4093,40 @@ def _worker_env(out_dir, upstream="", cfg=None):
         env["DY_DL_RETRY_BACKOFF_MS"] = str(_dl_p["dl_retry_backoff_ms"])
         env["DY_DL_PARALLEL_CONNECTIONS"] = str(_dl_p["dl_parallel_connections"])
         env["DY_DL_MIN_PART_MB"] = str(_dl_p["dl_min_part_mb"])
+        # v5.1.0：后处理 / 全局限速 / 账号 / 直播增强 / 自动续跑
+        _pp_o = _norm_postprocess_cfg(cfg or {})
+        env["DY_PP_CONTAINER"] = _pp_o.get("post_container", "auto")
+        env["DY_PP_AUDIO_ONLY"] = "1" if _pp_o.get("post_audio_only") else "0"
+        env["DY_PP_VIDEO_CODEC"] = _pp_o.get("post_video_codec", "copy")
+        env["DY_PP_AUDIO_CODEC"] = _pp_o.get("post_audio_codec", "copy")
+        env["DY_PP_AUDIO_BITRATE"] = _pp_o.get("post_audio_bitrate", "192k")
+        env["DY_PP_BURN_SUBS"] = _pp_o.get("burn_subtitles", "")
+        env["DY_PP_EMBED_SUBS"] = "1" if _pp_o.get("embed_subtitles") else "0"
+        env["DY_PP_EMBED_COVER"] = "1" if _pp_o.get("embed_cover") else "0"
+        env["DY_PP_EMBED_METADATA"] = "1" if _pp_o.get("embed_metadata") else "0"
+        env["DY_PP_BILI_DANMAKU"] = "1" if _pp_o.get("bili_danmaku") else "0"
+        env["DY_PP_REMOVE_SOURCE"] = "1" if _pp_o.get("remove_source") else "0"
+        try:
+            import download_limits as _dlim
+            env["DY_GLOBAL_RATE_KB"] = str(_dlim.effective_rate_kb(
+                cfg or {}, feature_flags_from_cfg(cfg) if cfg is not None else None,
+                _norm_capture_mode((cfg or {}).get("capture_mode", "normal"))))
+        except Exception:
+            env["DY_GLOBAL_RATE_KB"] = "0"
+        env["DY_ACTIVE_ACCOUNT_PROFILE"] = str((cfg or {}).get("active_account_profile") or "").strip()
+        try:
+            import auth_profiles as _acc
+            env["DY_ACCOUNT_PROFILES_FILE"] = _acc.profiles_path()
+        except Exception:
+            pass
+        env["DY_LIVE_MERGE_SEGMENTS"] = "1" if bool((cfg or {}).get("live_merge_segments", True)) else "0"
+        env["DY_LIVE_RECORD_CHAT"] = "1" if bool((cfg or {}).get("live_record_chat", True)) else "0"
+        env["DY_LIVE_REPLAY_FALLBACK"] = "1" if bool((cfg or {}).get("live_replay_fallback", True)) else "0"
+        env["DY_AUTO_RESUME_FAILED"] = "1" if bool((cfg or {}).get("auto_resume_failed", False)) else "0"
+        try:
+            env["DY_AUTO_RESUME_MAX"] = str(max(0, min(10, int((cfg or {}).get("auto_resume_max", 2)))))
+        except Exception:
+            env["DY_AUTO_RESUME_MAX"] = "2"
     except Exception:
         pass
     try:

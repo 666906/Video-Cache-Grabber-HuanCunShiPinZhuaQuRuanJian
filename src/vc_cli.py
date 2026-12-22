@@ -355,6 +355,182 @@ def cmd_mcp(args):
     return vc_mcp.main()
 
 
+def cmd_accounts(args):
+    """v5.1.0：多账号 / Cookie / 请求头管理（列表默认脱敏）。"""
+    import auth_profiles as ap
+    act = getattr(args, "action", "list") or "list"
+    try:
+        if act == "list":
+            out = [ap.redact_profile(p) for p in ap.load_profiles()]
+            print(json.dumps({"ok": True, "profiles": out, "total": len(out)}, ensure_ascii=False, indent=2))
+            return 0
+        if act == "add":
+            cookie = getattr(args, "cookie", "") or ""
+            if getattr(args, "cookie_file", ""):
+                with open(args.cookie_file, "r", encoding="utf-8-sig", errors="replace") as f:
+                    cookie = f.read(200000)
+            headers = {}
+            for h in (getattr(args, "header", None) or []):
+                headers.update(ap.parse_headers(h))
+            raw = {"name": getattr(args, "name", "") or "", "domains": getattr(args, "domains", "") or "",
+                   "cookie": cookie, "headers": headers, "user_agent": getattr(args, "user_agent", "") or "",
+                   "note": getattr(args, "note", "") or ""}
+            prof = ap.add_profile(raw)
+            print(json.dumps({"ok": True, "profile": ap.redact_profile(prof)}, ensure_ascii=False, indent=2))
+            return 0
+        if act == "delete":
+            ok = ap.delete_profile(getattr(args, "id", "") or "")
+            print(json.dumps({"ok": bool(ok)}, ensure_ascii=False))
+            return 0 if ok else 1
+        if act == "import":
+            with open(getattr(args, "file", ""), "r", encoding="utf-8-sig", errors="replace") as f:
+                text = f.read(2 * 1024 * 1024)
+            saved = ap.import_netscape(text, name_prefix=getattr(args, "name", "") or "导入")
+            out = [ap.redact_profile(p) for p in saved]
+            print(json.dumps({"ok": True, "imported": len(out), "profiles": out}, ensure_ascii=False, indent=2))
+            return 0
+        if act == "export":
+            text = ap.export_netscape(only_profile_id=getattr(args, "id", "") or "")
+            dest = getattr(args, "out", "") or ""
+            if dest:
+                with open(os.path.abspath(os.path.expanduser(dest)), "w", encoding="utf-8") as f:
+                    f.write(text)
+                print(json.dumps({"ok": True, "file": os.path.abspath(os.path.expanduser(dest))}, ensure_ascii=False))
+            else:
+                sys.stdout.write(text)
+            return 0
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": repr(e)[:300]}, ensure_ascii=False))
+        return 1
+    print(json.dumps({"ok": False, "error": "未知操作：" + str(act)}, ensure_ascii=False))
+    return 2
+
+
+def cmd_schedules(args):
+    """v5.1.0：定时任务管理；run-due 立即执行所有到期计划。"""
+    import automation as auto
+    act = getattr(args, "action", "list") or "list"
+    try:
+        if act == "list":
+            items = auto.load_schedules()
+            print(json.dumps({"ok": True, "schedules": items, "total": len(items)}, ensure_ascii=False, indent=2))
+            return 0
+        if act == "add":
+            raw = {"url": getattr(args, "url", "") or "", "at": getattr(args, "at", "") or "",
+                   "repeat": getattr(args, "repeat", "") or "once",
+                   "priority": getattr(args, "priority", "") or "normal",
+                   "title": getattr(args, "title", "") or "",
+                   "profile": getattr(args, "profile", "") or ""}
+            if getattr(args, "weekday", None) is not None:
+                raw["weekday"] = args.weekday
+            s = auto.add_schedule(raw)
+            print(json.dumps({"ok": True, "schedule": s}, ensure_ascii=False, indent=2))
+            return 0
+        if act == "delete":
+            ok = auto.delete_schedule(getattr(args, "id", "") or "")
+            print(json.dumps({"ok": bool(ok)}, ensure_ascii=False))
+            return 0 if ok else 1
+        if act == "run-due":
+            due = auto.collect_due_schedules()
+            cfg = _build_cfg(args)
+            os.makedirs(cfg["link_dir"], exist_ok=True)
+            results = []
+            for i, s in enumerate(due):
+                res = _download_one(s["url"], cfg, index=i, total=len(due), quiet=True)
+                res["schedule_id"] = s.get("id", "")
+                results.append(res)
+            out = {"ok": all(r.get("ok") for r in results), "total": len(due), "results": results}
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 0
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": repr(e)[:300]}, ensure_ascii=False))
+        return 1
+    print(json.dumps({"ok": False, "error": "未知操作：" + str(act)}, ensure_ascii=False))
+    return 2
+
+
+def cmd_queue(args):
+    """v5.1.0：持久化链接队列（导入/导出/优先级/出队）。"""
+    import automation as auto
+    act = getattr(args, "action", "list") or "list"
+    try:
+        if act == "list":
+            items = auto.load_queue()
+            print(json.dumps({"ok": True, "items": items, "total": len(items)}, ensure_ascii=False, indent=2))
+            return 0
+        if act == "add":
+            items = auto.load_queue()
+            items, item = auto.queue_add(items, {"url": getattr(args, "url", "") or "",
+                                                 "priority": getattr(args, "priority", "") or "normal",
+                                                 "title": getattr(args, "title", "") or ""})
+            if not item:
+                print(json.dumps({"ok": False, "error": "无效链接"}, ensure_ascii=False))
+                return 2
+            auto.save_queue(items)
+            print(json.dumps({"ok": True, "item": item, "total": len(items)}, ensure_ascii=False, indent=2))
+            return 0
+        if act == "import":
+            src = getattr(args, "file", "") or ""
+            got = auto.import_links_file(src)
+            items = auto.load_queue()
+            added = 0
+            for it in got:
+                items, item = auto.queue_add(items, {"url": it["url"], "priority": it.get("priority") or "normal",
+                                                     "title": it.get("title") or ""})
+                if item:
+                    added += 1
+            auto.save_queue(items)
+            print(json.dumps({"ok": True, "imported": added, "total": len(items)}, ensure_ascii=False))
+            return 0
+        if act == "export":
+            dest = os.path.abspath(os.path.expanduser(getattr(args, "out", "") or "queue.csv"))
+            n = auto.export_links_csv(dest, auto.load_queue())
+            print(json.dumps({"ok": True, "exported": n, "file": dest}, ensure_ascii=False))
+            return 0
+        if act == "pop":
+            items, item = auto.queue_pop_next(auto.load_queue())
+            auto.save_queue(items)
+            print(json.dumps({"ok": bool(item), "item": item, "remaining": len(items)}, ensure_ascii=False, indent=2))
+            return 0 if item else 1
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": repr(e)[:300]}, ensure_ascii=False))
+        return 1
+    print(json.dumps({"ok": False, "error": "未知操作：" + str(act)}, ensure_ascii=False))
+    return 2
+
+
+def cmd_import_links(args):
+    """v5.1.0：读取 .csv/.txt/.url 清单并可选导出为标准 CSV。"""
+    import automation as auto
+    try:
+        items = auto.import_links_file(getattr(args, "file", "") or "")
+        if getattr(args, "out", ""):
+            dest = os.path.abspath(os.path.expanduser(args.out))
+            auto.export_links_csv(dest, items)
+            print(json.dumps({"ok": True, "imported": len(items), "file": dest,
+                              "items": items}, ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps({"ok": True, "imported": len(items), "items": items}, ensure_ascii=False, indent=2))
+        return 0
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": repr(e)[:300]}, ensure_ascii=False))
+        return 1
+
+
+def cmd_export_records(args):
+    import automation as auto
+    import task_store
+    try:
+        recs = task_store.load_tasks(limit=5000)
+        dest = os.path.abspath(os.path.expanduser(getattr(args, "out", "") or "records.csv"))
+        n = auto.export_records_csv(dest, recs)
+        print(json.dumps({"ok": True, "exported": n, "file": dest}, ensure_ascii=False))
+        return 0
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": repr(e)[:300]}, ensure_ascii=False))
+        return 1
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="vc_cli", description="缓存视频抓取软件命令行 / Video Cache Grabber CLI")
     sub = p.add_subparsers(dest="cmd")
@@ -406,6 +582,54 @@ def build_parser():
     m2 = sub.add_parser("media", parents=[common], help="非标准媒体适配：公众号文章/普通音乐页/图片图集")
     m2.add_argument("url")
     m2.set_defaults(func=cmd_media)
+
+    # v5.1.0：多账号 / Cookie / 请求头管理
+    acc = sub.add_parser("accounts", help="多账号与 Cookie/请求头管理（list/add/delete/import/export）")
+    acc.add_argument("action", nargs="?", default="list", choices=["list", "add", "delete", "import", "export"])
+    acc.add_argument("--id", default="", help="账号 ID（delete/export 使用）")
+    acc.add_argument("--name", default="", help="账号名称")
+    acc.add_argument("--domains", default="", help="适用域名，逗号分隔，如 bilibili.com,douyin.com")
+    acc.add_argument("--cookie", default="", help="Cookie 字符串")
+    acc.add_argument("--cookie-file", default="", help="从文件读取 Cookie（可配合 Netscape 导入）")
+    acc.add_argument("--header", action="append", default=[], help="手动请求头，如 'Referer: https://...'（可多次）")
+    acc.add_argument("--user-agent", default="", help="自定义 User-Agent")
+    acc.add_argument("--note", default="", help="备注")
+    acc.add_argument("--file", default="", help="导入的 Netscape cookies.txt 文件")
+    acc.add_argument("-o", "--out", default="", help="导出文件路径（export）")
+    acc.set_defaults(func=cmd_accounts)
+
+    # v5.1.0：定时计划
+    sch = sub.add_parser("schedules", help="定时下载计划（list/add/delete/run-due）")
+    sch.add_argument("action", nargs="?", default="list", choices=["list", "add", "delete", "run-due"])
+    sch.add_argument("--id", default="", help="计划 ID")
+    sch.add_argument("--url", default="", help="下载链接")
+    sch.add_argument("--at", default="", help="时间：HH:MM / YYYY-MM-DD HH:MM / ISO8601")
+    sch.add_argument("--repeat", default="once", choices=["once", "daily", "weekly"])
+    sch.add_argument("--weekday", type=int, default=None, help="每周几（0=周一 … 6=周日）")
+    sch.add_argument("--priority", default="normal", choices=["high", "normal", "low"])
+    sch.add_argument("--title", default="")
+    sch.add_argument("--profile", default="", help="指定账号 ID")
+    sch.add_argument("-o", "--out", default="", help="run-due 时的输出目录")
+    sch.set_defaults(func=cmd_schedules)
+
+    # v5.1.0：持久化队列
+    qu = sub.add_parser("queue", help="持久化链接队列（list/add/import/export/pop）")
+    qu.add_argument("action", nargs="?", default="list", choices=["list", "add", "import", "export", "pop"])
+    qu.add_argument("--url", default="")
+    qu.add_argument("--title", default="")
+    qu.add_argument("--priority", default="normal", choices=["high", "normal", "low"])
+    qu.add_argument("--file", default="")
+    qu.add_argument("-o", "--out", default="")
+    qu.set_defaults(func=cmd_queue)
+
+    il = sub.add_parser("import-links", help="读取 .csv/.txt/.url 链接清单并可选导出标准 CSV")
+    il.add_argument("file")
+    il.add_argument("-o", "--out", default="")
+    il.set_defaults(func=cmd_import_links)
+
+    er = sub.add_parser("export-records", help="把任务中心记录导出为 CSV")
+    er.add_argument("-o", "--out", default="records.csv")
+    er.set_defaults(func=cmd_export_records)
 
     s = sub.add_parser("serve", help="启动本地 HTTP API 服务（默认仅监听 127.0.0.1）")
     s.add_argument("--host", default="127.0.0.1")

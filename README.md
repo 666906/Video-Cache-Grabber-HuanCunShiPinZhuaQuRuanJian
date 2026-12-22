@@ -9,12 +9,25 @@
 > This project is for personal, educational and non-commercial use only. **Any commercial use is strictly prohibited** without prior written permission, including resale, paid distribution, paid services, advertising or monetization, commercial deployment, and integration into commercial products.
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
-![Version](https://img.shields.io/badge/version-v5.0.5-green)
+![Version](https://img.shields.io/badge/version-v5.1.0-green)
 ![License](https://img.shields.io/badge/license-Non--Commercial-red)
 
 ---
 
 ## 中文
+
+### v5.1.0 更新摘要（功能缺口 1/3/4/5/6/7/9 全量补齐）
+
+- **活跃任务暂停/恢复与全局限速**：任务中心支持暂停/恢复（挂起 yt-dlp/ffmpeg 进程树、暂停期间直播看门狗不计超时、恢复平移计时）；新增全局令牌桶限速与并发上限，直链、yt-dlp、HLS/DASH 修复统一生效，安全模式限速同时存在时取更严格值。
+- **深层媒体嗅探增强**：fetch/XHR 响应体自动扫描 JSON/文本/JS/XML 中的媒体 URL；新增 MSE 流式录制重建（`appendBuffer` 顺序上传、`endOfStream`/`pagehide` 收尾、服务端流式追加封装），上传总量上限提升到 2GB。
+- **后处理转码管线**：支持封装转换、视频/音频编码与码率、仅音频提取、外挂/内嵌字幕、封面、元数据、可选删除源文件、B 站弹幕（XML→ASS）；ffmpeg 封装可取消，失败保留原文件，已防护重复后处理（无 `_post_post`），B 站弹幕可正确解析 bvid。
+- **多账号与登录态管理**：账号档案（Cookie/请求头/UA/适用域名）、Netscape 导入导出、脱敏展示；下载请求自动匹配账号头与临时 Cookie 文件；GUI/CLI/API/MCP 全接入。
+- **批量自动化与无人值守**：定时计划（一次/每日/每周）、链接清单导入（txt/csv/url）、失败记录导出 CSV、监视目录自动收录并归档、持久化优先级队列、失败任务自动续跑、托盘后台驻留。
+- **直播增强**：B 站弹幕记录（`.chat.jsonl`/`.chat.txt`、自动去重）、分段录制结束自动无损合并（`_merged`，失败回退最后一段）、直播疑似结束时可选回看兜底。
+- **CLI/API/MCP 与 GUI**：新增账号/定时/队列/配置等子命令、REST 端点与 MCP 工具；设置页新增限速并发、后处理、直播增强、目录监控、账号与定时卡片及导入/导出按钮。
+- **验证**：`tests/test_v510_features.py` 19 项、离屏 GUI 检查、两轮全量 pytest **774 passed**、`pyflakes` 零告警、PyInstaller 打包/桌面部署/`--smoke` 与 GitHub Release v5.1.0 发布全部完成；按要求本轮未跑海外代理真实联网测试。
+
+---
 
 ### v5.0.5 更新摘要（全量逻辑审计与同类隐患清零）
 
@@ -461,6 +474,19 @@
 ---
 
 ## English
+
+### What's New in v5.1.0 (feature gaps 1/3/4/5/6/7/9 delivered)
+
+- **Pause/resume active tasks and global throttling**: pause/resume suspends the yt-dlp/ffmpeg process tree and blocks download chunks; live watchdogs ignore idle/hard timeouts while paused and shift timers on resume. A global token-bucket limiter and concurrent-task cap apply to direct downloads, yt-dlp `--limit-rate`, and HLS/DASH repair reads, taking the stricter rate when safe-mode throttling is also set.
+- **Deep sniff enhancements**: fetch/XHR response bodies are scanned for media URLs in JSON/text/JS/XML; MSE stream reconstruction uploads `appendBuffer` chunks in order and finalizes on `endOfStream`/`pagehide` via server-side streaming append (2 GB total cap).
+- **Post-processing pipeline**: container/codec/bitrate conversion, audio-only extraction, external/embedded subtitles, cover, metadata, optional source removal and Bilibili danmaku (XML→ASS); cancellable ffmpeg, source preserved on failure, duplicate post-processing prevented (no `_post_post`), and page info passed so Bilibili danmaku resolves bvid.
+- **Account profiles**: cookie/header/UA/domain-scoped profiles, Netscape import/export, redacted display, per-domain request headers and temporary yt-dlp cookies; wired into GUI, CLI, API and MCP.
+- **Batch automation and unattended mode**: one-off/daily/weekly schedules, link-list import (txt/csv/url), failed-record CSV export, watch folders (auto-ingest and move to `processed/`), persistent priority queue, auto-resume failed jobs and tray background residency.
+- **Live enhancements**: Bilibili live chat recording (`.chat.jsonl`/`.chat.txt`, deduplicated), automatic lossless segment merge (`_merged`, falls back to last segment on failure) and optional replay fallback when a live stream appears to have ended.
+- **CLI/API/MCP and GUI**: new account/schedule/queue/config commands, REST endpoints and MCP tools; settings page adds throttling/concurrency, post-processing, live, watch-folder, account and schedule cards plus import/export buttons.
+- **Verification**: 19 new tests in `tests/test_v510_features.py`, offscreen GUI check, two full pytest runs (**774 passed**), `pyflakes` clean, PyInstaller build/desktop deployment/`--smoke` and GitHub Release v5.1.0. Overseas proxy live tests were skipped as requested.
+
+---
 
 ### What's New in v5.0.5 (full logic audit and same-class bug fixes)
 

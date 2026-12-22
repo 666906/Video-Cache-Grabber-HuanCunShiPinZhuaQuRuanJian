@@ -69,6 +69,72 @@ _TOOLS = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "vcg_accounts",
+        "description": "多账号/Cookie/请求头管理（v5.1.0）：list 列出脱敏账号；add 添加账号（name/domains/cookie/headers）；delete 按 id 删除。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "add", "delete"]},
+                "id": {"type": "string"},
+                "name": {"type": "string"},
+                "domains": {"type": "string", "description": "适用域名，逗号分隔"},
+                "cookie": {"type": "string", "description": "Cookie 字符串（明文，仅本机保存）"},
+                "headers": {"type": "object", "description": "手动请求头键值"},
+                "user_agent": {"type": "string"},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "vcg_schedules",
+        "description": "定时下载计划（v5.1.0）：list/add/delete。add 需要 url 与 at（HH:MM / YYYY-MM-DD HH:MM / ISO8601）及 repeat(once/daily/weekly)。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "add", "delete"]},
+                "id": {"type": "string"},
+                "url": {"type": "string"},
+                "at": {"type": "string"},
+                "repeat": {"type": "string", "enum": ["once", "daily", "weekly"]},
+                "weekday": {"type": "integer", "minimum": 0, "maximum": 6},
+                "priority": {"type": "string", "enum": ["high", "normal", "low"]},
+                "title": {"type": "string"},
+                "profile": {"type": "string"},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "vcg_queue",
+        "description": "持久化链接队列（v5.1.0）：list/add/pop。按 high/normal/low 优先级出队。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "add", "pop"]},
+                "url": {"type": "string"},
+                "priority": {"type": "string", "enum": ["high", "normal", "low"]},
+                "title": {"type": "string"},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "vcg_config",
+        "description": "读取或更新轻量运行设置（全局限速/并发/后处理/直播增强/自动重试）。action=get 读取，action=set 按 values 更新（保存前校验）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["get", "set"]},
+                "values": {"type": "object", "description": "要更新的设置键值，如 {global_rate_limit_kb: 2048, post_audio_only: true}"},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -145,6 +211,79 @@ def call_tool(name, args):
         return _text_result(json.dumps({"ok": bool(ok), "message": str(msg or "")[:500],
                                         "file": str(fp or ""), "elapsed": round(time.time() - t0, 2)},
                                        ensure_ascii=False), not bool(ok))
+    if name == "vcg_accounts":
+        import auth_profiles as ap
+        act = str(args.get("action") or "list")
+        if act == "list":
+            items = [ap.redact_profile(p) for p in ap.load_profiles()]
+            return _text_result(json.dumps({"ok": True, "profiles": items}, ensure_ascii=False))
+        if act == "add":
+            prof = ap.add_profile({"name": args.get("name", ""), "domains": args.get("domains", ""),
+                                   "cookie": args.get("cookie", ""), "headers": args.get("headers") or {},
+                                   "user_agent": args.get("user_agent", "")})
+            return _text_result(json.dumps({"ok": True, "profile": ap.redact_profile(prof)}, ensure_ascii=False))
+        if act == "delete":
+            ok = ap.delete_profile(str(args.get("id") or ""))
+            return _text_result(json.dumps({"ok": bool(ok)}, ensure_ascii=False), not ok)
+    if name == "vcg_schedules":
+        import automation as auto
+        act = str(args.get("action") or "list")
+        if act == "list":
+            return _text_result(json.dumps({"ok": True, "schedules": auto.load_schedules()}, ensure_ascii=False))
+        if act == "add":
+            raw = {k: args.get(k) for k in ("url", "at", "repeat", "priority", "title", "profile") if k in args}
+            if args.get("weekday") is not None:
+                raw["weekday"] = args["weekday"]
+            s = auto.add_schedule(raw)
+            return _text_result(json.dumps({"ok": True, "schedule": s}, ensure_ascii=False))
+        if act == "delete":
+            ok = auto.delete_schedule(str(args.get("id") or ""))
+            return _text_result(json.dumps({"ok": bool(ok)}, ensure_ascii=False), not ok)
+    if name == "vcg_queue":
+        import automation as auto
+        act = str(args.get("action") or "list")
+        if act == "list":
+            items = auto.load_queue()
+            return _text_result(json.dumps({"ok": True, "items": items}, ensure_ascii=False))
+        if act == "add":
+            items, item = auto.queue_add(auto.load_queue(), {"url": args.get("url", ""),
+                                                             "priority": args.get("priority", "normal"),
+                                                             "title": args.get("title", "")})
+            if not item:
+                return _text_result(json.dumps({"ok": False, "error": "invalid url"}, ensure_ascii=False), True)
+            auto.save_queue(items)
+            return _text_result(json.dumps({"ok": True, "item": item}, ensure_ascii=False))
+        if act == "pop":
+            items, item = auto.queue_pop_next(auto.load_queue())
+            auto.save_queue(items)
+            return _text_result(json.dumps({"ok": bool(item), "item": item}, ensure_ascii=False), not bool(item))
+    if name == "vcg_config":
+        act = str(args.get("action") or "get")
+        allowed = {"global_rate_limit_kb", "max_concurrent_tasks", "link_format", "video_quality",
+                   "video_codec", "custom_format", "proxy_mode", "post_container", "post_audio_only",
+                   "post_video_codec", "post_audio_codec", "post_audio_bitrate", "burn_subtitles",
+                   "embed_subtitles", "embed_cover", "embed_metadata", "bili_danmaku", "remove_source",
+                   "live_merge_segments", "live_record_chat", "live_replay_fallback",
+                   "auto_resume_failed", "auto_resume_max", "active_account_profile"}
+        cfg = core.load_config()
+        if act == "get":
+            return _text_result(json.dumps({"ok": True, "config": {k: cfg.get(k) for k in sorted(allowed)}},
+                                           ensure_ascii=False))
+        if act == "set":
+            vals = args.get("values") if isinstance(args.get("values"), dict) else {}
+            for k in list(vals.keys()):
+                if k in allowed:
+                    cfg[k] = vals[k]
+            errs = core.validate_config(cfg)
+            if errs:
+                return _text_result(json.dumps({"ok": False, "error": "; ".join(errs)[:400]}, ensure_ascii=False), True)
+            core.save_config(cfg)
+            try:
+                core.save_runtime_settings(cfg)
+            except Exception:
+                pass
+            return _text_result(json.dumps({"ok": True, "saved": sorted(k for k in vals if k in allowed)},
+                                           ensure_ascii=False))
     if name == "vcg_tasks":
         try:
             limit = max(1, min(200, int(args.get("limit") or 30)))

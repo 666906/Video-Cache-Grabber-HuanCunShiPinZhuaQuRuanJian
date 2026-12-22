@@ -181,6 +181,10 @@ def _http_get(url, headers=None, proxy="", timeout=20.0, max_bytes=256 * 1024 * 
                                              urllib.request.ProxyHandler({}))
     req = urllib.request.Request(url, headers=hdrs)
     last = None
+    try:
+        from download_limits import read_chunk as _rl_read
+    except Exception:
+        _rl_read = None
     for attempt in range(3):
         try:
             with opener.open(req, timeout=timeout) as resp:
@@ -196,7 +200,7 @@ def _http_get(url, headers=None, proxy="", timeout=20.0, max_bytes=256 * 1024 * 
                     raise HlsRepairError("响应过大（%d 字节）" % clen)
                 buf = bytearray()
                 while True:
-                    chunk = resp.read(65536)
+                    chunk = _rl_read(resp, 65536) if _rl_read else resp.read(65536)
                     if not chunk:
                         break
                     buf.extend(chunk)

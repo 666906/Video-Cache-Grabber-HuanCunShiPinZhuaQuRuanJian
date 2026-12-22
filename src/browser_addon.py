@@ -271,7 +271,7 @@ _DEFAULT_DEEP_SNIFF_HOSTS = (
 DEEP_SNIFF_RULES_FILE = os.path.join(ROOT, "deep_sniff_hosts.txt")
 _DEEP_SNIFF_CACHE = {"key": "init", "rules": None, "logged": {}, "diag": {}}
 _DEEP_SNIFF_MAX_UPLOAD = 16 * 1024 * 1024          # 单个分片请求上限（JS 端按 8MB 切片）
-_DEEP_SNIFF_MAX_TOTAL_UPLOAD = 512 * 1024 * 1024    # MediaRecorder 兜底单文件上限
+_DEEP_SNIFF_MAX_TOTAL_UPLOAD = 2048 * 1024 * 1024    # 深度嗅探单文件上限（MediaRecorder/MSE 兜底，v5.1.0 提升至 2GB）
 _DEEP_SNIFF_MAX_REPORT = 128 * 1024
 _DEEP_UPLOAD_DIR = os.path.join(ROOT, "deep_uploads")
 
@@ -474,9 +474,10 @@ _DEEP_SNIFF_JS = r"""(function () {
   window.__dyDeepSniffLoaded = true;
   var REPORT = "/__dy_deep_report";
   var UPLOAD = "/__dy_deep_upload";
-  var MAX_UPLOAD = 256 * 1024 * 1024;
+  var MAX_UPLOAD = 1024 * 1024 * 1024;
   var UPLOAD_CHUNK = 8 * 1024 * 1024;
   var nativeFetch = (typeof window.fetch === "function") ? window.fetch.bind(window) : null;
+  var mseRecorders = [];
   var seen = {};
   var pending = [];
   var allFound = {};
@@ -541,12 +542,81 @@ _DEEP_SNIFF_JS = r"""(function () {
       return s;
     } catch (e) { return String(Date.now()) + Math.floor(Math.random() * 1e9); }
   }
+  function scanText(t, via) {
+    if (!t || typeof t !== "string" || t.length > 600000) return;
+    var found = 0;
+    try {
+      var m;
+      var re = /(?:https?:)?\/\/[^\s"'<>\\]+?\.(?:m3u8|mpd|mp4|m4v|webm|flv|mov|mkv)(?:\?[^\s"'<>\\]*)?/gi;
+      while ((m = re.exec(t)) && found < 30) { add(m[0], via); found++; }
+      if (t.indexOf("\\/") >= 0) {
+        var t2 = t.replace(/\\\//g, "/");
+        var re2 = /https?:\/\/[^\s"'<>\\]+?\.(?:m3u8|mpd|mp4|m4v|webm|flv|mov|mkv)(?:\?[^\s"'<>\\]*)?/gi;
+        while ((m = re2.exec(t2)) && found < 60) { add(m[0], via); found++; }
+      }
+    } catch (e) {}
+  }
+  function baseUploadQs(ext) {
+    return "ext=" + encodeURIComponent(ext || "webm") +
+      "&page=" + encodeURIComponent(location.href) +
+      "&title=" + encodeURIComponent(String(document.title || "").slice(0, 120));
+  }
+  function mseMimeInfo(mime) {
+    var t = String(mime || "").toLowerCase();
+    var ext = t.indexOf("webm") >= 0 ? "webm" : ((t.indexOf("mp4") >= 0 || t.indexOf("m4s") >= 0) ? "mp4" : "ts");
+    var ctype = /^(video|audio)\//.test(t) ? String(mime || "").split(";")[0] : "video/mp4";
+    return { ext: ext, ctype: ctype };
+  }
+  function makeMseUploader(mime) {
+    var info = mseMimeInfo(mime);
+    var uid = makeUploadId();
+    var idx = 0;
+    var stopped = false;
+    var bytes = 0;
+    var chain = Promise.resolve();
+    var api = {
+      send: function (buf) {
+        if (stopped || !buf || idx > 20000) return;
+        var n = 0;
+        try { n = (buf.byteLength || buf.length || (buf.size || 0)); } catch (e) {}
+        if (n <= 0 || bytes + n > MAX_UPLOAD) return;
+        var myIdx = idx++;
+        bytes += n;
+        try {
+          var body = (typeof Blob !== "undefined" && buf instanceof Blob) ? buf : new Blob([buf], { type: info.ctype });
+          var u = UPLOAD + "?" + baseUploadQs(info.ext) + "&upload_id=" + uid + "&stream=1&chunk_index=" + myIdx;
+          chain = chain.then(function () {
+            return nativeFetch(u, { method: "POST", headers: { "Content-Type": info.ctype }, body: body, credentials: "same-origin" });
+          }).catch(function () {});
+        } catch (e) {}
+      },
+      finish: function (useBeacon) {
+        if (stopped) return;
+        stopped = true;
+        if (idx <= 0) return;
+        var fqi = idx;
+        function doFinish() {
+          try {
+            var u = UPLOAD + "?" + baseUploadQs(info.ext) + "&upload_id=" + uid + "&stream=1&chunk_index=" + fqi + "&finish=1";
+            if (useBeacon && navigator.sendBeacon) {
+              navigator.sendBeacon(u, new Blob([], { type: info.ctype }));
+              return;
+            }
+            if (nativeFetch) nativeFetch(u, { method: "POST", headers: { "Content-Type": info.ctype }, body: new Blob([], { type: info.ctype }), credentials: "same-origin", keepalive: true }).catch(function () {});
+          } catch (e) {}
+        }
+        if (useBeacon) doFinish();
+        else { try { chain = chain.then(doFinish).catch(function () {}); } catch (e) { doFinish(); } }
+      }
+    };
+    mseRecorders.push(api);
+    if (mseRecorders.length > 12) mseRecorders.shift();
+    return api;
+  }
   function uploadBlob(blob, ext) {
     if (!nativeFetch || !blob || blob.size < 1024 || blob.size > MAX_UPLOAD) return;
     try {
-      var qs = "ext=" + encodeURIComponent(ext || "webm") +
-        "&page=" + encodeURIComponent(location.href) +
-        "&title=" + encodeURIComponent(String(document.title || "").slice(0, 120));
+      var qs = baseUploadQs(ext);
       var mime = blob.type || "video/webm";
       if (blob.size <= UPLOAD_CHUNK) {
         nativeFetch(UPLOAD + "?" + qs, {
@@ -614,7 +684,22 @@ _DEEP_SNIFF_JS = r"""(function () {
           var fu = (typeof input === "string") ? input : ((input && input.url) || "");
           if (fu && fu.indexOf(REPORT) < 0 && fu.indexOf(UPLOAD) < 0) add(fu, "fetch");
         } catch (e) {}
-        return origFetch.apply(this, arguments);
+        var ret = origFetch.apply(this, arguments);
+        try {
+          if (ret && typeof ret.then === "function") {
+            ret.then(function (resp) {
+              try {
+                if (!resp || !resp.clone || !resp.headers) return;
+                var ct = String(resp.headers.get("content-type") || "").toLowerCase();
+                var cl = parseInt(resp.headers.get("content-length") || "0", 10) || 0;
+                if (cl > 600000) return;
+                if (!(ct.indexOf("json") >= 0 || ct.indexOf("text") >= 0 || ct.indexOf("javascript") >= 0 || ct.indexOf("xml") >= 0)) return;
+                resp.clone().text().then(function (t) { scanText(t, "fetch-body"); }).catch(function () {});
+              } catch (e) {}
+            }).catch(function () {});
+          }
+        } catch (e) {}
+        return ret;
       };
     }
   } catch (e) {}
@@ -625,6 +710,28 @@ _DEEP_SNIFF_JS = r"""(function () {
         try { if (url) add(url, "xhr"); } catch (e) {}
         return origOpen.apply(this, arguments);
       };
+      var origXSend = XMLHttpRequest.prototype.send;
+      if (typeof origXSend === "function" && !origXSend.__dyDeepWrapped) {
+        var dyXSend = function () {
+          try {
+            var xhr = this;
+            xhr.addEventListener("load", function () {
+              try {
+                var rt = xhr.responseType;
+                if (rt && rt !== "text" && rt !== "json") return;
+                var ct = "";
+                try { ct = String(xhr.getResponseHeader("content-type") || "").toLowerCase(); } catch (e1) {}
+                if (ct && !(ct.indexOf("json") >= 0 || ct.indexOf("text") >= 0 || ct.indexOf("javascript") >= 0 || ct.indexOf("xml") >= 0)) return;
+                var t = (rt === "json") ? JSON.stringify(xhr.response || {}) : String(xhr.responseText || "");
+                if (t) scanText(t, "xhr-body");
+              } catch (e2) {}
+            });
+          } catch (e) {}
+          return origXSend.apply(this, arguments);
+        };
+        dyXSend.__dyDeepWrapped = true;
+        XMLHttpRequest.prototype.send = dyXSend;
+      }
     }
   } catch (e) {}
   try {
@@ -641,12 +748,14 @@ _DEEP_SNIFF_JS = r"""(function () {
         var sb = origAddSB.apply(this, arguments);
         try {
           if (sb && typeof sb.appendBuffer === "function" && !sb.__dyAppendWrapped) {
+            try { sb.__dyRec = makeMseUploader(mime); } catch (e0) {}
             var origAppend = sb.appendBuffer.bind(sb);
             sb.appendBuffer = function (buf) {
               try {
                 var n = (buf && (buf.byteLength || buf.length)) || 0;
                 if (n > 0) {
                   signals.mseBytes = (signals.mseBytes || 0) + n;
+                  if (sb.__dyRec) sb.__dyRec.send(buf);
                   if ((signals.mseBuffers + (signals.mseBytes % 4 === 0 ? 1 : 0)) && !sb.__dyTick) {
                     sb.__dyTick = Date.now();
                     markDirty();
@@ -660,7 +769,26 @@ _DEEP_SNIFF_JS = r"""(function () {
         } catch (e) {}
         return sb;
       };
+      if (MS.prototype.endOfStream && !MS.prototype.endOfStream.__dyDeepWrapped) {
+        var origEOS = MS.prototype.endOfStream;
+        var dyEOS = function () {
+          try {
+            for (var mi = 0; mi < mseRecorders.length; mi++) { try { mseRecorders[mi].finish(false); } catch (e3) {} }
+            mseRecorders = [];
+          } catch (e) {}
+          return origEOS.apply(this, arguments);
+        };
+        dyEOS.__dyDeepWrapped = true;
+        MS.prototype.endOfStream = dyEOS;
+      }
     }
+  } catch (e) {}
+  try {
+    window.addEventListener("pagehide", function () {
+      try {
+        for (var mi = 0; mi < mseRecorders.length; mi++) { try { mseRecorders[mi].finish(true); } catch (e4) {} }
+      } catch (e) {}
+    });
   } catch (e) {}
   try {
     var OrigMR = window.MediaRecorder;
@@ -988,7 +1116,9 @@ def _deep_sniff_handle_upload(flow):
 
         raw = flow.request.content or b""
         size = len(raw)
-        if size <= 0 or size > _DEEP_SNIFF_MAX_UPLOAD:
+        is_stream = q1("stream", "0") == "1"
+        is_finish = q1("finish", "0") == "1"
+        if size > _DEEP_SNIFF_MAX_UPLOAD or (size <= 0 and not (is_stream and is_finish)):
             _deep_synth_response(flow, 413 if size > _DEEP_SNIFF_MAX_UPLOAD else 400,
                                  b'{"ok":false,"error":"too_large_or_empty"}', "application/json; charset=utf-8")
             return
@@ -1018,10 +1148,16 @@ def _deep_sniff_handle_upload(flow):
                 chunks = int(q1("chunks", "0"))
             except Exception:
                 chunk_index, chunks = -1, 0
-            if chunks < 1 or chunks > 512 or chunk_index < 0 or chunk_index >= chunks:
+            if is_stream:
+                # v5.1.0：MSE appendBuffer 连续流式上传——总分片数未知，按到达顺序追加，finish=1 收尾
+                if chunk_index < 0 or chunk_index > 200000:
+                    _deep_synth_response(flow, 400, b'{"ok":false,"error":"bad_chunk"}', "application/json; charset=utf-8")
+                    return
+                chunks = 0
+            elif chunks < 1 or chunks > 512 or chunk_index < 0 or chunk_index >= chunks:
                 _deep_synth_response(flow, 400, b'{"ok":false,"error":"bad_chunk"}', "application/json; charset=utf-8")
                 return
-            is_final = q1("final", "0") == "1"
+            is_final = (q1("final", "0") == "1") or is_finish
             os.makedirs(_DEEP_UPLOAD_DIR, exist_ok=True)
             _deep_sniff_cleanup_uploads()
             part = os.path.join(_DEEP_UPLOAD_DIR, upload_id + ".part")
@@ -1029,7 +1165,7 @@ def _deep_sniff_handle_upload(flow):
             total = size
             err_status, err_body = 0, b""
             with _LOCK:
-                if chunk_index == 0:
+                if chunk_index == 0 and size > 0:
                     if os.path.exists(part):
                         try:
                             os.remove(part)
@@ -1039,7 +1175,8 @@ def _deep_sniff_handle_upload(flow):
                         wf.write(raw)
                     with open(meta_p, "w", encoding="utf-8") as mf:
                         json.dump({"ext": ext, "page_url": page_url, "title": title,
-                                   "site_label": site_label, "chunks": chunks, "total": size}, mf, ensure_ascii=False)
+                                   "site_label": site_label, "chunks": chunks, "total": size,
+                                   "stream": bool(is_stream)}, mf, ensure_ascii=False)
                 else:
                     if not os.path.isfile(part) or not os.path.isfile(meta_p):
                         err_status, err_body = 409, b'{"ok":false,"error":"upload_not_found"}'
@@ -1053,9 +1190,10 @@ def _deep_sniff_handle_upload(flow):
                         total = prev + size
                         if total > _DEEP_SNIFF_MAX_TOTAL_UPLOAD:
                             err_status, err_body = 413, b'{"ok":false,"error":"too_large"}'
-                        else:
+                        elif size > 0:
                             with open(part, "ab") as wf:
                                 wf.write(raw)
+                        if size > 0:
                             try:
                                 meta["total"] = total
                                 with open(meta_p, "w", encoding="utf-8") as mf:
@@ -1070,7 +1208,7 @@ def _deep_sniff_handle_upload(flow):
                 _deep_synth_response(flow, 200, body, "application/json; charset=utf-8")
                 return
             # 最后一片：校验大小并移动到最终输出目录
-            if chunk_index != chunks - 1:
+            if not is_stream and chunk_index != chunks - 1:
                 _deep_synth_response(flow, 400, b'{"ok":false,"error":"final_before_last"}', "application/json; charset=utf-8")
                 return
             if total < 1024:

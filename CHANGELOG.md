@@ -1,5 +1,41 @@
 # Changelog
 
+## v5.1.0（2026-12-23）
+
+> 对比基准：v5.0.5。补齐此前盘点的功能缺口 1/3/4/5/6/7/9：活跃任务暂停续传与全局调度限速、深层媒体嗅探与 MSE/MediaRecorder 补强、后处理转码/音频/字幕/弹幕/封面、多账号登录态与请求头管理、批量自动化与定时/目录监控/持久化队列、直播分段合并与弹幕记录及回看兜底；同步接入 GUI、CLI、API、MCP，并保持下载核心既有路径回退兼容。
+
+### 新增功能
+
+- **活跃任务暂停/恢复与全局调度限速**（`src/browser_worker.py`、`src/download_limits.py`、`src/app_core.py`）：
+  - 新增 `pause_task` / `resume_task` 命令，暂停时挂起 yt-dlp/ffmpeg 进程树并阻塞下载分块；直播录制看门狗在暂停期间不触发空闲/硬超时，恢复后平移计时；任务取消/结束会清理暂停状态。
+  - 新增令牌桶 `GlobalRateLimiter`，支持全局限速（`global_rate_limit_kb`）、并发上限（`max_concurrent_tasks`）；直链并行/单流下载、yt-dlp `--limit-rate`、HLS/DASH 修复读取统一接入；存在安全模式限速时取更严格值；修复通道改为分块读取以响应限速。
+- **深层媒体嗅探增强**（`src/browser_addon.py`）：
+  - 页面脚本 `scanText` 扫描 JSON/文本/JS/XML 响应（fetch/XHR 响应体）中的媒体 URL（含 `\/` 反转义），最多 30/60 条；单次总上传上限提升至 2048MB。
+  - 新增 MSE 流式录制重建：包装 `addSourceBuffer` / `appendBuffer` 按顺序链式上传分片，`endOfStream` 与 `pagehide` 收尾；服务端 `/__dy_deep_upload` 支持 `stream=1` 顺序追加与 `finish=1` 封装，自动进入统计/历史记录。
+  - 修复 `uploadBlob` 与分片上传兼容，保留 CSP strict-dynamic 无 nonce 跳过注入并写诊断日志的保护。
+- **后处理管线**（`src/postprocess.py`、`src/browser_worker.py`）：
+  - 支持封装转换（mp4/mkv/mp3/m4a 等）、视频/音频编码、音频码率、仅音频提取、外挂/内嵌字幕、内嵌封面、元数据写入、可选删除源文件、B 站弹幕（XML→ASS）；ffmpeg 封装可取消，`_POSTPROCESS_DONE` 防止重复后处理（含后处理产物防 `_post_post`），失败保留原文件。
+  - 修复 B 站快速通道与 yt-dlp 通道后处理缺少页面信息导致弹幕拿不到 bvid 的问题。
+- **多账号与登录态管理**（`src/auth_profiles.py`）：
+  - 新增账号档案（`capture/accounts.json`），支持 Cookie/请求头/UA/适用域名、Netscape cookie 导入导出、脱敏展示、按域名匹配请求头；yt-dlp 临时 cookie 文件用后清理；CLI `accounts`、API `/v1/accounts`、MCP `vcg_accounts` 与 GUI 账号对话框接入。
+- **批量自动化与无人值守**（`src/automation.py`、`src/douyin_helper.py`）：
+  - 定时计划（once/daily/weekly，`schedules.json`）、链接清单导入（`.txt/.csv/.url`）、失败记录导出 CSV、监视目录自动收录并移入 `processed/`、持久化优先级队列（high/normal/low）；支持自动续跑失败任务、托盘后台驻留；CLI `schedules/queue/import-links/export-records`、API `/v1/schedules` `/v1/queue` `/v1/queue/pop` `/v1/config`、MCP `vcg_schedules/vcg_queue/vcg_config` 与 GUI 定时/导入/导出对话框接入。
+- **直播增强**（`src/live_extras.py`、`src/browser_worker.py`）：
+  - B 站直播弹幕记录（`<base>.chat.jsonl` 与 `.chat.txt`，自动去重）；分段录制结束后自动无损合并（`_merged`，保留分段，校验失败回退最后一段）；直播失败且疑似已结束时可选回看兜底（yt-dlp），受 `live_merge_segments` / `live_record_chat` / `live_replay_fallback` 开关控制。
+- **CLI / API / MCP 扩展**：`vc_cli.py`、`vc_api.py`、`vc_mcp.py` 新增上述账号、定时、队列、配置、清单导入、记录导出能力。
+- **GUI 设置页新增「账号与自动化」相关卡片**：全局限速/并发、自动续跑、后处理（容器/编码/仅音频/字幕/封面/弹幕/删源）、直播增强、目录监控、账号与定时管理、导入/导出与队列持久化。
+
+### 修复功能
+
+- **后处理防重复与弹幕信息**（`src/browser_worker.py`）：`_apply_postprocess` 将后处理输出路径加入 `_POSTPROCESS_DONE`，外层任务收尾不会再次转码；`_run_ytdlp` 三处调用传入 `webpage_url` 与 `title`，B 站弹幕可从 URL 解析 bvid。
+- **落盘与平台兼容修复**（v5.1.0 开发期）：`auth_profiles._norm_domains` 支持 list；`download_limits.effective_rate_kb` 正确回退 capture_mode；`automation.parse_at` 避免 Windows 1970 时间戳 OSError；`postprocess` 临时文件名扩展名正确推断封装格式与 `_sidecar_subs(auto)`；`live_extras.find_segment_parts` 支持从分段路径反查；GUI `watch_dirs` 换行配置还原；链接清单导入去重与优先级保持。
+- **版本与测试**：`APP_VERSION` 升至 `5.1.0`，高级功能总开关标题同步；新增 `tests/test_v510_features.py` 19 项与离屏 GUI 检查脚本 `tests/v510_gui_offscreen_check.py`，同步受影响的旧版本断言。
+
+### 验证
+
+- 专项 19 项通过；离屏 GUI 检查 `GUI_OFFSCREEN_OK controls=22 queue=3 persisted=3 errors=0 smoke=True`；全量 pytest **774 passed**（两轮复跑一致）；`pyflakes` 零告警；PyInstaller 6.22.3 打包 v5.1.0 便携版 + 源码包，部署桌面并离屏 `--smoke` 验证；GitHub Release v5.1.0 发布（Latest）。
+- 说明：按要求本轮未做海外代理真实联网测试；MSE 真机浏览器录制、B 站直播真实接口仍属后续实机验证项。
+
 ## v5.0.5（2026-12-22）
 
 > 对比基准：v5.0.4。全量复查进程/窗口判定、自动重启/停止恢复、生命周期清理、任务重放、下载确认与 CLI 重试等逻辑，修复与 v5.0.4 浏览器误重启同类的逻辑缺陷；不新增功能开关。

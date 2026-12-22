@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
     QPushButton, QFrame, QTabWidget, QTreeWidget, QTreeWidgetItem, QHeaderView, QTextEdit,
     QLineEdit, QProgressBar, QCheckBox, QComboBox, QSpinBox, QFileDialog, QMessageBox,
     QAbstractItemView, QScrollArea, QSizePolicy, QDialog, QListWidget, QListWidgetItem,
-    QSystemTrayIcon, QMenu, QPlainTextEdit, QDoubleSpinBox,
+    QSystemTrayIcon, QMenu, QPlainTextEdit, QDoubleSpinBox, QStyle,
 )
 
 import app_core as core
@@ -518,6 +518,23 @@ class MainWindow(QMainWindow):
         self.timer_clip = QTimer(self)
         self.timer_clip.timeout.connect(self.clip_tick)
         self.timer_clip.start(1000)
+        # v5.1.0：定时计划 / 目录监控 / 持久化队列恢复 / 托盘后台监控
+        self.timer_auto = QTimer(self)
+        self.timer_auto.timeout.connect(self._auto_tick)
+        self.timer_auto.start(15000)
+        try:
+            self._restore_link_queue()
+        except Exception:
+            pass
+        try:
+            self._auto_resume_failed_once()
+        except Exception:
+            pass
+        try:
+            if self.cfg.get("keep_monitor_in_tray"):
+                self._setup_tray()
+        except Exception:
+            pass
 
     # ================================================================== 界面搭建
     def _build_ui(self):
@@ -1716,7 +1733,136 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-    def _enqueue_link_urls(self, urls):
+    def _sync_persist_queue(self, remove_url=None):
+        """v5.1.0：把内存链接队列同步到 capture/link_queue.json（进程退出后可恢复）。"""
+        try:
+            import automation as auto
+            items = auto.load_queue()
+            if remove_url:
+                items = [it for it in items if it.get("url") != remove_url]
+            active_url = (getattr(self, "_link_active", None) or {}).get("url")
+            local = {}
+            for it in list(getattr(self, "_link_queue", []) or []):
+                u = it.get("url") or ""
+                if u and u != active_url and u != remove_url:
+                    local[u] = it
+            known = {it.get("url") for it in items}
+            # 已存在的队列项：若本地显式指定了非默认优先级（如导入清单为 high），同步升级
+            for it in items:
+                it_local = local.get(it.get("url") or "")
+                if it_local:
+                    pr = it_local.get("priority") or "normal"
+                    if pr != "normal":
+                        it["priority"] = auto.normalize_priority(pr)
+            for u, it in local.items():
+                if u not in known:
+                    items, new_it = auto.queue_add(items, {"url": u, "priority": it.get("priority") or "normal"})
+                    if new_it:
+                        known.add(u)
+            items = auto.sort_queue_by_priority([it for it in items if it.get("status") == "queued"])
+            auto.save_queue(items[:500])
+        except Exception:
+            pass
+
+    def _restore_link_queue(self):
+        """启动时恢复上次未完成的持久化队列（不立刻开始，由 _auto_tick / 用户操作继续）。"""
+        try:
+            import automation as auto
+            items = auto.load_queue()
+            queued = [it for it in items if it.get("status") == "queued"]
+            urls = [it["url"] for it in queued]
+            if urls:
+                prio = {it["url"]: it.get("priority") or "normal" for it in queued}
+                self._enqueue_link_urls(urls, pump=False, priority_by_url=prio)
+                self.set_msg(TF("已恢复上次未完成的 {n} 条下载队列", "{n} unfinished queued download(s) restored", n=len(urls)), ok=True)
+        except Exception:
+            pass
+
+    def _auto_tick(self):
+        """v5.1.0：每 15 秒执行到期定时任务、扫描目录监控，并继续队列。"""
+        try:
+            if getattr(self, "_closing", False):
+                return
+            import automation as auto
+            new_urls = []
+            if self.cfg.get("schedule_enabled", True):
+                try:
+                    for s in auto.collect_due_schedules():
+                        new_urls.append(s.get("url") or "")
+                except Exception:
+                    pass
+            if self.cfg.get("watch_enabled") and (self.cfg.get("watch_dirs") or []):
+                try:
+                    for it in auto.scan_watch_dirs(self.cfg.get("watch_dirs") or []):
+                        new_urls.append(it.get("url") or "")
+                except Exception:
+                    pass
+            new_urls = [u for u in dict.fromkeys(new_urls) if u]
+            if new_urls:
+                self._enqueue_link_urls(new_urls, pump=True)
+            # 队列空闲时自动继续（尊重全局保存队列暂停开关）
+            if (not getattr(self, "dl_running", False) and getattr(self, "_link_queue", None)
+                    and not core.queue_paused() and not self.busy):
+                self._link_pump()
+        except Exception:
+            pass
+
+    def _auto_resume_failed_once(self):
+        """v5.1.0：启动时把上次失败任务按上限重新入队。"""
+        try:
+            if not self.cfg.get("auto_resume_failed") or _task_store is None:
+                return
+            limit = max(0, min(10, int(self.cfg.get("auto_resume_max") or 3)))
+            if limit <= 0:
+                return
+            failed = _task_store.load_tasks(limit=200, status="failed")
+            urls = []
+            for t in failed[:limit]:
+                u = str((t or {}).get("url") or "").strip()
+                if u.startswith(("http://", "https://")):
+                    urls.append(u)
+            if urls:
+                self._enqueue_link_urls(urls, pump=False)
+                self.set_msg(TF("已自动重新入队 {n} 条上次失败的任务", "{n} previously failed task(s) queued for retry", n=len(urls)), ok=True)
+        except Exception:
+            pass
+
+    def _setup_tray(self):
+        """v5.1.0：关闭窗口后留在托盘后台监控/定时（可选）。"""
+        try:
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                return False
+            if getattr(self, "_tray", None) is not None:
+                return True
+            tray = QSystemTrayIcon(self)
+            icon = self.windowIcon()
+            if icon is not None and not icon.isNull():
+                tray.setIcon(icon)
+            else:
+                tray.setIcon(self.style().standardIcon(QStyle.SP_ComputerIcon))
+            menu = QMenu(self)
+            act_show = menu.addAction(T("显示主窗口", "Show window"))
+            act_show.triggered.connect(lambda: (self.show(), self.raise_(), self.activateWindow()))
+            act_quit = menu.addAction(T("退出程序", "Quit"))
+            def _do_quit():
+                self._really_quit = True
+                try:
+                    tray.hide()
+                except Exception:
+                    pass
+                self.close()
+            act_quit.triggered.connect(_do_quit)
+            tray.setContextMenu(menu)
+            tray.activated.connect(lambda reason: (self.show(), self.raise_(), self.activateWindow())
+                                   if reason == QSystemTrayIcon.DoubleClick else None)
+            tray.show()
+            self._tray = tray
+            return True
+        except Exception:
+            return False
+
+    def _enqueue_link_urls(self, urls, pump=True, priority_by_url=None):
+        priority_by_url = priority_by_url or {}
         added = 0
         queued_sites = []
         for u in urls or []:
@@ -1736,7 +1882,8 @@ class MainWindow(QMainWindow):
             except Exception:
                 host = "链接下载"
             item = {"seq": seq, "url": u, "task_id": tid, "cancel": threading.Event(),
-                    "proc_holder": {}, "site": host}
+                    "proc_holder": {}, "site": host,
+                    "priority": str(priority_by_url.get(u) or "normal")}
             self._link_queue.append(item)
             queued_sites.append(host)
             now = time.time()
@@ -1749,8 +1896,16 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         if added:
+            try:
+                import automation as auto
+                # 高优先级先出队；同级保持入队顺序（stable sort）
+                self._link_queue = auto.sort_queue_by_priority(self._link_queue)
+            except Exception:
+                pass
+            self._sync_persist_queue()
             self._update_link_queue_ui()
-            self._link_pump()
+            if pump:
+                self._link_pump()
         return added
 
     def _link_pump(self):
@@ -1762,6 +1917,10 @@ class MainWindow(QMainWindow):
             return
         item = self._link_queue.pop(0)
         url = item.get("url") or ""
+        try:
+            self._sync_persist_queue(remove_url=url)
+        except Exception:
+            pass
         job = item.get("seq") or 0
         self._link_active = item
         self.dl_job = job
@@ -3572,7 +3731,7 @@ class MainWindow(QMainWindow):
         _cur_flags = core.feature_flags_from_cfg(self.cfg)
         _flag_rows = [
             ("advanced_features",
-             T("高级功能总开关（v5.0.5）", "Advanced features master switch (v5.0.5)"),
+             T("高级功能总开关（v5.1.0）", "Advanced features master switch (v5.1.0)"),
              T("总控下方「高级抓取选项」和推荐下载参数：关闭后界面停用并统一按推荐默认值执行（站点名单、命名模板、音轨/字幕、时间段、直播分段/开播监控、合集、广告关键词、TLS 透传、HLS 手动密钥、深度嗅探白名单、手动入队模式、资源过滤规则均不生效），已保存的配置会保留，重新开启立即恢复。",
                "Master switch for Advanced capture options and the recommended download parameters below. When off, those controls are disabled and the app runs with the recommended defaults (site filter, filename template, audio/subtitles, sections, live segment/monitor, playlist, ad keywords, TLS passthrough, HLS custom key, deep-sniff hosts, manual queue mode and resource-filter rules are inactive); saved values are kept and restore when switched back on.")),
             ("concurrent_fragments",
@@ -4029,6 +4188,161 @@ class MainWindow(QMainWindow):
         g5.addLayout(_dp_col, 15, 1)
 
         hl.addWidget(card5)
+        # ---- 卡片六：v5.1.0 后处理 / 限速调度 / 账号 / 定时与目录监控
+        card6 = QFrame()
+        card6.setObjectName("card")
+        g6 = QGridLayout(card6)
+        g6.setContentsMargins(22, 12, 22, 12)
+        g6.setHorizontalSpacing(10)
+        g6.setVerticalSpacing(6)
+        g6.setColumnStretch(0, 0)
+        g6.setColumnStretch(1, 1)
+        t6 = QLabel(T("后处理、带宽调度与无人值守（v5.1.0，保存设置后生效）",
+                      "Post-processing, bandwidth scheduling & unattended mode (v5.1.0, applies after saving)"))
+        t6.setObjectName("secTitle")
+        g6.addWidget(t6, 0, 0, 1, 2)
+
+        g6.addWidget(QLabel(T("全局限速 / 并发", "Global rate limit / concurrency")), 1, 0)
+        _row_rate = QHBoxLayout()
+        _row_rate.setSpacing(8)
+        self.spn_global_rate = QSpinBox()
+        self.spn_global_rate.setRange(0, 1024000)
+        self.spn_global_rate.setSingleStep(256)
+        self.spn_global_rate.setSuffix(" KB/s")
+        self.spn_global_rate.setSpecialValueText(T("不限速", "Unlimited"))
+        try:
+            self.spn_global_rate.setValue(int(float(self.cfg.get("global_rate_limit_kb") or 0)))
+        except Exception:
+            self.spn_global_rate.setValue(0)
+        self.spn_global_rate.setFixedWidth(140)
+        _row_rate.addWidget(self.spn_global_rate)
+        _row_rate.addWidget(QLabel(T("并发任务", "Concurrent tasks")))
+        self.spn_max_conc = QSpinBox()
+        self.spn_max_conc.setRange(1, 4)
+        try:
+            self.spn_max_conc.setValue(max(1, min(4, int(self.cfg.get("max_concurrent_tasks") or 1))))
+        except Exception:
+            self.spn_max_conc.setValue(1)
+        self.spn_max_conc.setFixedWidth(70)
+        _row_rate.addWidget(self.spn_max_conc)
+        self.chk_auto_resume_failed = QCheckBox(T("启动时自动续跑上次失败任务", "Auto-resume failed tasks on startup"))
+        self.chk_auto_resume_failed.setChecked(bool(self.cfg.get("auto_resume_failed")))
+        _row_rate.addWidget(self.chk_auto_resume_failed)
+        self.spn_auto_resume_max = QSpinBox()
+        self.spn_auto_resume_max.setRange(0, 10)
+        try:
+            self.spn_auto_resume_max.setValue(max(0, min(10, int(self.cfg.get("auto_resume_max") or 3))))
+        except Exception:
+            self.spn_auto_resume_max.setValue(3)
+        self.spn_auto_resume_max.setFixedWidth(60)
+        _row_rate.addWidget(self.spn_auto_resume_max)
+        _row_rate.addStretch(1)
+        g6.addLayout(_row_rate, 1, 1)
+
+        g6.addWidget(QLabel(T("下载后处理", "Post-processing")), 2, 0)
+        _row_pp = QHBoxLayout()
+        _row_pp.setSpacing(8)
+        self.cmb_post_container = QComboBox()
+        self.cmb_post_container.addItem(T("保持原容器", "Keep container"), "keep")
+        self.cmb_post_container.addItem("MP4", "mp4")
+        self.cmb_post_container.addItem("MKV", "mkv")
+        try:
+            self.cmb_post_container.setCurrentIndex(max(0, self.cmb_post_container.findData(str(self.cfg.get("post_container") or "keep"))))
+        except Exception:
+            pass
+        _row_pp.addWidget(QLabel(T("容器", "Container")))
+        _row_pp.addWidget(self.cmb_post_container)
+        self.chk_post_audio_only = QCheckBox(T("仅提取音频", "Audio only"))
+        self.chk_post_audio_only.setChecked(bool(self.cfg.get("post_audio_only")))
+        _row_pp.addWidget(self.chk_post_audio_only)
+        self.cmb_post_vcodec = QComboBox()
+        self.cmb_post_vcodec.addItem(T("视频编码保持", "Keep video codec"), "keep")
+        self.cmb_post_vcodec.addItem("H.264", "h264")
+        self.cmb_post_vcodec.addItem("H.265", "h265")
+        self.cmb_post_vcodec.addItem("VP9", "vp9")
+        self.cmb_post_vcodec.addItem("AV1", "av1")
+        try:
+            self.cmb_post_vcodec.setCurrentIndex(max(0, self.cmb_post_vcodec.findData(str(self.cfg.get("post_video_codec") or "keep"))))
+        except Exception:
+            pass
+        _row_pp.addWidget(self.cmb_post_vcodec)
+        self.cmb_post_acodec = QComboBox()
+        self.cmb_post_acodec.addItem(T("音频编码保持", "Keep audio codec"), "keep")
+        self.cmb_post_acodec.addItem("AAC", "aac")
+        self.cmb_post_acodec.addItem("MP3", "mp3")
+        self.cmb_post_acodec.addItem("Opus", "opus")
+        try:
+            self.cmb_post_acodec.setCurrentIndex(max(0, self.cmb_post_acodec.findData(str(self.cfg.get("post_audio_codec") or "keep"))))
+        except Exception:
+            pass
+        _row_pp.addWidget(self.cmb_post_acodec)
+        self.edt_post_abitrate = QLineEdit(str(self.cfg.get("post_audio_bitrate") or ""))
+        self.edt_post_abitrate.setPlaceholderText(T("码率如 192k（留空默认）", "Bitrate e.g. 192k (blank=auto)"))
+        self.edt_post_abitrate.setFixedWidth(130)
+        _row_pp.addWidget(self.edt_post_abitrate)
+        _row_pp.addStretch(1)
+        g6.addLayout(_row_pp, 2, 1)
+
+        g6.addWidget(QLabel(T("字幕 / 封面 / 弹幕", "Subtitles / cover / danmaku")), 3, 0)
+        _row_pp2 = QHBoxLayout()
+        _row_pp2.setSpacing(10)
+        self.chk_burn_subtitles = QCheckBox(T("硬字幕烧录", "Burn subtitles"))
+        self.chk_burn_subtitles.setChecked(bool(self.cfg.get("burn_subtitles")))
+        self.chk_embed_subtitles = QCheckBox(T("软字幕混流", "Embed subtitles"))
+        self.chk_embed_subtitles.setChecked(bool(self.cfg.get("embed_subtitles")))
+        self.chk_embed_cover = QCheckBox(T("内嵌封面", "Embed cover"))
+        self.chk_embed_cover.setChecked(bool(self.cfg.get("embed_cover")))
+        self.chk_embed_metadata = QCheckBox(T("内嵌元数据", "Embed metadata"))
+        self.chk_embed_metadata.setChecked(bool(self.cfg.get("embed_metadata")))
+        self.chk_bili_danmaku = QCheckBox(T("B站弹幕", "Bilibili danmaku"))
+        self.chk_bili_danmaku.setChecked(bool(self.cfg.get("bili_danmaku")))
+        self.chk_remove_source = QCheckBox(T("成功后删除源文件", "Remove source after success"))
+        self.chk_remove_source.setChecked(bool(self.cfg.get("remove_source")))
+        for _w in (self.chk_burn_subtitles, self.chk_embed_subtitles, self.chk_embed_cover,
+                   self.chk_embed_metadata, self.chk_bili_danmaku, self.chk_remove_source):
+            _row_pp2.addWidget(_w)
+        _row_pp2.addStretch(1)
+        g6.addLayout(_row_pp2, 3, 1)
+
+        g6.addWidget(QLabel(T("直播增强", "Live enhancements")), 4, 0)
+        _row_lv = QHBoxLayout()
+        _row_lv.setSpacing(10)
+        self.chk_live_merge_segments = QCheckBox(T("分段自动合并", "Auto-merge segments"))
+        self.chk_live_merge_segments.setChecked(bool(self.cfg.get("live_merge_segments", True)))
+        self.chk_live_record_chat = QCheckBox(T("记录弹幕/聊天", "Record live chat"))
+        self.chk_live_record_chat.setChecked(bool(self.cfg.get("live_record_chat", True)))
+        self.chk_live_replay_fallback = QCheckBox(T("下播后回看/普通下载兜底", "Replay/fallback after stream ends"))
+        self.chk_live_replay_fallback.setChecked(bool(self.cfg.get("live_replay_fallback", True)))
+        for _w in (self.chk_live_merge_segments, self.chk_live_record_chat, self.chk_live_replay_fallback):
+            _row_lv.addWidget(_w)
+        _row_lv.addStretch(1)
+        g6.addLayout(_row_lv, 4, 1)
+
+        g6.addWidget(QLabel(T("目录监控", "Watch folders")), 5, 0)
+        _row_w = QHBoxLayout()
+        _row_w.setSpacing(8)
+        self.chk_watch_enabled = QCheckBox(T("启用监控", "Enable watchdog"))
+        self.chk_watch_enabled.setChecked(bool(self.cfg.get("watch_enabled")))
+        _row_w.addWidget(self.chk_watch_enabled)
+        self.edt_watch_dirs = QLineEdit("; ".join(core._norm_watch_dirs(self.cfg.get("watch_dirs") or "")))
+        self.edt_watch_dirs.setPlaceholderText(T("多个目录用 ; 分隔，放入 .txt/.csv/.url 自动导入队列",
+                                                  "Separate folders with ; — drop .txt/.csv/.url to enqueue"))
+        _row_w.addWidget(self.edt_watch_dirs, 1)
+        g6.addLayout(_row_w, 5, 1)
+
+        g6.addWidget(QLabel(T("账号与定时", "Accounts & schedules")), 6, 0)
+        _row_auto = QHBoxLayout()
+        _row_auto.setSpacing(8)
+        self.chk_schedule_enabled = QCheckBox(T("启用定时任务", "Enable schedules"))
+        self.chk_schedule_enabled.setChecked(bool(self.cfg.get("schedule_enabled", True)))
+        _row_auto.addWidget(self.chk_schedule_enabled)
+        _row_auto.addWidget(self._btn(T("账号/Cookie 管理…", "Accounts / cookies…"), self.open_accounts_dialog, kind="outline"))
+        _row_auto.addWidget(self._btn(T("定时任务…", "Schedules…"), self.open_schedules_dialog, kind="outline"))
+        _row_auto.addWidget(self._btn(T("导入链接清单…", "Import link list…"), self.import_link_list_dialog, kind="outline"))
+        _row_auto.addWidget(self._btn(T("导出任务记录 CSV…", "Export records CSV…"), self.export_records_dialog, kind="outline"))
+        _row_auto.addStretch(1)
+        g6.addLayout(_row_auto, 6, 1)
+        hl.addWidget(card6)
         if hasattr(self, "_sync_advanced_panel"):
             self._sync_advanced_panel()
         self._refresh_live_watch_list()
@@ -4325,6 +4639,232 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def open_accounts_dialog(self):
+        """v5.1.0：多账号 / Cookie / 手动请求头管理（列表脱敏显示）。"""
+        import auth_profiles as ap
+        dlg = QDialog(self)
+        dlg.setWindowTitle(T("多账号 / Cookie / 请求头管理", "Accounts / Cookies / Headers"))
+        dlg.resize(720, 480)
+        lay = QVBoxLayout(dlg)
+        lst = QListWidget()
+        lay.addWidget(lst, 1)
+
+        def refresh():
+            lst.clear()
+            for p in ap.load_profiles():
+                r = ap.redact_profile(p)
+                label = "%s  [%s]  %s%s" % (
+                    r.get("name", ""), ", ".join(r.get("domains") or []) or T("全部站点", "all sites"),
+                    T("有Cookie", "cookie") if r.get("has_cookie") else T("无Cookie", "no cookie"),
+                    ("  " + r.get("note", "")) if r.get("note") else "")
+                it = QListWidgetItem(label)
+                it.setData(Qt.UserRole, r.get("id", ""))
+                lst.addItem(it)
+
+        def add_one():
+            form = QDialog(dlg)
+            form.setWindowTitle(T("添加账号", "Add account"))
+            form.resize(560, 460)
+            gl = QGridLayout(form)
+            ed_name = QLineEdit(); ed_dom = QLineEdit()
+            ed_dom.setPlaceholderText("bilibili.com, douyin.com")
+            ed_ua = QLineEdit()
+            ed_ck = QPlainTextEdit(); ed_ck.setPlaceholderText("SESSDATA=...; bili_jct=...（Cookie 字符串或整行 Cookie: ...）")
+            ed_hd = QPlainTextEdit(); ed_hd.setPlaceholderText("Referer: https://www.bilibili.com\nX-Custom: value")
+            ed_note = QLineEdit()
+            rows = [(T("名称", "Name"), ed_name), (T("适用域名", "Domains"), ed_dom),
+                    (T("User-Agent", "User-Agent"), ed_ua), (T("Cookie", "Cookie"), ed_ck),
+                    (T("手动请求头", "Extra headers"), ed_hd), (T("备注", "Note"), ed_note)]
+            for i, (lab, w) in enumerate(rows):
+                gl.addWidget(QLabel(lab), i, 0)
+                gl.addWidget(w, i, 1)
+            hb = QHBoxLayout()
+            b_ok = QPushButton(T("保存", "Save")); b_cancel = QPushButton(T("取消", "Cancel"))
+            hb.addStretch(1); hb.addWidget(b_ok); hb.addWidget(b_cancel)
+            gl.addLayout(hb, len(rows), 0, 1, 2)
+            b_cancel.clicked.connect(form.reject)
+
+            def do_save():
+                try:
+                    ap.add_profile({"name": ed_name.text().strip(), "domains": ed_dom.text().strip(),
+                                    "cookie": ed_ck.toPlainText().strip(),
+                                    "headers": ap.parse_headers(ed_hd.toPlainText()),
+                                    "user_agent": ed_ua.text().strip(), "note": ed_note.text().strip()})
+                except Exception as e:
+                    QMessageBox.warning(form, T("保存失败", "Save failed"), str(e))
+                    return
+                form.accept()
+
+            b_ok.clicked.connect(do_save)
+            if form.exec() == QDialog.Accepted:
+                refresh()
+
+        def del_one():
+            it = lst.currentItem()
+            if it is None:
+                return
+            if QMessageBox.question(dlg, T("删除账号", "Delete account"),
+                                    T("确定删除选中的账号配置吗？", "Delete the selected account profile?")) == QMessageBox.Yes:
+                ap.delete_profile(it.data(Qt.UserRole))
+                refresh()
+
+        def import_netscape():
+            f, _ = QFileDialog.getOpenFileName(dlg, T("导入 Netscape cookies.txt", "Import Netscape cookies.txt"),
+                                               os.path.expanduser("~"), "cookies.txt (*.txt);;All files (*.*)")
+            if not f:
+                return
+            try:
+                with open(f, "r", encoding="utf-8-sig", errors="replace") as fh:
+                    text = fh.read(2 * 1024 * 1024)
+            except Exception as e:
+                QMessageBox.warning(dlg, T("导入失败", "Import failed"), str(e))
+                return
+            try:
+                saved = ap.import_netscape(text)
+                refresh()
+                QMessageBox.information(dlg, T("导入完成", "Imported"),
+                                        TF("已导入 {n} 个账号配置", "{n} account profile(s) imported", n=len(saved)))
+            except Exception as e:
+                QMessageBox.warning(dlg, T("导入失败", "Import failed"), str(e))
+
+        def export_netscape():
+            f, _ = QFileDialog.getSaveFileName(dlg, T("导出为 Netscape cookies.txt", "Export Netscape cookies.txt"),
+                                               os.path.join(os.path.expanduser("~"), "vcg_cookies.txt"), "cookies.txt (*.txt)")
+            if not f:
+                return
+            try:
+                with open(f, "w", encoding="utf-8") as fh:
+                    fh.write(ap.export_netscape())
+                QMessageBox.information(dlg, T("导出完成", "Exported"), f)
+            except Exception as e:
+                QMessageBox.warning(dlg, T("导出失败", "Export failed"), str(e))
+
+        row = QHBoxLayout()
+        row.addWidget(QPushButton(T("添加…", "Add…"), clicked=add_one))
+        row.addWidget(QPushButton(T("删除选中", "Delete selected"), clicked=del_one))
+        row.addWidget(QPushButton(T("导入 cookies.txt…", "Import cookies.txt…"), clicked=import_netscape))
+        row.addWidget(QPushButton(T("导出 cookies.txt…", "Export cookies.txt…"), clicked=export_netscape))
+        row.addStretch(1)
+        row.addWidget(QPushButton(T("关闭", "Close"), clicked=dlg.accept))
+        lay.addLayout(row)
+        refresh()
+        dlg.exec()
+
+    def open_schedules_dialog(self):
+        """v5.1.0：定时下载计划管理（一次/每天/每周）。"""
+        import automation as auto
+        dlg = QDialog(self)
+        dlg.setWindowTitle(T("定时下载计划", "Scheduled downloads"))
+        dlg.resize(720, 440)
+        lay = QVBoxLayout(dlg)
+        lst = QListWidget()
+        lay.addWidget(lst, 1)
+
+        def refresh():
+            lst.clear()
+            for s in auto.load_schedules():
+                label = "[%s] %s  %s  (%s)" % (
+                    s.get("id", ""), s.get("at", ""), s.get("url", "")[:90], s.get("repeat", "once"))
+                it = QListWidgetItem(label)
+                it.setData(Qt.UserRole, s.get("id", ""))
+                lst.addItem(it)
+
+        def add_one():
+            form = QDialog(dlg)
+            form.setWindowTitle(T("添加定时任务", "Add schedule"))
+            form.resize(520, 260)
+            gl = QGridLayout(form)
+            ed_url = QLineEdit(); ed_url.setPlaceholderText("https://...")
+            ed_at = QLineEdit(); ed_at.setPlaceholderText("HH:MM 或 YYYY-MM-DD HH:MM 或 2026-12-31 20:00")
+            cmb_rep = QComboBox()
+            cmb_rep.addItem(T("一次", "Once"), "once")
+            cmb_rep.addItem(T("每天", "Daily"), "daily")
+            cmb_rep.addItem(T("每周", "Weekly"), "weekly")
+            spn_wd = QSpinBox(); spn_wd.setRange(0, 6); spn_wd.setValue(0)
+            spn_wd.setPrefix(T("周几(0=一) ", "weekday(0=Mon) "))
+            ed_title = QLineEdit()
+            for i, (lab, w) in enumerate(((T("链接", "URL"), ed_url), (T("时间", "At"), ed_at),
+                                          (T("重复", "Repeat"), cmb_rep), (T("星期", "Weekday"), spn_wd),
+                                          (T("标题", "Title"), ed_title))):
+                gl.addWidget(QLabel(lab), i, 0)
+                gl.addWidget(w, i, 1)
+            hb = QHBoxLayout(); hb.addStretch(1)
+            b_ok = QPushButton(T("保存", "Save")); b_cancel = QPushButton(T("取消", "Cancel"))
+            hb.addWidget(b_ok); hb.addWidget(b_cancel); gl.addLayout(hb, 5, 0, 1, 2)
+            b_cancel.clicked.connect(form.reject)
+
+            def do_save():
+                raw = {"url": ed_url.text().strip(), "at": ed_at.text().strip(),
+                       "repeat": cmb_rep.currentData(), "title": ed_title.text().strip()}
+                if cmb_rep.currentData() == "weekly":
+                    raw["weekday"] = int(spn_wd.value())
+                try:
+                    auto.add_schedule(raw)
+                except Exception as e:
+                    QMessageBox.warning(form, T("保存失败", "Save failed"), str(e))
+                    return
+                form.accept()
+
+            b_ok.clicked.connect(do_save)
+            if form.exec() == QDialog.Accepted:
+                refresh()
+
+        def del_one():
+            it = lst.currentItem()
+            if it is None:
+                return
+            auto.delete_schedule(it.data(Qt.UserRole))
+            refresh()
+
+        row = QHBoxLayout()
+        row.addWidget(QPushButton(T("添加…", "Add…"), clicked=add_one))
+        row.addWidget(QPushButton(T("删除选中", "Delete selected"), clicked=del_one))
+        row.addStretch(1)
+        row.addWidget(QPushButton(T("关闭", "Close"), clicked=dlg.accept))
+        lay.addLayout(row)
+        refresh()
+        dlg.exec()
+
+    def import_link_list_dialog(self):
+        """v5.1.0：读取 .csv/.txt/.url 链接清单并入队（按优先级排序）。"""
+        import automation as auto
+        f, _ = QFileDialog.getOpenFileName(self, T("选择链接清单（.csv/.txt/.url）", "Select link list (.csv/.txt/.url)"),
+                                           os.path.expanduser("~"), "Link lists (*.csv *.txt *.url);;All files (*.*)")
+        if not f:
+            return
+        try:
+            items = auto.import_links_file(f)
+        except Exception as e:
+            QMessageBox.warning(self, T("读取失败", "Read failed"), str(e))
+            return
+        if not items:
+            QMessageBox.information(self, T("没有链接", "No links"), T("文件里没有找到有效的 http(s) 链接。", "No valid http(s) links were found."))
+            return
+        items = auto.sort_queue_by_priority(items)
+        urls = [it["url"] for it in items]
+        prio = {it["url"]: it.get("priority") or "normal" for it in items}
+        try:
+            # 统一由 _enqueue_link_urls 入内存队列并同步持久化队列（带优先级），避免重复写入两条
+            self._enqueue_link_urls(urls, priority_by_url=prio)
+        except Exception:
+            pass
+        self.set_msg(TF("已从清单导入 {n} 条链接并加入队列", "{n} link(s) imported and queued", n=len(urls)), ok=True)
+
+    def export_records_dialog(self):
+        """v5.1.0：导出任务中心历史记录为 CSV。"""
+        import automation as auto
+        import task_store
+        f, _ = QFileDialog.getSaveFileName(self, T("导出任务记录 CSV", "Export task records CSV"),
+                                           os.path.join(os.path.expanduser("~"), "vcg_records.csv"), "CSV (*.csv)")
+        if not f:
+            return
+        try:
+            recs = task_store.load_tasks(limit=5000)
+            n = auto.export_records_csv(f, recs)
+            self.set_msg(TF("已导出 {n} 条记录：{f}", "Exported {n} record(s): {f}", n=n, f=f), ok=True)
+        except Exception as e:
+            QMessageBox.warning(self, T("导出失败", "Export failed"), str(e))
+
     def save_settings(self):
         if self.busy:
             return
@@ -4428,6 +4968,28 @@ class MainWindow(QMainWindow):
                                         if hasattr(self, "spn_dl_conns") else int(self.cfg.get("dl_parallel_connections", core.DEFAULT_DOWNLOAD_PARAMS["dl_parallel_connections"]))),
             "dl_min_part_mb": (int(self.spn_dl_minpart.value())
                                if hasattr(self, "spn_dl_minpart") else int(self.cfg.get("dl_min_part_mb", core.DEFAULT_DOWNLOAD_PARAMS["dl_min_part_mb"]))),
+            # ---- v5.1.0 后处理 / 限速调度 / 直播增强 / 无人值守 ----
+            "global_rate_limit_kb": (int(self.spn_global_rate.value()) if hasattr(self, "spn_global_rate") else int(self.cfg.get("global_rate_limit_kb", 0) or 0)),
+            "max_concurrent_tasks": (int(self.spn_max_conc.value()) if hasattr(self, "spn_max_conc") else int(self.cfg.get("max_concurrent_tasks", 1) or 1)),
+            "auto_resume_failed": (bool(self.chk_auto_resume_failed.isChecked()) if hasattr(self, "chk_auto_resume_failed") else bool(self.cfg.get("auto_resume_failed", False))),
+            "auto_resume_max": (int(self.spn_auto_resume_max.value()) if hasattr(self, "spn_auto_resume_max") else int(self.cfg.get("auto_resume_max", 3) or 3)),
+            "post_container": (self.cmb_post_container.currentData() if hasattr(self, "cmb_post_container") else self.cfg.get("post_container", "keep")),
+            "post_audio_only": (bool(self.chk_post_audio_only.isChecked()) if hasattr(self, "chk_post_audio_only") else bool(self.cfg.get("post_audio_only", False))),
+            "post_video_codec": (self.cmb_post_vcodec.currentData() if hasattr(self, "cmb_post_vcodec") else self.cfg.get("post_video_codec", "keep")),
+            "post_audio_codec": (self.cmb_post_acodec.currentData() if hasattr(self, "cmb_post_acodec") else self.cfg.get("post_audio_codec", "keep")),
+            "post_audio_bitrate": (self.edt_post_abitrate.text().strip() if hasattr(self, "edt_post_abitrate") else self.cfg.get("post_audio_bitrate", "")),
+            "burn_subtitles": (bool(self.chk_burn_subtitles.isChecked()) if hasattr(self, "chk_burn_subtitles") else bool(self.cfg.get("burn_subtitles", False))),
+            "embed_subtitles": (bool(self.chk_embed_subtitles.isChecked()) if hasattr(self, "chk_embed_subtitles") else bool(self.cfg.get("embed_subtitles", False))),
+            "embed_cover": (bool(self.chk_embed_cover.isChecked()) if hasattr(self, "chk_embed_cover") else bool(self.cfg.get("embed_cover", False))),
+            "embed_metadata": (bool(self.chk_embed_metadata.isChecked()) if hasattr(self, "chk_embed_metadata") else bool(self.cfg.get("embed_metadata", False))),
+            "bili_danmaku": (bool(self.chk_bili_danmaku.isChecked()) if hasattr(self, "chk_bili_danmaku") else bool(self.cfg.get("bili_danmaku", False))),
+            "remove_source": (bool(self.chk_remove_source.isChecked()) if hasattr(self, "chk_remove_source") else bool(self.cfg.get("remove_source", False))),
+            "live_merge_segments": (bool(self.chk_live_merge_segments.isChecked()) if hasattr(self, "chk_live_merge_segments") else bool(self.cfg.get("live_merge_segments", True))),
+            "live_record_chat": (bool(self.chk_live_record_chat.isChecked()) if hasattr(self, "chk_live_record_chat") else bool(self.cfg.get("live_record_chat", True))),
+            "live_replay_fallback": (bool(self.chk_live_replay_fallback.isChecked()) if hasattr(self, "chk_live_replay_fallback") else bool(self.cfg.get("live_replay_fallback", True))),
+            "watch_enabled": (bool(self.chk_watch_enabled.isChecked()) if hasattr(self, "chk_watch_enabled") else bool(self.cfg.get("watch_enabled", False))),
+            "watch_dirs": ([x.strip() for x in re.split(r"[;\n]+", self.edt_watch_dirs.text()) if x.strip()] if hasattr(self, "edt_watch_dirs") else list(self.cfg.get("watch_dirs") or [])),
+            "schedule_enabled": (bool(self.chk_schedule_enabled.isChecked()) if hasattr(self, "chk_schedule_enabled") else bool(self.cfg.get("schedule_enabled", True))),
         }
         # 「恢复默认设置」也重置了网页视频/哔哩哔哩开关；若用户随后点「保存设置」，
         # 需要把这些跨页签的默认值一并写入，否则界面勾选状态与配置会不一致。
@@ -5204,6 +5766,17 @@ class MainWindow(QMainWindow):
 
     # ================================================================== 关闭
     def closeEvent(self, event):
+        # v5.1.0：可选关闭后驻留托盘，继续定时任务/目录监控/开播监控（托盘菜单「退出程序」才真正退出）
+        try:
+            if (not getattr(self, "_closing", False) and not getattr(self, "_really_quit", False)
+                    and self.cfg.get("keep_monitor_in_tray") and not self.smoke
+                    and QSystemTrayIcon.isSystemTrayAvailable()):
+                if self._setup_tray():
+                    self.hide()
+                    event.ignore()
+                    return
+        except Exception:
+            pass
         if self.busy:
             r = QMessageBox.question(self, T("正在处理中", "Working"),
                                      T("后台任务还在进行中，确定要退出吗？", "A background task is still running. Exit anyway?"),

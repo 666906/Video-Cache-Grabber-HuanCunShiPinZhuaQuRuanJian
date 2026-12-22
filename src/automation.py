@@ -1,0 +1,498 @@
+# -*- coding: utf-8 -*-
+"""批量与无人值守自动化（v5.1.0）。
+
+包含：
+  · 定时下载计划（一次/每天/每周）本地 JSON 存储与到期计算；
+  · 目录监控：自动扫描 .url / .txt / .csv 链接清单并移入 processed 子目录；
+  · CSV / TXT 链接导入导出与历史记录导出；
+  · 持久化链接队列 + 优先级排序（高 > 普通 > 低，同级保持入队顺序）。
+"""
+import csv
+import datetime as _dt
+import json
+import os
+import re
+import shutil
+import time
+import uuid
+
+from task_store import _default_root as default_root
+
+PRIORITY_HIGH = "high"
+PRIORITY_NORMAL = "normal"
+PRIORITY_LOW = "low"
+_PRIORITY_RANK = {PRIORITY_HIGH: 2, "2": 2, "高": 2, "1": 1, PRIORITY_NORMAL: 1, "普通": 1, "0": 0, PRIORITY_LOW: 0, "低": 0}
+_REPEATS = ("once", "daily", "weekly")
+_URL_RE = re.compile(r"https?://[^\s<>\"'，。；;]+", re.I)
+
+
+def _now():
+    return time.time()
+
+
+def _automation_root(root=""):
+    return os.path.abspath(root) if root else default_root()
+
+
+def schedules_path(root=""):
+    return os.path.join(_automation_root(root), "schedules.json")
+
+
+def queue_path(root=""):
+    return os.path.join(_automation_root(root), "link_queue.json")
+
+
+def watch_state_path(root=""):
+    return os.path.join(_automation_root(root), "watch_state.json")
+
+
+def normalize_priority(v):
+    s = str(v if v is not None else "").strip().lower()
+    if s in _PRIORITY_RANK:
+        return {2: PRIORITY_HIGH, 1: PRIORITY_NORMAL, 0: PRIORITY_LOW}[_PRIORITY_RANK[s]]
+    return PRIORITY_NORMAL
+
+
+def priority_rank(v):
+    return _PRIORITY_RANK.get(normalize_priority(v), 1)
+
+
+def sort_queue_by_priority(items):
+    indexed = list(enumerate(items or []))
+    indexed.sort(key=lambda pair: (-priority_rank((pair[1] or {}).get("priority")), pair[0]))
+    return [it for _, it in indexed]
+
+
+# ---------------- 定时计划 ----------------
+def load_schedules(root=""):
+    p = schedules_path(root)
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    items = data.get("schedules") if isinstance(data, dict) else data
+    out = []
+    for raw in items or []:
+        s = sanitize_schedule(raw)
+        if s:
+            out.append(s)
+    return out
+
+
+def save_schedules(items, root=""):
+    p = schedules_path(root)
+    os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+    clean = [s for s in (sanitize_schedule(x) for x in items or []) if s]
+    tmp = p + ".tmp-%s" % uuid.uuid4().hex[:6]
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"version": 1, "schedules": clean}, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, p)
+    return clean
+
+
+def sanitize_schedule(raw):
+    if not isinstance(raw, dict):
+        return None
+    url = str(raw.get("url") or "").strip()
+    if not re.match(r"^https?://", url, re.I):
+        return None
+    at = str(raw.get("at") or "").strip()
+    repeat = str(raw.get("repeat") or "once").strip().lower()
+    if repeat not in _REPEATS:
+        repeat = "once"
+    if not at:
+        return None
+    # 校验时间格式（用当前时间而不是 epoch 0，避免 Windows 上 1970 本地时间戳转换报错）
+    try:
+        parse_at(at)
+    except Exception:
+        return None
+    s = {
+        "id": str(raw.get("id") or "").strip() or ("sch-" + uuid.uuid4().hex[:10]),
+        "url": url[:4096],
+        "at": at[:64],
+        "repeat": repeat,
+        "enabled": bool(raw.get("enabled", True)),
+        "priority": normalize_priority(raw.get("priority", "normal")),
+        "title": str(raw.get("title") or "").strip()[:240],
+        "profile": str(raw.get("profile") or "").strip()[:64],
+        "last_run": float(raw.get("last_run") or 0),
+        "created": float(raw.get("created") or _now()),
+    }
+    if repeat == "weekly":
+        wd = raw.get("weekday")
+        if wd is not None and str(wd).strip() != "":
+            try:
+                wdi = int(wd)
+                if 0 <= wdi <= 6:
+                    s["weekday"] = wdi
+            except Exception:
+                pass
+        if "weekday" not in s:
+            # 未指定星期时固定为创建当天，避免变成每天执行
+            try:
+                s["weekday"] = _dt.datetime.fromtimestamp(s["created"]).weekday()
+            except Exception:
+                s["weekday"] = _dt.datetime.now().weekday()
+    return s
+
+
+def add_schedule(raw, root=""):
+    items = load_schedules(root)
+    s = sanitize_schedule(raw)
+    if not s:
+        raise ValueError("定时任务格式无效（需要 http(s) 链接与 at 时间）")
+    items = [x for x in items if x["id"] != s["id"]] + [s]
+    save_schedules(items, root)
+    return s
+
+
+def delete_schedule(schedule_id, root=""):
+    items = load_schedules(root)
+    kept = [x for x in items if x["id"] != schedule_id]
+    if len(kept) == len(items):
+        return False
+    save_schedules(kept, root)
+    return True
+
+
+def parse_at(at, now=None):
+    """支持 'HH:MM'（每天）、'YYYY-MM-DD HH:MM'、ISO8601、Unix 时间戳；返回 epoch 秒。"""
+    now = time.time() if now is None else float(now)
+    s = str(at or "").strip()
+    if not s:
+        raise ValueError("缺少时间")
+    if re.match(r"^\d+(\.\d+)?$", s):
+        return float(s)
+    m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", s)
+    if m:
+        now_dt = _dt.datetime.fromtimestamp(now)
+        dt = now_dt.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=int(m.group(3) or 0), microsecond=0)
+        if dt.timestamp() <= now:
+            dt += _dt.timedelta(days=1)
+        return dt.timestamp()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M"):
+        try:
+            return _dt.datetime.strptime(s, fmt).timestamp()
+        except ValueError:
+            continue
+    try:
+        v = _dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if v.tzinfo is None:
+            v = v.replace(tzinfo=_dt.datetime.now().astimezone().tzinfo)
+        return v.timestamp()
+    except Exception:
+        raise ValueError("无法解析时间: " + s)
+
+
+def schedule_due(schedule, now=None):
+    """判断计划是否到期（不修改状态）。"""
+    if not schedule or not schedule.get("enabled", True):
+        return False
+    now = time.time() if now is None else float(now)
+    last = float(schedule.get("last_run") or 0)
+    at = str(schedule.get("at") or "").strip()
+    repeat = str(schedule.get("repeat") or "once").lower()
+    try:
+        if re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", at):
+            m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", at)
+            now_dt = _dt.datetime.fromtimestamp(now)
+            today = now_dt.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=int(m.group(3) or 0), microsecond=0)
+            if repeat == "weekly":
+                if int(schedule.get("weekday", now_dt.weekday())) != now_dt.weekday():
+                    return False
+                # 兼容 weekday 未设置：首次按创建日或今天匹配；UI 用具体日期可避免歧义
+            return now >= today.timestamp() and last < today.timestamp() - 0.5
+        due_ts = parse_at(at, now=now)
+        if repeat == "once":
+            return last <= 0 and now >= due_ts
+        if repeat == "daily":
+            if now < due_ts:
+                return False
+            return last <= 0 or (now - last) >= 86400 - 60
+        if repeat == "weekly":
+            if now < due_ts:
+                return False
+            return last <= 0 or (now - last) >= 7 * 86400 - 60
+        return False
+    except Exception:
+        return False
+
+
+def collect_due_schedules(now=None, root=""):
+    """返回到期的计划并更新 last_run；一次性计划执行后自动禁用。"""
+    now = time.time() if now is None else float(now)
+    items = load_schedules(root)
+    due = []
+    changed = False
+    for s in items:
+        if not schedule_due(s, now):
+            continue
+        s["last_run"] = now
+        if s.get("repeat") == "once":
+            s["enabled"] = False
+        due.append(s)
+        changed = True
+    if changed:
+        save_schedules(items, root)
+    return due
+
+
+# ---------------- 链接导入导出 ----------------
+def read_text_lines(path, limit=10000):
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(2 * 1024 * 1024)
+        for enc in ("utf-8-sig", "utf-16", "gb18030", "big5", "latin-1"):
+            try:
+                text = raw.decode(enc)
+                break
+            except Exception:
+                continue
+        else:
+            text = raw.decode("utf-8", "replace")
+    except Exception:
+        return []
+    if len(text) > 2 * 1024 * 1024:
+        text = text[:2 * 1024 * 1024]
+    return text.splitlines()[:limit]
+
+
+def _extract_urls_from_text(text):
+    out = []
+    for m in _URL_RE.finditer(str(text or "")):
+        u = m.group(0).rstrip(".,;!?)]}，。；")
+        if u and u not in out:
+            out.append(u)
+    return out
+
+
+def _norm_item(raw, default_title=""):
+    if isinstance(raw, str):
+        raw = {"url": raw}
+    if not isinstance(raw, dict):
+        return None
+    url = str(raw.get("url") or raw.get("link") or raw.get("链接") or "").strip()
+    if not re.match(r"^https?://", url, re.I):
+        return None
+    return {
+        "url": url[:4096],
+        "title": str(raw.get("title") or raw.get("标题") or default_title or "").strip()[:240],
+        "priority": normalize_priority(raw.get("priority") or raw.get("优先级") or "normal"),
+        "save_dir": str(raw.get("save_dir") or raw.get("目录") or "").strip()[:1024],
+        "format": str(raw.get("format") or raw.get("格式") or "").strip()[:32],
+        "profile": str(raw.get("profile") or raw.get("account") or raw.get("账号") or "").strip()[:64],
+    }
+
+
+def import_links_file(path, limit=10000):
+    """读取 .csv/.txt/.url 文件，返回规范化条目列表；无效条目跳过。"""
+    ext = os.path.splitext(str(path))[1].lower()
+    items = []
+    if ext == ".csv":
+        lines = read_text_lines(path, limit=limit)
+        try:
+            reader = csv.DictReader(lines)
+            for row in reader:
+                item = _norm_item(row)
+                if item:
+                    items.append(item)
+        except Exception:
+            for line in lines:
+                for u in _extract_urls_from_text(line):
+                    items.append(_norm_item({"url": u}))
+    elif ext == ".url":
+        for line in read_text_lines(path, limit=200):
+            if line.strip().lower().startswith("url="):
+                for u in _extract_urls_from_text(line.split("=", 1)[1]):
+                    items.append(_norm_item({"url": u}))
+    else:
+        for line in read_text_lines(path, limit=limit):
+            for u in _extract_urls_from_text(line):
+                items.append(_norm_item({"url": u}))
+    # 去重保持顺序
+    out, seen = [], set()
+    for it in items:
+        if it["url"] in seen:
+            continue
+        seen.add(it["url"])
+        out.append(it)
+    return out
+
+
+def export_links_csv(path, items, fields=None):
+    fields = fields or ["url", "title", "priority", "save_dir", "format", "profile"]
+    rows = []
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        rows.append({k: it.get(k, "") for k in fields})
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        for r in rows:
+            w.writerow(r)
+    return len(rows)
+
+
+def export_records_csv(path, records, fields=None):
+    fields = fields or ["ts", "site", "title", "status", "url", "file", "bytes", "err", "why", "via"]
+    rows = []
+    for r in records or []:
+        if not isinstance(r, dict):
+            continue
+        row = {}
+        for k in fields:
+            v = r.get(k, "")
+            if k == "ts":
+                try:
+                    v = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(v)))
+                except Exception:
+                    v = str(v or "")
+            row[k] = v
+        rows.append(row)
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        for r in rows:
+            w.writerow(r)
+    return len(rows)
+
+
+# ---------------- 目录监控 ----------------
+def _watch_state_load(root=""):
+    try:
+        with open(watch_state_path(root), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _watch_state_save(state, root=""):
+    p = watch_state_path(root)
+    os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+    tmp = p + ".tmp-%s" % uuid.uuid4().hex[:6]
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False)
+    os.replace(tmp, p)
+
+
+def scan_watch_dirs(dirs, root="", move_processed=True, limit=500):
+    """扫描监控目录中的 .url/.txt/.csv；新文件转成条目并移入 processed/ 防止重复导入。"""
+    if isinstance(dirs, str):
+        dirs = [x.strip() for x in re.split(r"[\n;]+", dirs) if x.strip()]
+    state = _watch_state_load(root)
+    seen = state.setdefault("processed", {})
+    out = []
+    now = time.time()
+    for d in dirs or []:
+        d = os.path.abspath(os.path.expanduser(str(d).strip()))
+        if not d or not os.path.isdir(d):
+            continue
+        try:
+            names = sorted(os.listdir(d))
+        except Exception:
+            continue
+        for name in names:
+            if len(out) >= limit:
+                break
+            low = name.lower()
+            if not low.endswith((".url", ".txt", ".csv")):
+                continue
+            fp = os.path.join(d, name)
+            if not os.path.isfile(fp):
+                continue
+            try:
+                st = os.stat(fp)
+            except Exception:
+                continue
+            sig = "%s|%s|%s" % (fp, st.st_size, int(st.st_mtime_ns))
+            if sig in seen:
+                continue
+            # 刚写入的文件稍等，避免读到半截
+            if now - st.st_mtime < 0.5:
+                continue
+            items = import_links_file(fp, limit=limit - len(out))
+            seen[sig] = now
+            if items:
+                out.extend(items)
+            if move_processed:
+                dest_dir = os.path.join(d, "processed")
+                try:
+                    os.makedirs(dest_dir, exist_ok=True)
+                    dest = os.path.join(dest_dir, "%s_%s" % (time.strftime("%Y%m%d_%H%M%S"), name))
+                    if os.path.exists(dest):
+                        dest = dest + "_%d" % int(time.time() * 1000)
+                    shutil.move(fp, dest)
+                except Exception:
+                    pass
+    # 清理 30 天前的记录，防止状态文件膨胀
+    cutoff = now - 30 * 86400
+    state["processed"] = {k: v for k, v in seen.items() if float(v or 0) >= cutoff}
+    _watch_state_save(state, root)
+    return out
+
+
+# ---------------- 持久化链接队列 ----------------
+def load_queue(root=""):
+    p = queue_path(root)
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    items = data.get("items") if isinstance(data, dict) else data
+    out = []
+    for raw in items or []:
+        item = _norm_item(raw)
+        if not item:
+            continue
+        if isinstance(raw, dict):
+            item["status"] = str(raw.get("status") or "queued")[:24]
+            item["id"] = str(raw.get("id") or "").strip() or ("q-" + uuid.uuid4().hex[:10])
+            item["added"] = float(raw.get("added") or _now())
+        out.append(item)
+    return out
+
+
+def save_queue(items, root=""):
+    p = queue_path(root)
+    os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+    tmp = p + ".tmp-%s" % uuid.uuid4().hex[:6]
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"version": 1, "items": list(items or [])}, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, p)
+    return list(items or [])
+
+
+def queue_add(items, raw):
+    item = _norm_item(raw)
+    if not item:
+        return items, None
+    item["status"] = "queued"
+    item["id"] = "q-" + uuid.uuid4().hex[:10]
+    item["added"] = _now()
+    out = list(items or [])
+    out.append(item)
+    return sort_queue_by_priority(out), item
+
+
+def queue_pop_next(items):
+    """取出最高优先级的 queued 条目（同级 FIFO）。"""
+    queued = [it for it in (items or []) if it.get("status") == "queued"]
+    if not queued:
+        return items, None
+    queued_sorted = sort_queue_by_priority(queued)
+    pick = queued_sorted[0]
+    out = []
+    removed = False
+    for it in items or []:
+        if not removed and it is pick:
+            removed = True
+            continue
+        out.append(it)
+    return out, pick

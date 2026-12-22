@@ -114,7 +114,40 @@ class _Handler(BaseHTTPRequestHandler):
                     "quality_choices": list(fmtp.QUALITY_CHOICES),
                     "codec_choices": list(fmtp.CODEC_CHOICES),
                     "feature_flags": core.normalize_feature_flags(cfg.get("feature_flags")),
+                    "global_rate_limit_kb": cfg.get("global_rate_limit_kb", 0),
+                    "max_concurrent_tasks": cfg.get("max_concurrent_tasks", 1),
+                    "proxy_mode": cfg.get("proxy_mode", "smart"),
+                    "postprocess": {
+                        "post_container": cfg.get("post_container", "keep"),
+                        "post_audio_only": bool(cfg.get("post_audio_only")),
+                        "post_video_codec": cfg.get("post_video_codec", "keep"),
+                        "post_audio_codec": cfg.get("post_audio_codec", "keep"),
+                        "post_audio_bitrate": cfg.get("post_audio_bitrate", ""),
+                        "burn_subtitles": bool(cfg.get("burn_subtitles")),
+                        "embed_subtitles": bool(cfg.get("embed_subtitles")),
+                        "embed_cover": bool(cfg.get("embed_cover")),
+                        "embed_metadata": bool(cfg.get("embed_metadata")),
+                        "bili_danmaku": bool(cfg.get("bili_danmaku")),
+                        "remove_source": bool(cfg.get("remove_source")),
+                    },
+                    "live_merge_segments": bool(cfg.get("live_merge_segments", True)),
+                    "live_record_chat": bool(cfg.get("live_record_chat", True)),
+                    "live_replay_fallback": bool(cfg.get("live_replay_fallback", True)),
+                    "auto_resume_failed": bool(cfg.get("auto_resume_failed")),
+                    "auto_resume_max": cfg.get("auto_resume_max", 3),
                 }})
+            elif path == "/v1/accounts":
+                import auth_profiles as ap
+                items = [ap.redact_profile(p) for p in ap.load_profiles()]
+                self._send(200, {"ok": True, "data": {"profiles": items, "total": len(items)}})
+            elif path == "/v1/schedules":
+                import automation as auto
+                items = auto.load_schedules()
+                self._send(200, {"ok": True, "data": {"schedules": items, "total": len(items)}})
+            elif path == "/v1/queue":
+                import automation as auto
+                items = auto.load_queue()
+                self._send(200, {"ok": True, "data": {"items": items, "total": len(items)}})
             elif path == "/v1/formats":
                 url = (q.get("url") or [""])[0]
                 if not _valid_url(url):
@@ -161,7 +194,8 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             p = urllib.parse.urlparse(self.path)
             path = p.path.rstrip("/") or "/"
-            if path != "/v1/download":
+            if path not in ("/v1/download", "/v1/config", "/v1/accounts", "/v1/schedules", "/v1/queue",
+                            "/v1/queue/pop"):
                 self._send(404, {"ok": False, "error": "not found"})
                 return
             try:
@@ -177,6 +211,59 @@ class _Handler(BaseHTTPRequestHandler):
                 payload = json.loads(raw.decode("utf-8", "replace"))
             except Exception:
                 self._send(400, {"ok": False, "error": "invalid json"})
+                return
+            if not isinstance(payload, dict):
+                self._send(400, {"ok": False, "error": "invalid payload"})
+                return
+            if path == "/v1/config":
+                # v5.1.0：把 GUI 的轻量运行设置暴露给自动化（仅白名单字段，保存前校验）
+                import automation as auto
+                _ = auto  # noqa: F401
+                allowed = {"global_rate_limit_kb", "max_concurrent_tasks", "link_format", "video_quality",
+                           "video_codec", "custom_format", "proxy_mode", "post_container", "post_audio_only",
+                           "post_video_codec", "post_audio_codec", "post_audio_bitrate", "burn_subtitles",
+                           "embed_subtitles", "embed_cover", "embed_metadata", "bili_danmaku", "remove_source",
+                           "live_merge_segments", "live_record_chat", "live_replay_fallback",
+                           "auto_resume_failed", "auto_resume_max", "active_account_profile"}
+                cfg = core.load_config()
+                for k in list(payload.keys()):
+                    if k in allowed:
+                        cfg[k] = payload[k]
+                errs = core.validate_config(cfg)
+                if errs:
+                    self._send(400, {"ok": False, "error": "; ".join(str(x) for x in errs)[:500]})
+                    return
+                core.save_config(cfg)
+                try:
+                    core.save_runtime_settings(cfg)
+                except Exception:
+                    pass
+                self._send(200, {"ok": True, "data": {"saved": sorted(k for k in payload if k in allowed)}})
+                return
+            if path == "/v1/accounts":
+                import auth_profiles as ap
+                prof = ap.add_profile(payload)
+                self._send(200, {"ok": True, "data": ap.redact_profile(prof)})
+                return
+            if path == "/v1/schedules":
+                import automation as auto
+                s = auto.add_schedule(payload)
+                self._send(200, {"ok": True, "data": s})
+                return
+            if path == "/v1/queue":
+                import automation as auto
+                items, item = auto.queue_add(auto.load_queue(), payload)
+                if not item:
+                    self._send(400, {"ok": False, "error": "invalid url"})
+                    return
+                auto.save_queue(items)
+                self._send(200, {"ok": True, "data": {"item": item, "total": len(items)}})
+                return
+            if path == "/v1/queue/pop":
+                import automation as auto
+                items, item = auto.queue_pop_next(auto.load_queue())
+                auto.save_queue(items)
+                self._send(200, {"ok": bool(item), "data": {"item": item, "remaining": len(items)}})
                 return
             if not isinstance(payload, dict) or not _valid_url(payload.get("url")):
                 self._send(400, {"ok": False, "error": "invalid url"})
@@ -197,6 +284,26 @@ class _Handler(BaseHTTPRequestHandler):
                 _DOWNLOAD_SLOTS.release()
             self._send(200, {"ok": bool(ok), "message": str(msg or "")[:500],
                              "file": str(fp or ""), "elapsed": round(time.time() - t0, 2)})
+        except Exception as e:
+            self._send(500, {"ok": False, "error": repr(e)[:200]})
+
+    def do_DELETE(self):
+        if not self._authorized():
+            self._send(401, {"ok": False, "error": "unauthorized"})
+            return
+        try:
+            p = urllib.parse.urlparse(self.path)
+            path = p.path.rstrip("/") or "/"
+            q = urllib.parse.parse_qs(p.query)
+            ident = (q.get("id") or [""])[0]
+            if path == "/v1/accounts":
+                import auth_profiles as ap
+                self._send(200, {"ok": bool(ap.delete_profile(ident))})
+            elif path == "/v1/schedules":
+                import automation as auto
+                self._send(200, {"ok": bool(auto.delete_schedule(ident))})
+            else:
+                self._send(404, {"ok": False, "error": "not found"})
         except Exception as e:
             self._send(500, {"ok": False, "error": repr(e)[:200]})
 
