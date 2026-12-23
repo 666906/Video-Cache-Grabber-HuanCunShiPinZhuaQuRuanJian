@@ -50,7 +50,7 @@ v5.3.0 将以下项目直接纳入源码或 Windows 便携运行时；各项目�
 | yt-dlp-ejs | yt-dlp/ejs / https://github.com/yt-dlp/ejs | Unlicense（内置 meriyah / astring 分别为 ISC / MIT） | **PyPI 原包**：便携 runtime 安装 `yt-dlp-ejs==0.9.0`（未修改），yt-dlp 2026.12.12 的 YouTube JS 挑战脚本运行时 | `licenses/yt-dlp-ejs-UNLICENSE.txt`、`licenses/yt-dlp-ejs-THIRD-PARTY.txt` |
 | mini-racer | bpcreech / https://github.com/bpcreech/PyMiniRacer | ISC | **PyPI 原包**：便携 runtime 安装 `mini-racer==0.12.4`（未修改），供 media-parser 的抖音 a_bogus / 拼多多 anti-content / 腾讯频道 WAF 脚本执行；缺失时相关平台优雅降级 | `licenses/mini-racer-LICENSE.txt`、`licenses/mini-racer-AUTHORS.md` |
 
-其余随便携 runtime 新增安装的 PyPI 包均为官方发行包原样安装、未修改源码，其版权与许可原文随各自 `.dist-info` 一并保留：`requests 2.34.2`（Apache-2.0）、`urllib3 2.8.0`（MIT）、`curl-cffi 0.17.0`（MIT）、`websockets 17.4`（BSD-3-Clause）、`beautifulsoup4 4.15.0`（MIT）、`soupsieve 4.1.6`（MIT）、`lxml 6.2.1`（BSD-3-Clause）、`pycryptodome 3.20.0`（BSD-2-Clause / Public Domain）、`charset-normalizer 3.5.3`（MIT）、`idna 3.22`（BSD-3-Clause）；`yt-dlp 2026.12.12` 与 `yt-dlp-ejs 0.9.0` 为 Unlicense（yt-dlp-ejs 内置的 meriyah / astring 分别采用 ISC / MIT，见 `licenses/yt-dlp-ejs-THIRD-PARTY.txt`）。**`mutagen` 未被打包或声明为依赖**：其许可证为 GPL-2.0-or-later，与本项目仅纳入宽松许可（MIT / Apache-2.0 / BSD / Unlicense / ISC）的策略不兼容；yt-dlp 将其作为可选 extra，缺失不影响下载，自带后处理保持原行为。`PySide6-Essentials`、`mitmproxy` 等既有权重组件沿用其原发行许可。
+其余随便携 runtime 新增安装的 PyPI 包均为官方发行包原样安装、未修改源码，其版权与许可原文随各自 `.dist-info` 一并保留：`requests 2.34.2`（Apache-2.0）、`urllib3 2.8.0`（MIT）、`curl-cffi 0.17.0`（MIT）、`websockets 17.4`（BSD-3-Clause）、`beautifulsoup4 4.15.0`（MIT）、`soupsieve 4.1.6`（MIT）、`lxml 6.2.1`（BSD-3-Clause）、`pycryptodome 3.20.0`（BSD-2-Clause / Public Domain）、`charset-normalizer 3.5.3`（MIT）、`idna 3.22`（BSD-3-Clause）；`yt-dlp 2026.12.12` 与 `yt-dlp-ejs 0.9.0` 为 Unlicense（yt-dlp-ejs 内置的 meriyah / astring 分别采用 ISC / MIT，见 `licenses/yt-dlp-ejs-THIRD-PARTY.txt`）。**`mutagen` 未被打包或声明为依赖**：其许可证为 GPL-2.0-or-later，与本项目仅纳入宽松许可（MIT / Apache-2.0 / BSD / Unlicense / ISC）的策略不兼容；yt-dlp 将其作为可选 extra，缺失不影响下载，自带后处理保持原行为。`PySide6-Essentials`、`mitmproxy` 等既有权重组件的完整许可声明见下文“运行时组件许可总览”。
 
 ### media-parser 移植修改说明（MIT 许可要求保留版权与许可声明）
 
@@ -60,6 +60,96 @@ v5.3.0 将以下项目直接纳入源码或 Windows 便携运行时；各项目�
 - 上游 49 个解析器测试与 `live_parser_samples.json` 迁移至 `tests/media_parsers/`，仅同步导入与单元测试 patch 路径，未修改测试断言；
 - 未改动任何上游解析器的平台解析业务逻辑；新增的 `src/media_parser_bridge.py`、`_media_parser_link_fallback` 与 `src/app_core.py` 兜底接入为独立编写代码（MIT 许可下可自由使用）。
 
+## 运行时组件许可总览（全量核对，v5.2.9-enhanced3 便携包）
+
+> 本节补全此前未逐项列出的组件，与上文各表共同构成完整声明。便携 runtime 内每个 Python 包的原许可文本随其 `.dist-info/licenses/`（或 `dist-info/LICENSE`）一并保留在包内；LGPL / MPL / Apache / PSF 等关键许可全文另存于 `licenses/` 目录。
+
+### ffmpeg（用户自行获取，不随本项目分发）
+
+- ffmpeg 是独立第三方程序（GPLv3 / LGPL 等，取决于具体构建）。**本项目的源码仓库不包含、后续发布的安装包与便携包也不再内置 `runtime/ffmpeg/ffmpeg.exe`**。
+- 需要合并、转码、字幕烧录等后处理能力的用户请**自行获取并安装** ffmpeg：官方下载 <https://ffmpeg.org/download.html>；Windows 构建可由 <https://www.gyan.dev/ffmpeg/builds/> 或 <https://github.com/BtbN/FFmpeg-Builds/releases> 获取。下载后把 `ffmpeg.exe` 放到系统 `PATH` 中或便携目录 `runtime/ffmpeg/` 下（具体查找顺序以当前版本代码为准；当前版本同时支持环境变量 `DY_FFMPEG` 与系统 `PATH`）。
+- 本软件仅通过命令行（`subprocess`）调用用户自行获取的 ffmpeg 可执行文件，属于对独立程序的正常调用，不构成对 ffmpeg 的再分发或衍生作品。ffmpeg 的著作权与许可义务归 FFmpeg 项目及其构建分发者所有；用户自行选择 GPL 或 LGPL 构建并自行遵守对应许可（若选择 GPL 构建，再分发时需自行履行 GPL 的许可文本与源码提供义务）。
+- 历史说明：已发布的 `v5.2.9-enhanced3` 及更早的便携包曾内置 gyan.dev 的 GPLv3 构建 `runtime/ffmpeg/ffmpeg.exe`；自本声明更新起的新包不再内置，统一改为用户自行获取。
+
+### 主程序内嵌组件与运行时基础组件（非 PyPI 包）
+
+| 组件 | 版本 / 来源 | 许可 | 使用方式 | 许可文本 / 说明 |
+|---|---|---|---|---|
+| PySide6-Essentials / Shiboken6 / Qt 6 | PySide6-Essentials 6.12.1（PyPI 官方 wheel，未修改）；The Qt Company | LGPL-3.0（PySide6 为 LGPLv3 / GPLv3 双许可，本项目按 LGPLv3 使用；Qt 模块为 LGPLv3） | 主程序 `缓存视频抓取软件.exe`（PyInstaller 单文件）内嵌 GUI 库 | `licenses/LGPL-3.0.txt`；Qt / PySide6 版权归 The Qt Company Ltd. 及其贡献者；Qt 源码：<https://download.qt.io/official_releases/qt/> |
+| Python 运行时 | CPython 3.13（`python.exe`、`python313.dll`、标准库 `python313.zip` 等） | PSF-2.0 | 便携 `runtime/`，原样分发 | `runtime/LICENSE.txt`、`licenses/Python-PSF-LICENSE.txt` |
+| OpenSSL | 3.x（`libcrypto-3.dll`、`libssl-3.dll`） | Apache-2.0 | 随 Python 运行时分发，未修改 | `licenses/Apache-2.0.txt`；<https://www.openssl.org/source/license.html> |
+| libffi | 8（`libffi-8.dll`） | MIT | 随 Python 运行时分发，未修改 | <https://github.com/libffi/libffi> |
+| SQLite | 3（`sqlite3.dll`） | Public Domain | 随 Python 运行时分发，未修改 | <https://www.sqlite.org/copyright.html> |
+| Microsoft Visual C++ Runtime | `vcruntime140.dll`、`vcruntime140_1.dll` | 微软 Visual Studio 可再分发组件条款 | 随 Python 运行时分发 | 按微软可再分发条款随附，无开源义务 |
+| PyInstaller 引导器 | 6.22.3（嵌入主 exe） | GPL-2.0 附 PyInstaller 打包例外 | 仅作打包引导器；例外条款允许打包任意许可的应用程序，不传染主程序 | <https://pyinstaller.org/en/stable/license.html> |
+
+### 便携 runtime 内全部 PyPI 包（59 个，均为官方发行包原样安装、未修改）
+
+> 上文表格已列出的 yt-dlp、yt-dlp-ejs、mini-racer、requests、urllib3、curl-cffi、websockets、beautifulsoup4、soupsieve、lxml、pycryptodome、charset-normalizer、idna 亦在本次核对范围内（许可与原表一致）。
+> 标注为 LGPL 的包（`mitmproxy-windows`、`pydivert`、`urwid`、`ldap3`）均以未修改的官方发行包形式作为独立 Python 包随便携 runtime 分发，未与主程序静态链接；对应许可全文见 `licenses/LGPL-3.0.txt`、`licenses/LGPL-2.1.txt` 或各 `dist-info` 内原文。
+
+| 包 | 版本 | 许可 | 许可文本位置（包内） |
+|---|---|---|---|
+| aioquic | 1.9.3 | BSD-3-Clause | dist-info/licenses/LICENSE |
+| altgraph | 0.17.5 | MIT | dist-info/LICENSE |
+| argon2-cffi | 25.1.0 | MIT | dist-info/licenses/LICENSE |
+| argon2-cffi-bindings | 26.2.0 | MIT | dist-info/licenses/LICENSE |
+| asgiref | 3.13.0 | BSD-3-Clause | dist-info/licenses/LICENSE |
+| attrs | 26.1.0 | MIT | dist-info/licenses/LICENSE |
+| backports.zstd | 1.7.0 | PSF-2.0 | dist-info/licenses/LICENSE.txt |
+| bcrypt | 5.0.0 | Apache-2.0 | dist-info/LICENSE |
+| beautifulsoup4 | 4.15.0 | MIT | dist-info/licenses/LICENSE |
+| blinker | 1.9.0 | MIT | dist-info/LICENSE.txt |
+| brotli | 1.2.1 | MIT | dist-info/licenses/LICENSE |
+| certifi | 2026.11.20 | MPL-2.0 | dist-info/licenses/LICENSE |
+| cffi | 2.1.1 | MIT-0 | dist-info/licenses/LICENSE |
+| charset-normalizer | 3.5.3 | MIT | dist-info/licenses/LICENSE |
+| click | 8.5.1 | BSD-3-Clause | dist-info/licenses/LICENSE.txt |
+| cryptography | 50.0.2 | Apache-2.0 OR BSD-3-Clause | dist-info/licenses/LICENSE |
+| curl_cffi | 0.17.0 | MIT | dist-info/licenses/LICENSE |
+| Flask | 3.1.3 | BSD-3-Clause | dist-info/licenses/LICENSE.txt |
+| h11 | 0.16.0 | MIT | dist-info/licenses/LICENSE.txt |
+| h2 | 4.4.1 | MIT | dist-info/licenses/LICENSE |
+| hpack | 4.2.0 | MIT | dist-info/licenses/LICENSE |
+| hyperframe | 6.1.0 | MIT | dist-info/LICENSE |
+| idna | 3.22 | BSD-3-Clause | dist-info/licenses/LICENSE.md |
+| itsdangerous | 2.2.0 | BSD-3-Clause | dist-info/LICENSE.txt |
+| Jinja2 | 3.1.6 | BSD-3-Clause | dist-info/licenses/LICENSE.txt |
+| kaitaistruct | 0.11 | MIT | dist-info/licenses/LICENSE |
+| ldap3 | 2.9.1 | LGPL-3.0 | dist-info/COPYING.LESSER.txt |
+| lxml | 6.2.1 | BSD-3-Clause | dist-info/licenses/LICENSE.txt |
+| MarkupSafe | 3.0.4 | BSD-3-Clause | dist-info/licenses/LICENSE.txt |
+| mini-racer | 0.12.4 | ISC | dist-info/licenses/LICENSE |
+| mitmproxy | 12.3.2 | MIT | dist-info/LICENSE |
+| mitmproxy_rs | 0.12.16 | MIT | dist-info/sboms/mitmproxy_rs.cyclonedx.json（MIT） |
+| mitmproxy-windows | 0.12.16 | LGPL-3.0-or-later | site-packages/mitmproxy_windows/LICENSE（WinDivert 双许可，选 LGPLv3） |
+| packaging | 26.4 | Apache-2.0 OR BSD-2-Clause | dist-info/licenses/LICENSE |
+| psutil | 7.2.2 | BSD-3-Clause | dist-info/LICENSE |
+| publicsuffix2 | 2.20191221 | MIT AND MPL-2.0 | site-packages/publicsuffix2/mpl-2.0.LICENSE |
+| pyasn1 | 0.6.5 | BSD-2-Clause | dist-info/licenses/LICENSE.rst |
+| pycparser | 3.12 | BSD-3-Clause | dist-info/licenses/LICENSE |
+| pycryptodome | 3.20.0 | BSD-2-Clause AND Public Domain | dist-info/LICENSE.rst |
+| pydivert | 3.1.3 | LGPL-3.0-or-later OR GPL-2.0-or-later（本项目按 LGPL-3.0-or-later 使用） | dist-info/licenses/LICENSE-LGPL-3.0-or-later |
+| pylsqpack | 1.2.0 | BSD-3-Clause | dist-info/licenses/LICENSE |
+| pyOpenSSL | 26.5.1 | Apache-2.0 | dist-info/licenses/LICENSE |
+| pyparsing | 3.3.3 | MIT | dist-info/licenses/LICENSE |
+| pyperclip | 1.11.0 | BSD-3-Clause | dist-info/licenses/LICENSE.txt |
+| requests | 2.34.2 | Apache-2.0 | dist-info/licenses/LICENSE |
+| ruamel.yaml | 0.19.1 | MIT | dist-info/licenses/LICENSE |
+| service-identity | 26.1.0 | MIT | dist-info/licenses/LICENSE |
+| sortedcontainers | 2.4.0 | Apache-2.0 | dist-info/LICENSE |
+| soupsieve | 4.1.6 | MIT | dist-info/licenses/LICENSE.md |
+| tornado | 6.6.1 | Apache-2.0 | dist-info/licenses/LICENSE |
+| typing_extensions | 4.16.0 | PSF-2.0 | dist-info/licenses/LICENSE |
+| urllib3 | 2.8.0 | MIT | dist-info/licenses/LICENSE.txt |
+| urwid | 4.2.5 | LGPL-2.1-only | dist-info/licenses/COPYING |
+| wcwidth | 0.9.6 | MIT | dist-info/licenses/LICENSE |
+| websockets | 17.4 | BSD-3-Clause | dist-info/licenses/LICENSE |
+| Werkzeug | 3.1.9 | BSD-3-Clause | dist-info/licenses/LICENSE.txt |
+| wsproto | 1.3.2 | MIT | dist-info/licenses/LICENSE |
+| yt-dlp | 2026.12.12 | Unlicense | dist-info/licenses/LICENSE |
+| yt-dlp-ejs | 0.9.0 | Unlicense AND MIT AND ISC | dist-info/licenses/LICENSE |
+
 ## 非商业声明
 
-本仓库整体仍按根目录 `LICENSE`（Non-Commercial License）分发；上述第三方代码同时受其原许可（Apache-2.0 / MIT / BSD / ISC / Unlicense）约束。
+本仓库整体仍按根目录 `LICENSE`（Non-Commercial License）分发；上述第三方代码与组件同时受其原许可（Apache-2.0 / MIT / BSD / ISC / Unlicense / PSF-2.0 / MPL-2.0 / LGPL-2.1 / LGPL-3.0 等）约束，LGPL / MPL / Apache / PSF 等许可全文见 `licenses/` 目录。ffmpeg 不由本项目分发，由用户自行获取并自行遵守其许可。
