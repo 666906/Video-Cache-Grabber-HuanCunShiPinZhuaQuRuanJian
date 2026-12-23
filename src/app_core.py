@@ -8223,19 +8223,33 @@ def _url_hostname(url):
         return ""
 
 
+def _credential_site_key(host):
+    """注册域/租户边界：github.io、vercel.app 等共享托管平台按子域隔离（L6）。"""
+    h = str(host or "").lower().strip(".")
+    if not h:
+        return ""
+    parts = h.split(".")
+    if len(parts) < 2:
+        return h
+    for i in range(len(parts) - 1):
+        cand = ".".join(parts[i:])
+        if cand in _MULTI_PART_SUFFIXES:
+            # 主机本身就是公共后缀（如裸 github.io）时不与任何租户共享
+            if i == 0:
+                return h
+            return ".".join(parts[i - 1:])
+    return ".".join(parts[-2:])
+
+
 def _hosts_share_site(a, b):
     a = str(a or "").lower().strip(".")
     b = str(b or "").lower().strip(".")
     if not a or not b:
         return False
-    if a == b or a.endswith("." + b) or b.endswith("." + a):
+    if a == b:
         return True
-    pa, pb = a.split("."), b.split(".")
-    if len(pa) >= 2 and len(pb) >= 2:
-        suf = ".".join(pa[-2:])
-        if suf == ".".join(pb[-2:]) and suf not in _MULTI_PART_SUFFIXES:
-            return True
-    return False
+    ka, kb = _credential_site_key(a), _credential_site_key(b)
+    return bool(ka and kb and ka == kb)
 
 
 def _media_url_trusted_for_credentials(media_url, page_url, cfg=None):
@@ -8298,8 +8312,48 @@ def _link_audio_extract_cfg(cfg):
     return c
 
 
-def _record_link_download_history(files, url):
+def _link_history_site_kind(url):
+    """按链接推断站点显示名与直播/普通链接类型，避免历史里固定空白站名与 link 徽标（L4）。"""
+    site, kind = "", "link"
+    sid = ""
+    try:
+        if _site_extractors is not None:
+            sid = str(_site_extractors.detect_site(url) or "")
+    except Exception:
+        sid = ""
+    if not sid:
+        try:
+            host = _url_hostname(url)
+            path = urllib.parse.urlparse(str(url or "")).path or "/"
+            st = _site_registry.match_site(host, path) if _site_registry is not None else None
+            if isinstance(st, dict):
+                sid = str(st.get("id") or st.get("site_id") or "")
+        except Exception:
+            sid = ""
+    if sid:
+        try:
+            st = _site_registry.site_by_id(sid) if _site_registry is not None else None
+            if isinstance(st, dict):
+                site = str(st.get("zh") or st.get("name") or sid)
+            else:
+                site = sid
+        except Exception:
+            site = sid
+    if not site:
+        site = _url_hostname(url)
+    try:
+        if _site_extractors is not None and sid and _site_extractors.is_live_url(url, sid):
+            kind = "live"
+    except Exception:
+        pass
+    return site, kind
+
+
+def _record_link_download_history(files, url, site="", kind=""):
     """只记录后处理完成后的最终成品文件，保证一次下载只产生一条有效历史记录。"""
+    _site, _kind = _link_history_site_kind(url)
+    site = str(site or _site or "")
+    kind = str(kind or _kind or "link")
     n = 0
     for fp in files or []:
         if not fp or not os.path.isfile(fp):
@@ -8310,8 +8364,8 @@ def _record_link_download_history(files, url):
             _sz = 0
         try:
             append_download_history({
-                "site": "", "title": os.path.basename(fp), "file": fp,
-                "bytes": _sz, "kind": "link", "url": url})
+                "site": site, "title": os.path.basename(fp), "file": fp,
+                "bytes": _sz, "kind": kind, "url": url})
             n += 1
         except Exception:
             pass
@@ -8700,25 +8754,9 @@ def _media_parser_link_fallback(url, cfg, on_line=None, on_progress=None,
     except Exception:
         _q_sel = "best"
     if isinstance(selection, dict):
-        # 从三列表（视频 / 音频 / 背景音乐）中精确选择一项重新解析后下载
+        # 从四列表（视频 / 音频 / 背景音乐 / 图片）中按稳定身份选回原条目并重新解析下载
         _lists = _media_parser_bridge.media_lists(res)
-        _lkey = str(selection.get("list_key") or "")
-        _bucket = _lists.get(_lkey) or []
-        _chosen = None
-        try:
-            _idx = int(selection.get("index", -1))
-        except Exception:
-            _idx = -1
-        if 0 <= _idx < len(_bucket):
-            _chosen = dict(_bucket[_idx])
-        if _chosen is None:
-            # 兼容顺序变化：按原始 URL/角色匹配
-            for _cand in _bucket:
-                if (_cand.get("url") == selection.get("url")
-                        and _cand.get("role") == selection.get("role")
-                        and bool(_cand.get("extract_audio")) == bool(selection.get("extract_audio"))):
-                    _chosen = dict(_cand)
-                    break
+        _chosen = _select_media_list_entry(_lists, selection)
         if _chosen is None:
             return False, "所选媒体条目已不存在，请重新解析链接", ""
         items = [_chosen]
@@ -8809,6 +8847,7 @@ def _media_parser_link_fallback(url, cfg, on_line=None, on_progress=None,
     files = []
     errs = []
     notes = []
+    _had_live = False
     try:
         n = len(items)
         for idx, it in enumerate(items):
@@ -8826,6 +8865,7 @@ def _media_parser_link_fallback(url, cfg, on_line=None, on_progress=None,
                         _is_stream = bool(_nmre_engine.is_hls_or_dash_url(it["url"]))
                 except Exception:
                     _is_stream = False
+                it["_is_stream"] = bool(_is_stream)
                 if _is_stream:
                     _live_res = None
                     try:
@@ -8866,7 +8906,8 @@ def _media_parser_link_fallback(url, cfg, on_line=None, on_progress=None,
                     headers=_item_hdr, proxy=proxy, ffmpeg_path=ffmpeg, nmre_path=nmre_path,
                     tmp_dir=tmp_dir, cancel_check=_cancel_check, on_progress=_cb,
                     timeout=30.0, large_confirm=_lc_confirm, confirm_threshold=thr,
-                    nmre_popen=_popen, live=_is_live_item, max_sec=_max_sec)
+                    nmre_popen=_popen, live=_is_live_item, max_sec=_max_sec,
+                    is_stream=bool(it.get("_is_stream")))
             except Exception as e:
                 _ok, _fp, _err = False, "", "media-parser 下载异常：%r" % (e,)
             if _cancel_check():
@@ -8917,6 +8958,8 @@ def _media_parser_link_fallback(url, cfg, on_line=None, on_progress=None,
                     pass
                 errs.append("解析产物校验失败（%s）" % _kind)
                 continue
+            if _is_live_item:
+                _had_live = True
             files.append({"path": dest, "kind": _kind, "extract_audio": bool(it.get("extract_audio"))})
             before.add(os.path.basename(dest))
         if not files:
@@ -8937,8 +8980,10 @@ def _media_parser_link_fallback(url, cfg, on_line=None, on_progress=None,
                 if os.path.isfile(_nfp) and _nfp not in final_files:
                     final_files.append(_nfp)
                 continue
-            _pp_cfg = (_link_audio_extract_cfg(cfg or {}) if _entry.get("extract_audio")
+            _req_audio = bool(_entry.get("extract_audio"))
+            _pp_cfg = (_link_audio_extract_cfg(cfg or {}) if _req_audio
                        else (cfg or {}))
+            _pp_failed_note = ""
             try:
                 _nf2, _pnote = _apply_link_postprocess(
                     _fp, url, _pp_cfg, on_line=on_line, cancel_event=cancel_event)
@@ -8947,22 +8992,43 @@ def _media_parser_link_fallback(url, cfg, on_line=None, on_progress=None,
                 if _pnote:
                     pp_notes.append(_pnote)
             except Exception as _pe:
+                _pp_failed_note = repr(_pe)[:120]
                 pp_notes.append("后处理异常（保留原文件）：" + repr(_pe)[:100])
+            if _req_audio:
+                # L8：抽原声失败时绝不能把源视频 mp4 当成“音频”成功落盘；
+                # 只接受真正生成的音频文件（扩展名+非空+不是源文件本身）。
+                _aexts = (".m4a", ".mp3", ".aac", ".flac", ".wav", ".ogg", ".opus")
+                _out_ok = False
+                try:
+                    _same_src = os.path.normcase(os.path.abspath(_nfp)) == os.path.normcase(os.path.abspath(_fp))
+                    _out_ok = bool(_nfp and os.path.isfile(_nfp) and not _same_src
+                                   and os.path.splitext(_nfp)[1].lower() in _aexts
+                                   and os.path.getsize(_nfp) > 0)
+                except Exception:
+                    _out_ok = False
+                if not _out_ok:
+                    try:
+                        if os.path.isfile(_fp):
+                            os.remove(_fp)
+                    except Exception:
+                        pass
+                    try:
+                        if _nfp and os.path.isfile(_nfp) and os.path.normcase(os.path.abspath(_nfp)) != os.path.normcase(os.path.abspath(_fp)):
+                            os.remove(_nfp)
+                    except Exception:
+                        pass
+                    _detail = _pp_failed_note or (pp_notes[-1] if pp_notes else "")
+                    return False, _i18n.pickf(
+                        lg, "提取原声失败：未生成有效音频文件（{d}）",
+                        "Original-audio extraction failed: no valid audio file produced ({d})",
+                        d=_detail[:160]), ""
             if _nfp not in final_files and os.path.isfile(_nfp):
                 final_files.append(_nfp)
         if not final_files:
             return False, "解析产物后处理失败", ""
+        _record_link_download_history(
+            final_files, url, site=_plat, kind=("live" if _had_live else "link"))
         for _fp in final_files:
-            try:
-                _sz = os.path.getsize(_fp)
-            except Exception:
-                _sz = 0
-            try:
-                append_download_history({
-                    "site": _plat, "title": os.path.basename(_fp), "file": _fp,
-                    "bytes": _sz, "kind": "link", "url": url})
-            except Exception:
-                pass
             if on_line:
                 try:
                     on_line("FILE:" + _fp)
@@ -9003,14 +9069,14 @@ def _media_parser_link_fallback(url, cfg, on_line=None, on_progress=None,
 
 
 def preview_link_media_lists(url, cfg=None):
-    """解析中文平台链接并返回三个独立列表（视频 / 音频 / 背景音乐）供界面选择下载。
+    """解析中文平台链接并返回四个独立列表（视频 / 音频 / 背景音乐 / 图片）供界面选择下载。
 
     仅做解析、不下载；每次点击下载单项时会重新解析获取新鲜签名地址。
     """
     cfg = cfg or {}
     lg = _norm_language(cfg.get("language", "zh"))
     out = {"ok": False, "error": "", "platform": "", "title": "",
-           "video": [], "audio": [], "bgm": []}
+           "video": [], "audio": [], "bgm": [], "image": []}
     if _media_parser_bridge is None:
         out["error"] = _i18n.pick(lg, "中文平台解析组件不可用", "Platform parser component unavailable")
         return out
@@ -9048,7 +9114,7 @@ def preview_link_media_lists(url, cfg=None):
             lg, "未解析到可下载媒体", "No downloadable media found"))[:240]
         return out
     try:
-        lists = _media_parser_bridge.media_lists(res)
+        lists = _media_parser_bridge.media_lists(res, lang=lg)
     except Exception as e:
         out["error"] = _i18n.pickf(lg, "生成媒体列表失败：{s}", "Building media lists failed: {s}", s=str(e)[:120])
         return out
@@ -9073,23 +9139,132 @@ def preview_link_media_lists(url, cfg=None):
         "video": _pub(lists.get("video")),
         "audio": _pub(lists.get("audio")),
         "bgm": _pub(lists.get("bgm")),
+        "image": _pub(lists.get("image")),
     })
     return out
 
 
+_MEDIA_VOLATILE_QUERY_KEYS = frozenset((
+    "sign", "signature", "sig", "token", "expires", "expire", "exp", "e", "t", "ts",
+    "timestamp", "nonce", "rand", "random", "rnd", "auth_key", "authkey", "wssecret",
+    "wstime", "txsecret", "txtime", "policy", "key-pair-id", "ossaccesskeyid",
+    "security-token", "x-amz-signature", "x-amz-expires", "x-amz-credential",
+    "x-amz-security-token", "x-amz-algorithm", "x-amz-signedheaders", "x-amz-date",
+    "x-goog-signature", "x-goog-expires", "x-goog-credential", "x-goog-date",
+))
+
+
+def _media_url_stable_key(u):
+    """去掉一次性签名参数后的媒体身份键：路径 + 非签名查询参数（忽略主机与 scheme）。"""
+    try:
+        p = urllib.parse.urlsplit(str(u or "").strip())
+        path = re.sub(r"/{2,}", "/", p.path or "/")
+        kept = []
+        for k, v in urllib.parse.parse_qsl(p.query or "", keep_blank_values=True):
+            kl = str(k or "").strip().lower()
+            if (not kl or kl in _MEDIA_VOLATILE_QUERY_KEYS
+                    or kl.startswith("x-amz-") or kl.startswith("x-goog-")
+                    or kl.endswith("token") or kl.endswith("signature") or kl.endswith("_sign")):
+                continue
+            kept.append((kl, v))
+        kept.sort()
+        return path + "?" + "&".join("%s=%s" % (k, v) for k, v in kept)
+    except Exception:
+        return str(u or "").split("?", 1)[0].split("#", 1)[0]
+
+
+def _media_url_path_key(u):
+    try:
+        return re.sub(r"/{2,}", "/", urllib.parse.urlsplit(str(u or "").strip()).path or "/")
+    except Exception:
+        return str(u or "").split("?", 1)[0].split("#", 1)[0]
+
+
+def _select_media_list_entry(lists, selection):
+    """重新解析后按媒体身份稳定选回原条目，不按会随重排变化的 index 猜（L3）。"""
+    lkey = str(selection.get("list_key") or "")
+    bucket = [dict(x) for x in ((lists or {}).get(lkey) or []) if isinstance(x, dict)]
+    sel_url = str(selection.get("url") or "").strip()
+    sel_role = str(selection.get("role") or "")
+    sel_kind = str(selection.get("kind") or "")
+    sel_ea = bool(selection.get("extract_audio"))
+
+    def _same_shape(c):
+        return ((not sel_role or str(c.get("role") or "") == sel_role)
+                and (not sel_kind or str(c.get("kind") or "") == sel_kind)
+                and bool(c.get("extract_audio")) == sel_ea)
+
+    def _unique(cands):
+        if not cands:
+            return None
+        uniq = {}
+        for c in cands:
+            uniq[str(c.get("url") or "").strip()] = c
+        if len(uniq) == 1:
+            return dict(next(iter(uniq.values())))
+        return None
+
+    if sel_url:
+        # 1) 精确 URL + 形状
+        hit = [c for c in bucket
+               if str(c.get("url") or "").strip() == sel_url and _same_shape(c)]
+        got = _unique(hit)
+        if got is not None:
+            return got
+        # 2) 去掉签名参数后的稳定身份 + 形状（签名刷新/主机轮换/顺序变化）
+        skey = _media_url_stable_key(sel_url)
+        hit = [c for c in bucket
+               if _media_url_stable_key(c.get("url")) == skey and _same_shape(c)]
+        got = _unique(hit)
+        if got is not None:
+            return got
+        # 3) 视频原声（抽取音频）条目：URL 指向视频流，按 video 桶的稳定身份找回
+        if sel_ea:
+            vb = [dict(x) for x in ((lists or {}).get("video") or []) if isinstance(x, dict)]
+            vhit = [c for c in vb if str(c.get("url") or "").strip() == sel_url]
+            vgot = _unique(vhit)
+            if vgot is None:
+                vhit = [c for c in vb if _media_url_stable_key(c.get("url")) == skey]
+                vgot = _unique(vhit)
+            if vgot is not None:
+                vgot.update({"kind": "video", "role": "audio", "extract_audio": True,
+                             "list_key": "audio", "index": 0})
+                return vgot
+        # 4) 同路径唯一候选（仅限非抽取音频；抽音频若视频桶都无法确认绝不乱选）
+        if not sel_ea:
+            pkey = _media_url_path_key(sel_url)
+            hit = [c for c in bucket
+                   if _media_url_path_key(c.get("url")) == pkey and _same_shape(c)]
+            got = _unique(hit)
+            if got is not None:
+                return got
+        return None
+    # 无 URL 的旧调用：仅在 index 与形状明确匹配时按序号选
+    try:
+        idx = int(selection.get("index", -1))
+    except Exception:
+        idx = -1
+    if 0 <= idx < len(bucket) and (_same_shape(bucket[idx]) or not (sel_role or sel_kind)):
+        return dict(bucket[idx])
+    if len(bucket) == 1 and (_same_shape(bucket[0]) or not sel_role):
+        return dict(bucket[0])
+    return None
+
+
 def run_media_list_item(page_url, selection, cfg, on_line=None, on_progress=None,
                         cancel_event=None, proc_holder=None):
-    """下载“视频 / 音频 / 背景音乐”三列表中的单个选中项（每次重新解析取新鲜直链）。"""
+    """下载“视频 / 音频 / 背景音乐 / 图片”列表中的单个选中项（每次重新解析取新鲜直链）。"""
     if not isinstance(selection, dict):
         return False, "无效的媒体条目", ""
     sel = {
         "list_key": str(selection.get("list_key") or ""),
         "index": selection.get("index", -1),
+        "kind": str(selection.get("kind") or ""),
         "url": str(selection.get("url") or ""),
         "role": str(selection.get("role") or ""),
         "extract_audio": bool(selection.get("extract_audio")),
     }
-    if sel["list_key"] not in ("video", "audio", "bgm"):
+    if sel["list_key"] not in ("video", "audio", "bgm", "image"):
         return False, "无效的媒体列表", ""
     return _media_parser_link_fallback(
         page_url, cfg or {}, on_line=on_line, on_progress=on_progress,
@@ -9158,7 +9333,9 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
                     _final_files.append(_cur)
             if fp and os.path.isfile(fp) and fp not in _final_files:
                 _final_files.append(fp)
-            _record_link_download_history(_final_files, url)
+            _hsite = str(_impl_meta.get("site") or "") if isinstance(_impl_meta, dict) else ""
+            _hkind = str(_impl_meta.get("kind") or "") if isinstance(_impl_meta, dict) else ""
+            _record_link_download_history(_final_files, url, site=_hsite, kind=_hkind)
         # v5.3.0：HLS/DASH 直链 yt-dlp 失败后的第二引擎兜底（N_m3u8DL-RE，仅内置可用时生效）
         if (not ok and _nmre_engine is not None
                 and not (cancel_event is not None and cancel_event.is_set())
@@ -9261,14 +9438,9 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
                                         on_progress(100.0)
                                 except Exception:
                                     pass
-                                for _af in _alt_files:
-                                    try:
-                                        append_download_history({
-                                            "site": _alt_kind, "title": os.path.basename(_af["file"]),
-                                            "file": _af["file"], "bytes": _af.get("bytes") or 0,
-                                            "kind": "link", "url": url})
-                                    except Exception:
-                                        pass
+                                _record_link_download_history(
+                                    [_af.get("file") for _af in _alt_files if isinstance(_af, dict)],
+                                    url)
                                 _first = _alt_files[0]["file"]
                                 _alms = _i18n.pickf(
                                     _norm_language(cfg.get("language", "zh")),
@@ -9680,6 +9852,12 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                     _lurls[0], _lr.get("headers") or {}, out_dir, _ltitle, _lsec,
                     link_proxy, on_line, cancel_event, proc_holder, lg=lg)
                 if _lok and _lpath:
+                    try:
+                        if isinstance(out_meta, dict):
+                            out_meta["kind"] = "live"
+                            out_meta["site"] = _link_history_site_kind(url)[0]
+                    except Exception:
+                        pass
                     on_line("FILE:" + _lpath)
                     return True, _lmsg, _lpath
                 on_line(_i18n.pickf(lg, "原生直播录制失败（{e}），回退 yt-dlp…",

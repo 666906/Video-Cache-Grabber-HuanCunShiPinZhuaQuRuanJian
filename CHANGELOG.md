@@ -1,5 +1,22 @@
 # Changelog
 
+## v5.2.9 增强版（2026-12-23）
+
+> 基于 v5.2.9 正式版修复二次审查报告 L1–L8 / R1–R2 全部缺陷；与 v5.2.9 正式版同版本号发布为增强版，保留正式版全部能力、不回退任何修复。
+
+- **L1（高）直播 NMRE 空闲超时丢录像**：`nmre_engine.download()` 在 `live=True` 且空闲停止时校验已落盘成品（MP4 顶层盒完整性、TS 同步位、常见容器魔数，拒绝 16 字节残片与 `ftyp+mdat` 缺 `moov` 截断文件），合格则返回成功交由四个调用方移出临时目录；点播空闲超时仍失败。
+- **R1（中）alt_media 重定向带凭据**：`_http_get` 接入 `_SafeAltRedirectHandler`，跨源（主机/端口变化）或 HTTPS→HTTP 降级剥离 Cookie、Authorization、X-API-Key 等凭据，保留 Referer/UA。
+- **R2（中低）主清单变体跨主机带凭据**：`manifest_is_live()` 取跨源变体前经 `_headers_for_target()` 裁剪凭据；主清单与变体内重定向同样受安全重定向保护。
+- **L2 图片桶/图文默认链路**：`media_lists()` 新增 `image` 桶并在预览/单条下载/队列持久化全面支持；纯图文帖不再显示 0/0/0；抖音图文默认下载全部图片而非只下 BGM，BGM 留在背景音乐列表单独下载。
+- **L3 单条重下选中错条**：新增去签名稳定身份 `_media_url_stable_key()` 与 `_select_media_list_entry()`，重解析后按 URL/稳定身份/角色形状精确选回原条目，顺序反转与签名刷新不再按 index 错下；条目消失明确报“所选媒体条目已不存在”。
+- **L4 历史站点/直播徽标丢失**：统一历史入口自动按 URL 识别站点中文名与 `live/link` 类型，主流程、NMRE、非标准媒体与平台兜底全部生效。
+- **L5 英文界面标签**：`media_lists(lang)` 与四列表 UI 标签按当前语言动态生成（Video n / Audio / Original audio (extracted) / Background music / Image n）。
+- **L6 共享托管裸域**：`_hosts_share_site` 按注册域/租户键比较，裸 `github.io` 与 `alice.github.io`、不同租户子域不再共享凭据，同租户子域仍保留。
+- **L7 无扩展名直链多发 GET**：`probe_media_kind` 仅对路径像播放清单的无扩展名地址探测，直链不再额外发探测 GET；检测结果经 `is_stream=` 传入直链下载器避免重复检测；`/stream?token=` 仍可触发第二引擎兜底。
+- **L8 死代码与抽原声失败落盘源 mp4**：`_url_looks_manifest_path` 正式用于门控；抽原声后强制校验输出为真实音频容器且非源文件，失败删除临时视频并返回明确错误。
+- **验证**：全量 pytest **1245 passed, 10 skipped, 342 subtests passed**；新增 `tests/test_v530_review_fixes.py` 11 项定向回归；v510/v520/v523/v524/v525/v526/v527/v528/v529 离屏 GUI 检查全部通过；`compileall`、`pyflakes src` 零告警。
+
+
 ## v5.2.9 正式版（2026-12-23）
 
 > 对比基准：v5.2.8 增强版（下载引擎 5.3.0）。本版把增强下载引擎正式并入 v5.2.9 正式版，并修复外部审查报告列出的 N1–N9 全部缺陷，新增「视频 / 音频 / 背景音乐」三列表独立下载。

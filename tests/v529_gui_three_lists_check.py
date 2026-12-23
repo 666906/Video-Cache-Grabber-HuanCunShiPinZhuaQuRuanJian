@@ -71,14 +71,14 @@ def pump_until(pred, timeout=5.0):
 
 # ---- 1. 页面控件存在且默认提示清楚 ----
 assert win.page_link.isAncestorOf(win.btn_link_parse)
-for lk in ("video", "audio", "bgm"):
+for lk in ("video", "audio", "bgm", "image"):
     assert lk in win.lst_link_media and lk in win.lbl_link_media_head
     assert win.lst_link_media[lk].model().rowCount() == 0
     assert not win.btn_link_media_all[lk].isEnabled()
 initial_hint = win.lbl_link_lists_hint.text()
-assert "解析三列表" in initial_hint and "视频" in initial_hint and "背景音乐" in initial_hint, initial_hint
-titles = [win.lbl_link_media_head[k].text() for k in ("video", "audio", "bgm")]
-assert titles == ["视频 (0)", "音频 (0)", "背景音乐 (0)"], titles
+assert "解析媒体列表" in initial_hint and "视频" in initial_hint and "背景音乐" in initial_hint and "图片" in initial_hint, initial_hint
+titles = [win.lbl_link_media_head[k].text() for k in ("video", "audio", "bgm", "image")]
+assert titles == ["视频 (0)", "音频 (0)", "背景音乐 (0)", "图片 (0)"], titles
 
 # ---- 2. 后台解析三列表 ----
 fake_lists = {
@@ -89,6 +89,8 @@ fake_lists = {
                "extract_audio": True, "list_key": "audio", "index": 0, "label": "视频原声（提取音频）"}],
     "bgm": [{"url": "https://v.example/bgm.mp3", "kind": "audio", "role": "bgm",
              "extract_audio": False, "list_key": "bgm", "index": 0, "label": "背景音乐"}],
+    "image": [{"url": "https://v.example/i1.jpg", "kind": "image", "role": "image",
+               "extract_audio": False, "list_key": "image", "index": 0, "label": "图片 1"}],
 }
 parse_calls = []
 _orig_preview = core.preview_link_media_lists
@@ -105,11 +107,12 @@ try:
     assert win.lbl_link_media_head["video"].text() == "视频 (1)"
     assert win.lbl_link_media_head["audio"].text() == "音频 (1)"
     assert win.lbl_link_media_head["bgm"].text() == "背景音乐 (1)"
-    assert [win.lst_link_media[k].item(0).text() for k in ("video", "audio", "bgm")] == [
-        "视频 1", "视频原声（提取音频）", "背景音乐"]
+    assert win.lbl_link_media_head["image"].text() == "图片 (1)"
+    assert [win.lst_link_media[k].item(0).text() for k in ("video", "audio", "bgm", "image")] == [
+        "视频 1", "视频原声（提取音频）", "背景音乐", "图片 1"]
     hint = win.lbl_link_lists_hint.text()
-    assert "抖音" in hint and "三列表测试视频" in hint and "视频 1 / 音频 1 / 背景音乐 1" in hint, hint
-    for lk in ("video", "audio", "bgm"):
+    assert "抖音" in hint and "三列表测试视频" in hint and "视频 1 / 音频 1 / 背景音乐 1 / 图片 1" in hint, hint
+    for lk in ("video", "audio", "bgm", "image"):
         assert win.btn_link_media_all[lk].isEnabled() and win.btn_link_media_sel[lk].isEnabled()
 
     # ---- 3. 单独下载背景音乐（选中后点“下载所选”）----
@@ -150,6 +153,13 @@ try:
     assert len(win._link_queue) == 3
     q2 = [x for x in win._link_queue if x["media_item"]["list_key"] == "video"][0]
     assert q2["media_item"]["kind"] == "video" and q2["media_item"]["url"] == "https://v.example/v.mp4"
+    # 图片列同样可单独入队，不混入视频/音频
+    win._download_link_list("image", True)
+    assert len(win._link_queue) == 4
+    q_img = [x for x in win._link_queue if x["media_item"]["list_key"] == "image"][0]
+    assert q_img["media_item"]["kind"] == "image" and q_img["media_item"]["url"] == "https://v.example/i1.jpg"
+    assert win._cancel_link_task(q_img["task_id"]) is True
+    assert len(win._link_queue) == 3
 
     # ---- 4. 暂停/恢复/取消只影响所选条目，同页其它条目仍留在持久化队列 ----
     assert win._pause_link_task(q0["task_id"]) is True
@@ -234,9 +244,10 @@ try:
     win._rebuild_ui_for_language()
     app.processEvents()
     assert win.tabs.tabText(1) == "Link download"
-    assert [win.lbl_link_media_head[k].text() for k in ("video", "audio", "bgm")] == [
-        "Video (1)", "Audio (1)", "Background music (1)"]
-    assert win.lst_link_media["video"].item(0).text() == "视频 1"
+    assert [win.lbl_link_media_head[k].text() for k in ("video", "audio", "bgm", "image")] == [
+        "Video (1)", "Audio (1)", "Background music (1)", "Images (1)"]
+    assert [win.lst_link_media[k].item(0).text() for k in ("video", "audio", "bgm", "image")] == [
+        "Video 1", "Original audio (extracted)", "Background music", "Image 1"]
     ui.set_language("zh")
     win._rebuild_ui_for_language()
     app.processEvents()

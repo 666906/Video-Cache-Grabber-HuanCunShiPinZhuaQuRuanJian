@@ -443,18 +443,20 @@ def _ordered_video_urls(parsed):
     return vids
 
 
-def media_lists(parsed):
-    """把解析结果拆成三个可独立下载的列表：视频 / 音频 / 背景音乐。
+def media_lists(parsed, lang="zh"):
+    """把解析结果拆成四个可独立下载的列表：视频 / 音频 / 背景音乐 / 图片。
 
     - 视频：平台返回的全部视频流（已按主视频优先去重）；
     - 音频：独立主音频（音乐/公众号语音等）；若平台只给背景音乐且视频自带完整人声，
       则提供一个“视频原声（从视频提取）”条目，下载视频后强制抽出完整音轨；
-    - 背景音乐：抖音/快手/视频号等平台单独返回的 BGM/配乐直链，绝不冒充完整音频。
-    每个条目带 ``list_key`` 与列表内 ``index``，供界面选择后精确重下。
+    - 背景音乐：抖音/快手/视频号等平台单独返回的 BGM/配乐直链，绝不冒充完整音频；
+    - 图片：图文/图集帖的全部图片，随列表返回，供单独下载（L2）。
+    每个条目带 ``list_key`` 与列表内 ``index``，供界面选择后精确重下；``lang="en"`` 时标签为英文（L5）。
     """
-    empty = {"video": [], "audio": [], "bgm": []}
+    empty = {"video": [], "audio": [], "bgm": [], "image": []}
     if not isinstance(parsed, dict) or not parsed.get("ok"):
         return empty
+    en = str(lang or "zh").lower().startswith("en")
     vids = _ordered_video_urls(parsed)
     audio = _first_str(parsed.get("audio_url"))
     if audio and not re.match(r"^https?://", audio, re.I):
@@ -464,7 +466,7 @@ def media_lists(parsed):
                             bool(vids or imgs))
     video_items = [
         {"url": u, "kind": "video", "role": "video", "list_key": "video", "index": i,
-         "label": "视频 %d" % (i + 1)}
+         "label": ("Video %d" if en else "视频 %d") % (i + 1)}
         for i, u in enumerate(vids)
     ]
     audio_items = []
@@ -472,21 +474,28 @@ def media_lists(parsed):
     if audio:
         if role == "bgm":
             bgm_items.append({"url": audio, "kind": "audio", "role": "bgm", "list_key": "bgm",
-                              "index": 0, "label": "背景音乐"})
+                              "index": 0, "label": "Background music" if en else "背景音乐"})
         else:
             audio_items.append({"url": audio, "kind": "audio", "role": "audio", "list_key": "audio",
-                                "index": 0, "label": "音频"})
+                                "index": 0, "label": "Audio" if en else "音频"})
     # 没有独立完整音轨、但有视频时，提供“视频原声”下载：先下视频再强制抽取完整音轨，
     # 避免把配乐当人声、也避免出现无法单独下音频的情况。
     if vids and (role == "bgm" or not audio):
         audio_items.append({"url": vids[0], "kind": "video", "role": "audio",
                             "extract_audio": True, "list_key": "audio",
-                            "index": len(audio_items), "label": "视频原声（提取音频）"})
-    return {"video": video_items, "audio": audio_items, "bgm": bgm_items}
+                            "index": len(audio_items),
+                            "label": "Original audio (extracted)" if en else "视频原声（提取音频）"})
+    image_items = [
+        {"url": u, "kind": "image", "role": "image", "list_key": "image", "index": i,
+         "label": ("Image %d" if en else "图片 %d") % (i + 1)}
+        for i, u in enumerate(imgs)
+    ]
+    return {"video": video_items, "audio": audio_items, "bgm": bgm_items,
+            "image": image_items}
 
 
 def plan_items(parsed, *, prefer_audio=False):
-    """从解析结果中规划下载条目：视频优先，其次音频，最后图片。
+    """从解析结果中规划下载条目：视频优先，其次图片（图文帖），最后音频。
 
     ``prefer_audio=True``（用户把「清晰度上限」设成“仅音频”时）：
     - 平台给了独立主音频时只下一份音频；
@@ -522,13 +531,17 @@ def plan_items(parsed, *, prefer_audio=False):
                 s.add(it["url"])
                 items.append(_plan_item(it))
         return items
+    # 图文/图集帖：默认必须下全部图片，不再把配乐当成唯一结果而丢掉图片（L2）；
+    # 配乐/独立音频仍在 bgm/audio 列表里，可按需单独下载。
+    if lists.get("image"):
+        for it in lists["image"]:
+            if it["url"] not in s:
+                s.add(it["url"])
+                items.append({"url": it["url"], "kind": "image"})
+        return items
     audio = _first_str(parsed.get("audio_url"))
     if audio and re.match(r"^https?://", audio, re.I):
         return [{"url": audio, "kind": "audio"}]
-    for u in _norm_image_list(parsed.get("image_list")):
-        if u not in s:
-            s.add(u)
-            items.append({"url": u, "kind": "image"})
     return items
 
 
@@ -794,7 +807,7 @@ def download_media_item(url, save_dir, save_name, *, kind="video", headers=None,
                         ffmpeg_path="", nmre_path="", tmp_dir="", cancel_check=None,
                         on_progress=None, timeout=30.0, large_confirm=None,
                         confirm_threshold=0, nmre_popen=None, live=False, max_sec=0,
-                        idle_timeout=120.0):
+                        idle_timeout=120.0, is_stream=None):
     """下载单个媒体条目，返回 (ok, filepath, err)。
 
     HLS/DASH 且提供 N_m3u8DL-RE 时走 nmre_engine；其余直链走流式下载。
@@ -807,16 +820,19 @@ def download_media_item(url, save_dir, save_name, *, kind="video", headers=None,
     cancel_check = cancel_check or (lambda: False)
     if cancel_check():
         return False, "", "已取消下载"
-    is_stream = False
-    if _nmre_engine is not None:
-        try:
-            fn = getattr(_nmre_engine, "detect_media_kind", None)
-            if callable(fn):
-                is_stream = bool(fn(url, headers=headers, proxy=proxy))
-            else:
-                is_stream = bool(_nmre_engine.is_hls_or_dash_url(url))
-        except Exception:
-            is_stream = False
+    if is_stream is None:
+        is_stream = False
+        if _nmre_engine is not None:
+            try:
+                fn = getattr(_nmre_engine, "detect_media_kind", None)
+                if callable(fn):
+                    is_stream = bool(fn(url, headers=headers, proxy=proxy))
+                else:
+                    is_stream = bool(_nmre_engine.is_hls_or_dash_url(url))
+            except Exception:
+                is_stream = False
+    else:
+        is_stream = bool(is_stream)
     if is_stream:
         if not nmre_path or not ffmpeg_path:
             return False, "", "该地址返回流媒体播放列表，需要 N_m3u8DL-RE 处理"

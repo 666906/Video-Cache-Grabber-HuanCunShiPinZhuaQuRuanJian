@@ -326,6 +326,44 @@ def extract_media_from_html(html_text, base_url="", preferred=""):
     return {"title": title, "kind": kind, "items": items, "preferred": pref}
 
 
+_ALT_REDIRECT_STRIP_HEADERS = frozenset((
+    "cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token",
+    "x-csrf-token", "x-xsrf-token", "x-session-id",
+))
+
+
+class _SafeAltRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """跨站/HTTPS→HTTP 降级重定向时剥离 Cookie/Authorization 等凭据（R1）。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        def _org(u):
+            su = urllib.parse.urlsplit(str(u or ""))
+            sc = (su.scheme or "").lower()
+            ho = (su.hostname or "").lower().strip(".")
+            try:
+                po = su.port
+            except Exception:
+                po = None
+            if po is None:
+                po = 443 if sc == "https" else (80 if sc == "http" else None)
+            return sc, ho, po
+        try:
+            old_o = _org(req.full_url)
+            new_o = _org(new.full_url or newurl)
+            downgrade = (old_o[0] == "https" and new_o[0] != "https")
+            if old_o != new_o or downgrade:
+                for store in (new.headers, new.unredirected_hdrs):
+                    for name in list(store.keys()):
+                        if str(name).strip().lower() in _ALT_REDIRECT_STRIP_HEADERS:
+                            store.pop(name, None)
+        except Exception:
+            pass
+        return new
+
+
 def _http_get(url, headers=None, proxy="", timeout=20.0, max_bytes=16 * 1024 * 1024):
     hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                          "(KHTML, like Gecko) Chrome/126.0 Safari/537.36",
@@ -346,9 +384,11 @@ def _http_get(url, headers=None, proxy="", timeout=20.0, max_bytes=16 * 1024 * 1
             hdr[str(k)] = str(v)
     p = str(proxy or "").strip()
     if p:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": p, "https": p}))
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": p, "https": p}), _SafeAltRedirectHandler())
     else:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _SafeAltRedirectHandler())
     req = urllib.request.Request(url, headers=hdr)
     with opener.open(req, timeout=timeout) as r:
         data = r.read(max_bytes + 1)

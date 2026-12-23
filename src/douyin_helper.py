@@ -11,7 +11,7 @@
 
 六个页签：
   · 自动保存：一键开启 / 停止、「客户端自动保存」与「网页视频」两栏独立开关、深度嗅探
-  · 链接下载：粘贴链接 / 自动识别剪贴板抖音链接，无水印原片/单文件 MP4 直下；支持把链接解析成「视频 / 音频 / 背景音乐」三列表分别下载
+  · 链接下载：粘贴链接 / 自动识别剪贴板抖音链接，无水印原片/单文件 MP4 直下；支持把链接解析成「视频 / 音频 / 背景音乐 / 图片」四列表分别下载
   · 下载记录：统一展示任务、下载记录、已保存视频与保存日志，并标明下载方式
   · 定时任务：总开关、新建 / 停用 / 删除定时下载计划
   · 帮助：全功能说明与 FAQ
@@ -457,8 +457,8 @@ class MainWindow(QMainWindow):
         self._link_paused = {}
         self._link_active = None
         self._link_seq = 0
-        # v5.2.9 链接页三列表：视频 / 音频 / 背景音乐分别下载
-        self._link_lists = {"video": [], "audio": [], "bgm": []}
+        # v5.2.9 链接页媒体列表：视频 / 音频 / 背景音乐 / 图片分别下载
+        self._link_lists = {"video": [], "audio": [], "bgm": [], "image": []}
         self._link_lists_page_url = ""
         self._link_lists_title = ""
         self._link_lists_platform = ""
@@ -1603,7 +1603,7 @@ class MainWindow(QMainWindow):
         cl.addLayout(row2)
         lay.addWidget(card)
 
-        # v5.2.9：解析链接后把「视频 / 音频 / 背景音乐」拆成三个独立列表，可分别下载
+        # v5.2.9：解析链接后把「视频 / 音频 / 背景音乐 / 图片」拆成独立列表，可分别下载
         lwrap = QFrame()
         lwrap.setObjectName("infoBox")
         ll = QVBoxLayout(lwrap)
@@ -1611,14 +1611,14 @@ class MainWindow(QMainWindow):
         ll.setSpacing(6)
         ltop = QHBoxLayout()
         ltop.setSpacing(8)
-        lm = QLabel(T("视频 / 音频 / 背景音乐（三列表）", "Video / Audio / Background music"))
+        lm = QLabel(T("视频 / 音频 / 背景音乐 / 图片（媒体列表）", "Video / Audio / Background music / Images"))
         lm.setStyleSheet("font-weight:600;")
         ltop.addWidget(lm)
         self.lbl_link_lists_hint = QLabel("")
         self.lbl_link_lists_hint.setObjectName("hint")
         self.lbl_link_lists_hint.setWordWrap(True)
         ltop.addWidget(self.lbl_link_lists_hint, 1)
-        self.btn_link_parse = self._btn(T("🔍 解析三列表", "🔍 Parse media lists"),
+        self.btn_link_parse = self._btn(T("🔍 解析媒体列表", "🔍 Parse media lists"),
                                         self.parse_link_lists, kind="outline", bold=True)
         ltop.addWidget(self.btn_link_parse)
         ll.addLayout(ltop)
@@ -1631,7 +1631,8 @@ class MainWindow(QMainWindow):
         self.btn_link_media_all = {}
         for _lk, _zh, _en in (("video", "视频", "Video"),
                               ("audio", "音频", "Audio"),
-                              ("bgm", "背景音乐", "Background music")):
+                              ("bgm", "背景音乐", "Background music"),
+                              ("image", "图片", "Images")):
             _box = QFrame()
             _box.setStyleSheet("QFrame { border:1px solid #e5e7eb; border-radius:6px; }")
             _bl = QVBoxLayout(_box)
@@ -1754,14 +1755,15 @@ class MainWindow(QMainWindow):
         if isinstance(mi, dict):
             lk = str(mi.get("list_key") or "").strip()
             mu = str(mi.get("url") or "").strip()
-            if lk in ("video", "audio", "bgm") and mu.startswith(("http://", "https://")):
+            if lk in ("video", "audio", "bgm", "image") and mu.startswith(("http://", "https://")):
                 try:
                     idx = max(0, int(mi.get("index", 0)))
                 except Exception:
                     idx = 0
                 return {
                     "list_key": lk, "index": idx, "url": mu,
-                    "kind": str(mi.get("kind") or ("video" if lk == "video" else "audio"))[:16],
+                    "kind": str(mi.get("kind") or (
+                        "video" if lk == "video" else "image" if lk == "image" else "audio"))[:16],
                     "role": str(mi.get("role") or lk)[:16],
                     "extract_audio": bool(mi.get("extract_audio")),
                     "label": str(mi.get("label") or "")[:120],
@@ -1778,7 +1780,7 @@ class MainWindow(QMainWindow):
         return u
 
     def _link_queue_key(self, it, media_item=None):
-        """队列去重/持久化键：普通链接=URL；三列表条目=页面URL + 列表类型/序号/媒体URL。"""
+        """队列去重/持久化键：普通链接=URL；媒体列表条目=页面URL + 列表类型/序号/媒体URL。"""
         if isinstance(it, dict):
             u = str(it.get("url") or "").strip()
             mi = self._link_item_media(it) if media_item is None else media_item
@@ -1787,7 +1789,7 @@ class MainWindow(QMainWindow):
             mi = media_item
         if not u:
             return ""
-        if isinstance(mi, dict) and mi.get("list_key") in ("video", "audio", "bgm"):
+        if isinstance(mi, dict) and mi.get("list_key") in ("video", "audio", "bgm", "image"):
             try:
                 idx = max(0, int(mi.get("index", 0)))
             except Exception:
@@ -1806,7 +1808,7 @@ class MainWindow(QMainWindow):
         return self._link_item_media({"media_item": data})
 
     def _link_known_urls(self):
-        """普通（整条链接）任务占用的 URL 集合；三列表单条任务不阻塞同页其它条目。"""
+        """普通（整条链接）任务占用的 URL 集合；媒体列表单条任务不阻塞同页其它条目。"""
         urls = set()
         try:
             if getattr(self, "_link_active", None):
@@ -1843,7 +1845,7 @@ class MainWindow(QMainWindow):
             return
         data = getattr(self, "_link_lists", None) or {}
         for lk, zh, en in (("video", "视频", "Video"), ("audio", "音频", "Audio"),
-                           ("bgm", "背景音乐", "Background music")):
+                           ("bgm", "背景音乐", "Background music"), ("image", "图片", "Images")):
             items = list(data.get(lk) or [])
             head = (getattr(self, "lbl_link_media_head", {}) or {}).get(lk)
             if head is not None:
@@ -1852,7 +1854,20 @@ class MainWindow(QMainWindow):
             if lst is not None:
                 lst.clear()
                 for idx, it in enumerate(items):
-                    label = str(it.get("label") or "").strip() or ("%s %d" % (T(zh, en), idx + 1))
+                    # 标签按当前界面语言实时生成，切换英文后不再残留中文（L5）
+                    if lk == "video":
+                        label = TF("视频 {n}", "Video {n}", n=idx + 1)
+                    elif lk == "image":
+                        label = TF("图片 {n}", "Image {n}", n=idx + 1)
+                    elif lk == "bgm":
+                        label = T("背景音乐", "Background music")
+                    elif lk == "audio":
+                        if it.get("extract_audio"):
+                            label = T("视频原声（提取音频）", "Original audio (extracted)")
+                        else:
+                            label = T("音频", "Audio")
+                    else:
+                        label = str(it.get("label") or "")
                     row = QListWidgetItem(label)
                     row.setData(Qt.UserRole, idx)
                     if it.get("extract_audio"):
@@ -1863,6 +1878,9 @@ class MainWindow(QMainWindow):
                                          "Background music supplied separately by the platform; downloadable independently from the video"))
                     elif lk == "audio":
                         row.setToolTip(T("独立音频文件，可直接下载", "Standalone audio file; download directly"))
+                    elif lk == "image":
+                        row.setToolTip(T("图集/图文帖中的图片，可单独或整组下载",
+                                         "Image from an image post/gallery; downloadable individually or as a batch"))
                     lst.addItem(row)
             bs = (getattr(self, "btn_link_media_sel", {}) or {}).get(lk)
             ba = (getattr(self, "btn_link_media_all", {}) or {}).get(lk)
@@ -1879,33 +1897,33 @@ class MainWindow(QMainWindow):
             elif getattr(self, "_link_lists_page_url", ""):
                 _data = getattr(self, "_link_lists", None) or {}
                 _msg = TF(
-                    "{p} · {t} — 视频 {v} / 音频 {a} / 背景音乐 {b}（单击选择，可多选，双击直接下载）",
-                    "{p} · {t} — Video {v} / Audio {a} / Background music {b} (click to select, multi-select supported, double-click to download)",
+                    "{p} · {t} — 视频 {v} / 音频 {a} / 背景音乐 {b} / 图片 {i}（单击选择，可多选，双击直接下载）",
+                    "{p} · {t} — Video {v} / Audio {a} / Background music {b} / Images {i} (click to select, multi-select supported, double-click to download)",
                     p=getattr(self, "_link_lists_platform", "") or "-",
                     t=getattr(self, "_link_lists_title", "") or "-",
                     v=len(_data.get("video") or []), a=len(_data.get("audio") or []),
-                    b=len(_data.get("bgm") or []))
+                    b=len(_data.get("bgm") or []), i=len(_data.get("image") or []))
                 if getattr(self, "_link_lists_multi", False):
                     _msg += T("；一次解析一条，已解析第一条链接。", "; one link per parse; parsed the first link.")
                 hint.setText(_msg)
             else:
-                hint.setText(T("粘贴链接后点「解析三列表」，视频、音频、背景音乐分开显示，可分别下载。",
-                               "Paste a link and click \"Parse media lists\" to split video, audio and background music into separately downloadable lists."))
+                hint.setText(T("粘贴链接后点「解析媒体列表」，视频、音频、背景音乐、图片分开显示，可分别下载。",
+                               "Paste a link and click \"Parse media lists\" to split video, audio, background music and images into separately downloadable lists."))
         btn = getattr(self, "btn_link_parse", None)
         if btn is not None:
             busy = bool(getattr(self, "_link_lists_busy", False))
             btn.setEnabled(not busy)
-            btn.setText(T("解析中…", "Parsing…") if busy else T("🔍 解析三列表", "🔍 Parse media lists"))
+            btn.setText(T("解析中…", "Parsing…") if busy else T("🔍 解析媒体列表", "🔍 Parse media lists"))
 
     def parse_link_lists(self):
-        """后台解析当前输入框第一条链接，填充 视频 / 音频 / 背景音乐 三个列表。"""
+        """后台解析当前输入框第一条链接，填充 视频 / 音频 / 背景音乐 / 图片 四个列表。"""
         if getattr(self, "_link_lists_busy", False):
             self.set_msg(T("正在解析上一条链接，请稍候。", "Still parsing the previous link; please wait."), ok=True)
             return
         urls = self._extract_link_urls(self._link_input_text().strip())
         if not urls:
             QMessageBox.information(self, T("没有链接", "No link"),
-                                    T("请先在输入框粘贴一条视频链接，再点「解析三列表」。",
+                                    T("请先在输入框粘贴一条视频链接，再点「解析媒体列表」。",
                                       "Paste a video link first, then click \"Parse media lists\"."))
             return
         page_url = urls[0]
@@ -1915,7 +1933,7 @@ class MainWindow(QMainWindow):
             self._link_lists_token = 1
         token = self._link_lists_token
         self._link_lists_busy = True
-        self._link_lists = {"video": [], "audio": [], "bgm": []}
+        self._link_lists = {"video": [], "audio": [], "bgm": [], "image": []}
         self._link_lists_page_url = page_url
         self._link_lists_title = ""
         self._link_lists_platform = ""
@@ -1925,7 +1943,7 @@ class MainWindow(QMainWindow):
         self._update_link_lists_ui()
         cfg_snapshot = dict(self.cfg)
         try:
-            self.txt_dl.append(TF("正在解析三列表：{u}", "Parsing media lists: {u}", u=page_url))
+            self.txt_dl.append(TF("正在解析媒体列表：{u}", "Parsing media lists: {u}", u=page_url))
         except Exception:
             pass
 
@@ -1955,7 +1973,7 @@ class MainWindow(QMainWindow):
         self._link_lists_busy = False
         if not isinstance(res, dict) or not res.get("ok"):
             err = str((res or {}).get("error") or T("未知错误", "Unknown error"))
-            self._link_lists = {"video": [], "audio": [], "bgm": []}
+            self._link_lists = {"video": [], "audio": [], "bgm": [], "image": []}
             self._link_lists_page_url = str(page_url or "")
             self._link_lists_title = ""
             self._link_lists_platform = ""
@@ -1963,7 +1981,7 @@ class MainWindow(QMainWindow):
             self._link_lists_msg = ""
             self._update_link_lists_ui()
             try:
-                self.txt_dl.append(T("✖ 三列表解析失败：", "✖ Media list parse failed: ") + err[:300])
+                self.txt_dl.append(T("✖ 媒体列表解析失败：", "✖ Media list parse failed: ") + err[:300])
             except Exception:
                 pass
             return
@@ -1972,35 +1990,42 @@ class MainWindow(QMainWindow):
             for it in (res.get(key) or []):
                 if not isinstance(it, dict) or not str(it.get("url") or "").startswith(("http://", "https://")):
                     continue
+                _def_label = {
+                    "video": TF("视频 {n}", "Video {n}", n=len(out) + 1),
+                    "audio": T("音频", "Audio"),
+                    "bgm": T("背景音乐", "Background music"),
+                    "image": TF("图片 {n}", "Image {n}", n=len(out) + 1),
+                }.get(key, key)
                 d = {
                     "url": str(it.get("url") or ""),
-                    "kind": str(it.get("kind") or ("video" if key == "video" else "audio")),
+                    "kind": str(it.get("kind") or (
+                        "video" if key == "video" else "image" if key == "image" else "audio")),
                     "role": str(it.get("role") or key),
                     "extract_audio": bool(it.get("extract_audio")),
                     "list_key": key,
                     "index": len(out),
-                    "label": str(it.get("label") or "")[:120] or ("%s %d" % (
-                        T({"video": "视频", "audio": "音频", "bgm": "背景音乐"}[key],
-                          {"video": "Video", "audio": "Audio", "bgm": "Background music"}[key]), len(out) + 1)),
+                    "label": str(it.get("label") or "")[:120] or _def_label,
                 }
                 out.append(d)
             return out
-        self._link_lists = {"video": _clean("video"), "audio": _clean("audio"), "bgm": _clean("bgm")}
+        self._link_lists = {"video": _clean("video"), "audio": _clean("audio"),
+                            "bgm": _clean("bgm"), "image": _clean("image")}
         self._link_lists_page_url = str(page_url or "")
         self._link_lists_platform = str(res.get("platform") or "")
         self._link_lists_title = str(res.get("title") or "")
         self._link_lists_error = ""
-        _v, _a, _b = len(self._link_lists["video"]), len(self._link_lists["audio"]), len(self._link_lists["bgm"])
-        _msg = TF("{p} · {t} — 视频 {v} / 音频 {a} / 背景音乐 {b}（单击选择，可多选，双击直接下载）",
-                  "{p} · {t} — Video {v} / Audio {a} / Background music {b} (click to select, multi-select supported, double-click to download)",
+        _v, _a, _b, _i = (len(self._link_lists["video"]), len(self._link_lists["audio"]),
+                          len(self._link_lists["bgm"]), len(self._link_lists["image"]))
+        _msg = TF("{p} · {t} — 视频 {v} / 音频 {a} / 背景音乐 {b} / 图片 {i}（单击选择，可多选，双击直接下载）",
+                  "{p} · {t} — Video {v} / Audio {a} / Background music {b} / Images {i} (click to select, multi-select supported, double-click to download)",
                   p=self._link_lists_platform or "-", t=self._link_lists_title or "-",
-                  v=_v, a=_a, b=_b)
+                  v=_v, a=_a, b=_b, i=_i)
         if getattr(self, "_link_lists_multi", False):
             _msg += T("；一次解析一条，已解析第一条链接。", "; one link per parse; parsed the first link.")
         self._link_lists_msg = _msg
         self._update_link_lists_ui()
         try:
-            self.txt_dl.append(T("✔ 三列表解析完成：", "✔ Media lists parsed: ") + _msg)
+            self.txt_dl.append(T("✔ 媒体列表解析完成：", "✔ Media lists parsed: ") + _msg)
         except Exception:
             pass
 
@@ -2026,7 +2051,7 @@ class MainWindow(QMainWindow):
         if not page_url or not items:
             QMessageBox.information(
                 self, T("还没有可下载条目", "No downloadable items"),
-                T("请先在输入框粘贴链接并点「解析三列表」，等下方列表出现条目后再下载。",
+                T("请先在输入框粘贴链接并点「解析媒体列表」，等下方列表出现条目后再下载。",
                   "Paste a link and click \"Parse media lists\"; download after items appear in the lists."))
             return
         if download_all:
@@ -2095,7 +2120,7 @@ class MainWindow(QMainWindow):
             pass
 
     def _sync_persist_queue(self, remove_url=None, remove_key=None):
-        """把内存链接队列同步到 capture/link_queue.json（三列表条目按“页面URL+列表类型/序号/媒体URL”区分）。"""
+        """把内存链接队列同步到 capture/link_queue.json（媒体列表条目按“页面URL+列表类型/序号/媒体URL”区分）。"""
         try:
             import automation as auto
             items = auto.load_queue()
@@ -2454,7 +2479,7 @@ class MainWindow(QMainWindow):
         return self._enqueue_link_jobs(jobs, pump=pump)
 
     def _enqueue_mixed_jobs(self, jobs, pump=True, priority_by_key=None, hints_by_key=None):
-        """普通链接走旧入口（保持既有调用/测试桩兼容），含三列表条目时走统一任务入队。"""
+        """普通链接走旧入口（保持既有调用/测试桩兼容），含四列表条目时走统一任务入队。"""
         priority_by_key = priority_by_key or {}
         hints_by_key = hints_by_key or {}
         jobs = [j for j in (jobs or []) if isinstance(j, dict)]
@@ -2486,7 +2511,7 @@ class MainWindow(QMainWindow):
                                        hints_by_key=hints_by_key)
 
     def _enqueue_link_jobs(self, jobs, pump=True, priority_by_key=None, hints_by_key=None):
-        """统一入队入口：普通链接与三列表（视频/音频/背景音乐）单条任务，按队列键去重。"""
+        """统一入队入口：普通链接与媒体列表（视频/音频/背景音乐/图片）单条任务，按队列键去重。"""
         priority_by_key = priority_by_key or {}
         hints_by_key = hints_by_key or {}
         added = 0
@@ -4731,9 +4756,9 @@ class MainWindow(QMainWindow):
                      (T("多链接队列", "Multi-link queue"),
                       T("在「链接下载」粘贴一条或多条链接，按换行或空格分隔，按顺序排队；每条任务可单独取消、重试或查看进度。",
                         "Paste one or more links separated by new lines or spaces on the Link download tab; tasks queue in order and can be cancelled, retried or inspected individually.")),
-                     (T("三列表：视频 / 音频 / 背景音乐", "Three lists: video / audio / background music"),
-                      T("粘贴链接后点「解析三列表」，下方会拆成视频、音频、背景音乐三个独立列表：单击选择（Ctrl/Shift 可多选），双击某条直接下载，或点「下载所选 / 下载全部」。背景音乐是平台单独提供的配乐，不会冒充完整人声；短视频没有独立音轨时，音频列表提供「视频原声（提取音频）」，下载视频后自动抽出完整原声并删除源视频。同一条链接的视频、音频、背景音乐可以分别入队、单独暂停/继续/取消，重启后自动恢复队列。",
-                        "Paste a link and click Parse media lists to split it into separate Video, Audio and Background music lists: click to select (Ctrl/Shift for multiple), double-click to download one item, or use Download selected / Download all. Background music is the separate soundtrack supplied by the platform and is never treated as full voice audio; when a video has no standalone audio track, the Audio list offers Extract audio from video, which downloads the video then extracts the complete soundtrack and removes the source video. Items from the same link queue independently, pause/resume/cancel separately, and survive restarts.")),
+                     (T("媒体列表：视频 / 音频 / 背景音乐 / 图片", "Media lists: video / audio / background music / images"),
+                      T("粘贴链接后点「解析媒体列表」，下方会拆成视频、音频、背景音乐、图片四个独立列表：单击选择（Ctrl/Shift 可多选），双击某条直接下载，或点「下载所选 / 下载全部」。背景音乐是平台单独提供的配乐，不会冒充完整人声；短视频没有独立音轨时，音频列表提供「视频原声（提取音频）」，下载视频后自动抽出完整原声并删除源视频；图文帖的图片会完整列入图片列表，不再被默认链路丢弃。同一条链接的视频、音频、背景音乐、图片可以分别入队、单独暂停/继续/取消，重启后自动恢复队列。",
+                        "Paste a link and click Parse media lists to split it into separate Video, Audio, Background music and Images lists: click to select (Ctrl/Shift for multiple), double-click to download one item, or use Download selected / Download all. Background music is the separate soundtrack supplied by the platform and is never treated as full voice audio; when a video has no standalone audio track, the Audio list offers Extract audio from video, which downloads the video then extracts the complete soundtrack and removes the source video; images from image posts are listed in full and downloaded by default instead of being dropped. Items from the same link queue independently, pause/resume/cancel separately, and survive restarts.")),
                      (T("抖音无水印原片", "Douyin watermark-free original"),
                       T("抖音分享链接可直接保存无水印原片，免登录；复制分享链接时若开启剪贴板识别会自动加入队列。",
                         "Douyin share links save the watermark-free original without login; with clipboard detection on they are queued automatically when copied.")),

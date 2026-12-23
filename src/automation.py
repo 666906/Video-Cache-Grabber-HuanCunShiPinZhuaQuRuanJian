@@ -355,7 +355,7 @@ def _norm_item(raw, default_title=""):
     if isinstance(mi, dict):
         lk = str(mi.get("list_key") or "").strip()
         mu = str(mi.get("url") or "").strip()
-        if lk in ("video", "audio", "bgm") and re.match(r"^https?://", mu, re.I):
+        if lk in ("video", "audio", "bgm", "image") and re.match(r"^https?://", mu, re.I):
             try:
                 idx = int(mi.get("index", 0))
             except Exception:
@@ -364,7 +364,8 @@ def _norm_item(raw, default_title=""):
                 "list_key": lk,
                 "index": max(0, idx),
                 "url": mu[:4096],
-                "kind": str(mi.get("kind") or ("video" if lk == "video" else "audio"))[:16],
+                "kind": str(mi.get("kind") or (
+                    "video" if lk == "video" else "image" if lk == "image" else "audio"))[:16],
                 "role": str(mi.get("role") or lk)[:16],
                 "extract_audio": bool(mi.get("extract_audio")),
                 "label": str(mi.get("label") or "")[:120],

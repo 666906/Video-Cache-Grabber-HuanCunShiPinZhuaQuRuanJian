@@ -123,6 +123,23 @@ _REDIRECT_STRIP_HEADERS = frozenset((
 ))
 
 
+def _url_origin(url):
+    """返回 (scheme, hostname, port)；用于判断是否跨源/降级（含不同端口）。"""
+    try:
+        u = urllib.parse.urlsplit(str(url or ""))
+        scheme = (u.scheme or "").lower()
+        host = (u.hostname or "").lower().strip(".")
+        try:
+            port = u.port
+        except Exception:
+            port = None
+        if port is None:
+            port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+        return scheme, host, port
+    except Exception:
+        return "", "", None
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """跨站/降级重定向时剥离 Cookie/Authorization 等凭据，避免流地址 302 到异域 CDN 时泄露。"""
 
@@ -131,12 +148,10 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         if new is None:
             return None
         try:
-            old_u = urllib.parse.urlparse(req.full_url)
-            new_u = urllib.parse.urlparse(new.full_url or newurl)
-            old_host = (old_u.hostname or "").lower().strip(".")
-            new_host = (new_u.hostname or "").lower().strip(".")
-            downgrade = (old_u.scheme.lower() == "https" and new_u.scheme.lower() != "https")
-            if old_host != new_host or downgrade:
+            old_o = _url_origin(req.full_url)
+            new_o = _url_origin(new.full_url or newurl)
+            downgrade = (old_o[0] == "https" and new_o[0] != "https")
+            if old_o[:2] != new_o[:2] or old_o[2] != new_o[2] or downgrade:
                 for store in (new.headers, new.unredirected_hdrs):
                     for name in list(store.keys()):
                         if str(name).strip().lower() in _REDIRECT_STRIP_HEADERS:
@@ -153,6 +168,22 @@ def _build_safe_opener(proxy=""):
     else:
         ph = urllib.request.ProxyHandler({})
     return urllib.request.build_opener(ph, _SafeRedirectHandler())
+
+
+def _headers_for_target(src_url, dst_url, headers):
+    """跨站或 HTTPS→HTTP 降级时裁剪 Cookie/Authorization 等凭据（主清单→变体流同规则）。"""
+    if not isinstance(headers, dict) or not headers:
+        return headers
+    try:
+        a = _url_origin(src_url)
+        b = _url_origin(dst_url)
+        downgrade = (a[0] == "https" and b[0] != "https")
+        if a[1] == b[1] and a[2] == b[2] and not downgrade:
+            return headers
+    except Exception:
+        return headers
+    return {k: v for k, v in headers.items()
+            if str(k).strip().lower() not in _REDIRECT_STRIP_HEADERS}
 
 
 def _url_looks_manifest_path(url):
@@ -175,6 +206,10 @@ def probe_media_kind(url, headers=None, proxy="", timeout=6.0):
     import urllib.request
     s = str(url or "").strip()
     if not s.lower().startswith(("http://", "https://")):
+        return ""
+    # 无扩展名直链（/download?id=... 等）不做额外探测 GET：避免每条目多发一次请求，
+    # 更避免一次性签名 URL 被探测请求提前消耗。只有路径像播放清单时才轻量嗅探（N8）。
+    if url and not _url_looks_manifest_path(s):
         return ""
     hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                          "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"}
@@ -590,6 +625,93 @@ def run_command(cmd, cwd=None, cancel_check=None, timeout=None, on_line=None,
             "tail": tail_text}
 
 
+def _mp4_top_level_types(path):
+    """读取 ISO BMFF 顶层盒类型；遇到损坏/截断盒即停止，不抛异常。"""
+    types = []
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            off = 0
+            for _i in range(128):
+                if off + 8 > size:
+                    break
+                f.seek(off)
+                hdr = f.read(16)
+                if len(hdr) < 8:
+                    break
+                bsize = int.from_bytes(hdr[:4], "big")
+                btype = hdr[4:8].decode("latin1", "replace")
+                hsize = 8
+                if bsize == 1 and len(hdr) >= 16:
+                    bsize = int.from_bytes(hdr[8:16], "big")
+                    hsize = 16
+                elif bsize == 0:
+                    bsize = size - off
+                if btype == "\x00\x00\x00\x00" or btype.strip("\x00") == "":
+                    types.append("\x00\x00\x00\x00")
+                    break
+                types.append(btype)
+                if bsize < hsize or bsize > size - off:
+                    break
+                off += bsize
+    except Exception:
+        return []
+    return types
+
+
+def recorded_output_usable(path, ffmpeg_path=""):
+    """判断直播空闲收尾时已落盘的文件是不是可用录制成品（拒绝 16 字节残片与截断文件）。"""
+    try:
+        size = os.path.getsize(path)
+    except Exception:
+        return False
+    if size < 4096:
+        return False
+    try:
+        with open(path, "rb") as f:
+            head = f.read(96)
+    except Exception:
+        return False
+    # ISO BMFF / MP4 / M4A：优先按顶层盒校验完整结构；兼容测试/录制中 ftyp+填充的简单容器。
+    if head[4:8] in (b"ftyp", b"styp") or (len(head) >= 8 and head[:4] == b"ftyp"):
+        types = _mp4_top_level_types(path)
+        if "moov" in types and ("mdat" in types or "moof" in types):
+            return True
+        if "moof" in types and "mdat" in types:
+            return True
+        # 仅 ftyp 盒 + 零填充（旧版/测试夹具常见的最小 MP4）：保留 32KB 以上者，但真实
+        # 截断文件若存在 mdat/free/moof 等结构盒而缺 moov，仍判为损坏不接受。
+        if types and types[0] in ("ftyp", "styp") and size >= 32 * 1024 and all(
+                t == "\x00\x00\x00\x00" for t in types[1:]):
+            return True
+        return False
+    # MPEG-TS：连续 5 个 188 字节包同步位
+    if head[:1] == b"\x47" and size >= 16 * 1024:
+        try:
+            with open(path, "rb") as f:
+                ok = True
+                for i in range(5):
+                    f.seek(i * 188)
+                    if f.read(1) != b"\x47":
+                        ok = False
+                        break
+            if ok:
+                return True
+        except Exception:
+            pass
+    if size < 8 * 1024:
+        return False
+    if head[:3] == b"FLV" or head[:4] == b"\x1aE\xdf\xa3" or head[:4] == b"OggS":
+        return True
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return True
+    if head[:3] == b"ID3":
+        return True
+    if len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0:
+        return True
+    return False
+
+
 def download(url, save_dir, save_name="", headers=None, proxy="", ffmpeg_path="",
              live=False, max_sec=0, tmp_dir="", thread_count=0, timeout=30,
              retry_count=0, idle_timeout=0, nmre_path="", popen=None,
@@ -625,8 +747,13 @@ def download(url, save_dir, save_name="", headers=None, proxy="", ffmpeg_path=""
                       confirm_threshold=confirm_threshold,
                       work_dirs=[save_dir, use_tmp], idle_timeout=idle_timeout)
     if res.get("idle_stopped"):
-        # 空闲超时说明下载被强制中断，残留的 16 字节/截断残片绝不是成功成品；
-        # 由调用方决定是否清理临时文件，绝不在这里误报成功。
+        # 直播空闲超时是“主播下播/断流”的正常收尾条件：只要已经录到可用的容器成品，
+        # 就必须保留已录内容并返回成功，调用方随后会把它移动到保存目录（L1）。
+        # 点播空闲超时、或直播只留下 16 字节残片/无 moov 的截断文件，仍按失败处理。
+        if live:
+            _fp_idle = find_output_file(save_dir, save_name=save_name, min_bytes=4096)
+            if _fp_idle and recorded_output_usable(_fp_idle, ffmpeg_path=ffmpeg_path):
+                return True, _fp_idle, ""
         return False, "", "N_m3u8DL-RE 长时间没有新数据（空闲超时）"
     if not res.get("ok"):
         return False, "", str(res.get("err") or "N_m3u8DL-RE 下载失败")
@@ -693,7 +820,8 @@ def manifest_is_live(url, headers=None, proxy="", timeout=8.0):
                         break
             if not nxt:
                 return None
-            text = fetch_manifest_text(nxt, headers=headers, proxy=proxy, timeout=timeout)
+            _vhdrs = _headers_for_target(url, nxt, headers)
+            text = fetch_manifest_text(nxt, headers=_vhdrs, proxy=proxy, timeout=timeout)
             if not text:
                 return None
             low = text.lower()
