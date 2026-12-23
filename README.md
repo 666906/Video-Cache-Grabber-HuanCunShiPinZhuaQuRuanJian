@@ -2,7 +2,7 @@
 
 ### 会点鼠标，就会存视频。
 
-**专为国内用户打造：不装 Python、不装 FFmpeg、不配环境，下载、解压、双击就能用。内置专属本地代理 + 自动信任安全证书，强侵入式接管抖音、B 站客户端和 Edge / Chrome 播放流量；本地代理入口、上游代理、智能分流三档多元代理组合，国内直连、海外自动走上游，按站点精细选路。**
+**专为国内用户打造：不装 Python、不配环境，下载、解压、双击就能用（部分功能如合并、转码、字幕烧录、直播录制需用户自行安装 FFmpeg，见下方“运行时组件许可声明”）。内置专属本地代理 + 自动信任安全证书，强侵入式接管抖音、B 站客户端和 Edge / Chrome 播放流量；本地代理入口、上游代理、智能分流三档多元代理组合，国内直连、海外自动走上游，按站点精细选路。**
 
 **抖音、B 站、网页视频、复制出来的链接、直播一个软件全包。面对同类工具，最大优势就一句：抓国外网站的视频更稳——别家漏抓、断流、卡证书，我们照样把完整视频带回来。想存哪个开哪个，新手小白打开就能用。**
 
@@ -43,7 +43,7 @@
 ## 三步上手
 
 1. 下载 **Portable.zip**，解压到任意文件夹。
-2. 双击 **缓存视频抓取软件.exe**（不需要装 Python、FFmpeg，也不需要配环境）。
+2. 双击 **缓存视频抓取软件.exe**（不需要装 Python，也不需要配环境；部分功能需用户自行安装 FFmpeg，见[运行时组件许可声明](#运行时组件许可声明)）。
 3. 点一下「开启自动保存」，然后照常刷抖音、看 B 站、逛网页；视频自动进文件夹。
 
 ## 中文文档
@@ -664,7 +664,7 @@
 
 ### Point, click, done.
 
-**No Python. No FFmpeg. No config maze.** Download, unzip, double-click, hit "Enable auto-save", then browse Douyin, Bilibili, or the web as usual — videos land in your folder automatically.
+**No Python. No config maze.** Download, unzip, double-click, hit "Enable auto-save", then browse Douyin, Bilibili, or the web as usual — videos land in your folder automatically. **Some features (merging, transcoding, subtitle burn-in, live recording) require you to install FFmpeg yourself** — see [Runtime Component License Notices](#runtime-component-license-notices).
 
 One app for Douyin, Bilibili, Edge/Chrome web videos, video links, and live streams. Flip on only what you want; beginners can start immediately.
 
