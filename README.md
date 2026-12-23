@@ -1,20 +1,45 @@
-# 视频缓存抓取 / Video Cache Grabber
+# 缓存视频抓取软件 / Video Cache Grabber
 
-**作者 / Author:** Glum Ghost (666906) · [GitHub](https://github.com/666906)（欢迎关注 / Follow for updates）
+### 会点鼠标，就会存视频。
 
-**中文** | [English](#english)
+**不用装 Python，不用装 FFmpeg，不用配环境，更不用研究一堆参数。下载、解压、双击打开，点一下「开启自动保存」，然后照常刷抖音、看B站、逛网页——视频自动进文件夹。**
 
-> **严禁商业化 / Non-Commercial Only**
-> 本项目仅限个人学习、研究与非商业用途。**未经书面许可，严禁任何形式的商业使用**，包括出售、付费分发、付费服务、广告或流量变现、商业部署及商业产品集成。
-> This project is for personal, educational and non-commercial use only. **Any commercial use is strictly prohibited** without prior written permission, including resale, paid distribution, paid services, advertising or monetization, commercial deployment, and integration into commercial products.
+**抖音、B站、网页视频、视频链接、直播，一个软件全包。想存哪个就开哪个，打开就能用，新手小白也能直接上手。**
 
-![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
-![Version](https://img.shields.io/badge/version-v5.2.6-green)
-![License](https://img.shields.io/badge/license-Non--Commercial-red)
+[![Version](https://img.shields.io/badge/version-v5.2.6-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.6)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.6)
+[![Tests](https://img.shields.io/badge/tests-851%20passed-success)](tests/)
+[![License](https://img.shields.io/badge/license-Non--Commercial-red)](LICENSE)
+
+**[⬇ 立即下载 v5.2.6 便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.6/Video-Cache-Grabber-v5.2.6-Portable.zip)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.6/video-cache-grabber-v5.2.6-source.zip) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
+
+> **你负责看视频，剩下的交给它。** 不用学，不用配，不用折腾。
+>
+> 作者：Glum Ghost (666906) · [GitHub](https://github.com/666906) · 仅限个人学习、研究与非商业用途，严禁商业化（详见 [LICENSE](LICENSE)）。
 
 ---
 
-## 中文
+## 为什么选它
+
+- **小白打开就能用**：下载、解压、双击，三步开干；默认设置直接出成品。
+- **一个软件全包**：抖音、B站、Edge / Chrome 网页、视频链接、直播，全都能存。
+- **想开哪个开哪个**：抖音、B站、Edge、Chrome 各有独立开关，各存各的。
+- **下完自动处理**：合并声音、转 MP4、提字幕、带封面、压体积、整理文件名，自带 6 套现成方案，直接选。
+- **多账号顺手用**：多个账号的登录状态保存成档案，下载时自动带上。
+- **定时任务单独一页**：一次、每天、每周，设好时间自动下载，不用守着电脑。
+- **帮助能搜**：169 条全功能说明，哪里不会搜哪里，中英文都有。
+- **真测过再发**：851 项自动化测试全部通过，真实窗口和虚拟桌面都跑过。
+
+## 三步上手
+
+1. 下载 **Portable.zip**，解压到任意文件夹。
+2. 双击 **缓存视频抓取软件.exe**（不需要装 Python、FFmpeg，也不需要配环境）。
+3. 点一下「开启自动保存」，然后照常刷抖音、看 B 站、逛网页；视频自动进文件夹。
+
+## 中文文档
+
+<details>
+<summary><b>更新日志（v5.2.6 及历史版本）</b></summary>
 
 ### v5.2.6 更新摘要（v5.2.5 自检逻辑修复）
 
@@ -420,6 +445,8 @@
 
 完整逐项清单见 [`CHANGELOG.md`](CHANGELOG.md)。
 
+</details>
+
 ### 项目简介
 
 **视频缓存抓取**（Video Cache Grabber）是一个面向 Windows 10/11 的本地视频缓存保存工具。在用户正常播放视频时，它可以将完整视频保存到本地，支持抖音电脑客户端、哔哩哔哩电脑客户端、Edge / Chrome 网页视频和直播流，并提供链接下载、清晰度升级替换、断点续传、中英文界面等功能。
@@ -551,6 +578,17 @@
 ---
 
 ## English
+
+### Point, click, done.
+
+**No Python. No FFmpeg. No config maze.** Download, unzip, double-click, hit "Enable auto-save", then browse Douyin, Bilibili, or the web as usual — videos land in your folder automatically.
+
+One app for Douyin, Bilibili, Edge/Chrome web videos, video links, and live streams. Flip on only what you want; beginners can start immediately.
+
+**You watch. It saves.**
+
+<details>
+<summary><b>Changelog (v5.2.6 and earlier)</b></summary>
 
 ### What's New in v5.2.6 (v5.2.5 self-review logic fixes)
 
@@ -919,6 +957,8 @@ Regression tests: 323 → 425 (102 new v4.0.0 tests). Full list in [CHANGELOG.md
 - yt-dlp also saves the `.info.json` metadata and thumbnail file.
 
 See [`CHANGELOG.md`](CHANGELOG.md) for the full itemized list.
+
+</details>
 
 ### Overview
 
