@@ -18,9 +18,8 @@ def _mp4_box(tag, payload=b""):
     return (8 + len(payload)).to_bytes(4, "big") + tag + payload
 
 
-MP4_BYTES = (_mp4_box(b"ftyp", b"mp42\x00\x00\x00\x00mp42isom")
-             + _mp4_box(b"moov", b"\x00" * 16)
-             + _mp4_box(b"mdat", b"\x00" * 40000))
+from media_fixtures import build_valid_mp4
+MP4_BYTES = build_valid_mp4(40000)  # 真实 ffmpeg MP4 固定资产（完整 moov + 真实码流 mdat）
 JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"\x00" * 2000
 LIVE_SCRIPT = r'''
 import base64, os, sys, time
@@ -447,7 +446,10 @@ def test_extensionless_direct_link_only_one_get(monkeypatch, tmp_path):
         assert ok is True, msg
         assert counts["n"] == 1, "无扩展名直链应只发 1 次 GET（实测 %d）" % counts["n"]
         # probe_media_kind 对真正像清单的无扩展名地址仍能识别（N8 不回归）
-        assert nmre._url_looks_manifest_path("https://cdn.example/stream?token=1") is True
+        assert nmre._url_looks_manifest_path("https://cdn.example/hls/index?token=1") is True
+        # 增强版4：泛化路径词 /stream、/live/stream 不再触发预探测，避免消耗一次性 token
+        assert nmre._url_looks_manifest_path("https://cdn.example/stream?token=1") is False
+        assert nmre._url_looks_manifest_path("https://cdn.example/live/stream") is False
         assert nmre._url_looks_manifest_path(target) is False
     finally:
         srv.shutdown()

@@ -55,40 +55,29 @@ def _box(tag, payload=b""):
 
 
 def _mp4_bytes(total=40000):
-    """构造顶层盒边界完整、含 ftyp/moov/mdat 的 ISO BMFF 样本（非真实编码流）。"""
-    ftyp = _box(b"ftyp", b"mp42\x00\x00\x00\x00mp42isom")
-    moov = _box(b"moov", b"\x00" * 8)
-    rem = max(8, int(total) - len(ftyp) - len(moov))
-    return ftyp + moov + _box(b"mdat", b"\x00" * (rem - 8))
+    """真实 ffmpeg 生成的 MP4 固定资产构造（完整 moov 轨道表 + 真实码流 mdat）。"""
+    from media_fixtures import build_valid_mp4
+    return build_valid_mp4(total)
 
 
 MP4_BYTES = _mp4_bytes(40000)
-SMALL_MP4_BYTES = _mp4_bytes(2590)
+SMALL_MP4_BYTES = __import__("media_fixtures").VALID_MP4  # 10,467 字节真实短 MP4（<30KB）
 
 
 def _ts_bytes(packets=64):
-    """构造带 0x47 同步字节与首个 PES 起始码的 MPEG-TS 样本。"""
-    out = bytearray()
-    for i in range(int(packets)):
-        p = bytearray(188)
-        p[0] = 0x47
-        p[1] = 0x41 if i == 0 else 0x01  # 首包 PUSI=1
-        p[2] = 0x00
-        p[3] = 0x10  # adapt_field_control=payload only
-        if i == 0:
-            p[4:8] = b"\x00\x00\x01\xe0"
-        out.extend(p)
-    return bytes(out)
+    """真实 ffmpeg 生成的 MPEG-TS 固定资产（不再构造零负载伪 TS）。"""
+    from media_fixtures import VALID_TS, VALID_TS_LONG
+    src = VALID_TS_LONG if int(packets) >= 136 else VALID_TS
+    if int(packets) == 1:
+        return src[:188]
+    if int(packets) <= 4:
+        return src[:4 * 188]
+    return src
 
 
 def _flv_bytes(total=7000):
-    total = int(total)
-    body_len = total - 13 - 11 - 4
-    header = b"FLV\x01\x01\x00\x00\x00\x09"
-    prev0 = b"\x00\x00\x00\x00"
-    tag = (bytes([9]) + body_len.to_bytes(3, "big") + b"\x00\x00\x00\x00"
-           + b"\x00\x00\x00" + (b"\x00" * body_len))
-    return header + prev0 + tag + b"\x00\x00\x00\x00"
+    from media_fixtures import VALID_FLV
+    return VALID_FLV
 
 
 def _lower_headers(handler):
@@ -421,8 +410,9 @@ def test_e2_hls_repair_strips_cross_host_variant_key_map_and_segment(tmp_path):
     enc = _aes_encrypt(plain, key, iv)
     if enc is None:
         pytest.skip("cryptography 不可用")
-    init_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
-    frag = b"\x00\x00\x00\x10moof" + b"\x00" * 8
+    from media_fixtures import FMP4_INIT, FMP4_SEG
+    init_mp4 = FMP4_INIT
+    frag = FMP4_SEG
     routes_a, routes_b = {}, {}
     cfg = {"base_b": ""}
     routes_b["/variant.m3u8"] = lambda h, r: _send(
@@ -734,38 +724,58 @@ def test_e7_js_runtime_never_direct_imports_when_staging_fails(tmp_path, monkeyp
 # E8：短小成品、伪结构、hls_repair/dash_repair、同名覆盖
 # ---------------------------------------------------------------------------
 def test_e8_recorded_output_usable_short_valid_and_truncated(tmp_path):
+    from media_fixtures import VALID_MP4, VALID_TS, VALID_FLV, ZERO_MDAT_MP4, CORRUPT_MDAT_MP4
+    ff = shutil.which("ffmpeg") or ""
     small_mp4 = tmp_path / "small.mp4"
-    small_mp4.write_bytes(SMALL_MP4_BYTES)
-    assert os.path.getsize(small_mp4) == 2590
+    small_mp4.write_bytes(VALID_MP4)
+    assert os.path.getsize(small_mp4) == len(VALID_MP4) < 30 * 1024
     assert nmre.recorded_output_usable(str(small_mp4)) is True
+    if ff:
+        assert nmre.recorded_output_usable(str(small_mp4), ffmpeg_path=ff) is True
 
     ts12 = tmp_path / "small.ts"
-    ts12.write_bytes(_ts_bytes(64))  # 12,032 字节
-    assert os.path.getsize(ts12) == 12032
+    ts12.write_bytes(VALID_TS)
+    assert os.path.getsize(ts12) == len(VALID_TS)
     assert nmre.recorded_output_usable(str(ts12)) is True
     ts1 = tmp_path / "tiny.ts"
     ts1.write_bytes(_ts_bytes(1))
     assert nmre.recorded_output_usable(str(ts1)) is False
 
     flv7 = tmp_path / "small.flv"
-    flv7.write_bytes(_flv_bytes(7000))
-    assert os.path.getsize(flv7) == 7000
+    flv7.write_bytes(VALID_FLV)
+    assert os.path.getsize(flv7) == len(VALID_FLV)
     assert nmre.recorded_output_usable(str(flv7)) is True
     flv_bad = tmp_path / "bad.flv"
     flv_bad.write_bytes(b"FLV\x01" + b"\x00" * 7000)
     assert nmre.recorded_output_usable(str(flv_bad)) is False
 
     trunc = tmp_path / "trunc.mp4"
-    trunc.write_bytes(_box(b"ftyp", b"mp42\x00\x00\x00\x00mp42isom") + _box(b"moov", b"\x00" * 8))
+    trunc.write_bytes(VALID_MP4[:len(VALID_MP4) // 2])
     assert nmre.recorded_output_usable(str(trunc)) is False
 
-    # 伪结构 ftyp+moov+全零 mdat：无 ffprobe 时靠 ffmpeg 探流拒绝
-    fake = tmp_path / "fake_valid.mp4"
-    fake.write_bytes(_mp4_bytes(40000))
-    assert nmre.recorded_output_usable(str(fake)) is True  # 无探流二进制时仅结构兜底
-    ff = shutil.which("ffmpeg") or ""
+    # 合法 moov + 全零 mdat：即使没有 ffmpeg 也必须由结构校验拒绝
+    zero = tmp_path / "zero_mdat.mp4"
+    zero.write_bytes(ZERO_MDAT_MP4)
+    assert nmre.recorded_output_usable(str(zero)) is False
     if ff:
-        assert nmre.recorded_output_usable(str(fake), ffmpeg_path=ff) is False
+        assert nmre.recorded_output_usable(str(zero), ffmpeg_path=ff) is False
+
+    # 合法 moov + mdat 中段损坏：有 ffmpeg 时必须通过真实解码/stderr 检查拒绝
+    corrupt = tmp_path / "corrupt_mdat.mp4"
+    corrupt.write_bytes(CORRUPT_MDAT_MP4)
+    if ff:
+        assert nmre.recorded_output_usable(str(corrupt), ffmpeg_path=ff) is False
+
+    # 仅容器头无有效载荷的伪结构（32B 伪 fMP4 / 376B 伪 TS）必须拒绝
+    fake_fmp4 = tmp_path / "fake32.mp4"
+    fake_fmp4.write_bytes(b"\x00\x00\x00\x10ftypisom" + b"\x00" * 8)
+    assert nmre.recorded_output_usable(str(fake_fmp4)) is False
+    fake_ts = tmp_path / "fake376.ts"
+    fb = bytearray(376)
+    fb[0] = 0x47
+    fb[188] = 0x47
+    fake_ts.write_bytes(bytes(fb))
+    assert nmre.recorded_output_usable(str(fake_ts)) is False
 
 
 def test_e8_real_short_mp4_with_ffmpeg_probe(tmp_path):
@@ -785,8 +795,9 @@ def test_e8_real_short_mp4_with_ffmpeg_probe(tmp_path):
 
 
 def test_e8_hls_repair_accepts_25600_byte_valid_ts_and_dash_small_mp4(tmp_path):
-    ts_body = _ts_bytes(136)  # 25,568 字节，恰好是报告中被旧 30KB 门槛误拒的体量
-    assert len(ts_body) == 25568
+    from media_fixtures import VALID_TS
+    ts_body = VALID_TS  # 真实 ffmpeg TS，21,244 字节（<30KB，旧固定门槛会误拒）
+    assert len(ts_body) < 30 * 1024
     routes = {
         "/short.m3u8": lambda h, r: _send(
             h, 200,

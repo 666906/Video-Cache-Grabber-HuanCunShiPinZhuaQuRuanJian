@@ -13,7 +13,8 @@ import pytest
 import media_parser_bridge as mpb
 
 
-MP4_BYTES = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 40000
+from media_fixtures import build_valid_mp4, VALID_M4A
+MP4_BYTES = build_valid_mp4(40000)
 JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"\x00" * 2000
 
 
@@ -53,7 +54,7 @@ class _Handler(BaseHTTPRequestHandler):
         elif p == "/fake.jpg":
             self._send(b"not an image at all", "image/jpeg")
         elif p == "/audio.m4a":
-            self._send(b"\x00\x00\x00\x18ftypM4A " + b"A" * 7000, "audio/mp4")
+            self._send(VALID_M4A, "audio/mp4")
         elif p == "/404":
             self._send(b"nope", "text/plain", status=404)
         elif p == "/chunked.mp4":
@@ -61,11 +62,9 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "video/mp4")
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
-            total = 0
-            for _ in range(10):
-                chunk = b"C" * 4096
+            for off in range(0, len(MP4_BYTES), 4096):
+                chunk = MP4_BYTES[off:off + 4096]
                 self.wfile.write(("%x\r\n" % len(chunk)).encode() + chunk + b"\r\n")
-                total += len(chunk)
             self.wfile.write(b"0\r\n\r\n")
         else:
             self._send(b"?", "text/plain", status=404)
@@ -358,7 +357,7 @@ def test_direct_download_large_confirm_denied_allowed_and_chunked(http_srv, tmp_
         http_srv + "/chunked.mp4", str(tmp_path), "ch", large_confirm=allow,
         confirm_threshold=5000)
     assert ok is True and calls2 and calls2[0] > 5000
-    assert open(fp, "rb").read().startswith(b"CCCC")
+    assert open(fp, "rb").read() == MP4_BYTES
 
 
 def test_direct_download_disk_space_and_proxy_guard(http_srv, tmp_path, monkeypatch):

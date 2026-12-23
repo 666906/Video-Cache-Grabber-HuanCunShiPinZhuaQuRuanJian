@@ -45,6 +45,10 @@ import proxy_policy as _proxy_policy
 import site_registry as _site_registry
 import safe_headers as _safe_headers
 try:
+    import media_validation as _media_validation
+except Exception:  # pragma: no cover
+    _media_validation = None
+try:
     import ytdlp_runtime as _ytdlp_runtime
 except Exception:
     _ytdlp_runtime = None
@@ -7768,6 +7772,34 @@ def _cleanup_partial_files(out_dir, before):
         time.sleep(0.15)
 
 
+def _media_artifact_ok(path, kind="video", ffmpeg_path=""):
+    """增强版4：成品真实性校验（严格容器结构 + 可选真实解码），拒绝几十字节伪 MP4/TS 与损坏 mdat。"""
+    try:
+        sz = os.path.getsize(path)
+    except Exception:
+        return False
+    if _is_non_media_payload(path):
+        return False
+    if _media_validation is not None:
+        try:
+            ext = os.path.splitext(path)[1].lower()
+            expected = "ts" if ext == ".ts" else ""
+            if not _media_validation.validate_structural(path, expected_kind=expected):
+                return False
+            ffp = str(ffmpeg_path or "").strip()
+            if ffp:
+                ff, pr = _media_validation.find_probe_binary(ffp)
+                if ff or pr:
+                    res = _media_validation.probe_media_with_ffmpeg(path, ffp)
+                    if res is False:
+                        return False
+            return True
+        except Exception:
+            return False
+    floor = 256 if kind == "audio" else 1024
+    return sz >= floor
+
+
 def _is_non_media_payload(path):
     """识别把 JSON/HTML/XML 等接口响应误当视频保存下来的假成功文件。"""
     try:
@@ -8650,7 +8682,7 @@ def _nmre_link_fallback(url, cfg, on_line=None, on_progress=None, cancel_event=N
             _sz = os.path.getsize(dest)
         except Exception:
             _sz = 0
-        if _sz < 1024 or _is_non_media_payload(dest):
+        if _sz < 512 or not _media_artifact_ok(dest, "video", ffmpeg_path=FFMPEG):
             try:
                 os.remove(dest)
             except Exception:
@@ -8954,9 +8986,9 @@ def _media_parser_link_fallback(url, cfg, on_line=None, on_progress=None,
                 except Exception:
                     _valid = _sz > 0
             elif _kind == "audio":
-                _valid = _sz >= 256 and not _is_non_media_payload(dest)
+                _valid = _sz >= 256 and _media_artifact_ok(dest, "audio", ffmpeg_path=ffmpeg)
             else:
-                _valid = _sz >= 1024 and not _is_non_media_payload(dest)
+                _valid = _sz >= 512 and _media_artifact_ok(dest, "video", ffmpeg_path=ffmpeg)
             if not _valid:
                 try:
                     os.remove(dest)
@@ -9602,7 +9634,7 @@ def _nmre_record_live_stream(stream_url, hdr, out_dir, title, max_sec, proxy,
             _sz = os.path.getsize(dest)
         except Exception:
             _sz = 0
-        if _sz < 1024 or _is_non_media_payload(dest):
+        if _sz < 512 or not _media_artifact_ok(dest, "video", ffmpeg_path=FFMPEG):
             try:
                 os.remove(dest)
             except Exception:

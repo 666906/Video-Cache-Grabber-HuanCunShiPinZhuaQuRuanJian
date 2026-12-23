@@ -238,7 +238,8 @@ def test_v50_dash_pick_quality_and_codec():
 
 
 def test_v50_dash_repair_direct_baseurl_local_server(tmp_path):
-    payload = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 40000
+    from media_fixtures import VALID_MP4
+    payload = VALID_MP4
     mpd = ('<MPD type="static"><Period><AdaptationSet mimeType="video/mp4">'
            '<Representation id="v" bandwidth="1000000" width="1280" height="720">'
            '<BaseURL>video.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>').encode()
@@ -533,8 +534,9 @@ def test_v50_quick_file_ok_rejects_html_even_with_media_extension(tmp_path):
     p = tmp_path / "fake.mp4"
     p.write_bytes(b"<!DOCTYPE html><html><body>" + b"x" * 40000 + b"</body></html>")
     assert bw._quick_file_ok(str(p), ".mp4") is False
+    from media_fixtures import VALID_MP4
     ok = tmp_path / "ok.mp4"
-    ok.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 40000)
+    ok.write_bytes(VALID_MP4)
     assert bw._quick_file_ok(str(ok), ".mp4") is True
     bad_ext = tmp_path / "fake.m3u8"
     bad_ext.write_bytes(b"#EXTM3U\n" + b"a" * 40000)

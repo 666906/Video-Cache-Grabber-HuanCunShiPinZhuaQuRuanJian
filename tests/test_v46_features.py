@@ -591,11 +591,14 @@ class _Server:
 
 
 def _ts_bytes(packets=210, seed=1):
-    out = bytearray()
-    for i in range(packets):
-        out.append(0x47)
-        out.extend(bytes(((i * 7 + j * 13 + seed) % 256) for j in range(187)))
-    return bytes(out)
+    """真实 ffmpeg 生成的 TS 固定资产（不再构造零负载伪 TS）。"""
+    from media_fixtures import VALID_TS, VALID_TS_LONG
+    src = VALID_TS_LONG if seed in (2, 10, 21) else VALID_TS
+    if packets == 1:
+        return src[:188]
+    if packets <= 4:
+        return src[:4 * 188]
+    return src
 
 
 def _aes_encrypt(data, key, iv):
@@ -645,20 +648,20 @@ def test_hls_repair_redirect_handler_strips_credentials_cross_host():
 
 
 def test_hls_repair_unencrypted_byterange_map_and_master_selection(tmp_path):
-    init = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 24 + b"moov" + b"\x00" * (4096 - 40)
-    seg1 = b"\x00\x00\x00\x20moof" + b"\x01" * (16000 - 8)
-    seg2 = b"\x00\x00\x00\x20moof" + b"\x02" * (16000 - 8)
-    media_file = seg1 + seg2
+    from media_fixtures import FMP4_INIT, FMP4_SEG, FMP4_SEG2
+    init, seg1, seg2 = FMP4_INIT, FMP4_SEG, FMP4_SEG2
     routes = {
         "/v/master.m3u8": {"body": (b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100000\nlow.m3u8\n"
                                     b"#EXT-X-STREAM-INF:BANDWIDTH=900000\nhigh.m3u8\n")},
         "/v/low.m3u8": {"body": b"#EXTM3U\n#EXTINF:1,\nlow.ts\n#EXT-X-ENDLIST\n"},
         "/v/low.ts": {"body": b"\x47" + b"\x00" * 100},
         "/v/high.m3u8": {"body": (b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"init.mp4\"\n"
-                                  b"#EXT-X-BYTERANGE:16000@0\n#EXTINF:4,\nseg.m4s\n"
-                                  b"#EXT-X-BYTERANGE:16000\n#EXTINF:4,\nseg.m4s\n#EXT-X-ENDLIST\n")},
+                                  + ("#EXT-X-BYTERANGE:%d@0\n#EXTINF:2,\nseg1.m4s\n" % len(seg1)).encode()
+                                  + ("#EXT-X-BYTERANGE:%d@0\n#EXTINF:2,\nseg2.m4s\n" % len(seg2)).encode()
+                                  + b"#EXT-X-ENDLIST\n")},
         "/v/init.mp4": {"body": init},
-        "/v/seg.m4s": {"body": media_file, "support_range": True},
+        "/v/seg1.m4s": {"body": seg1, "support_range": True},
+        "/v/seg2.m4s": {"body": seg2, "support_range": True},
     }
     with _Server(routes) as srv:
         out_mp4 = str(tmp_path / "out.mp4")
@@ -758,7 +761,7 @@ def test_hls_repair_rejects_live_playlist_bad_segments_and_bad_proxy(tmp_path):
         fp, err = hr.repair_hls_to_file(srv.url("/bad.m3u8"), str(tmp_path / "b.mp4"), ffmpeg_path="", work_dir=str(tmp_path))
         assert fp == "" and "不是有效" in err
         fp, err = hr.repair_hls_to_file(srv.url("/short.m3u8"), str(tmp_path / "s.mp4"), ffmpeg_path="", work_dir=str(tmp_path))
-        assert fp == "" and "过小" in err
+        assert fp == "" and ("过小" in err or "不是有效" in err)
         fp, err = hr.repair_hls_to_file(srv.url("/drm.m3u8"), str(tmp_path / "d.mp4"), ffmpeg_path="", work_dir=str(tmp_path))
         assert fp == "" and "SAMPLE-AES" in err
     with pytest.raises(hr.HlsRepairError) as ei:

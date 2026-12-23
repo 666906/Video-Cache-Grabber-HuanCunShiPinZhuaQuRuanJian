@@ -16,6 +16,10 @@ from urllib.parse import urlparse
 import requests
 
 import safe_headers
+try:
+    import media_validation as _media_validation
+except Exception:  # pragma: no cover
+    _media_validation = None
 
 # 本模块被 app_core 以顶层模块方式导入（src 在 sys.path 中）
 try:
@@ -42,9 +46,46 @@ _PLAYLIST_CT_HINTS = ("mpegurl", "dash+xml")
 _PLAYLIST_BODY_PREFIX = (b"#EXTM3U", b"<MPD", b"<mpd")
 
 
-def _strip_leading_bom_ws(data):
-    """E5：比较播放列表前缀前先剥 UTF-8 BOM 与前导空白，避免 BOM+#EXTM3U 被当媒体落盘。"""
+def _decode_manifest_payload(data):
+    """解码清单字节（UTF-8/BOM/UTF-16 LE/BE 兼容）。"""
     b = bytes(data or b"")
+    if b.startswith(b"\xff\xfe"):
+        try:
+            return b[2:].decode("utf-16-le")
+        except Exception:
+            pass
+    if b.startswith(b"\xfe\xff"):
+        try:
+            return b[2:].decode("utf-16-be")
+        except Exception:
+            pass
+    if b.startswith(b"\xef\xbb\xbf"):
+        b = b[3:]
+    try:
+        return b.decode("utf-8")
+    except Exception:
+        pass
+    sample = b[:512]
+    if sample:
+        even_nul = sample[0::2].count(0)
+        odd_nul = sample[1::2].count(0)
+        half = max(1, len(sample) // 2)
+        if even_nul > half * 0.3 and odd_nul < half * 0.1:
+            return b.decode("utf-16-be", "replace")
+        if odd_nul > half * 0.3 and even_nul < half * 0.1:
+            return b.decode("utf-16-le", "replace")
+    return b.decode("utf-8", "replace")
+
+
+def _strip_leading_bom_ws(data):
+    """E5：比较播放列表前缀前先剥 BOM 与前导空白，避免 BOM+#EXTM3U 被当媒体落盘。"""
+    b = bytes(data or b"")
+    if b.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            text = _decode_manifest_payload(b[:8192]).lstrip("\ufeff \t\r\n\x00").lower()
+            return text.encode("utf-8")
+        except Exception:
+            pass
     if b.startswith(b"\xef\xbb\xbf"):
         b = b[3:]
     return b.lstrip(b" \t\r\n\x00")
@@ -58,6 +99,9 @@ def _looks_like_playlist_bytes(data):
     if low.startswith(b"#extm3u"):
         return True
     if b"<mpd" in low[:4096]:
+        return True
+    # XML 声明后跟 MPD
+    if low.startswith(b"<?xml") and b"<mpd" in low[:4096]:
         return True
     return False
 _UA_DEFAULT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -650,10 +694,34 @@ def _human_size(n):
     return "%.1f TB" % v
 
 
+def _session_cookies(sess):
+    out = []
+    try:
+        for c in sess.cookies:
+            out.append({"name": c.name, "value": c.value, "domain": c.domain,
+                        "path": c.path or "/", "secure": bool(c.secure)})
+    except Exception:
+        pass
+    return out
+
+
+_STRICT_MEDIA_EXTS = frozenset((
+    ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".flv", ".ts", ".m4a", ".mp3",
+    ".aac", ".ogg", ".oga", ".wav", ".opus", ".3gp", ".avi", ".wmv", ".m2ts", ".mts",
+))
+_PLAYLIST_SNIFF_WINDOW = 4096
+_MANIFEST_CAPTURE_CAP = 8 * 1024 * 1024
+
+
 def _download_direct(url, save_dir, save_name, *, kind="video", headers=None, proxy="",
                      cancel_check=None, on_progress=None, timeout=30.0,
                      large_confirm=None, confirm_threshold=0, _raise_needs_stream=False):
-    """流式下载直链媒体文件，返回 (ok, filepath, err)。"""
+    """流式下载直链媒体文件，返回 (ok, filepath, err)。
+
+    增强版4（E4/E5）：嗅探累积到 4KB 或 EOF 再判定；命中播放清单时读完整份清单随
+    ``_NeedsStream`` 交给 NMRE 复用（单次 GET，不再二次请求消耗一次性 token）；
+    下载完成前对产物再做一次播放清单/文本与容器结构复查。
+    """
     cancel_check = cancel_check or (lambda: False)
     if cancel_check():
         return False, "", "已取消下载"
@@ -694,15 +762,29 @@ def _download_direct(url, save_dir, save_name, *, kind="video", headers=None, pr
                     return False, "", "HTTP %d" % resp.status_code
                 ct = (resp.headers.get("Content-Type") or "").lower()
                 if kind != "image" and any(h in ct for h in _PLAYLIST_CT_HINTS):
-                    raise _NeedsStream()
+                    # 清单类 Content-Type：读取正文供后续复用的同时转交 NMRE
+                    cap = bytearray()
+                    try:
+                        for more in resp.iter_content(256 * 1024):
+                            if cancel_check():
+                                raise _Canceled()
+                            if not more:
+                                continue
+                            cap.extend(more)
+                            if len(cap) >= _MANIFEST_CAPTURE_CAP:
+                                break
+                    except _Canceled:
+                        raise
+                    except Exception:
+                        pass
+                    raise _NeedsStream(bytes(cap), final_url=str(getattr(resp, "url", "") or url),
+                                       content_type=ct, cookies=_session_cookies(sess))
                 ct0 = ct.split(";", 1)[0].strip()
                 # E5：text/plain、application/xml、text/xml 可能是配置错误的 HLS/DASH 清单；
-                # 先读首块正文做 BOM 剥离后的前缀嗅探，再决定转交 NMRE 还是按文本拒绝。
-                defer_text_reject = False
-                if ct0 in ("text/plain", "application/xml", "text/xml"):
-                    defer_text_reject = True
-                elif ct0.startswith("text/") or ct0 in (
-                        "application/json", "application/javascript", "application/xhtml+xml"):
+                # 先累积正文做 BOM 剥离后的前缀嗅探，再决定转交 NMRE 还是按文本拒绝。
+                defer_text_reject = ct0 in ("text/plain", "application/xml", "text/xml")
+                if (not defer_text_reject) and (ct0.startswith("text/") or ct0 in (
+                        "application/json", "application/javascript", "application/xhtml+xml")):
                     return False, "", "该地址返回的是网页/JSON/文本而非媒体文件"
                 ext = _guess_ext(url, ct)
                 if not ext:
@@ -731,46 +813,100 @@ def _download_direct(url, save_dir, save_name, *, kind="video", headers=None, pr
                 final = os.path.join(save_dir, safe + ext)
                 part = final + ".part"
                 got = 0
-                first = True
                 last_cb = 0.0
                 next_disk_check = 32 * 1024 * 1024
+                sniff_buf = bytearray()
+                pending = []
+                sniff_done = False
+
+                def _accept_chunk(f, chunk):
+                    nonlocal got, last_cb, next_disk_check
+                    f.write(chunk)
+                    got += len(chunk)
+                    if (large_confirm is not None and not confirmed["ok"]
+                            and confirm_threshold > 0 and got > confirm_threshold):
+                        allow, why = large_confirm(None, got)
+                        if not allow:
+                            raise _Declined(why or "用户取消下载")
+                        confirmed["ok"] = True
+                    if got >= next_disk_check:
+                        next_disk_check += 32 * 1024 * 1024
+                        try:
+                            if shutil.disk_usage(save_dir).free < 16 * 1024 * 1024:
+                                raise _DiskFull()
+                        except OSError:
+                            pass
+                    now = time.monotonic()
+                    if on_progress and total > 0 and (now - last_cb) >= 0.2:
+                        last_cb = now
+                        try:
+                            on_progress(min(0.999, got / float(total)))
+                        except Exception:
+                            pass
+
+                def _capture_playlist(prefix_chunks):
+                    cap = bytearray(b"".join(prefix_chunks))
+                    try:
+                        for more in resp.iter_content(256 * 1024):
+                            if cancel_check():
+                                raise _Canceled()
+                            if not more:
+                                continue
+                            cap.extend(more)
+                            if len(cap) >= _MANIFEST_CAPTURE_CAP:
+                                break
+                    except _Canceled:
+                        raise
+                    except Exception:
+                        pass
+                    return _NeedsStream(bytes(cap), final_url=str(getattr(resp, "url", "") or url),
+                                        content_type=ct, cookies=_session_cookies(sess))
+
                 with open(part, "wb") as f:
                     for chunk in resp.iter_content(chunk_size=256 * 1024):
                         if cancel_check():
                             raise _Canceled()
                         if not chunk:
                             continue
-                        if first:
-                            first = False
-                            # E5：image 类型绝不走 HLS/DASH/NMRE 兜底；SVG 等 XML 图片按无效图片拒绝。
-                            if kind != "image" and _looks_like_playlist_bytes(chunk[:8192]):
-                                raise _NeedsStream()
-                            if defer_text_reject:
-                                raise _BadPayload("该地址返回的是网页/JSON/文本而非媒体文件")
-                        f.write(chunk)
-                        got += len(chunk)
-                        if (large_confirm is not None and not confirmed["ok"]
-                                and confirm_threshold > 0 and got > confirm_threshold):
-                            allow, why = large_confirm(None, got)
-                            if not allow:
-                                raise _Declined(why or "用户取消下载")
-                            confirmed["ok"] = True
-                        if got >= next_disk_check:
-                            next_disk_check += 32 * 1024 * 1024
-                            try:
-                                if shutil.disk_usage(save_dir).free < 16 * 1024 * 1024:
-                                    raise _DiskFull()
-                            except OSError:
-                                pass
-                        now = time.monotonic()
-                        if on_progress and total > 0 and (now - last_cb) >= 0.2:
-                            last_cb = now
-                            try:
-                                on_progress(min(0.999, got / float(total)))
-                            except Exception:
-                                pass
+                        if not sniff_done:
+                            pending.append(chunk)
+                            if len(sniff_buf) < _PLAYLIST_SNIFF_WINDOW:
+                                sniff_buf.extend(chunk[:_PLAYLIST_SNIFF_WINDOW - len(sniff_buf)])
+                            if kind != "image" and _looks_like_playlist_bytes(bytes(sniff_buf)):
+                                raise _capture_playlist(pending)
+                            if len(sniff_buf) >= _PLAYLIST_SNIFF_WINDOW:
+                                if defer_text_reject:
+                                    raise _BadPayload("该地址返回的是网页/JSON/文本而非媒体文件")
+                                sniff_done = True
+                                for pc in pending:
+                                    _accept_chunk(f, pc)
+                                pending = []
+                            continue
+                        _accept_chunk(f, chunk)
+                    if not sniff_done and pending:
+                        if kind != "image" and _looks_like_playlist_bytes(bytes(sniff_buf)):
+                            raise _capture_playlist(pending)
+                        if defer_text_reject:
+                            raise _BadPayload("该地址返回的是网页/JSON/文本而非媒体文件")
+                        for pc in pending:
+                            _accept_chunk(f, pc)
+                        pending = []
                 if got <= 0:
                     raise _BadPayload("下载内容为空")
+                # 下载完成前复查：小型/慢速文本产物可能首窗未命中，再次按播放清单/文本特征核验
+                try:
+                    with open(part, "rb") as f:
+                        recheck = f.read(8192)
+                except Exception:
+                    recheck = b""
+                if kind != "image" and _looks_like_playlist_bytes(recheck):
+                    try:
+                        with open(part, "rb") as f:
+                            full_manifest = f.read(_MANIFEST_CAPTURE_CAP)
+                    except Exception:
+                        full_manifest = recheck
+                    raise _NeedsStream(full_manifest, final_url=str(getattr(resp, "url", "") or url),
+                                       content_type=ct, cookies=_session_cookies(sess))
                 # 魔数/类型校验
                 if kind == "image":
                     if not _looks_like_image(part):
@@ -784,6 +920,14 @@ def _download_direct(url, save_dir, save_name, *, kind="video", headers=None, pr
                     if head[:1] in (b"{", b"[") or low.startswith(
                             (b"<!doctype", b"<html", b"<head", b"<body", b"<?xml", b"<svg")):
                         raise _BadPayload("返回的是网页/JSON 而非媒体文件")
+                    # 增强版4：已知媒体扩展名/容器魔数必须通过严格结构校验（拒绝几十字节伪 MP4/TS）
+                    low_ext = str(ext or "").lower()
+                    looks_container = (head[4:8] in (b"ftyp", b"styp", b"moov", b"moof", b"mdat", b"wide")
+                                       or head[:1] == b"\x47" or head[:3] == b"FLV"
+                                       or head[:4] in (b"\x1aE\xdf\xa3", b"OggS", b"RIFF"))
+                    if _media_validation is not None and (low_ext in _STRICT_MEDIA_EXTS or looks_container):
+                        if not _media_validation.validate_structural(part, expected_kind=low_ext):
+                            raise _BadPayload("下载的媒体文件容器结构校验未通过（可能被拦截或为伪媒体）")
                 os.replace(part, final)
                 part = None
                 if on_progress:
@@ -855,7 +999,30 @@ class _BadPayload(Exception):
 
 class _NeedsStream(Exception):
     """响应头/正文表明该地址实际是 HLS/DASH 播放列表，需要改走 NMRE。"""
-    pass
+
+    def __init__(self, data=None, final_url="", content_type="", cookies=None):
+        super().__init__("playlist")
+        self.data = bytes(data or b"")
+        self.final_url = str(final_url or "")
+        self.content_type = str(content_type or "")
+        self.cookies = list(cookies or [])
+
+
+def _captured_manifest_kind(text, url="", content_type=""):
+    low = str(text or "").lstrip("\ufeff \t\r\n").lower()
+    if low.startswith("#extm3u") or "mpegurl" in str(content_type or "").lower():
+        return "hls"
+    if "<mpd" in low[:8192] or "dash+xml" in str(content_type or "").lower():
+        return "dash"
+    try:
+        path = urlparse(str(url or "")).path.lower()
+        if path.endswith((".m3u8", ".m3u")):
+            return "hls"
+        if path.endswith(".mpd"):
+            return "dash"
+    except Exception:
+        pass
+    return ""
 
 
 def download_media_item(url, save_dir, save_name, *, kind="video", headers=None, proxy="",
@@ -867,6 +1034,8 @@ def download_media_item(url, save_dir, save_name, *, kind="video", headers=None,
 
     HLS/DASH 且提供 N_m3u8DL-RE 时走 nmre_engine；其余直链走流式下载。
     无回退静默直连：proxy 由调用方按主程序策略解析，空串即显式直连。
+    增强版4：响应驱动的清单捕获会连同正文/Cookie/最终 URL 一起复用给 NMRE，
+    避免一次性签名清单被探测请求和下载请求重复消耗。
     """
     try:
         os.makedirs(save_dir, exist_ok=True)
@@ -891,7 +1060,8 @@ def download_media_item(url, save_dir, save_name, *, kind="video", headers=None,
                 is_stream = False
     else:
         is_stream = bool(is_stream)
-    def _download_via_nmre():
+
+    def _download_via_nmre(captured=None):
         if not nmre_path or not ffmpeg_path or _nmre_engine is None:
             return False, "", "该地址返回流媒体播放列表，需要 N_m3u8DL-RE 处理"
         use_tmp = tmp_dir or os.path.join(save_dir, "nmre_tmp")
@@ -906,6 +1076,29 @@ def download_media_item(url, save_dir, save_name, *, kind="video", headers=None,
             return large_confirm(proc, size)
 
         safe = _safe_base(save_name)
+        m_text = ""
+        m_base = ""
+        m_kind = ""
+        m_cookies = None
+        if captured is not None and getattr(captured, "data", b""):
+            text = _decode_manifest_payload(captured.data).lstrip("\ufeff \t\r\n\x00")
+            mk = _captured_manifest_kind(text, captured.final_url or url, captured.content_type)
+            if mk:
+                use_snapshot = not live
+                if use_snapshot and _nmre_engine is not None:
+                    try:
+                        live_cls = _nmre_engine.manifest_live_from_text(
+                            text, mk, captured.final_url or url,
+                            headers=headers, proxy=proxy, allow_variant_fetch=False)
+                        if live_cls is True:
+                            use_snapshot = False
+                    except Exception:
+                        pass
+                if use_snapshot:
+                    m_text = text
+                    m_base = captured.final_url or url
+                    m_kind = mk
+                m_cookies = getattr(captured, "cookies", None) or None
         ok, fp, err = _nmre_engine.download(
             url, save_dir, save_name=safe, headers=headers, proxy=proxy,
             ffmpeg_path=ffmpeg_path, live=bool(live), max_sec=int(max_sec or 0),
@@ -913,7 +1106,9 @@ def download_media_item(url, save_dir, save_name, *, kind="video", headers=None,
             idle_timeout=(idle_timeout if live else 0), nmre_path=nmre_path,
             popen=nmre_popen, cancel_check=cancel_check,
             timeout_limit=(max_sec + 180.0) if (live and max_sec > 0) else None,
-            large_confirm=_lc, confirm_threshold=confirm_threshold)
+            large_confirm=_lc, confirm_threshold=confirm_threshold,
+            manifest_text=m_text, manifest_base_url=m_base, manifest_kind=m_kind,
+            captured_cookies=m_cookies)
         if ok and fp and os.path.isfile(fp):
             return True, fp, ""
         if cancel_check():
@@ -928,6 +1123,6 @@ def download_media_item(url, save_dir, save_name, *, kind="video", headers=None,
             cancel_check=cancel_check, on_progress=on_progress, timeout=timeout,
             large_confirm=large_confirm, confirm_threshold=confirm_threshold,
             _raise_needs_stream=True)
-    except _NeedsStream:
-        # 响应驱动兜底：地址路径不显眼但实际返回播放列表时，自动转交 NMRE。
-        return _download_via_nmre()
+    except _NeedsStream as exc:
+        # 响应驱动兜底：地址路径不显眼但实际返回播放列表时，复用同一份已捕获清单转交 NMRE。
+        return _download_via_nmre(captured=exc)

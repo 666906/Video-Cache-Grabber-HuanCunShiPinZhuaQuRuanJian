@@ -16,7 +16,8 @@ def _touch(path, data=b"x"):
         f.write(data)
 
 
-MP4_BYTES = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 40000
+from media_fixtures import build_valid_mp4
+MP4_BYTES = build_valid_mp4(40000)
 
 
 @pytest.fixture(autouse=True)

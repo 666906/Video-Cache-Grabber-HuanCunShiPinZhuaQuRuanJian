@@ -395,11 +395,8 @@ def test_cookie_header_per_site_cross_domain_and_third_party_boundary():
 
 
 def _valid_mp4(size=40000):
-    ftyp = (24).to_bytes(4, "big") + b"ftypisom" + b"\x00\x00\x02\x00" + b"isommp41"
-    moov = (16).to_bytes(4, "big") + b"moov" + b"\x00" * 8
-    mdat_size = int(size) - len(ftyp) - len(moov)
-    mdat = mdat_size.to_bytes(4, "big") + b"mdat" + b"\x00" * (mdat_size - 8)
-    return ftyp + moov + mdat
+    from media_fixtures import build_valid_mp4
+    return build_valid_mp4(size)
 
 
 def test_download_direct_uses_site_referer_origin_and_cookie(monkeypatch, tmp_path):
@@ -1148,8 +1145,9 @@ def test_quick_file_ok_requires_webm_ebml_header(monkeypatch, tmp_path):
     fake = tmp_path / "fake.webm"
     fake.write_bytes(b"0" * (200 * 1024))
     assert bw._quick_file_ok(str(fake), ".webm") is False
+    from media_fixtures import VALID_WEBM
     real = tmp_path / "real.webm"
-    real.write_bytes(b"\x1aE\xdf\xa3" + b"\x00" * 40000)
+    real.write_bytes(VALID_WEBM)
     assert bw._quick_file_ok(str(real), ".webm") is True
 
 
@@ -1369,6 +1367,7 @@ def test_quick_file_ok_requires_mkv_ebml_header(tmp_path):
     bad = tmp_path / "fake.mkv"
     bad.write_bytes(b"<html><body>403 forbidden" + b"x" * 40000)
     assert bw._quick_file_ok(str(bad), ".mkv") is False
+    from media_fixtures import VALID_MKV
     good = tmp_path / "real.mkv"
-    good.write_bytes(b"\x1aE\xdf\xa3" + b"\x00" * 40000)
+    good.write_bytes(VALID_MKV)
     assert bw._quick_file_ok(str(good), ".mkv") is True

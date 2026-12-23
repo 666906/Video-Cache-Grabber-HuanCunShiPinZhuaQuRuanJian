@@ -12,7 +12,8 @@ import app_core as core
 import media_parser_bridge as mpb
 import nmre_engine as nmre
 
-MP4_BYTES = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 40000
+from media_fixtures import build_valid_mp4, VALID_MP3, VALID_M4A
+MP4_BYTES = build_valid_mp4(40000)
 
 
 # ---------------- N1 / 三列表：BGM 与完整音频分离 ----------------
@@ -119,7 +120,7 @@ def test_preview_lists_and_single_item_download_core(monkeypatch, tmp_path):
         called.update({"url": url, "kind": kw.get("kind"), "save_name": save_name})
         fp = os.path.join(out, "bgm.mp3")
         with open(fp, "wb") as f:
-            f.write(b"fake-mp3" * 1000)
+            f.write(VALID_MP3)
         return True, fp, ""
     monkeypatch.setattr(core._media_parser_bridge, "download_media_item", fake_dl)
     # 目录碰撞检查用独立新目录，避免 seen
@@ -291,8 +292,8 @@ def test_probe_media_kind_for_extensionless_hls(monkeypatch):
         def open(self, req, timeout=0): return FakeResp()
     import urllib.request
     monkeypatch.setattr(urllib.request, "build_opener", lambda *a, **k: FakeOpener())
-    assert nmre.detect_media_kind("https://cdn.example/stream?token=abc") == "hls"
-    assert nmre.media_kind("https://cdn.example/stream?token=abc") == ""
+    assert nmre.detect_media_kind("https://cdn.example/hls/abc?token=abc") == "hls"
+    assert nmre.media_kind("https://cdn.example/hls/abc?token=abc") == ""
 
 
 def test_media_parser_unknown_live_and_audio_stream_have_guard(monkeypatch, tmp_path):
@@ -330,7 +331,7 @@ def test_media_parser_unknown_live_and_audio_stream_have_guard(monkeypatch, tmp_
         seen.update(kw)
         fp = os.path.join(save_dir, save_name + ".m4a")
         with open(fp, "wb") as f:
-            f.write(b"m4a!" * 5000)
+            f.write(VALID_M4A)
         return True, fp, ""
     monkeypatch.setattr(core._media_parser_bridge, "download_media_item", fake_dl)
     monkeypatch.setattr(core, "_apply_link_postprocess", lambda fp, url, cfg, **kw: (fp, ""))

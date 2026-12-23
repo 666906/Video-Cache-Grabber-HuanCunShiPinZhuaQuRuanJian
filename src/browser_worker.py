@@ -35,6 +35,10 @@ import urllib.request
 import zlib
 
 import safe_headers
+try:
+    import media_validation as _mv
+except Exception:  # pragma: no cover
+    _mv = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -3128,45 +3132,10 @@ def _parse_total_from_headers(hdrs):
 
 
 def _mp4_structure_ok(path):
-    """扫描 MP4/MOV 顶层盒结构：要求 moov + 非空 mdat，且每个盒边界都严格落在文件内并以 EOF 结束。
-    旧版 QuickTime .mov 可以没有 ftyp，因此不强制 ftyp；只读盒头+seek 跳过 mdat，大文件几乎零开销。"""
-    try:
-        size = os.path.getsize(path)
-        if size < 64:  # E8：合法短小 MP4 可低至 2KB 级，结构完整性由下方盒扫描决定
-            return False
-        has_moov = False
-        has_mdat = False
-        pos = 0
-        boxes = 0
-        with open(path, "rb") as f:
-            while pos + 8 <= size and boxes < 200000:
-                boxes += 1
-                f.seek(pos)
-                hdr = f.read(16)
-                if len(hdr) < 8:
-                    return False
-                sz = int.from_bytes(hdr[:4], "big")
-                typ = hdr[4:8]
-                hlen = 8
-                if sz == 1:
-                    if len(hdr) < 16:
-                        return False
-                    sz = int.from_bytes(hdr[8:16], "big")
-                    hlen = 16
-                elif sz == 0:
-                    sz = size - pos
-                if sz < hlen or pos + sz > size:
-                    return False
-                if typ == b"moov":
-                    has_moov = True
-                elif typ == b"mdat" and sz > hlen:
-                    has_mdat = True
-                pos += sz
-            # 必须包含带实际数据的 mdat：只有 ftyp/moov 的空壳或恰好截断在 mdat 之前也必须拒绝
-            return pos == size and has_moov and has_mdat
-    except Exception:
+    """增强版4：共享严格 MP4/MOV/fMP4 校验（真实 moov 轨道表、mdat 非全零、兼容无 ftyp 旧 MOV）。"""
+    if _mv is None:
         return False
-
+    return bool(_mv.validate_mp4_file(path))
 
 def _quick_file_ok(path, ext):
     """直链产物快速校验：体积、文件头魔数、明显错误页（HTML/JSON）与尾部署名检查。"""
@@ -3195,22 +3164,27 @@ def _quick_file_ok(path, ext):
             return False
         ext = (ext or os.path.splitext(path)[1]).lower()
         if ext in (".mp4", ".m4v", ".mov", ".m4a"):
-            # 合法 ISO BMFF 顶层盒：ftyp/moov/mdat 必须出现在文件头盒边界处（不能只在任意位置出现 "ftyp" 文本）
-            if head[4:8] in (b"ftyp", b"moov", b"mdat", b"free", b"wide", b"styp"):
-                return True
-            return head[:4] == b"ftyp"
+            # 增强版4：必须解析真实 moov 轨道表与 mdat（拒绝 32B/64B 伪容器与全零 mdat）
+            return bool(_mv and _mv.validate_mp4_file(path))
         if ext in (".webm", ".mkv"):
-            # 合法 WebM/Matroska 必须以 EBML 头开始；不能仅凭体积大就放行错误页/截断垃圾文件
+            if _mv is not None:
+                return bool(_mv.validate_other_file(path, "mkv"))
             return head[:4] == b"\x1aE\xdf\xa3"
         if ext == ".flv":
-            return head[:3] == b"FLV"
+            return bool(_mv and _mv.validate_flv_file(path))
         if ext == ".ts":
-            return head[:1] == b"\x47"
+            return bool(_mv and _mv.validate_ts_file(path))
         if ext == ".mp3":
+            if _mv is not None:
+                return bool(_mv.validate_other_file(path, "mp3"))
             return head[:3] == b"ID3" or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)
         if ext == ".aac":
+            if _mv is not None:
+                return bool(_mv.validate_other_file(path, "aac"))
             return len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xF0) == 0xF0
         if ext in (".ogg", ".opus"):
+            if _mv is not None:
+                return bool(_mv.validate_other_file(path, "ogg"))
             return head[:4] == b"OggS"
         if ext in (".m3u8", ".mpd"):
             return False

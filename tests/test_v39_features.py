@@ -28,11 +28,8 @@ import browser_worker as bw
 # 公共辅助
 # ----------------------------------------------------------------------
 def _valid_mp4(size=40000):
-    ftyp = (24).to_bytes(4, "big") + b"ftypisom" + b"\x00\x00\x02\x00" + b"isommp41"
-    moov = (16).to_bytes(4, "big") + b"moov" + b"\x00" * 8
-    mdat_size = int(size) - len(ftyp) - len(moov)
-    mdat = mdat_size.to_bytes(4, "big") + b"mdat" + b"\x00" * (mdat_size - 8)
-    return ftyp + moov + mdat
+    from media_fixtures import build_valid_mp4
+    return build_valid_mp4(size)
 
 
 def _write_flag_file(data):

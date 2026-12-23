@@ -27,9 +27,13 @@ import xml.etree.ElementTree as ET
 
 import format_policy as _fmt_policy
 import safe_headers
+try:
+    import media_validation as _mv
+except Exception:  # pragma: no cover
+    _mv = None
 
 MAX_SEGMENTS_PER_REP = 20000
-MIN_OUTPUT_BYTES = 64  # E8：仅作绝对下限，实际按容器结构校验，不再用 30KB 误杀短小完整成品
+MIN_OUTPUT_BYTES = 512  # 增强版4：仅作绝对下限，实际按容器结构 + 真实解码校验（拒绝几十字节伪容器）
 
 
 class DashRepairError(Exception):
@@ -570,25 +574,21 @@ def _download_rep(rep, headers, proxy, timeout, tmp_path, progress, confirm_larg
 
 
 def _looks_like_media(path):
-    try:
-        with open(path, "rb") as f:
-            head = f.read(64)
-        if not head:
-            return False
-        if len(head) >= 12 and head[4:8] == b"ftyp":
-            return True
-        if head[:4] in (b"\x1a\x45\xdf\xa3", b"OggS", b"RIFF", b"ID3"):
-            return True
-        if head[:4] == b"moof" or head[:4] == b"styp" or head[:4] == b"ftyp":
-            return True
-        if head[:1] == b"\x47" and os.path.getsize(path) >= 188 * 2:
-            with open(path, "rb") as f:
-                raw = f.read(188 * 3)
-            return len(raw) >= 188 * 2 and raw[0] == 0x47 and raw[188] == 0x47
+    """增强版4：严格容器结构校验（真实 moov 轨道表 / TS PAT+PMT+PES / 非零载荷）。"""
+    if _mv is None:
         return False
-    except Exception:
-        return False
+    return bool(_mv.validate_structural(path))
 
+
+def _media_usable(path, ffmpeg_path=""):
+    if _mv is None:
+        return False
+    if not _mv.validate_structural(path):
+        return False
+    ff, pr = _mv.find_probe_binary(ffmpeg_path)
+    if ff or pr:
+        return bool(_mv.probe_media_with_ffmpeg(path, ffmpeg_path))
+    return True
 
 def _mux_with_ffmpeg(ffmpeg_path, video_path, audio_path, dest_mp4, timeout=1800):
     if not ffmpeg_path or not os.path.isfile(ffmpeg_path):
@@ -608,7 +608,8 @@ def _mux_with_ffmpeg(ffmpeg_path, video_path, audio_path, dest_mp4, timeout=1800
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=timeout)
     except Exception as e:
         return False, "ffmpeg 执行失败：" + repr(e)[:120]
-    if r.returncode != 0 or not os.path.isfile(dest_mp4) or not _looks_like_media(dest_mp4):
+    if (r.returncode != 0 or not os.path.isfile(dest_mp4) or not _looks_like_media(dest_mp4)
+            or not _media_usable(dest_mp4, ffmpeg_path)):
         detail = (r.stderr or "").strip().splitlines()[-1:] or [""]
         return False, "ffmpeg 封装失败：" + str(detail[0])[:160]
     return True, ""
@@ -691,21 +692,30 @@ def repair_dash_to_file(url, dest_mp4, headers=None, proxy="", ffmpeg_path="", w
         else:
             only = v_path if video else a_path
             if not _looks_like_media(only):
-                return "", "DASH 下载结果缺少有效媒体文件头（可能被拦截或分片无效）"
+                return "", "DASH 下载结果容器结构无效（可能被拦截、分片损坏或伪造）"
             if ffmpeg_path and os.path.isfile(ffmpeg_path):
                 ok, err = _mux_with_ffmpeg(ffmpeg_path, only if video else "", only if audio else "", dest_mp4)
                 if ok:
                     pass
-                elif video:
+                elif video and _media_usable(only, ffmpeg_path):
+                    # 仅在源文件本身通过真实解码校验时才允许回退复制，绝不无条件复制损坏/伪容器
                     shutil.copyfile(only, dest_mp4)
                 else:
                     return "", err
             else:
+                if not _media_usable(only, ""):
+                    return "", "DASH 下载结果媒体校验未通过"
                 shutil.copyfile(only, dest_mp4)
-        if not os.path.isfile(dest_mp4) or os.path.getsize(dest_mp4) < 32:
+        try:
+            _dsz = os.path.getsize(dest_mp4) if os.path.isfile(dest_mp4) else 0
+        except Exception:
+            _dsz = 0
+        if _dsz < MIN_OUTPUT_BYTES:
             return "", "DASH 下载结果过小，可能未完整下载"
         if not _looks_like_media(dest_mp4):
             return "", "DASH 下载结果校验失败（不是有效媒体文件）"
+        if not _media_usable(dest_mp4, ffmpeg_path):
+            return "", "DASH 最终成品真实解码校验失败（可能媒体数据损坏）"
         return dest_mp4, ""
     except DashRepairError as e:
         return "", str(e)

@@ -20,6 +20,7 @@ import secrets
 import shutil
 import sys
 import tempfile
+import time
 from typing import Any
 
 _MINI_RACER_CLS = None
@@ -107,6 +108,62 @@ def _dir_fingerprint(src_dir):
     return h.hexdigest()
 
 
+def _cache_entry_ok(entry, src_dir):
+    """校验缓存副本是否完整：除完成标记外，关键二进制文件必须存在且大小与源一致。"""
+    marker = os.path.join(entry, ".vcg_staged_ok")
+    pkg_dest = os.path.join(entry, "py_mini_racer")
+    if not (os.path.isfile(marker) and os.path.isdir(pkg_dest)):
+        return False
+    try:
+        for root, dirs, files in os.walk(src_dir):
+            dirs[:] = [d for d in dirs if d != "__pycache__"]
+            for fn in files:
+                if fn.endswith((".pyc", ".pyo")):
+                    continue
+                src_p = os.path.join(root, fn)
+                rel = os.path.relpath(src_p, src_dir)
+                # 只强制校验原生运行所需的大文件/二进制；普通 .py 由导入阶段自然兜底
+                if not fn.lower().endswith((".bin", ".dat", ".dll", ".so", ".pyd", ".dylib")):
+                    continue
+                dst_p = os.path.join(pkg_dest, rel)
+                if (not os.path.isfile(dst_p) or os.path.getsize(dst_p) != os.path.getsize(src_p)
+                        or os.path.getsize(dst_p) <= 0):
+                    return False
+    except Exception:
+        return False
+    return True
+
+
+def _cleanup_stale_staging(root, keep_entry):
+    """清理旧版本 py_mini_racer 缓存副本与残留临时目录，避免每次指纹变化累积约 34MB。"""
+    try:
+        keep = os.path.abspath(keep_entry)
+        now = time.time()
+        entries = []
+        for name in os.listdir(root):
+            if not (name.startswith("vcg_mini_racer_") or name.startswith(".vcg_mini_racer_")):
+                continue
+            p = os.path.join(root, name)
+            if os.path.abspath(p) == keep or not os.path.isdir(p):
+                continue
+            try:
+                mtime = os.path.getmtime(p)
+            except Exception:
+                mtime = now
+            if ".tmp_" in name or "tmp_" in name:
+                if now - mtime > 3600:
+                    shutil.rmtree(p, ignore_errors=True)
+                continue
+            entries.append((mtime, p))
+        entries.sort(reverse=True)
+        for idx, (mtime, p) in enumerate(entries):
+            # 保留最近 2 份其他副本给并发进程；更老的、或超过 1 天的旧副本清理掉
+            if idx >= 2 or now - mtime > 86400:
+                shutil.rmtree(p, ignore_errors=True)
+    except Exception:
+        pass
+
+
 def _stage_mini_racer_package(src_dir, cache_root=""):
     """把 py_mini_racer 包复制到纯 ASCII 缓存目录，返回可直接加入 sys.path 的父目录。"""
     src_dir = os.path.abspath(str(src_dir or ""))
@@ -118,10 +175,12 @@ def _stage_mini_racer_package(src_dir, cache_root=""):
     os.makedirs(root, exist_ok=True)
     fp = _dir_fingerprint(src_dir)[:20]
     entry = os.path.join(root, "vcg_mini_racer_" + fp)
-    marker = os.path.join(entry, ".vcg_staged_ok")
-    pkg_dest = os.path.join(entry, "py_mini_racer")
-    if os.path.isfile(marker) and os.path.isdir(pkg_dest):
+    if _cache_entry_ok(entry, src_dir):
+        _cleanup_stale_staging(root, entry)
         return entry
+    # 缓存损坏：先删掉坏副本再重建，避免 os.replace 因目标已存在而失败
+    if os.path.isdir(entry):
+        shutil.rmtree(entry, ignore_errors=True)
     tmp = entry + ".tmp_%d_%s" % (os.getpid(), secrets.token_hex(4))
     try:
         os.makedirs(tmp, exist_ok=True)
@@ -132,11 +191,12 @@ def _stage_mini_racer_package(src_dir, cache_root=""):
         try:
             os.replace(tmp, entry)
         except OSError:
-            if os.path.isfile(marker) and os.path.isdir(pkg_dest):
+            if _cache_entry_ok(entry, src_dir):
                 shutil.rmtree(tmp, ignore_errors=True)
             else:
                 shutil.rmtree(entry, ignore_errors=True)
                 os.replace(tmp, entry)
+        _cleanup_stale_staging(root, entry)
         return entry
     except Exception:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -207,6 +267,9 @@ def load_mini_racer() -> Any:
     global _MINI_RACER_CLS, _LOAD_ATTEMPTED
     if _MINI_RACER_CLS is not None:
         return _MINI_RACER_CLS
+    if _LOAD_ATTEMPTED:
+        # 本进程已尝试并失败：短路返回，避免每次签名都重复复制约 34MB 或触发 V8 崩溃
+        return None
     pkg_dir = _find_mini_racer_package_dir()
     if not pkg_dir:
         return None

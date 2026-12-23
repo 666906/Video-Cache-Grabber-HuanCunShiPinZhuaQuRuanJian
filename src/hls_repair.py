@@ -31,6 +31,10 @@ import urllib.request
 
 import format_policy as _fmt_policy
 import safe_headers
+try:
+    import media_validation as _mv
+except Exception:  # pragma: no cover
+    _mv = None
 
 
 class HlsRepairError(Exception):
@@ -445,66 +449,59 @@ def _aes128_cbc_decrypt(data, key, iv):
 
 
 def _looks_like_media(data, expect_map=False):
-    """校验解密后内容是否像合法媒体，防止错误密钥产出随机乱码却当成功。"""
-    if not data or len(data) < 4:
+    """增强版4：严格校验解密后/下载的分片内容，拒绝 32B 伪 fMP4 与零负载伪 TS。"""
+    if not data or len(data) < 4 or _mv is None:
         return False
     d = bytes(data)
-    # MPEG-TS：188 字节包同步字节 0x47
-    if len(d) >= 188 and d[0] == 0x47:
-        ok = 0
-        need = min(3, len(d) // 188)
-        for i in range(need):
-            if d[i * 188] != 0x47:
-                ok = -1
-                break
-            ok += 1
-        if ok == need and need >= 1 and (len(d) < 188 * 2 or ok >= 2):
+    # MPEG-TS：188 字节包全同步 + PES + 非零载荷（片段级不强制每片都有 PAT/PMT）
+    if len(d) >= 188 * 2 and d[0] == 0x47:
+        if _mv.validate_ts_bytes(d, min_packets=2, require_tables=False):
             return True
-        if len(d) == 188 and d[0] == 0x47:
-            return True
-    # fMP4/MP4 盒
-    head = d[:128]
-    if len(d) >= 8 and d[4:8] in (b"ftyp", b"styp", b"moov", b"moof", b"sidx", b"free", b"mdat", b"prft"):
-        return True
-    if b"ftyp" in head and len(d) >= 12:
-        return True
-    if b"moof" in head or b"styp" in head:
-        return True
-    # ADTS AAC
+    # fMP4 init（moov 轨道表）或媒体分片（moof+mdat）
+    head = d[:64]
+    if expect_map:
+        if len(d) >= 16 and (d[4:8] in (b"ftyp", b"styp", b"moov") or b"moov" in head):
+            return _mv.validate_mp4_bytes(d, expect_init=True)
+        return False
+    if len(d) >= 16:
+        if b"moof" in head or (len(d) >= 8 and d[4:8] in (b"styp", b"moof", b"sidx")):
+            return _mv.validate_mp4_bytes(d, expect_media=True)
+        if d[4:8] in (b"ftyp", b"moov") or b"ftyp" in head:
+            # 完整 MP4 或 init+片段拼接
+            return _mv.validate_mp4_bytes(d, expect_init=False)
+    # ADTS AAC / ID3 包装的媒体片段
     if len(d) >= 7 and d[0] == 0xFF and (d[1] & 0xF0) == 0xF0:
-        return True
-    # ID3 头后可能跟 AAC/TS
+        return any(d[7:min(len(d), 4096)])
     if d[:3] == b"ID3":
-        return True
+        return len(d) >= 32 and any(d[10:min(len(d), 4096)])
     return False
 
 
 def _output_structure_ok(path, is_fmp4=False):
-    """E8：按容器结构校验修复产物，不再用固定 30KB 误杀短小但完整的成品。"""
-    try:
-        size = os.path.getsize(path)
-        with open(path, "rb") as f:
-            head = f.read(512)
-    except Exception:
+    """增强版4：按完整容器结构校验修复产物（真实 moov 轨道表 / TS 全包连续性）。"""
+    if _mv is None:
         return False
     if is_fmp4:
-        return len(head) >= 16 and _looks_like_media(head)
-    if size < 188 * 2 or not head or head[0] != 0x47:
-        return False
-    return _looks_like_media(head)
+        return bool(_mv.validate_mp4_file(path))
+    return bool(_mv.validate_ts_file(path))
 
 
 def _mp4_container_ok(path):
-    try:
-        if os.path.getsize(path) < 32:
-            return False
-        with open(path, "rb") as f:
-            head = f.read(96)
-        return (len(head) >= 12 and
-                (head[4:8] in (b"ftyp", b"styp", b"moov") or b"ftyp" in head or b"moov" in head))
-    except Exception:
+    if _mv is None:
         return False
+    return bool(_mv.validate_mp4_file(path))
 
+
+def _media_fully_usable(path, ffmpeg_path=""):
+    """结构校验 + 有 ffmpeg 时真实解码采样。"""
+    if _mv is None:
+        return False
+    if not _mv.validate_structural(path):
+        return False
+    ff, pr = _mv.find_probe_binary(ffmpeg_path)
+    if ff or pr:
+        return bool(_mv.probe_media_with_ffmpeg(path, ffmpeg_path))
+    return True
 
 def _key_bytes_from_response(data):
     if not data:
@@ -669,7 +666,8 @@ def _remux_ts_to_mp4(ffmpeg_path, ts_path, mp4_path):
         r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                            text=True, encoding="utf-8", errors="replace",
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=900)
-        if r.returncode == 0 and os.path.isfile(mp4_path) and _mp4_container_ok(mp4_path):
+        if (r.returncode == 0 and os.path.isfile(mp4_path) and _mp4_container_ok(mp4_path)
+                and _media_fully_usable(mp4_path, ffmpeg_path)):
             return True
     except Exception:
         pass
@@ -808,7 +806,7 @@ def repair_hls_to_file(url, dest_mp4, dest_ts="", headers=None, proxy="", custom
             raise HlsRepairError("修复结果过小或容器不完整（%d 字节），可能分片下载不完整" % written)
         os.makedirs(os.path.dirname(dest_mp4) or ".", exist_ok=True)
         if is_fmp4:
-            # 已是 fMP4 容器：优先用 ffmpeg 重新封装整理（ffmpeg 不可用时保留原始拼接 fMP4）
+            # 已是 fMP4 容器：有 ffmpeg 时必须成功重新封装并通过真实解码校验，失败不得 raw 回退
             if ffmpeg_path and os.path.isfile(ffmpeg_path):
                 tmp_mp4 = os.path.join(work, "remux.mp4")
                 cmd = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
@@ -819,23 +817,24 @@ def repair_hls_to_file(url, dest_mp4, dest_ts="", headers=None, proxy="", custom
                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=900)
                 except Exception:
                     r = None
-                if r is not None and r.returncode == 0 and os.path.isfile(tmp_mp4) and _mp4_container_ok(tmp_mp4):
-                    shutil.move(tmp_mp4, dest_mp4)
-                    return dest_mp4, ""
-            with open(raw_path, "rb") as _f:
-                _raw_head = _f.read(128)
-            if not _looks_like_media(_raw_head):
-                raise HlsRepairError("fMP4 拼接结果缺少有效文件头（ftyp/moov）")
+                if (r is None or r.returncode != 0 or not os.path.isfile(tmp_mp4)
+                        or not _mp4_container_ok(tmp_mp4)
+                        or not _media_fully_usable(tmp_mp4, ffmpeg_path)):
+                    raise HlsRepairError("fMP4 重新封装或解码校验失败（分片可能损坏或伪造）")
+                shutil.move(tmp_mp4, dest_mp4)
+                return dest_mp4, ""
+            if not _media_fully_usable(raw_path, ffmpeg_path):
+                raise HlsRepairError("fMP4 拼接结果容器/媒体校验未通过")
             shutil.move(raw_path, dest_mp4)
             return dest_mp4, ""
-        # MPEG-TS：先确认同步字节
-        with open(raw_path, "rb") as f:
-            head = f.read(376)
-        if not head or head[0] != 0x47:
-            raise HlsRepairError("修复得到的 TS 文件头无效")
+        # MPEG-TS：结构校验已在上方完成；有 ffmpeg 时封装失败必须确认 TS 本身可解码才能保留
         if ffmpeg_path and os.path.isfile(ffmpeg_path):
             if _remux_ts_to_mp4(ffmpeg_path, raw_path, dest_mp4):
                 return dest_mp4, ""
+            if not _media_fully_usable(raw_path, ffmpeg_path):
+                raise HlsRepairError("TS 封装失败且原 TS 媒体校验未通过（分片可能损坏或伪造）")
+        elif not _media_fully_usable(raw_path, ffmpeg_path):
+            raise HlsRepairError("TS 产物结构校验未通过")
         ts_out = dest_ts or (os.path.splitext(dest_mp4)[0] + ".ts")
         os.makedirs(os.path.dirname(ts_out) or ".", exist_ok=True)
         shutil.move(raw_path, ts_out)

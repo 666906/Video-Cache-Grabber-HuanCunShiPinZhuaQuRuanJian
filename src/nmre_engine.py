@@ -32,6 +32,10 @@ import urllib.parse
 import urllib.request
 
 import safe_headers
+try:
+    import media_validation as _mv
+except Exception:  # pragma: no cover
+    _mv = None
 
 try:
     import ytdlp_runtime as _ytdlp_runtime
@@ -141,13 +145,19 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new
 
 
-def _build_safe_opener(proxy=""):
+def _build_safe_opener(proxy="", cookie_jar=None):
     pxy = str(proxy or "").strip()
     if pxy.lower().startswith(("http://", "https://")):
         ph = urllib.request.ProxyHandler({"http": pxy, "https": pxy})
     else:
         ph = urllib.request.ProxyHandler({})
-    return urllib.request.build_opener(ph, _SafeRedirectHandler())
+    handlers = [ph, _SafeRedirectHandler()]
+    if cookie_jar is not None:
+        try:
+            handlers.insert(0, urllib.request.HTTPCookieProcessor(cookie_jar))
+        except Exception:
+            pass
+    return urllib.request.build_opener(*handlers)
 
 
 def _headers_for_target(src_url, dst_url, headers):
@@ -169,53 +179,135 @@ _DIRECT_MEDIA_EXTS = frozenset((
 
 
 def _url_looks_manifest_path(url):
-    """路径/查询参数是否可能指向 HLS/DASH（含无扩展名的 /hls/、/vod/、/v/ 与 ?format=m3u8）。
+    """路径/查询参数是否可能指向 HLS/DASH（仅明确清单线索，避免消耗一次性直链 token）。
 
-    E4：已知直链媒体扩展名（.mp4/.mov/.mkv/...）不能因为路径里带 live/v/play/stream
-    就预探测；否则一次性签名 URL 会被 Range 探测提前消耗，普通 MP4 也会多发一次 GET。
-    只有明确清单扩展名/查询参数，或无扩展名/非媒体扩展名且路径分词像清单时才探测。
+    增强版4：去除 ;jsessionid=... 矩阵参数与尾部斜杠后判断扩展名；不再因 live/v/play/stream
+    这类通用路径词触发预探测（例如 /live/stream、/live/clip.mp4;jsessionid=ABC 不再误判）。
     """
     try:
         u = urllib.parse.urlparse(str(url or "").strip())
-        path = urllib.parse.unquote(u.path or "").lower()
+        raw_path = urllib.parse.unquote(u.path or "").lower()
         query = urllib.parse.parse_qs(u.query or "", keep_blank_values=False)
     except Exception:
         return False
+    # 去掉路径参数（如 ;jsessionid=ABC）与尾部斜杠
+    path = re.sub(r";[^/]*$", "", raw_path.rstrip("/"))
     ext = os.path.splitext(path)[1]
-    # 明确清单扩展名一定探测（即使路径里同时带 .mp4 之类的伪装后缀也不影响）
     if ext in (".m3u8", ".m3u", ".mpd") or any(tok in path for tok in (".m3u8", ".m3u", ".mpd")):
         return True
-    # 查询参数明确指定清单格式时仍探测
     for key in ("format", "type", "ext", "extension", "output", "container", "fmt", "outputformat"):
         for val in query.get(key, []):
             low = str(val or "").lower()
             if any(tok in low for tok in ("m3u8", "m3u", "mpd", "mpegurl", "hls", "dash")):
                 return True
-    # 已知直链媒体扩展名：跳过路径词预探测，走单次 GET + 响应驱动兜底
     if ext in _DIRECT_MEDIA_EXTS:
         return False
-    # 路径按 / _ . - 分词，避免仅匹配少量固定子串而漏掉 /hls/abc、/vod/abc、/v/abc。
     tokens = {tok for tok in re.split(r"[/_.\-]+", path) if tok}
-    if tokens & {"hls", "dash", "live", "vod", "play", "v", "stream", "manifest",
-                 "playlist", "master", "m3u8", "m3u", "mpd"}:
+    if tokens & {"hls", "dash", "vod", "manifest", "playlist", "master", "m3u8", "m3u", "mpd"}:
         return True
     return False
+
+_PROBE_CACHE = {}
+_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_CACHE_TTL = 30.0
+_PROBE_CACHE_MAX = 16
+
+
+def _probe_cache_put(url, kind, text, final_url, cookies=None, source="probe"):
+    key = str(url or "").strip()
+    if not key or not kind or not text:
+        return
+    now = time.time()
+    rec = {"kind": str(kind), "text": str(text), "final_url": str(final_url or key),
+           "cookies": list(cookies or []), "source": source, "ts": now}
+    with _PROBE_CACHE_LOCK:
+        for k in [k for k, v in _PROBE_CACHE.items() if now - float(v.get("ts", 0)) > _PROBE_CACHE_TTL]:
+            _PROBE_CACHE.pop(k, None)
+        while len(_PROBE_CACHE) >= _PROBE_CACHE_MAX:
+            oldest = min(_PROBE_CACHE.items(), key=lambda kv: kv[1].get("ts", 0))[0]
+            _PROBE_CACHE.pop(oldest, None)
+        _PROBE_CACHE[key] = rec
+
+
+def _probe_cache_get(url, pop=False, source=None):
+    key = str(url or "").strip()
+    if not key:
+        return None
+    now = time.time()
+    with _PROBE_CACHE_LOCK:
+        rec = _PROBE_CACHE.get(key)
+        if rec is not None and now - float(rec.get("ts", 0)) > _PROBE_CACHE_TTL:
+            _PROBE_CACHE.pop(key, None)
+            rec = None
+        if rec is not None and source and rec.get("source") != source:
+            rec = None
+        if rec is not None and pop:
+            _PROBE_CACHE.pop(key, None)
+        return dict(rec) if rec is not None else None
+
+
+def _cookies_from_jar(jar):
+    out = []
+    try:
+        for c in jar:
+            out.append({
+                "name": str(c.name), "value": str(c.value), "domain": str(c.domain),
+                "path": str(c.path or "/"), "secure": bool(c.secure),
+                "expires": c.expires,
+            })
+    except Exception:
+        return []
+    return out
+
+
+def _merge_cookie_lists(*lists):
+    merged = {}
+    order = []
+    for lst in lists:
+        for c in (lst or []):
+            if not isinstance(c, dict) or not c.get("name"):
+                continue
+            key = (str(c.get("name")), str(c.get("domain") or ""), str(c.get("path") or "/"), bool(c.get("secure")))
+            if key not in merged:
+                order.append(key)
+            merged[key] = dict(c)
+    return [merged[k] for k in order]
+
+
+def _decode_manifest_bytes(raw):
+    b = bytes(raw or b"")
+    if b.startswith(b"\xff\xfe"):
+        try:
+            return b[2:].decode("utf-16-le")
+        except Exception:
+            pass
+    if b.startswith(b"\xfe\xff"):
+        try:
+            return b[2:].decode("utf-16-be")
+        except Exception:
+            pass
+    if b.startswith(b"\xef\xbb\xbf"):
+        b = b[3:]
+    try:
+        return b.decode("utf-8")
+    except Exception:
+        pass
+    return b.decode("utf-16", "replace") if (b[:2] in (b"\xff\xfe", b"\xfe\xff")) else b.decode("utf-8", "replace")
 
 
 def probe_media_kind(url, headers=None, proxy="", timeout=6.0):
     """对无扩展名签名地址做一次轻量嗅探，返回 ``"hls"`` / ``"dash"`` / ``""``。
 
-    只读取响应头与前 4 KB（带 Range），用于识别 ``/stream?token=...`` 这类地址。
+    增强版4：不再发送 Range 探测；探测到清单时一次性读完整份清单并缓存
+    （含最终 URL 与响应 Cookie），后续 NMRE 下载直接复用该响应，避免一次性 token 二次请求。
     """
     kind = media_kind(url)
     if kind:
         return kind
-    import urllib.request
+    import http.cookiejar
     s = str(url or "").strip()
     if not s.lower().startswith(("http://", "https://")):
         return ""
-    # 无扩展名直链（/download?id=... 等）不做额外探测 GET：避免每条目多发一次请求，
-    # 更避免一次性签名 URL 被探测请求提前消耗。只有路径像播放清单时才轻量嗅探（N8）。
     if url and not _url_looks_manifest_path(s):
         return ""
     hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -230,9 +322,9 @@ def probe_media_kind(url, headers=None, proxy="", timeout=6.0):
             if val:
                 hdr[name] = val
     hdr["Accept-Encoding"] = "identity"
-    hdr["Range"] = "bytes=0-4095"
+    jar = http.cookiejar.CookieJar()
     try:
-        opener = _build_safe_opener(proxy)
+        opener = _build_safe_opener(proxy, cookie_jar=jar)
         req = urllib.request.Request(s, headers=hdr)
         with opener.open(req, timeout=float(timeout or 6.0)) as resp:
             ctype = ""
@@ -240,22 +332,42 @@ def probe_media_kind(url, headers=None, proxy="", timeout=6.0):
                 ctype = str(resp.headers.get("Content-Type") or "")
             except Exception:
                 pass
-            kind = media_kind(s, ctype)
-            if kind:
-                return kind
             try:
-                data = resp.read(4096)
+                final_url = resp.geturl() or s
             except Exception:
-                data = b""
-        low = data.decode("utf-8", "replace").lstrip("\ufeff \t\r\n").lower()
-        if low.startswith("#extm3u"):
-            return "hls"
-        if "<mpd" in low[:2048] or (low.startswith("<?xml") and "<mpd" in low[:2048]):
-            return "dash"
+                final_url = s
+            kind = media_kind(s, ctype) or media_kind(final_url, ctype)
+            try:
+                first = resp.read(8192)
+            except Exception:
+                first = b""
+            if not kind:
+                low = _decode_manifest_bytes(first)[:8192].lstrip("\ufeff \t\r\n").lower()
+                if low.startswith("#extm3u"):
+                    kind = "hls"
+                elif "<mpd" in low[:4096] or (low.startswith("<?xml") and "<mpd" in low[:4096]):
+                    kind = "dash"
+            if not kind:
+                return ""
+            chunks = [first]
+            total = len(first)
+            attempts = 0
+            while total < 8 * 1024 * 1024 and attempts < 128:
+                try:
+                    chunk = resp.read(min(65536, 8 * 1024 * 1024 - total))
+                except Exception:
+                    chunk = b""
+                attempts += 1
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            text = _decode_manifest_bytes(b"".join(chunks))
+            _probe_cache_put(s, kind, text, final_url, _cookies_from_jar(jar), source="probe")
+            return kind
     except Exception:
         return ""
     return ""
-
 
 def detect_media_kind(url, headers=None, proxy="", timeout=6.0, content_type=""):
     """扩展名/Content-Type 优先；无法判断时再对地址做一次轻量内容嗅探。"""
@@ -435,15 +547,22 @@ def _strip_ansi(s):
 
 
 def _quick_file_sig(path):
-    """E8：读取首尾各 64KB 的 sha256，用于识别同名文件被覆盖成更小内容。"""
+    """增强版4：哈希首/1/4/中/3/4/尾五段各 64KB，识别同名文件被覆盖（含中段变化）。
+
+    只改 mtime 不改内容时指纹不变；同尺寸同 mtime 的中段覆盖也会因采样哈希变化被发现。
+    """
     try:
         import hashlib
         size = os.path.getsize(path)
         h = hashlib.sha256()
+        offs = []
+        for off in (0, size // 4, size // 2, (size * 3) // 4, max(0, size - 65536)):
+            off = max(0, min(int(off), max(0, size - 1))) if size > 0 else 0
+            if off not in offs:
+                offs.append(off)
         with open(path, "rb") as f:
-            h.update(f.read(65536))
-            if size > 65536:
-                f.seek(max(65536, size - 65536))
+            for off in offs:
+                f.seek(off)
                 h.update(f.read(65536))
         return h.hexdigest()
     except Exception:
@@ -482,7 +601,7 @@ def find_output_file(save_dir, save_name="", min_bytes=1, before_snapshot=None):
     """在 save_dir 里找 N_m3u8DL-RE 成品媒体文件（优先精确 save_name.mp4 → 最大媒体文件）。
 
     ``before_snapshot`` 传入调用前 ``_snapshot_output_files`` 结果时，只接受本次运行
-    新出现、体积变化、mtime 变化或首尾指纹变化的文件；预置的同名旧文件完全未动时
+    新出现、体积变化或五段内容指纹变化（仅 mtime 变化不算）的文件；预置的同名旧文件完全未动时
     即使体积足够也不会被误判为成功，同名覆盖成更小的合法新文件则能被识别（E8）。
     """
     try:
@@ -503,7 +622,6 @@ def find_output_file(save_dir, save_name="", min_bytes=1, before_snapshot=None):
                 continue
             st = os.stat(p)
             sz = int(st.st_size)
-            mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
         except Exception:
             continue
         if before_snapshot is not None:
@@ -511,11 +629,9 @@ def find_output_file(save_dir, save_name="", min_bytes=1, before_snapshot=None):
             if old is not None:
                 if isinstance(old, dict):
                     old_sz = int(old.get("size", -1))
-                    old_m = old.get("mtime_ns")
                     old_sig = old.get("sig") or ""
+                    # 仅 mtime 变化不算新产物；以大小或首/中/尾内容指纹变化为准
                     changed = (sz != old_sz)
-                    if not changed and old_m is not None and mtime_ns != int(old_m):
-                        changed = True
                     if not changed and old_sig and _quick_file_sig(p) != old_sig:
                         changed = True
                     if not changed:
@@ -736,6 +852,9 @@ def _mp4_top_level_types(path):
 
 
 def _find_probe_binary(ffmpeg_path):
+    """兼容旧调用名：委托共享媒体校验模块。"""
+    if _mv is not None:
+        return _mv.find_probe_binary(ffmpeg_path)
     fp = str(ffmpeg_path or "").strip()
     if not fp or not os.path.isfile(fp):
         return "", ""
@@ -745,50 +864,24 @@ def _find_probe_binary(ffmpeg_path):
     if "ffmpeg" in base.lower():
         cands.append(os.path.join(d, base.replace("ffmpeg", "ffprobe").replace("FFmpeg", "ffprobe")))
     cands.extend((os.path.join(d, "ffprobe.exe"), os.path.join(d, "ffprobe")))
-    probe = ""
     for c in cands:
         try:
             if os.path.isfile(c):
-                probe = c
-                break
+                return fp, c
         except Exception:
             continue
-    return fp, probe
+    return fp, ""
 
 
 def _media_probe_usable(path, ffmpeg_path):
-    """E8：有 ffprobe 用 ffprobe，没有 ffprobe 时用 ffmpeg 本身探流/校验前 0.5 秒。
+    """E8 增强版4：真实探流 + 解码校验（拒绝退出码 0 但 stderr 报错的损坏 mdat）。
 
-    仅当调用方提供了真实存在的 ffmpeg/ffprobe 才执行；未提供或二进制无法启动时
-    返回 True，由容器结构校验兜底，避免测试环境缺失二进制误杀有效录制。
+    未提供可用 ffmpeg/ffprobe 时返回 True，由调用方/结构校验兜底。
     """
-    ffmpeg, probe = _find_probe_binary(ffmpeg_path)
-    if not ffmpeg and not probe:
+    if _mv is None:
         return True
-    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    if probe:
-        try:
-            r = subprocess.run(
-                [probe, "-v", "error", "-show_entries", "stream=codec_type",
-                 "-of", "default=nw=1:nk=1", path],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                encoding="utf-8", errors="replace", timeout=8, env=_clean_env(),
-                creationflags=no_win)
-            return bool(r.returncode == 0 and str(r.stdout or "").strip())
-        except Exception:
-            pass
-    if ffmpeg:
-        try:
-            r = subprocess.run(
-                [ffmpeg, "-v", "error", "-nostdin", "-i", path,
-                 "-map", "0:v?", "-map", "0:a?", "-c", "copy", "-t", "0.5",
-                 "-f", "null", "-"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10,
-                env=_clean_env(), creationflags=no_win)
-            return r.returncode == 0
-        except Exception:
-            pass
-    return True
+    res = _mv.probe_media_with_ffmpeg(path, ffmpeg_path)
+    return True if res is None else bool(res)
 
 
 def _ffprobe_usable(path, ffmpeg_path):
@@ -797,134 +890,40 @@ def _ffprobe_usable(path, ffmpeg_path):
 
 
 def _ts_structure_usable(path):
-    """E8：校验 MPEG-TS 连续 188 字节同步字节 + PES 起始码，不再只看固定 16KB 门槛。"""
-    try:
-        size = os.path.getsize(path)
-        if size < 188 * 2:
-            return False
-        with open(path, "rb") as f:
-            data = f.read(188 * 64)
-    except Exception:
+    """增强版4：MPEG-TS 全包同步 + PAT/PMT + PES + 非零载荷校验。"""
+    if _mv is None:
         return False
-    cnt = len(data) // 188
-    if cnt < 2:
-        return False
-    check = min(16, cnt)
-    for i in range(check):
-        if data[i * 188] != 0x47:
-            return False
-    pes_seen = 0
-    for i in range(cnt):
-        p = data[i * 188:(i + 1) * 188]
-        if len(p) < 188 or p[0] != 0x47:
-            return False
-        pusi = bool(p[1] & 0x40)
-        afc = (p[3] >> 4) & 0x03
-        off = 4
-        if afc & 0x02:
-            if off >= 188:
-                continue
-            off = 5 + p[4]
-        if pusi and (afc & 0x01) and off + 3 <= 188 and p[off:off + 3] == b"\x00\x00\x01":
-            pes_seen += 1
-    # 至少要有 2 个 TS 包；包数足够时要求看到合法 PES 起始（首包 PAT 不算）
-    return (pes_seen > 0) if cnt >= 8 else True
+    return bool(_mv.validate_ts_file(path))
 
 
 def _flv_structure_usable(path):
-    """E8：校验 FLV 头 + 前若干 tag 结构与边界，不再只看固定 8KB 门槛。"""
-    try:
-        size = os.path.getsize(path)
-        if size < 9 + 4 + 11:
-            return False
-        with open(path, "rb") as f:
-            head = f.read(min(size, 512 * 1024))
-    except Exception:
+    """增强版4：FLV 头 + tag 边界与真实音视频载荷校验。"""
+    if _mv is None:
         return False
-    if len(head) < 9 or head[:3] != b"FLV":
-        return False
-    if head[3] > 1:
-        return False
-    try:
-        data_off = int.from_bytes(head[5:9], "big")
-    except Exception:
-        return False
-    if data_off < 9 or data_off + 11 > size:
-        return False
-    if data_off + 4 > len(head):
-        return True
-    off = data_off + 4
-    tags = 0
-    has_av = False
-    while off + 11 <= size and tags < 16:
-        if off + 11 > len(head):
-            break
-        ttype = head[off]
-        if ttype not in (8, 9, 18):
-            return False
-        dsize = int.from_bytes(head[off + 1:off + 4], "big")
-        if off + 11 + dsize + 4 > size:
-            return False
-        if ttype in (8, 9):
-            has_av = True
-        off += 11 + dsize + 4
-        tags += 1
-    return tags >= 1 and has_av
+    return bool(_mv.validate_flv_file(path))
 
 
 def recorded_output_usable(path, ffmpeg_path=""):
     """判断直播空闲收尾/同名覆盖时已落盘的文件是不是可用录制成品。
 
-    E8：按容器结构而不是固定字节数判断——MP4 顶层盒完整、TS 同步字节+PES、FLV 头/tag；
-    短小但有效的 2KB 级 MP4、12KB TS、7KB FLV 不再误拒；随后有 ffprobe/ffmpeg 时再探流，
-    拒绝 ftyp+moov+全零 mdat 之类伪结构。
+    增强版4：严格容器结构（真实 moov 轨道表、mdat 非全零、TS PAT/PMT/PES 连续）
+    + 有 ffmpeg/ffprobe 时真实探流与解码采样（同时检查 stderr，拒绝损坏 mdat）。
     """
     try:
         size = os.path.getsize(path)
     except Exception:
         return False
-    if size < 32:
+    if size < 64:
         return False
-    try:
-        with open(path, "rb") as f:
-            head = f.read(512)
-    except Exception:
+    if _mv is None:
         return False
-    # ISO BMFF / MP4 / M4A：顶层盒必须边界完整，且包含 moov + mdat/moof
-    if len(head) >= 12 and head[4:8] in (b"ftyp", b"styp"):
-        types = _mp4_top_level_types(path)
-        if not ("moov" in types and ("mdat" in types or "moof" in types)):
-            return False
-        return _media_probe_usable(path, ffmpeg_path)
-    # MPEG-TS：同步字节 + PES 结构
-    if head[:1] == b"\x47":
-        if not _ts_structure_usable(path):
-            return False
-        return _media_probe_usable(path, ffmpeg_path)
-    # FLV：头 + tag 结构
-    if head[:3] == b"FLV":
-        if not _flv_structure_usable(path):
-            return False
-        return _media_probe_usable(path, ffmpeg_path)
-    # Matroska / Ogg / WAV / ID3 / ADTS：至少满足最小容器头长度，再由可选探流校验
-    if head[:4] in (b"\x1aE\xdf\xa3", b"OggS"):
-        if size < 128:
-            return False
-        return _media_probe_usable(path, ffmpeg_path)
-    if head[:4] == b"RIFF" and len(head) >= 12 and head[8:12] == b"WAVE":
-        if size < 44:
-            return False
-        return _media_probe_usable(path, ffmpeg_path)
-    if head[:3] == b"ID3":
-        if size < 128:
-            return False
-        return _media_probe_usable(path, ffmpeg_path)
-    if len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0:
-        if size < 64:
-            return False
-        return _media_probe_usable(path, ffmpeg_path)
-    return False
-
+    if not _mv.validate_structural(path):
+        return False
+    ffmpeg, probe = _mv.find_probe_binary(ffmpeg_path)
+    if ffmpeg or probe:
+        res = _mv.probe_media_with_ffmpeg(path, ffmpeg_path)
+        return bool(res is True)
+    return True
 
 def _has_sensitive_headers(headers):
     """请求头里是否存在跨源必须剥离的认证/自定义头（Cookie/Authorization/X-* 等）。"""
@@ -947,7 +946,9 @@ def download(url, save_dir, save_name="", headers=None, proxy="", ffmpeg_path=""
              retry_count=0, idle_timeout=0, nmre_path="", popen=None,
              cancel_check=None, timeout_limit=None, on_line=None,
              large_confirm=None, confirm_threshold=0, extra_args=None,
-             pre_args=None, runtime_dir=None, engine_dir=None):
+             pre_args=None, runtime_dir=None, engine_dir=None,
+             manifest_text="", manifest_base_url="", manifest_kind="",
+             captured_cookies=None):
     """下载一条 HLS/DASH（点播或直播）到 save_dir，返回 ``(ok, filepath, err)``。
 
     - ``save_dir`` / ``tmp_dir`` 由调用方准备并负责事后清理；成品文件名以 ``save_name`` 为前缀，
@@ -968,21 +969,36 @@ def download(url, save_dir, save_name="", headers=None, proxy="", ffmpeg_path=""
     except Exception as e:
         return False, "", "无法创建临时目录：%s" % (e,)
     before_outputs = _snapshot_output_files(save_dir, save_name=save_name)
-    # E1：只要请求头里含认证/自定义头，就绝不能把原头通过 -H 交给外部 N_m3u8DL-RE。
-    # 改由本地安全网关承接真实请求，NMRE 只拿到本地地址和白名单安全头；
-    # 网关按目标 origin 逐跳裁剪，HLS 变体/分片/密钥/MAP 与 DASH MPD/分片全部走网关。
+    # E4：复用同一份已捕获清单/Cookie，避免一次性签名清单被探测+下载请求两次。
+    _cached = _probe_cache_get(url, pop=True)
+    if not manifest_text and _cached and not live:
+        manifest_text = _cached.get("text") or ""
+        manifest_base_url = _cached.get("final_url") or str(url)
+        manifest_kind = _cached.get("kind") or ""
+    if _cached:
+        captured_cookies = _merge_cookie_lists(captured_cookies, _cached.get("cookies") or [])
+    if live:
+        # 直播必须持续刷新真实清单地址，不能使用静态快照
+        manifest_text = ""
+    # E1：请求头含认证/自定义头、或捕获了上游 Cookie、或需复用一次性清单时，
+    # 由本地安全网关承接真实请求；NMRE 只拿本地地址和白名单安全头。
     gateway = None
     effective_url = str(url)
     effective_headers = headers
     effective_proxy = proxy
-    if _has_sensitive_headers(headers):
+    _need_gateway = bool(_has_sensitive_headers(headers) or captured_cookies or manifest_text)
+    if _need_gateway:
         try:
             from safe_stream_gateway import SafeStreamGateway
             gateway = SafeStreamGateway(url, headers=headers, proxy=proxy,
-                                        timeout=max(10.0, float(timeout or 30)))
+                                        timeout=max(10.0, float(timeout or 30)),
+                                        cookies=captured_cookies or None)
             effective_url = gateway.start()
             effective_headers = safe_headers.filter_cross_origin_headers(headers)
             effective_proxy = ""
+            if manifest_text:
+                effective_url = gateway.register_manifest(
+                    manifest_text, manifest_base_url or str(url), kind=manifest_kind)
         except Exception as e:
             try:
                 if gateway is not None:
@@ -1056,24 +1072,19 @@ def fetch_manifest_text(url, headers=None, proxy="", timeout=10.0, max_bytes=512
         return ""
 
 
-def manifest_is_live(url, headers=None, proxy="", timeout=8.0):
-    """经清单内容判断是否直播流：返回 True/False，无法判断返回 None。"""
-    kind = media_kind(url)
-    if not kind:
-        kind = probe_media_kind(url, headers=headers, proxy=proxy, timeout=min(6.0, float(timeout or 6.0)))
-    if not kind:
-        return None
-    text = fetch_manifest_text(url, headers=headers, proxy=proxy, timeout=timeout)
-    if not text:
-        return None
-    low = text.lower()
+def manifest_live_from_text(text, kind, url, headers=None, proxy="", timeout=8.0,
+                            allow_variant_fetch=True):
+    """按清单正文判断直播/点播：True 直播，False 点播，None 无法判定。"""
+    low = str(text or "").lower()
+    kind = str(kind or "").lower()
     if kind == "hls":
         if "#extm3u" not in low[:4096]:
             return None
-        # 主清单（多码率）：尝试取第一个变体再判断
         if "#ext-x-stream-inf" in low:
+            if not allow_variant_fetch:
+                return None
             nxt = ""
-            lines = text.splitlines()
+            lines = str(text or "").splitlines()
             for i, ln in enumerate(lines):
                 if ln.strip().lower().startswith("#ext-x-stream-inf"):
                     for j in range(i + 1, min(i + 8, len(lines))):
@@ -1086,13 +1097,13 @@ def manifest_is_live(url, headers=None, proxy="", timeout=8.0):
             if not nxt:
                 return None
             _vhdrs = _headers_for_target(url, nxt, headers)
-            text = fetch_manifest_text(nxt, headers=_vhdrs, proxy=proxy, timeout=timeout)
-            if not text:
+            vtext = fetch_manifest_text(nxt, headers=_vhdrs, proxy=proxy, timeout=timeout)
+            if not vtext:
                 return None
-            low = text.lower()
+            low = vtext.lower()
         return "#ext-x-endlist" not in low
     # DASH
-    m = re.search(r"<mpd\b[^>]*>", text, re.I)
+    m = re.search(r"<mpd\b[^>]*>", str(text or ""), re.I)
     if not m:
         return None
     tag = m.group(0).lower()
@@ -1100,9 +1111,32 @@ def manifest_is_live(url, headers=None, proxy="", timeout=8.0):
         return True
     if re.search(r"""type\s*=\s*["']static["']""", tag):
         return False
-    # 默认 type=static（MPD 标准默认值）
     return "type=" not in tag and "mediapresentationduration" not in tag and "availabilitystarttime" in tag
 
+
+def manifest_is_live(url, headers=None, proxy="", timeout=8.0):
+    """经清单内容判断是否直播流：返回 True/False，无法判断返回 None。
+
+    优先使用 probe_media_kind 已捕获的清单（零额外请求）；显式 .m3u8/.mpd 地址
+    拉取一次并缓存，随后 NMRE download() 复用同一份正文。
+    """
+    kind = media_kind(url)
+    cached = _probe_cache_get(url, source="probe")
+    if not kind:
+        if cached:
+            kind = cached.get("kind") or ""
+        else:
+            kind = probe_media_kind(url, headers=headers, proxy=proxy, timeout=min(6.0, float(timeout or 6.0)))
+            cached = _probe_cache_get(url, source="probe")
+    if not kind:
+        return None
+    text = (cached or {}).get("text") or ""
+    if not text:
+        text = fetch_manifest_text(url, headers=headers, proxy=proxy, timeout=timeout)
+        if not text:
+            return None
+        _probe_cache_put(url, kind, text, url, [], source="live")
+    return manifest_live_from_text(text, kind, url, headers=headers, proxy=proxy, timeout=timeout)
 
 def engine_available(runtime_dir=None, engine_dir=None):
     """供诊断/调用方快速判断二引擎是否就位。"""

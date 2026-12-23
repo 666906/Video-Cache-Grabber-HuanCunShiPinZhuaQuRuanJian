@@ -22,9 +22,8 @@ def _mp4_box(tag, payload=b""):
     return (8 + len(payload)).to_bytes(4, "big") + tag + payload
 
 
-MP4_BYTES = (_mp4_box(b"ftyp", b"mp42\x00\x00\x00\x00mp42isom")
-             + _mp4_box(b"moov", b"\x00" * 16)
-             + _mp4_box(b"mdat", b"\x00" * 40000))
+from media_fixtures import build_valid_mp4
+MP4_BYTES = build_valid_mp4(40000)  # 真实 ffmpeg MP4（完整 moov + 真实码流 mdat）
 
 HLS_BODY = b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-ENDLIST\n#EXTINF:1.0,\nseg.ts\n"
 LIVE_SCRIPT = r'''
@@ -70,11 +69,9 @@ def test_m1_url_looks_manifest_path_expanded_but_not_direct_links():
         "https://cdn.example/v/abc123?format=m3u8",
         "https://cdn.example/dash/abc123",
         "https://cdn.example/live/room9?format=hls",
-        "https://cdn.example/play/9f8e7d",
         "https://cdn.example/api/manifest?token=x",
         "https://cdn.example/v/abc?type=dash",
         "https://cdn.example/abc?output=mpd",
-        "https://cdn.example/stream?token=1",
     ):
         assert nmre._url_looks_manifest_path(u) is True, u
     for u in (
@@ -82,6 +79,12 @@ def test_m1_url_looks_manifest_path_expanded_but_not_direct_links():
         "https://cdn.example/media/xyz123.mp4",
         "https://cdn.example/api/v1/items?token=xyz",
         "https://cdn.example/user/123/avatar.png",
+        # 增强版4：通用路径词/矩阵参数/尾斜杠不再误判清单，避免消耗一次性签名 token
+        "https://cdn.example/play/9f8e7d",
+        "https://cdn.example/stream?token=1",
+        "https://cdn.example/live/stream",
+        "https://cdn.example/live/clip.mp4;jsessionid=ABC",
+        "https://cdn.example/live/clip.mp4/",
     ):
         assert nmre._url_looks_manifest_path(u) is False, u
 
@@ -321,11 +324,16 @@ def test_l1b_mp4_validation_rejects_zero_padding_and_truncated_mdat(tmp_path):
     valid = tmp_path / "valid.mp4"
     valid.write_bytes(MP4_BYTES)
     assert nmre.recorded_output_usable(str(valid)) is True
-    assert nmre._mp4_top_level_types(str(valid)) == ["ftyp", "moov", "mdat"]
+    assert nmre._mp4_top_level_types(str(valid)) == ["ftyp", "moov", "free", "mdat"]
 
     zero = tmp_path / "zero.mp4"
     zero.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 40000)
     assert nmre.recorded_output_usable(str(zero)) is False
+    # 合法 moov + 全零 mdat 的真实样本也必须拒绝
+    from media_fixtures import ZERO_MDAT_MP4
+    zero2 = tmp_path / "zero_mdat.mp4"
+    zero2.write_bytes(ZERO_MDAT_MP4)
+    assert nmre.recorded_output_usable(str(zero2)) is False
 
     trunc = tmp_path / "trunc.mp4"
     trunc.write_bytes(

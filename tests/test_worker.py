@@ -56,14 +56,19 @@ def test_clean_media_url_removes_range_only_for_googlevideo():
 
 
 def test_quick_file_ok(tmp_path):
+    from media_fixtures import VALID_MP4, VALID_FLV, ZERO_MDAT_MP4
     small = tmp_path / "small.mp4"
     small.write_bytes(b"\x00" * 100)
     assert bw._quick_file_ok(str(small), ".mp4") is False
     mp4 = tmp_path / "ok.mp4"
-    mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 40000)
+    mp4.write_bytes(VALID_MP4)
     assert bw._quick_file_ok(str(mp4), ".mp4") is True
+    # 合法 moov + 全零 mdat 必须拒绝（真实 ffmpeg 资产）
+    zero = tmp_path / "zero.mp4"
+    zero.write_bytes(ZERO_MDAT_MP4)
+    assert bw._quick_file_ok(str(zero), ".mp4") is False
     flv = tmp_path / "ok.flv"
-    flv.write_bytes(b"FLV\x01" + b"\x00" * 40000)
+    flv.write_bytes(VALID_FLV)
     assert bw._quick_file_ok(str(flv), ".flv") is True
     bad_mp4 = tmp_path / "bad.mp4"
     bad_mp4.write_bytes(b"notmp4" + b"\x00" * 40000)
@@ -546,28 +551,40 @@ def test_process_live_job_unlimited_records_and_finalizes(monkeypatch):
     assert os.path.isfile(res["file"])
 
 def test_mp4_structure_ok_rejects_truncated_and_accepts_extended_boxes(tmp_path):
-    ftyp = (24).to_bytes(4, "big") + b"ftypisom" + b"\x00\x00\x02\x00" + b"isommp41"
-    moov = (16).to_bytes(4, "big") + b"moov" + b"\x00" * 8
-    mdat = (37000).to_bytes(4, "big") + b"mdat" + b"\x00" * (37000 - 8)
+    import struct
+    from media_fixtures import VALID_MP4
     ok = tmp_path / "ok.mp4"
-    ok.write_bytes(ftyp + moov + mdat)
+    ok.write_bytes(VALID_MP4)
     assert bw._mp4_structure_ok(str(ok)) is True
     trunc = tmp_path / "trunc.mp4"
-    trunc.write_bytes((ftyp + moov + mdat)[:30000])
+    trunc.write_bytes(VALID_MP4[:-120])
     assert bw._mp4_structure_ok(str(trunc)) is False
-    # 64 位扩展盒大小（size==1，后续 8 字节为真实大小）也能正确扫描
-    big_mdat = (1).to_bytes(4, "big") + b"mdat" + (37000).to_bytes(8, "big") + b"\x00" * (37000 - 16)
+    # 64 位扩展盒大小（size==1，后续 8 字节为真实大小）也能正确扫描：把真实样本 mdat 改成扩展盒
+    pos = 0
+    parts = []
+    n = len(VALID_MP4)
+    while pos + 8 <= n:
+        sz = struct.unpack(">I", VALID_MP4[pos:pos + 4])[0]
+        typ = VALID_MP4[pos + 4:pos + 8]
+        if typ == b"mdat":
+            payload = VALID_MP4[pos + 8:pos + sz]
+            parts.append(struct.pack(">I", 1) + b"mdat" + struct.pack(">Q", len(payload) + 16) + payload)
+        else:
+            parts.append(VALID_MP4[pos:pos + sz])
+        pos += sz
     ext = tmp_path / "ext.mp4"
-    ext.write_bytes(ftyp + moov + big_mdat)
+    ext.write_bytes(b"".join(parts))
     assert bw._mp4_structure_ok(str(ext)) is True
     # 只有 ftyp+moov+free，没有实际 mdat 的空壳/恰好截断在媒体数据之前 -> 拒绝
+    ftyp_moov = VALID_MP4[:VALID_MP4.index(b"mdat") - 4]
     empty_payload = (40000).to_bytes(4, "big") + b"free" + b"\x00" * (40000 - 8)
     no_mdat = tmp_path / "nomdat.mp4"
-    no_mdat.write_bytes(ftyp + moov + empty_payload)
+    no_mdat.write_bytes(ftyp_moov + empty_payload)
     assert bw._mp4_structure_ok(str(no_mdat)) is False
-    # 旧版 QuickTime .mov 可以没有 ftyp；只要有 moov + 实际 mdat 且盒边界完整就应接受
+    # 旧版 QuickTime .mov 可以没有 ftyp；只要有真实 moov + 实际 mdat 且盒边界完整就应接受
+    ftyp_end = struct.unpack(">I", VALID_MP4[:4])[0]
     legacy_mov = tmp_path / "legacy.mov"
-    legacy_mov.write_bytes(moov + mdat)
+    legacy_mov.write_bytes(VALID_MP4[ftyp_end:])
     assert bw._mp4_structure_ok(str(legacy_mov)) is True
 
 
@@ -609,7 +626,8 @@ def test_finalize_live_ts_rejects_corrupt_remux_mp4_and_keeps_ts(tmp_path, monke
             f.write(ftyp + moov + free)
         return types.SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
     monkeypatch.setattr(bw.subprocess, "run", fake_run)
+    from media_fixtures import VALID_TS_LONG
     ts = tmp_path / "temp_live.ts"
-    ts.write_bytes(b"\x47" + b"\x00" * 40000)
+    ts.write_bytes(VALID_TS_LONG)
     fp = bw._finalize_live_ts(str(ts), "测试直播", "tag")
-    assert fp.endswith(".ts") and os.path.isfile(fp) and os.path.getsize(fp) > 30000
+    assert fp.endswith(".ts") and os.path.isfile(fp) and os.path.getsize(fp) == len(VALID_TS_LONG)
