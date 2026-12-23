@@ -511,6 +511,50 @@ def test_e1_gateway_cookie_jar_and_header_isolation_end_to_end(tmp_path, monkeyp
     assert "secret" not in json.dumps(bh).lower()
 
 
+def test_e1_gateway_cookie_jar_isolated_across_ports_same_host():
+    """同主机不同端口也属于跨源：A 端口 Set-Cookie 及预置 Cookie 不得带给 B 端口。"""
+    b_seen = []
+
+    def route_b(h, method):
+        b_seen.append((h.path, {k.lower(): v for k, v in h.headers.items()}))
+        _send(h, VALID_TS[:188 * 4], "video/mp2t")
+
+    with _Server(route_b, host="127.0.0.1", public_host="127.0.0.1") as srv_b:
+        def route_a(h, method):
+            hdr = {k.lower(): v for k, v in h.headers.items()}
+            if h.path == "/master.m3u8":
+                if "cap=1" not in hdr.get("cookie", ""):
+                    _send(h, b"missing seeded cookie", "text/plain", 403)
+                    return
+                _send(h, "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n%s/seg.ts\n#EXT-X-ENDLIST\n" % srv_b.base,
+                      "application/vnd.apple.mpegurl", 200,
+                      [("Set-Cookie", "froma=leak; Path=/")])
+            else:
+                _send(h, b"nf", "text/plain", 404)
+
+        with _Server(route_a, host="127.0.0.1", public_host="127.0.0.1") as srv_a:
+            gw = sgw.SafeStreamGateway(
+                srv_a.base + "/master.m3u8",
+                headers={"Authorization": "Bearer SECRET"},
+                cookies=[{"name": "cap", "value": "1", "domain": "127.0.0.1", "path": "/"}])
+            gw.start()
+            try:
+                with urllib.request.urlopen(gw.local_url, timeout=10) as r:
+                    body = r.read().decode("utf-8")
+                seg_lines = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.startswith("#")]
+                assert seg_lines, body
+                seg_url = urllib.parse.urljoin(gw.local_url, seg_lines[0])
+                with urllib.request.urlopen(seg_url, timeout=10) as r:
+                    assert r.status == 200
+            finally:
+                gw.stop()
+    assert b_seen, "cross-port segment never fetched"
+    bh = b_seen[0][1]
+    assert "cookie" not in bh, bh
+    assert "froma" not in json.dumps(bh) and "cap=1" not in json.dumps(bh)
+    assert "authorization" not in bh
+
+
 def test_e1_gateway_response_never_exposes_set_cookie_and_head_is_passed_through():
     def route(h, method):
         if method == "HEAD":

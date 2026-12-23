@@ -992,7 +992,8 @@ def download(url, save_dir, save_name="", headers=None, proxy="", ffmpeg_path=""
             from safe_stream_gateway import SafeStreamGateway
             gateway = SafeStreamGateway(url, headers=headers, proxy=proxy,
                                         timeout=max(10.0, float(timeout or 30)),
-                                        cookies=captured_cookies or None)
+                                        cookies=captured_cookies or None,
+                                        cookie_origin=manifest_base_url or str(url))
             effective_url = gateway.start()
             effective_headers = safe_headers.filter_cross_origin_headers(headers)
             effective_proxy = ""

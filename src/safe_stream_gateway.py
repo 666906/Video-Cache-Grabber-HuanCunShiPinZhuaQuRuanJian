@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""本地安全转发网关（v5.2.9 增强版修订3）。
+"""本地安全转发网关（v5.2.9 增强版修订4）。
 
 N_m3u8DL-RE 是外部进程，认证头一旦通过全局 ``-H`` 交给它，它自己的 HTTP 栈就会把
 Cookie / Authorization / 自定义认证头原样带给跨主机 CDN 分片和 302 跳转目标，Python
@@ -157,9 +157,74 @@ class _StrictProxyHandler(urllib.request.ProxyHandler):
         return self.parent.open(req, timeout=req.timeout)
 
 
+class _OriginScopedCookieJar:
+    """按完整 origin（scheme + host + port）隔离的上游 CookieJar。
+
+    标准 ``http.cookiejar.CookieJar`` 只按域/path 匹配，不区分端口也不区分
+    HTTP/HTTPS；在安全转发网关里这会破坏跨端口隔离边界：A 端口下发的 Cookie
+    会被自动带到同主机 B 端口的上游请求（即使认证头已被裁剪）。这里为每个
+    origin 维护独立 CookieJar，实现与请求头相同的同源（scheme+host+port）语义。
+    """
+
+    def __init__(self):
+        self._jars = {}
+        self._lock = threading.RLock()
+
+    @staticmethod
+    def _origin(url):
+        try:
+            parts = urllib.parse.urlsplit(str(url or ""))
+            scheme = (parts.scheme or "http").lower()
+            host = (parts.hostname or "").lower()
+            port = parts.port
+        except Exception:
+            return ("", "", 0)
+        if port is None:
+            port = 443 if scheme == "https" else 80
+        return (scheme, host, int(port))
+
+    @staticmethod
+    def _request_url(request):
+        try:
+            return request.get_full_url() or request.full_url or ""
+        except Exception:
+            return ""
+
+    def _jar_for_url(self, url, create=False):
+        key = self._origin(url)
+        with self._lock:
+            jar = self._jars.get(key)
+            if jar is None and create:
+                jar = http.cookiejar.CookieJar()
+                self._jars[key] = jar
+            return jar
+
+    def add_cookie_header(self, request):
+        jar = self._jar_for_url(self._request_url(request))
+        if jar is not None:
+            with self._lock:
+                jar.add_cookie_header(request)
+
+    def extract_cookies(self, response, request):
+        jar = self._jar_for_url(self._request_url(request), create=True)
+        with self._lock:
+            jar.extract_cookies(response, request)
+
+    def set_cookie_for_origin(self, cookie, origin_url):
+        jar = self._jar_for_url(origin_url, create=True)
+        with self._lock:
+            jar.set_cookie(cookie)
+
+    def clear(self):
+        with self._lock:
+            self._jars.clear()
+
+
 class _GatewayState:
-    def __init__(self, original_url, headers=None, proxy="", timeout=30.0, cookies=None):
+    def __init__(self, original_url, headers=None, proxy="", timeout=30.0, cookies=None,
+                 cookie_origin=""):
         self.original_url = str(original_url or "").strip()
+        self.cookie_origin = str(cookie_origin or self.original_url).strip()
         self.full_headers = {}
         if isinstance(headers, dict):
             for k, v in headers.items():
@@ -190,7 +255,7 @@ class _GatewayState:
         self.timeout = float(timeout or 30.0)
         self.token = secrets.token_urlsafe(24)
         self.port = 0
-        self.cookie_jar = http.cookiejar.CookieJar()
+        self.cookie_jar = _OriginScopedCookieJar()
         self._cookie_lock = threading.RLock()
         self._manifests = {}
         self._manifest_lock = threading.Lock()
@@ -198,7 +263,7 @@ class _GatewayState:
         self.opener = self._build_opener()
 
     def _load_cookies(self, cookies):
-        """预加载已捕获的上游 Cookie（requests cookie 字典），仍由本地 CookieJar 按域/path 隔离。"""
+        """预加载已捕获的上游 Cookie（requests cookie 字典），按入口/清单最终 origin 与 path 隔离。"""
         if not cookies:
             return
         try:
@@ -223,7 +288,7 @@ class _GatewayState:
                     path=path, path_specified=True, secure=secure, expires=expires,
                     discard=expires is None, comment=None, comment_url=None, rest={}, rfc2109=False)
                 try:
-                    self.cookie_jar.set_cookie(ck)
+                    self.cookie_jar.set_cookie_for_origin(ck, self.cookie_origin)
                 except Exception:
                     continue
         except Exception:
@@ -685,9 +750,10 @@ class _ThreadedHTTPServer(http.server.ThreadingHTTPServer):
 class SafeStreamGateway:
     """N_m3u8DL-RE 本地安全转发网关（上下文管理器）。"""
 
-    def __init__(self, original_url, headers=None, proxy="", timeout=30.0, cookies=None):
+    def __init__(self, original_url, headers=None, proxy="", timeout=30.0, cookies=None,
+                 cookie_origin=""):
         self._state = _GatewayState(original_url, headers=headers, proxy=proxy, timeout=timeout,
-                                    cookies=cookies)
+                                    cookies=cookies, cookie_origin=cookie_origin)
         self._server = None
         self._thread = None
         self.local_url = ""
