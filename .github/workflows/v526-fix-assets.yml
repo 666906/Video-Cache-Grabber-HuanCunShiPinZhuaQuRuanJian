@@ -21,11 +21,12 @@ jobs:
           REPO='666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian'
           curl -fL --retry 5 --retry-delay 3 --connect-timeout 30 --max-time 300 -o /tmp/video-cache-grabber-v5.2.6-source.zip 'https://aka.doubaocdn.com/s/VgD3xgpFOg'
           echo 'e036a929ec471320c12ece035620061ac575ddbf524094f890bea072781a6b7e  /tmp/video-cache-grabber-v5.2.6-source.zip' | sha256sum -c -
-          if gh release view v5.2.6 --repo "$REPO" --json assets --jq '.assets[].name' | grep -qx 'src.zip'; then
-            gh release delete-asset v5.2.6 src.zip --repo "$REPO" --yes
+          ASSET_ID=$(gh api "repos/$REPO/releases/tags/v5.2.6" --jq '.assets[] | select(.name=="src.zip") | .id')
+          if [ -n "$ASSET_ID" ]; then
+            gh api -X DELETE "repos/$REPO/releases/assets/$ASSET_ID"
           fi
           gh release upload v5.2.6 /tmp/video-cache-grabber-v5.2.6-source.zip --repo "$REPO" --clobber
-          gh release view v5.2.6 --repo "$REPO" --json tagName,isLatest,assets
+          gh api "repos/$REPO/releases/tags/v5.2.6" --jq '{tag: .tag_name, assets: [.assets[].name]}'
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           rm -f _v526_fix_trigger .github/workflows/v526-fix-assets.yml
