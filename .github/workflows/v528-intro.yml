@@ -1,0 +1,42 @@
+name: v528-intro
+
+on:
+  push:
+    paths:
+      - '_v528_intro_trigger'
+
+permissions:
+  contents: write
+
+jobs:
+  update-intro:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ github.token }}
+      - name: Apply new overall intro to README and Release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          curl -fL --retry 5 --retry-delay 3 --max-time 120 -o /tmp/README.new.md 'https://aka.doubaocdn.com/s/XqSPyAW7Fm'
+          curl -fL --retry 5 --retry-delay 3 --max-time 120 -o /tmp/release_notes.md 'https://aka.doubaocdn.com/s/3DdoYsGkir'
+          grep -q '专为国内用户打造' /tmp/README.new.md
+          grep -q '强侵入式接管' /tmp/README.new.md
+          grep -q '抓国外网站的视频更稳' /tmp/README.new.md
+          grep -q '抓国外网站的视频更稳' /tmp/release_notes.md
+          cp /tmp/README.new.md README.md
+          rm -f _v528_intro_trigger .github/workflows/v528-intro.yml
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m 'docs: publish updated v5.2.8 overall intro'
+            git push origin HEAD:main
+          fi
+          export GH_TOKEN="$GITHUB_TOKEN"
+          gh release edit v5.2.8 --repo '666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian' --title 'v5.2.8 正式版 — 会点鼠标，就会存视频' --notes-file /tmp/release_notes.md --prerelease=false --latest
+          gh repo edit '666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian' --description '专为国内用户打造的视频缓存抓取：本地代理 + 自动信任证书 + 强侵入式接管 + 多元代理，抓抖音/B站/网页/直播；比同类工具更稳抓国外网站视频。不装 Python/FFmpeg，解压即用。作者 Glum Ghost (666906)，仅限非商业使用。' || echo 'REPO_DESCRIPTION_UPDATE_FAILED'
+          echo V528_INTRO_OK
