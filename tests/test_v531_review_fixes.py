@@ -38,7 +38,12 @@ def _val(flag, default=""):
 save_dir = _val("--save-dir")
 name = _val("--save-name", "out")
 os.makedirs(save_dir, exist_ok=True)
-payload = base64.b64decode(os.environ.get("FAKE_PAYLOAD_B64", ""))
+payload_file = os.environ.get("FAKE_PAYLOAD_FILE", "")
+if payload_file:
+    with open(payload_file, "rb") as pf:
+        payload = pf.read()
+else:
+    payload = base64.b64decode(os.environ.get("FAKE_PAYLOAD_B64", ""))
 with open(os.path.join(save_dir, name + ".mp4"), "wb") as f:
     f.write(payload)
 time.sleep(30)
@@ -356,7 +361,10 @@ def test_l1b_download_rejects_stale_files_but_accepts_new_or_grown(tmp_path, mon
         pre_args=["-c", "pass"], timeout_limit=10, nmre_path=sys.executable)
     assert ok_no is False and not out_no and "未找到输出文件" in err_no
     # 3) 同名旧文件被本次录制作大：接受新文件
-    monkeypatch.setenv("FAKE_PAYLOAD_B64", base64.b64encode(MP4_BYTES).decode("ascii"))
+    # E9：改用临时文件传递大 payload，避免 Windows 环境变量 32,767 字符上限。
+    _pf = tmp_path / "payload.mp4"
+    _pf.write_bytes(MP4_BYTES)
+    monkeypatch.setenv("FAKE_PAYLOAD_FILE", str(_pf))
     stale.write_bytes(b"x" * 16)
     ok2, out2, err2 = nmre.download(
         "https://cdn.example/live.m3u8", str(save), save_name="livesave", live=True,

@@ -236,7 +236,10 @@ def test_nmre_and_parser_diagnostics_reflect_missing_and_errors(monkeypatch, tmp
 # ---------------- N6/N7：NMRE 空洞成功与目录扫描节流 ----------------
 
 def test_nmre_idle_timeout_with_tiny_partial_file_is_failure(tmp_path, monkeypatch):
-    exe = tmp_path / "N_m3u8DL-RE"
+    # E9：不再依赖 #!/bin/sh 假可执行文件（Windows 会报 WinError 193），
+    # 改为把真实 Python 解释器 + 测试桩脚本注入到命令首部，跨平台一致。
+    exe = tmp_path / "N_m3u8DL-RE.exe"
+    exe.write_bytes(b"stub")
     helper = tmp_path / "helper.py"
     helper.write_text(
         "import sys, time, pathlib\n"
@@ -244,9 +247,13 @@ def test_nmre_idle_timeout_with_tiny_partial_file_is_failure(tmp_path, monkeypat
         "sd = args[args.index('--save-dir') + 1]\n"
         "pathlib.Path(sd, 'out.mp4').write_bytes(b'0' * 16)\n"
         "time.sleep(30)\n", encoding="utf-8")
-    exe.write_text("#!/bin/sh\nexec " + sys.executable + " " + str(helper) + " \"$@\"\n",
-                   encoding="utf-8")
-    os.chmod(exe, 0o755)
+    real_build = nmre.build_command
+
+    def _fake_build(*a, **k):
+        cmd = list(real_build(*a, **k))
+        return [sys.executable, str(helper)] + cmd[1:]
+
+    monkeypatch.setattr(nmre, "build_command", _fake_build)
     ok, fp, err = nmre.download(
         "https://cdn.example/x.m3u8", str(tmp_path / "out"), save_name="out",
         nmre_path=str(exe), live=True, idle_timeout=0.4, timeout_limit=4.0,

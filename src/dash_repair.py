@@ -26,9 +26,10 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 import format_policy as _fmt_policy
+import safe_headers
 
 MAX_SEGMENTS_PER_REP = 20000
-MIN_OUTPUT_BYTES = 30 * 1024
+MIN_OUTPUT_BYTES = 64  # E8：仅作绝对下限，实际按容器结构校验，不再用 30KB 误杀短小完整成品
 
 
 class DashRepairError(Exception):
@@ -396,14 +397,57 @@ def pick_representations(parsed, quality="best", codec="auto"):
     return video, audio
 
 
+class _SafeDashRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """E3：跨源/跨端口/HTTPS→HTTP 降级重定向时剥离非白名单头。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return new
+        try:
+            if safe_headers.redirect_requires_header_strip(req.full_url, new.full_url or newurl):
+                for store in (new.headers, getattr(new, "unredirected_hdrs", {})):
+                    safe_headers.strip_unsafe_headers_in_place(store)
+        except Exception:
+            pass
+        return new
+
+
 def _proxy_opener(proxy):
     p = str(proxy or "").strip()
-    if p:
-        return urllib.request.build_opener(urllib.request.ProxyHandler({"http": p, "https": p}))
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    if p.lower().startswith(("http://", "https://")):
+        handler = urllib.request.ProxyHandler({"http": p, "https": p})
+    elif p:
+        raise DashRepairError("DASH 修复通道不支持该代理协议：%s" % p[:40])
+    else:
+        handler = urllib.request.ProxyHandler({})
+    return urllib.request.build_opener(handler, _SafeDashRedirectHandler())
 
 
-def _http_get(url, headers, proxy, timeout, range_hdr=None, max_bytes=512 * 1024 * 1024):
+def _headers_for_target(src_url, dst_url, headers):
+    """E3：按实际目标 URI 裁剪头；同源保留完整头，跨源/跨端口/降级只留安全头白名单。"""
+    if not isinstance(headers, dict) or not headers:
+        return headers
+    try:
+        cross = safe_headers.redirect_requires_header_strip(src_url, dst_url)
+    except Exception:
+        cross = True
+    if not cross:
+        return headers
+    out = {}
+    for k, v in headers.items():
+        name = str(k or "").strip()
+        low = name.lower()
+        if low == "user_agent":
+            name = "User-Agent"
+        elif low == "accept_language":
+            name = "Accept-Language"
+        if name and safe_headers.is_safe_cross_origin_header(name):
+            out[name] = v
+    return out
+
+
+def _http_get(url, headers, proxy, timeout, range_hdr=None, max_bytes=512 * 1024 * 1024, return_final=False):
     hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                          "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"}
     for k, v in dict(headers or {}).items():
@@ -418,6 +462,8 @@ def _http_get(url, headers, proxy, timeout, range_hdr=None, max_bytes=512 * 1024
             hdr["Cookie"] = str(v)
         elif lk == "origin":
             hdr["Origin"] = str(v)
+        elif lk == "accept_language":
+            hdr["Accept-Language"] = str(v)
         else:
             hdr[str(k)] = str(v)
     if range_hdr:
@@ -445,6 +491,8 @@ def _http_get(url, headers, proxy, timeout, range_hdr=None, max_bytes=512 * 1024
                 data = bytes(buf)
                 if len(data) > max_bytes:
                     raise DashRepairError("分片超过大小上限")
+                if return_final:
+                    return data, (resp.geturl() or url)
                 return data
         except DashRepairError:
             raise
@@ -459,7 +507,8 @@ def _http_get(url, headers, proxy, timeout, range_hdr=None, max_bytes=512 * 1024
     raise DashRepairError("网络请求失败：%s" % (last_err or "未知错误"))
 
 
-def _download_rep(rep, headers, proxy, timeout, tmp_path, progress, confirm_large, max_segments=MAX_SEGMENTS_PER_REP):
+def _download_rep(rep, headers, proxy, timeout, tmp_path, progress, confirm_large, max_segments=MAX_SEGMENTS_PER_REP,
+                  headers_base_url=""):
     seg_info = rep.get("segment") or {}
     segs = list(seg_info.get("segments") or [])
     if not segs:
@@ -490,7 +539,7 @@ def _download_rep(rep, headers, proxy, timeout, tmp_path, progress, confirm_larg
     written = 0
     with open(tmp_path, "wb") as f:
         if init_url:
-            data = _http_get(init_url, headers, proxy, timeout)
+            data = _http_get(init_url, _headers_for_target(headers_base_url, init_url, headers), proxy, timeout)
             if not data:
                 raise DashRepairError("初始化分片为空")
             f.write(data)
@@ -502,7 +551,9 @@ def _download_rep(rep, headers, proxy, timeout, tmp_path, progress, confirm_larg
                 except Exception:
                     pass
         for idx, seg in enumerate(segs):
-            data = _http_get(seg.get("url") or "", headers, proxy, timeout, range_hdr=seg.get("range"))
+            _seg_url = seg.get("url") or ""
+            data = _http_get(_seg_url, _headers_for_target(headers_base_url, _seg_url, headers),
+                             proxy, timeout, range_hdr=seg.get("range"))
             if not data:
                 raise DashRepairError("第 %d 个分片内容为空" % (idx + 1))
             f.write(data)
@@ -513,7 +564,7 @@ def _download_rep(rep, headers, proxy, timeout, tmp_path, progress, confirm_larg
                     progress(done, total)
                 except Exception:
                     pass
-    if written < MIN_OUTPUT_BYTES:
+    if written < 16:
         raise DashRepairError("下载内容过小（%d 字节），可能分片不完整" % written)
     return written
 
@@ -530,6 +581,10 @@ def _looks_like_media(path):
             return True
         if head[:4] == b"moof" or head[:4] == b"styp" or head[:4] == b"ftyp":
             return True
+        if head[:1] == b"\x47" and os.path.getsize(path) >= 188 * 2:
+            with open(path, "rb") as f:
+                raw = f.read(188 * 3)
+            return len(raw) >= 188 * 2 and raw[0] == 0x47 and raw[188] == 0x47
         return False
     except Exception:
         return False
@@ -553,7 +608,7 @@ def _mux_with_ffmpeg(ffmpeg_path, video_path, audio_path, dest_mp4, timeout=1800
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=timeout)
     except Exception as e:
         return False, "ffmpeg 执行失败：" + repr(e)[:120]
-    if r.returncode != 0 or not os.path.isfile(dest_mp4) or os.path.getsize(dest_mp4) < MIN_OUTPUT_BYTES:
+    if r.returncode != 0 or not os.path.isfile(dest_mp4) or not _looks_like_media(dest_mp4):
         detail = (r.stderr or "").strip().splitlines()[-1:] or [""]
         return False, "ffmpeg 封装失败：" + str(detail[0])[:160]
     return True, ""
@@ -573,12 +628,13 @@ def repair_dash_to_file(url, dest_mp4, headers=None, proxy="", ffmpeg_path="", w
             text = str(mpd_text)
             base_url = url
         else:
-            data = _http_get(url, headers or {}, proxy or "", timeout, max_bytes=4 * 1024 * 1024)
+            data, _mpd_final = _http_get(url, headers or {}, proxy or "", timeout,
+                                         max_bytes=4 * 1024 * 1024, return_final=True)
             try:
                 text = data.decode("utf-8-sig")
             except Exception:
                 text = data.decode("utf-8", "replace")
-            base_url = url
+            base_url = _mpd_final or url
         parsed = parse_mpd(text, base_url)
         if parsed.get("error"):
             return "", "DASH 解析失败：" + str(parsed["error"])
@@ -621,10 +677,12 @@ def repair_dash_to_file(url, dest_mp4, headers=None, proxy="", ffmpeg_path="", w
 
         if video:
             _download_rep(video, headers or {}, proxy or "", timeout, v_path,
-                          _wrap_progress(0), confirm_large, max_segments=max_segments)
+                          _wrap_progress(0), confirm_large, max_segments=max_segments,
+                          headers_base_url=url)
         if audio:
             _download_rep(audio, headers or {}, proxy or "", timeout, a_path,
-                          _wrap_progress(v_count), confirm_large, max_segments=max_segments)
+                          _wrap_progress(v_count), confirm_large, max_segments=max_segments,
+                          headers_base_url=url)
         os.makedirs(os.path.dirname(dest_mp4) or ".", exist_ok=True)
         if video and audio:
             ok, err = _mux_with_ffmpeg(ffmpeg_path, v_path, a_path, dest_mp4)
@@ -644,7 +702,7 @@ def repair_dash_to_file(url, dest_mp4, headers=None, proxy="", ffmpeg_path="", w
                     return "", err
             else:
                 shutil.copyfile(only, dest_mp4)
-        if not os.path.isfile(dest_mp4) or os.path.getsize(dest_mp4) < MIN_OUTPUT_BYTES:
+        if not os.path.isfile(dest_mp4) or os.path.getsize(dest_mp4) < 32:
             return "", "DASH 下载结果过小，可能未完整下载"
         if not _looks_like_media(dest_mp4):
             return "", "DASH 下载结果校验失败（不是有效媒体文件）"

@@ -139,6 +139,29 @@ def _header_request(headers, extra=None):
     return hdr
 
 
+def _headers_for_target(src_url, dst_url, headers):
+    """清单/分片逐 URI 头裁剪：同源保留完整头，跨源/跨端口/降级只留安全头白名单。"""
+    if not isinstance(headers, dict) or not headers:
+        return headers
+    try:
+        cross = safe_headers.redirect_requires_header_strip(src_url, dst_url)
+    except Exception:
+        cross = True
+    if not cross:
+        return headers
+    out = {}
+    for k, v in headers.items():
+        name = str(k or "").strip()
+        low = name.lower()
+        if low == "user_agent":
+            name = "User-Agent"
+        elif low == "accept_language":
+            name = "Accept-Language"
+        if name and safe_headers.is_safe_cross_origin_header(name):
+            out[name] = v
+    return out
+
+
 class _SafeRepairRedirectHandler(urllib.request.HTTPRedirectHandler):
     """跨源/跨端口/降级重定向时仅保留安全头白名单，避免任意自定义认证头泄露给第三方 CDN。"""
 
@@ -393,7 +416,9 @@ def _load_media_playlist(url, headers, proxy, timeout, depth=0, quality="best"):
         last_err = None
         for bw, _res, vurl in ordered:
             try:
-                return _load_media_playlist(vurl, headers, proxy, timeout, depth + 1, quality=quality)
+                # E2：主清单里写死的跨主机变体 URL 也必须按目标 URI 裁剪头，不能只靠 302 处理器
+                vheaders = _headers_for_target(url, vurl, headers)
+                return _load_media_playlist(vurl, vheaders, proxy, timeout, depth + 1, quality=quality)
             except Exception as e:
                 last_err = e
                 continue
@@ -454,6 +479,33 @@ def _looks_like_media(data, expect_map=False):
     return False
 
 
+def _output_structure_ok(path, is_fmp4=False):
+    """E8：按容器结构校验修复产物，不再用固定 30KB 误杀短小但完整的成品。"""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            head = f.read(512)
+    except Exception:
+        return False
+    if is_fmp4:
+        return len(head) >= 16 and _looks_like_media(head)
+    if size < 188 * 2 or not head or head[0] != 0x47:
+        return False
+    return _looks_like_media(head)
+
+
+def _mp4_container_ok(path):
+    try:
+        if os.path.getsize(path) < 32:
+            return False
+        with open(path, "rb") as f:
+            head = f.read(96)
+        return (len(head) >= 12 and
+                (head[4:8] in (b"ftyp", b"styp", b"moov") or b"ftyp" in head or b"moov" in head))
+    except Exception:
+        return False
+
+
 def _key_bytes_from_response(data):
     if not data:
         raise HlsRepairError("密钥地址返回空内容")
@@ -476,6 +528,7 @@ def _key_bytes_from_response(data):
 
 class _SegmentFetcher:
     def __init__(self, url, headers, proxy, timeout, custom_key_raw="", custom_iv_raw=""):
+        # 以入口 URL 作为请求头信任锚：后续每个密钥/MAP/分片都按它裁剪
         self.url = url
         self.headers = headers or {}
         self.proxy = proxy or ""
@@ -485,6 +538,9 @@ class _SegmentFetcher:
         self.key_cache = {}
         self.tried_custom_key = False
         self.segments_done = 0
+
+    def _headers_for_uri(self, uri):
+        return _headers_for_target(self.url, uri, self.headers)
 
     def _key_for(self, key_info, seq):
         method = str((key_info or {}).get("method") or "").upper()
@@ -511,7 +567,7 @@ class _SegmentFetcher:
             raise HlsRepairError("该密钥地址不是标准 HTTP 密钥（可能是 DRM），不支持")
         kb = self.key_cache.get(uri)
         if kb is None:
-            data, _fu, _rh = _http_get(uri, self.headers, self.proxy, timeout=self.timeout, max_bytes=1024 * 1024)
+            data, _fu, _rh = _http_get(uri, self._headers_for_uri(uri), self.proxy, timeout=self.timeout, max_bytes=1024 * 1024)
             kb = _key_bytes_from_response(data)
             self.key_cache[uri] = kb
         iv_hex = str(key_info.get("iv") or "").strip()
@@ -549,7 +605,7 @@ class _SegmentFetcher:
         last = None
         for attempt in range(attempts):
             try:
-                data, _fu, _rh = _http_get(uri, self.headers, self.proxy, timeout=self.timeout,
+                data, _fu, _rh = _http_get(uri, self._headers_for_uri(uri), self.proxy, timeout=self.timeout,
                                            max_bytes=256 * 1024 * 1024,
                                            range_tuple=br if isinstance(br, tuple) else None)
                 if br and len(data) < int(br[0]):
@@ -579,7 +635,7 @@ class _SegmentFetcher:
         last = None
         for attempt in range(attempts):
             try:
-                data, _fu, _rh = _http_get(uri, self.headers, self.proxy, timeout=self.timeout,
+                data, _fu, _rh = _http_get(uri, self._headers_for_uri(uri), self.proxy, timeout=self.timeout,
                                            max_bytes=64 * 1024 * 1024,
                                            range_tuple=br if isinstance(br, tuple) else None)
                 if br and len(data) < int(br[0]):
@@ -613,14 +669,8 @@ def _remux_ts_to_mp4(ffmpeg_path, ts_path, mp4_path):
         r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                            text=True, encoding="utf-8", errors="replace",
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=900)
-        if r.returncode == 0 and os.path.isfile(mp4_path) and os.path.getsize(mp4_path) >= 30 * 1024:
-            try:
-                with open(mp4_path, "rb") as f:
-                    head = f.read(64)
-                if b"ftyp" in head or b"moov" in head:
-                    return True
-            except Exception:
-                return False
+        if r.returncode == 0 and os.path.isfile(mp4_path) and _mp4_container_ok(mp4_path):
+            return True
     except Exception:
         pass
     try:
@@ -671,7 +721,9 @@ def repair_hls_to_file(url, dest_mp4, dest_ts="", headers=None, proxy="", custom
                 last_err = None
                 for _bw, _res, vurl in ordered:
                     try:
-                        loaded = _load_media_playlist(vurl, headers or {}, proxy or "", timeout,
+                        # v4.9.2：缓存主清单的变体同样逐 URI 裁剪请求头
+                        vheaders = _headers_for_target(url, vurl, headers or {})
+                        loaded = _load_media_playlist(vurl, vheaders, proxy or "", timeout,
                                                       quality=preferred_quality)
                         break
                     except Exception as e:
@@ -752,8 +804,8 @@ def repair_hls_to_file(url, dest_mp4, dest_ts="", headers=None, proxy="", custom
                         progress(idx + 1, total)
                     except Exception:
                         pass
-        if written < 30 * 1024:
-            raise HlsRepairError("修复结果过小（%d 字节），可能分片下载不完整" % written)
+        if not _output_structure_ok(raw_path, is_fmp4=is_fmp4):
+            raise HlsRepairError("修复结果过小或容器不完整（%d 字节），可能分片下载不完整" % written)
         os.makedirs(os.path.dirname(dest_mp4) or ".", exist_ok=True)
         if is_fmp4:
             # 已是 fMP4 容器：优先用 ffmpeg 重新封装整理（ffmpeg 不可用时保留原始拼接 fMP4）
@@ -767,7 +819,7 @@ def repair_hls_to_file(url, dest_mp4, dest_ts="", headers=None, proxy="", custom
                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=900)
                 except Exception:
                     r = None
-                if r is not None and r.returncode == 0 and os.path.isfile(tmp_mp4) and os.path.getsize(tmp_mp4) >= 30 * 1024:
+                if r is not None and r.returncode == 0 and os.path.isfile(tmp_mp4) and _mp4_container_ok(tmp_mp4):
                     shutil.move(tmp_mp4, dest_mp4)
                     return dest_mp4, ""
             with open(raw_path, "rb") as _f:

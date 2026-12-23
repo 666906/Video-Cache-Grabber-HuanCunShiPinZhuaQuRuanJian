@@ -3091,7 +3091,7 @@ def _download_direct(url, dest, headers=None, timeout=None, max_bytes=None,
         if total is None and not finished:
             raise RuntimeError("下载未完成（连接中断且重试次数已用完）%s" % (
                 ("：" + last_err) if last_err else ""))
-        if final_size < 30 * 1024:
+        if final_size < 512:  # E8：仅挡空文件/错误页，短小但完整的成品交由下方容器结构校验
             raise RuntimeError("下载文件过小（%d 字节），可能被站点拒绝" % final_size)
         if os.path.splitext(dest)[1].lower() in (".mp4", ".m4v", ".mov") and not _mp4_structure_ok(tmp):
             raise RuntimeError("下载结果不是完整有效的 MP4（可能连接中断、被截断或被站点拦截）")
@@ -3132,7 +3132,7 @@ def _mp4_structure_ok(path):
     旧版 QuickTime .mov 可以没有 ftyp，因此不强制 ftyp；只读盒头+seek 跳过 mdat，大文件几乎零开销。"""
     try:
         size = os.path.getsize(path)
-        if size < 4096:
+        if size < 64:  # E8：合法短小 MP4 可低至 2KB 级，结构完整性由下方盒扫描决定
             return False
         has_moov = False
         has_mdat = False
@@ -3172,7 +3172,9 @@ def _quick_file_ok(path, ext):
     """直链产物快速校验：体积、文件头魔数、明显错误页（HTML/JSON）与尾部署名检查。"""
     try:
         sz = os.path.getsize(path)
-        if sz < 30 * 1024:
+        # E8：短小但结构完整的成品（如 0.4s MP4 ~2KB、2s TS ~25KB）不能被固定 30KB 门槛误杀；
+        # 是否合法由下方扩展名/魔数/HTML-JSON 校验决定。
+        if sz < 1024:
             return False
         with open(path, "rb") as f:
             head = f.read(512)
@@ -5048,7 +5050,7 @@ def _record_live_ts(urls, dest, hdr, max_sec, proxy=""):
             transcode_video=transcode_video, proxy=proxy)
         last_err = err or last_err
         last_timeout = last_timeout or timed_out
-        if os.path.isfile(dest) and os.path.getsize(dest) >= 30 * 1024:
+        if os.path.isfile(dest) and os.path.getsize(dest) >= 1024:  # E8：降低 30KB 门槛，短小有效录制不误拒
             return True, err, timed_out
         if timed_out:
             # 已经等到上限仍无有效数据：不再重复等待多轮
@@ -5600,7 +5602,7 @@ def _process_live_job(job, live_info):
             sz = os.path.getsize(fp)
         except Exception:
             sz = 0
-        if sz >= 30 * 1024:
+        if sz >= 1024:  # E8：同上，结构由录制阶段校验，这里只排除空文件/极短残片
             secs = round(time.time() - t0, 1)
             _event("browser-saved", key=key, kind=kind, site=site,
                    title=(title or os.path.basename(fp))[:80], file=fp, bytes=sz,
@@ -6599,14 +6601,14 @@ def _run_ytstreams_job(job):
         r, ferr = _run_ffmpeg(cmd)
         if ferr:
             return None, ferr
-        if r.returncode != 0 or not os.path.isfile(out_tmp) or os.path.getsize(out_tmp) < 30 * 1024:
+        if r.returncode != 0 or not os.path.isfile(out_tmp) or not _quick_file_ok(out_tmp, ext):
             # 尝试视频直接复制、音频转 AAC
             cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", tmp_v, "-i", tmp_a,
                    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k"] + extra_out + [out_tmp]
             r, ferr = _run_ffmpeg(cmd)
             if ferr:
                 return None, ferr
-        if r.returncode != 0 or not os.path.isfile(out_tmp) or os.path.getsize(out_tmp) < 30 * 1024:
+        if r.returncode != 0 or not os.path.isfile(out_tmp) or not _quick_file_ok(out_tmp, ext):
             err = (r.stderr or b"").decode("utf-8", "replace").strip().splitlines()
             return None, "ffmpeg 合并失败：" + ((err[-1] if err else "未知错误")[:150])
         shutil.move(out_tmp, dest)

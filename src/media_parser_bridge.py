@@ -39,7 +39,27 @@ _CT_EXT_MAP = {
     "image/bmp": ".bmp",
 }
 _PLAYLIST_CT_HINTS = ("mpegurl", "dash+xml")
-_PLAYLIST_BODY_PREFIX = (b"#EXTM3U", b"<MPD", b"<?xml")
+_PLAYLIST_BODY_PREFIX = (b"#EXTM3U", b"<MPD", b"<mpd")
+
+
+def _strip_leading_bom_ws(data):
+    """E5：比较播放列表前缀前先剥 UTF-8 BOM 与前导空白，避免 BOM+#EXTM3U 被当媒体落盘。"""
+    b = bytes(data or b"")
+    if b.startswith(b"\xef\xbb\xbf"):
+        b = b[3:]
+    return b.lstrip(b" \t\r\n\x00")
+
+
+def _looks_like_playlist_bytes(data):
+    head = _strip_leading_bom_ws(bytes(data or b"")[:8192])
+    if not head:
+        return False
+    low = head.lower()
+    if low.startswith(b"#extm3u"):
+        return True
+    if b"<mpd" in low[:4096]:
+        return True
+    return False
 _UA_DEFAULT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
@@ -673,12 +693,16 @@ def _download_direct(url, save_dir, save_name, *, kind="video", headers=None, pr
                 if resp.status_code >= 400:
                     return False, "", "HTTP %d" % resp.status_code
                 ct = (resp.headers.get("Content-Type") or "").lower()
-                if any(h in ct for h in _PLAYLIST_CT_HINTS):
+                if kind != "image" and any(h in ct for h in _PLAYLIST_CT_HINTS):
                     raise _NeedsStream()
                 ct0 = ct.split(";", 1)[0].strip()
-                if ct0.startswith("text/") or ct0 in (
-                        "application/json", "application/xml", "application/javascript",
-                        "application/xhtml+xml"):
+                # E5：text/plain、application/xml、text/xml 可能是配置错误的 HLS/DASH 清单；
+                # 先读首块正文做 BOM 剥离后的前缀嗅探，再决定转交 NMRE 还是按文本拒绝。
+                defer_text_reject = False
+                if ct0 in ("text/plain", "application/xml", "text/xml"):
+                    defer_text_reject = True
+                elif ct0.startswith("text/") or ct0 in (
+                        "application/json", "application/javascript", "application/xhtml+xml"):
                     return False, "", "该地址返回的是网页/JSON/文本而非媒体文件"
                 ext = _guess_ext(url, ct)
                 if not ext:
@@ -718,9 +742,11 @@ def _download_direct(url, save_dir, save_name, *, kind="video", headers=None, pr
                             continue
                         if first:
                             first = False
-                            head = chunk[:64].lstrip()
-                            if head.startswith(_PLAYLIST_BODY_PREFIX):
+                            # E5：image 类型绝不走 HLS/DASH/NMRE 兜底；SVG 等 XML 图片按无效图片拒绝。
+                            if kind != "image" and _looks_like_playlist_bytes(chunk[:8192]):
                                 raise _NeedsStream()
+                            if defer_text_reject:
+                                raise _BadPayload("该地址返回的是网页/JSON/文本而非媒体文件")
                         f.write(chunk)
                         got += len(chunk)
                         if (large_confirm is not None and not confirmed["ok"]
@@ -849,7 +875,10 @@ def download_media_item(url, save_dir, save_name, *, kind="video", headers=None,
     cancel_check = cancel_check or (lambda: False)
     if cancel_check():
         return False, "", "已取消下载"
-    if is_stream is None:
+    if kind == "image":
+        # E5：图片条目只允许直连下载与位图校验，绝不转交 HLS/DASH/NMRE
+        is_stream = False
+    elif is_stream is None:
         is_stream = False
         if _nmre_engine is not None:
             try:

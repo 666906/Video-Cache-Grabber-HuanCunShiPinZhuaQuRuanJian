@@ -56,6 +56,8 @@ import urllib.parse
 import urllib.request
 import zlib
 
+import safe_headers
+
 try:
     import site_registry as _sr
 except Exception:  # pragma: no cover - 单独运行本模块时降级
@@ -246,6 +248,23 @@ def _ssl_context():
     return ctx
 
 
+class _SafeSiteRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """E3：跨源/跨端口/HTTPS→HTTP 降级重定向时剥离旧 Cookie/Authorization/自定义头；
+    新目标若在 CookieJar 中有本域 Cookie，随后由 HTTPCookieProcessor 正常补上。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return new
+        try:
+            if safe_headers.redirect_requires_header_strip(req.full_url, new.full_url or newurl):
+                for store in (new.headers, getattr(new, "unredirected_hdrs", {})):
+                    safe_headers.strip_unsafe_headers_in_place(store)
+        except Exception:
+            pass
+        return new
+
+
 class _Http:
     """极简 HTTP 客户端：自动维护 Cookie（含服务端 Set-Cookie），默认直连不走系统代理。"""
 
@@ -253,7 +272,7 @@ class _Http:
         self.timeout = float(timeout or 10.0)
         self.max_bytes = int(max_bytes or 3_000_000)
         self.jar = http.cookiejar.CookieJar()
-        handlers = [urllib.request.HTTPCookieProcessor(self.jar)]
+        handlers = [urllib.request.HTTPCookieProcessor(self.jar), _SafeSiteRedirectHandler()]
         if proxy:
             handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
         else:

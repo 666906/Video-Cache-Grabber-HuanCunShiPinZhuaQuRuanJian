@@ -33,7 +33,12 @@ def _val(flag, default=""):
 save_dir = _val("--save-dir")
 name = _val("--save-name", "out")
 os.makedirs(save_dir, exist_ok=True)
-payload = base64.b64decode(os.environ.get("FAKE_PAYLOAD_B64", ""))
+payload_file = os.environ.get("FAKE_PAYLOAD_FILE", "")
+if payload_file:
+    with open(payload_file, "rb") as pf:
+        payload = pf.read()
+else:
+    payload = base64.b64decode(os.environ.get("FAKE_PAYLOAD_B64", ""))
 with open(os.path.join(save_dir, name + ".mp4"), "wb") as f:
     f.write(payload)
 time.sleep(30)
@@ -46,7 +51,10 @@ def test_live_idle_timeout_keeps_valid_recording_and_rejects_truncated(tmp_path,
     import base64
     save = tmp_path / "out"
     save.mkdir(exist_ok=True)
-    monkeypatch.setenv("FAKE_PAYLOAD_B64", base64.b64encode(MP4_BYTES).decode("ascii"))
+    # E9：40KB MP4 的 base64 约 53KB，超过 Windows 32,767 字符环境变量上限；改用临时文件传递。
+    _pf = tmp_path / "payload.mp4"
+    _pf.write_bytes(MP4_BYTES)
+    monkeypatch.setenv("FAKE_PAYLOAD_FILE", str(_pf))
     # 直播入口走同一判定：合法录制应成功返回文件
     ok, out, err = nmre.download(
         "https://cdn.example/live.m3u8", str(save), save_name="livesave", live=True,
@@ -68,7 +76,9 @@ def test_live_idle_timeout_keeps_valid_recording_and_rejects_truncated(tmp_path,
     # 直播只落 16 字节残片：不能误报成功
     save2 = tmp_path / "out_tiny"
     save2.mkdir(exist_ok=True)
-    monkeypatch.setenv("FAKE_PAYLOAD_B64", base64.b64encode(b"\x00\x00\x00\x18ftypmp42").decode("ascii"))
+    _pf2 = tmp_path / "payload_tiny.bin"
+    _pf2.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    monkeypatch.setenv("FAKE_PAYLOAD_FILE", str(_pf2))
     ok2, out2, err2 = nmre.download(
         "https://cdn.example/live.m3u8", str(save2), save_name="livesave", live=True,
         pre_args=["-c", LIVE_SCRIPT], idle_timeout=0.5, timeout_limit=15,

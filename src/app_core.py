@@ -8258,6 +8258,15 @@ def _media_url_trusted_for_credentials(media_url, page_url, cfg=None):
     ph = _url_hostname(page_url)
     if not mh or not ph:
         return False
+    # E6：同站可信还必须同协议、同端口；HTTPS 页面绝不把登录态明文发给 HTTP 媒体地址，
+    # 同主机不同端口也视为不同服务，不转发 Cookie/Authorization/自定义认证头。
+    try:
+        mscheme, _mhost, mport = _safe_headers.url_origin(media_url)
+        pscheme, _phost, pport = _safe_headers.url_origin(page_url)
+    except Exception:
+        return False
+    if not mscheme or not pscheme or mscheme != pscheme or mport != pport:
+        return False
     if _hosts_share_site(mh, ph):
         return True
     try:
@@ -8641,7 +8650,7 @@ def _nmre_link_fallback(url, cfg, on_line=None, on_progress=None, cancel_event=N
             _sz = os.path.getsize(dest)
         except Exception:
             _sz = 0
-        if _sz < 30 * 1024 or _is_non_media_payload(dest):
+        if _sz < 1024 or _is_non_media_payload(dest):
             try:
                 os.remove(dest)
             except Exception:
@@ -8945,9 +8954,9 @@ def _media_parser_link_fallback(url, cfg, on_line=None, on_progress=None,
                 except Exception:
                     _valid = _sz > 0
             elif _kind == "audio":
-                _valid = _sz >= 5 * 1024 and not _is_non_media_payload(dest)
+                _valid = _sz >= 256 and not _is_non_media_payload(dest)
             else:
-                _valid = _sz >= 30 * 1024 and not _is_non_media_payload(dest)
+                _valid = _sz >= 1024 and not _is_non_media_payload(dest)
             if not _valid:
                 try:
                     os.remove(dest)
@@ -9593,7 +9602,7 @@ def _nmre_record_live_stream(stream_url, hdr, out_dir, title, max_sec, proxy,
             _sz = os.path.getsize(dest)
         except Exception:
             _sz = 0
-        if _sz < 30 * 1024 or _is_non_media_payload(dest):
+        if _sz < 1024 or _is_non_media_payload(dest):
             try:
                 os.remove(dest)
             except Exception:

@@ -1,13 +1,8 @@
 import os
 import threading
 from media_parsers.logging_config import get_logger
-try:
-    from py_mini_racer._mini_racer import MiniRacer
-except Exception:  # v5.3.0：可选依赖缺失时解析器仍可导入，签名返回空串
-    try:
-        from py_mini_racer import MiniRacer
-    except Exception:
-        MiniRacer = None
+# E7：不在此处直接 import py_mini_racer（Windows 中文目录下导入阶段会直接崩进程）；
+# 改为首次真正签名时经 media_parsers.js_runtime 统一加载（自动 ASCII 临时副本）。
 
 logger = get_logger(__name__)
 
@@ -33,7 +28,10 @@ class AntiSigner:
             self._init_runtime()
 
     def _init_runtime(self):
-        if MiniRacer is None:
+        try:
+            from media_parsers.js_runtime import require_mini_racer
+            MiniRacer = require_mini_racer()
+        except Exception:
             raise RuntimeError("需要可选依赖 py_mini_racer 才能执行 JS 签名")
         self.user_agent = (
             "Mozilla/5.0 (iPhone; CPU iPhone OS 14_6 like Mac OS X) "

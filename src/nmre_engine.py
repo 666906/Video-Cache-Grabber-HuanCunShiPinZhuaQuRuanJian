@@ -47,7 +47,8 @@ MEDIA_EXTS = (".mp4", ".mkv", ".ts", ".m4a", ".mp3", ".flv", ".webm", ".aac", ".
 # 不转发给 N_m3u8DL-RE 的请求头（hop-by-hop / 由它自己计算）
 _SKIP_HEADERS = frozenset((
     "host", "content-length", "connection", "transfer-encoding", "accept-encoding",
-    "range", "if-range", "upgrade", "proxy-connection", "te", "trailer",
+    "range", "if-range", "upgrade", "proxy-connection", "proxy-authorization",
+    "te", "trailer",
 ))
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -161,26 +162,43 @@ def _headers_for_target(src_url, dst_url, headers):
     return safe_headers.filter_cross_origin_headers(headers)
 
 
+_DIRECT_MEDIA_EXTS = frozenset((
+    ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".flv", ".ts", ".m4a", ".mp3",
+    ".aac", ".ogg", ".oga", ".wav", ".opus", ".3gp", ".avi", ".wmv", ".m2ts", ".mts",
+))
+
+
 def _url_looks_manifest_path(url):
-    """路径/查询参数是否可能指向 HLS/DASH（含无扩展名的 /hls/、/vod/、/v/ 与 ?format=m3u8）。"""
+    """路径/查询参数是否可能指向 HLS/DASH（含无扩展名的 /hls/、/vod/、/v/ 与 ?format=m3u8）。
+
+    E4：已知直链媒体扩展名（.mp4/.mov/.mkv/...）不能因为路径里带 live/v/play/stream
+    就预探测；否则一次性签名 URL 会被 Range 探测提前消耗，普通 MP4 也会多发一次 GET。
+    只有明确清单扩展名/查询参数，或无扩展名/非媒体扩展名且路径分词像清单时才探测。
+    """
     try:
         u = urllib.parse.urlparse(str(url or "").strip())
         path = urllib.parse.unquote(u.path or "").lower()
         query = urllib.parse.parse_qs(u.query or "", keep_blank_values=False)
     except Exception:
         return False
-    # 路径按 / _ . - 分词，避免仅匹配少量固定子串而漏掉 /hls/abc、/vod/abc、/v/abc。
-    tokens = {tok for tok in re.split(r"[/_.\-]+", path) if tok}
-    if tokens & {"hls", "dash", "live", "vod", "play", "v", "stream", "manifest",
-                 "playlist", "master", "m3u8", "m3u", "mpd"}:
+    ext = os.path.splitext(path)[1]
+    # 明确清单扩展名一定探测（即使路径里同时带 .mp4 之类的伪装后缀也不影响）
+    if ext in (".m3u8", ".m3u", ".mpd") or any(tok in path for tok in (".m3u8", ".m3u", ".mpd")):
         return True
-    if any(tok in path for tok in (".m3u8", ".m3u", ".mpd")):
-        return True
+    # 查询参数明确指定清单格式时仍探测
     for key in ("format", "type", "ext", "extension", "output", "container", "fmt", "outputformat"):
         for val in query.get(key, []):
             low = str(val or "").lower()
             if any(tok in low for tok in ("m3u8", "m3u", "mpd", "mpegurl", "hls", "dash")):
                 return True
+    # 已知直链媒体扩展名：跳过路径词预探测，走单次 GET + 响应驱动兜底
+    if ext in _DIRECT_MEDIA_EXTS:
+        return False
+    # 路径按 / _ . - 分词，避免仅匹配少量固定子串而漏掉 /hls/abc、/vod/abc、/v/abc。
+    tokens = {tok for tok in re.split(r"[/_.\-]+", path) if tok}
+    if tokens & {"hls", "dash", "live", "vod", "play", "v", "stream", "manifest",
+                 "playlist", "master", "m3u8", "m3u", "mpd"}:
+        return True
     return False
 
 
@@ -416,8 +434,24 @@ def _strip_ansi(s):
     return _ANSI_RE.sub("", str(s or ""))
 
 
+def _quick_file_sig(path):
+    """E8：读取首尾各 64KB 的 sha256，用于识别同名文件被覆盖成更小内容。"""
+    try:
+        import hashlib
+        size = os.path.getsize(path)
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            h.update(f.read(65536))
+            if size > 65536:
+                f.seek(max(65536, size - 65536))
+                h.update(f.read(65536))
+        return h.hexdigest()
+    except Exception:
+        return ""
+
+
 def _snapshot_output_files(save_dir, save_name=""):
-    """记录调用前已存在的候选媒体文件及大小，防止把同名旧文件误当成本次录制成果。"""
+    """记录调用前已存在的候选媒体文件（大小/mtime/首尾指纹），防止把同名旧文件误当成本次成果。"""
     snap = {}
     prefix = str(save_name or "")
     try:
@@ -433,7 +467,12 @@ def _snapshot_output_files(save_dir, save_name=""):
         p = os.path.join(save_dir, fn)
         try:
             if os.path.isfile(p):
-                snap[os.path.abspath(p)] = int(os.path.getsize(p))
+                st = os.stat(p)
+                snap[os.path.abspath(p)] = {
+                    "size": int(st.st_size),
+                    "mtime_ns": int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))),
+                    "sig": _quick_file_sig(p),
+                }
         except Exception:
             continue
     return snap
@@ -443,7 +482,8 @@ def find_output_file(save_dir, save_name="", min_bytes=1, before_snapshot=None):
     """在 save_dir 里找 N_m3u8DL-RE 成品媒体文件（优先精确 save_name.mp4 → 最大媒体文件）。
 
     ``before_snapshot`` 传入调用前 ``_snapshot_output_files`` 结果时，只接受本次运行
-    新出现或体积增长的文件；预置的同名旧文件即使体积足够也不会被误判为成功。
+    新出现、体积变化、mtime 变化或首尾指纹变化的文件；预置的同名旧文件完全未动时
+    即使体积足够也不会被误判为成功，同名覆盖成更小的合法新文件则能被识别（E8）。
     """
     try:
         names = os.listdir(save_dir)
@@ -461,13 +501,28 @@ def find_output_file(save_dir, save_name="", min_bytes=1, before_snapshot=None):
         try:
             if not os.path.isfile(p):
                 continue
-            sz = os.path.getsize(p)
+            st = os.stat(p)
+            sz = int(st.st_size)
+            mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
         except Exception:
             continue
         if before_snapshot is not None:
-            old_sz = before_snapshot.get(os.path.abspath(p))
-            if old_sz is not None and sz <= old_sz:
-                continue
+            old = before_snapshot.get(os.path.abspath(p))
+            if old is not None:
+                if isinstance(old, dict):
+                    old_sz = int(old.get("size", -1))
+                    old_m = old.get("mtime_ns")
+                    old_sig = old.get("sig") or ""
+                    changed = (sz != old_sz)
+                    if not changed and old_m is not None and mtime_ns != int(old_m):
+                        changed = True
+                    if not changed and old_sig and _quick_file_sig(p) != old_sig:
+                        changed = True
+                    if not changed:
+                        continue
+                else:
+                    if sz <= int(old):
+                        continue
         if sz < max(1, int(min_bytes or 1)):
             continue
         rank = 0
@@ -680,11 +735,10 @@ def _mp4_top_level_types(path):
     return types
 
 
-def _ffprobe_usable(path, ffmpeg_path):
-    """若 ffmpeg 同目录带有 ffprobe，则用 ffprobe 再校验成品至少含一路可识别流。"""
+def _find_probe_binary(ffmpeg_path):
     fp = str(ffmpeg_path or "").strip()
     if not fp or not os.path.isfile(fp):
-        return True
+        return "", ""
     d = os.path.dirname(fp)
     base = os.path.basename(fp)
     cands = []
@@ -699,68 +753,192 @@ def _ffprobe_usable(path, ffmpeg_path):
                 break
         except Exception:
             continue
-    if not probe:
+    return fp, probe
+
+
+def _media_probe_usable(path, ffmpeg_path):
+    """E8：有 ffprobe 用 ffprobe，没有 ffprobe 时用 ffmpeg 本身探流/校验前 0.5 秒。
+
+    仅当调用方提供了真实存在的 ffmpeg/ffprobe 才执行；未提供或二进制无法启动时
+    返回 True，由容器结构校验兜底，避免测试环境缺失二进制误杀有效录制。
+    """
+    ffmpeg, probe = _find_probe_binary(ffmpeg_path)
+    if not ffmpeg and not probe:
         return True
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    if probe:
+        try:
+            r = subprocess.run(
+                [probe, "-v", "error", "-show_entries", "stream=codec_type",
+                 "-of", "default=nw=1:nk=1", path],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                encoding="utf-8", errors="replace", timeout=8, env=_clean_env(),
+                creationflags=no_win)
+            return bool(r.returncode == 0 and str(r.stdout or "").strip())
+        except Exception:
+            pass
+    if ffmpeg:
+        try:
+            r = subprocess.run(
+                [ffmpeg, "-v", "error", "-nostdin", "-i", path,
+                 "-map", "0:v?", "-map", "0:a?", "-c", "copy", "-t", "0.5",
+                 "-f", "null", "-"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10,
+                env=_clean_env(), creationflags=no_win)
+            return r.returncode == 0
+        except Exception:
+            pass
+    return True
+
+
+def _ffprobe_usable(path, ffmpeg_path):
+    """兼容旧调用名：委托给 _media_probe_usable。"""
+    return _media_probe_usable(path, ffmpeg_path)
+
+
+def _ts_structure_usable(path):
+    """E8：校验 MPEG-TS 连续 188 字节同步字节 + PES 起始码，不再只看固定 16KB 门槛。"""
     try:
-        env = _clean_env()
-        r = subprocess.run(
-            [probe, "-v", "error", "-show_entries", "stream=codec_type",
-             "-of", "default=nw=1:nk=1", path],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            encoding="utf-8", errors="replace", timeout=8, env=env,
-            creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0))
-        if r.returncode != 0:
+        size = os.path.getsize(path)
+        if size < 188 * 2:
             return False
-        return bool(str(r.stdout or "").strip())
+        with open(path, "rb") as f:
+            data = f.read(188 * 64)
     except Exception:
-        # ffprobe 未能启动/超时不推翻结构校验结论，避免环境问题导致有效录制丢失。
+        return False
+    cnt = len(data) // 188
+    if cnt < 2:
+        return False
+    check = min(16, cnt)
+    for i in range(check):
+        if data[i * 188] != 0x47:
+            return False
+    pes_seen = 0
+    for i in range(cnt):
+        p = data[i * 188:(i + 1) * 188]
+        if len(p) < 188 or p[0] != 0x47:
+            return False
+        pusi = bool(p[1] & 0x40)
+        afc = (p[3] >> 4) & 0x03
+        off = 4
+        if afc & 0x02:
+            if off >= 188:
+                continue
+            off = 5 + p[4]
+        if pusi and (afc & 0x01) and off + 3 <= 188 and p[off:off + 3] == b"\x00\x00\x01":
+            pes_seen += 1
+    # 至少要有 2 个 TS 包；包数足够时要求看到合法 PES 起始（首包 PAT 不算）
+    return (pes_seen > 0) if cnt >= 8 else True
+
+
+def _flv_structure_usable(path):
+    """E8：校验 FLV 头 + 前若干 tag 结构与边界，不再只看固定 8KB 门槛。"""
+    try:
+        size = os.path.getsize(path)
+        if size < 9 + 4 + 11:
+            return False
+        with open(path, "rb") as f:
+            head = f.read(min(size, 512 * 1024))
+    except Exception:
+        return False
+    if len(head) < 9 or head[:3] != b"FLV":
+        return False
+    if head[3] > 1:
+        return False
+    try:
+        data_off = int.from_bytes(head[5:9], "big")
+    except Exception:
+        return False
+    if data_off < 9 or data_off + 11 > size:
+        return False
+    if data_off + 4 > len(head):
         return True
+    off = data_off + 4
+    tags = 0
+    has_av = False
+    while off + 11 <= size and tags < 16:
+        if off + 11 > len(head):
+            break
+        ttype = head[off]
+        if ttype not in (8, 9, 18):
+            return False
+        dsize = int.from_bytes(head[off + 1:off + 4], "big")
+        if off + 11 + dsize + 4 > size:
+            return False
+        if ttype in (8, 9):
+            has_av = True
+        off += 11 + dsize + 4
+        tags += 1
+    return tags >= 1 and has_av
 
 
 def recorded_output_usable(path, ffmpeg_path=""):
-    """判断直播空闲收尾时已落盘的文件是不是可用录制成品（拒绝残片、零填充与截断容器）。"""
+    """判断直播空闲收尾/同名覆盖时已落盘的文件是不是可用录制成品。
+
+    E8：按容器结构而不是固定字节数判断——MP4 顶层盒完整、TS 同步字节+PES、FLV 头/tag；
+    短小但有效的 2KB 级 MP4、12KB TS、7KB FLV 不再误拒；随后有 ffprobe/ffmpeg 时再探流，
+    拒绝 ftyp+moov+全零 mdat 之类伪结构。
+    """
     try:
         size = os.path.getsize(path)
     except Exception:
         return False
-    if size < 4096:
+    if size < 32:
         return False
     try:
         with open(path, "rb") as f:
-            head = f.read(96)
+            head = f.read(512)
     except Exception:
         return False
-    # ISO BMFF / MP4 / M4A：顶层盒必须边界完整，且包含 moov + mdat/moof；
-    # 不再接受「ftyp + 全零填充」这种伪 MP4，也不接受声明长度超出文件尾的截断 mdat。
-    if head[4:8] in (b"ftyp", b"styp"):
+    # ISO BMFF / MP4 / M4A：顶层盒必须边界完整，且包含 moov + mdat/moof
+    if len(head) >= 12 and head[4:8] in (b"ftyp", b"styp"):
         types = _mp4_top_level_types(path)
-        if "moov" in types and ("mdat" in types or "moof" in types):
-            return _ffprobe_usable(path, ffmpeg_path)
-        return False
-    # MPEG-TS：连续 5 个 188 字节包同步位
-    if head[:1] == b"\x47" and size >= 16 * 1024:
-        try:
-            with open(path, "rb") as f:
-                ok = True
-                for i in range(5):
-                    f.seek(i * 188)
-                    if f.read(1) != b"\x47":
-                        ok = False
-                        break
-            if ok:
-                return True
-        except Exception:
-            pass
-    if size < 8 * 1024:
-        return False
-    if head[:3] == b"FLV" or head[:4] == b"\x1aE\xdf\xa3" or head[:4] == b"OggS":
-        return True
-    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
-        return True
+        if not ("moov" in types and ("mdat" in types or "moof" in types)):
+            return False
+        return _media_probe_usable(path, ffmpeg_path)
+    # MPEG-TS：同步字节 + PES 结构
+    if head[:1] == b"\x47":
+        if not _ts_structure_usable(path):
+            return False
+        return _media_probe_usable(path, ffmpeg_path)
+    # FLV：头 + tag 结构
+    if head[:3] == b"FLV":
+        if not _flv_structure_usable(path):
+            return False
+        return _media_probe_usable(path, ffmpeg_path)
+    # Matroska / Ogg / WAV / ID3 / ADTS：至少满足最小容器头长度，再由可选探流校验
+    if head[:4] in (b"\x1aE\xdf\xa3", b"OggS"):
+        if size < 128:
+            return False
+        return _media_probe_usable(path, ffmpeg_path)
+    if head[:4] == b"RIFF" and len(head) >= 12 and head[8:12] == b"WAVE":
+        if size < 44:
+            return False
+        return _media_probe_usable(path, ffmpeg_path)
     if head[:3] == b"ID3":
-        return True
+        if size < 128:
+            return False
+        return _media_probe_usable(path, ffmpeg_path)
     if len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0:
-        return True
+        if size < 64:
+            return False
+        return _media_probe_usable(path, ffmpeg_path)
+    return False
+
+
+def _has_sensitive_headers(headers):
+    """请求头里是否存在跨源必须剥离的认证/自定义头（Cookie/Authorization/X-* 等）。"""
+    if not isinstance(headers, dict) or not headers:
+        return False
+    for k, v in headers.items():
+        name = clean_header_value(k)
+        if not name or not clean_header_value(v):
+            continue
+        low = name.lower()
+        if low in _SKIP_HEADERS or low == "accept-encoding":
+            continue
+        if not safe_headers.is_safe_cross_origin_header(low):
+            return True
     return False
 
 
@@ -790,21 +968,50 @@ def download(url, save_dir, save_name="", headers=None, proxy="", ffmpeg_path=""
     except Exception as e:
         return False, "", "无法创建临时目录：%s" % (e,)
     before_outputs = _snapshot_output_files(save_dir, save_name=save_name)
-    cmd = build_command(
-        exe, url, save_dir, save_name=save_name, headers=headers, proxy=proxy,
-        ffmpeg_path=ffmpeg_path, live=live, max_sec=max_sec, tmp_dir=use_tmp,
-        thread_count=thread_count, timeout=timeout, retry_count=retry_count,
-        extra_args=extra_args, pre_args=pre_args)
-    res = run_command(cmd, cancel_check=cancel_check, timeout=timeout_limit,
-                      on_line=on_line, popen=popen, large_confirm=large_confirm,
-                      confirm_threshold=confirm_threshold,
-                      work_dirs=[save_dir, use_tmp], idle_timeout=idle_timeout)
+    # E1：只要请求头里含认证/自定义头，就绝不能把原头通过 -H 交给外部 N_m3u8DL-RE。
+    # 改由本地安全网关承接真实请求，NMRE 只拿到本地地址和白名单安全头；
+    # 网关按目标 origin 逐跳裁剪，HLS 变体/分片/密钥/MAP 与 DASH MPD/分片全部走网关。
+    gateway = None
+    effective_url = str(url)
+    effective_headers = headers
+    effective_proxy = proxy
+    if _has_sensitive_headers(headers):
+        try:
+            from safe_stream_gateway import SafeStreamGateway
+            gateway = SafeStreamGateway(url, headers=headers, proxy=proxy,
+                                        timeout=max(10.0, float(timeout or 30)))
+            effective_url = gateway.start()
+            effective_headers = safe_headers.filter_cross_origin_headers(headers)
+            effective_proxy = ""
+        except Exception as e:
+            try:
+                if gateway is not None:
+                    gateway.stop()
+            except Exception:
+                pass
+            return False, "", "安全转发网关启动失败：%s" % (e,)
+    try:
+        cmd = build_command(
+            exe, effective_url, save_dir, save_name=save_name, headers=effective_headers,
+            proxy=effective_proxy, ffmpeg_path=ffmpeg_path, live=live, max_sec=max_sec,
+            tmp_dir=use_tmp, thread_count=thread_count, timeout=timeout,
+            retry_count=retry_count, extra_args=extra_args, pre_args=pre_args)
+        res = run_command(cmd, cancel_check=cancel_check, timeout=timeout_limit,
+                          on_line=on_line, popen=popen, large_confirm=large_confirm,
+                          confirm_threshold=confirm_threshold,
+                          work_dirs=[save_dir, use_tmp], idle_timeout=idle_timeout)
+    finally:
+        if gateway is not None:
+            try:
+                gateway.stop()
+            except Exception:
+                pass
     if res.get("idle_stopped"):
         # 直播空闲超时是“主播下播/断流”的正常收尾条件：只要已经录到可用的容器成品，
         # 就必须保留已录内容并返回成功，调用方随后会把它移动到保存目录（L1）。
         # 点播空闲超时、或直播只留下 16 字节残片/无 moov 的截断文件，仍按失败处理。
         if live:
-            _fp_idle = find_output_file(save_dir, save_name=save_name, min_bytes=4096,
+            _fp_idle = find_output_file(save_dir, save_name=save_name, min_bytes=1,
                                         before_snapshot=before_outputs)
             if _fp_idle and recorded_output_usable(_fp_idle, ffmpeg_path=ffmpeg_path):
                 return True, _fp_idle, ""
@@ -814,6 +1021,10 @@ def download(url, save_dir, save_name="", headers=None, proxy="", ffmpeg_path=""
     fp = find_output_file(save_dir, save_name=save_name, before_snapshot=before_outputs)
     if not fp:
         return False, "", "N_m3u8DL-RE 已退出但未找到输出文件"
+    # E8：同名旧文件被本次覆盖时，用容器结构/探流确认新内容确实可播放（允许新文件更小）
+    if before_outputs and os.path.abspath(fp) in before_outputs:
+        if not recorded_output_usable(fp, ffmpeg_path=ffmpeg_path):
+            return False, "", "N_m3u8DL-RE 覆盖后的输出文件校验未通过"
     return True, fp, ""
 
 
