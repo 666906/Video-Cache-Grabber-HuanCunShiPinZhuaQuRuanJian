@@ -175,7 +175,7 @@ class DoubaoParserTest(unittest.TestCase):
         response.raise_for_status.return_value = None
 
         with patch("requests.Session.get", return_value=response):
-            parser = DoubaoParser("https://www.doubao.com/thread/pure-text")
+            DoubaoParser("https://www.doubao.com/thread/pure-text")
 
     def test_music_sharing_extracts_audio_and_video(self):
         play_info_response = Mock(

@@ -2,7 +2,6 @@ import json
 import time
 import os
 import unittest
-import urllib.parse
 from unittest.mock import Mock, patch
 from media_parsers.parsers import douyin_parser as douyin_module
 from media_parsers.parsers.douyin_parser import DouyinParser
@@ -722,7 +721,7 @@ class DouyinParserTest(unittest.TestCase):
         mock_resp = Mock(status_code=200, text=json.dumps(feed_payload))
         mock_resp.json.return_value = feed_payload
 
-        with patch("requests.Session.get", return_value=mock_resp) as mock_get:
+        with patch("requests.Session.get", return_value=mock_resp):
             with patch.object(DouyinParser, "_request_api_with_retry") as mock_web_api:
                 parser = DouyinParser(f"https://www.douyin.com/video/{aweme_id}")
                 self.assertIsNotNone(parser.data)

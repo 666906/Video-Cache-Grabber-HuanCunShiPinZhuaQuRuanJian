@@ -5,7 +5,6 @@ import json
 import os
 import sys
 import threading
-import time
 import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 

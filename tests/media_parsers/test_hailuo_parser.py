@@ -46,7 +46,7 @@ class HailuoParserTest(unittest.TestCase):
         response = Mock(text=html_text)
         response.raise_for_status.return_value = None
 
-        with patch("requests.Session.get", return_value=response) as get:
+        with patch("requests.Session.get", return_value=response):
             parser = HailuoParser("https://hailuoai.com/share/ai-video/enbrdg0JlAen?source-scene=shared")
 
         self.assertIsNone(parser.get_title_content())

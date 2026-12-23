@@ -222,7 +222,7 @@ class JimengParserTest(unittest.TestCase):
             },
         }
 
-        with patch("requests.Session.get", return_value=page_response) as get:
+        with patch("requests.Session.get", return_value=page_response):
             with patch("requests.Session.post", return_value=api_response) as post:
                 parser = JimengParser("https://jimeng.jianying.com/s/Mx2zJtLMG9A/?t=210")
 
@@ -262,7 +262,7 @@ class JimengParserTest(unittest.TestCase):
         redirect_response.raise_for_status.return_value = None
 
         with patch("requests.Session.get", return_value=redirect_response):
-            with patch("requests.Session.post", side_effect=[get_item_fail, campaign_succ]) as post:
+            with patch("requests.Session.post", side_effect=[get_item_fail, campaign_succ]):
                 parser = JimengParser("https://jimeng.jianying.com/s/fallback_link")
 
         self.assertEqual(parser.get_real_video_url(), "https://video.example.com/fallback.mp4")

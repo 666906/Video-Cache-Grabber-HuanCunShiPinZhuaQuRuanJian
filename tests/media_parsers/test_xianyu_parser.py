@@ -25,7 +25,7 @@ class XianyuParserTest(unittest.TestCase):
 
         url = "https://e.tb.cn/h.87fj9SNrqHW8kfC?tk=y1E5Tb4wkGd"
         with patch("requests.Session.get", return_value=page_resp):
-            parser = XianyuParser(url)
+            XianyuParser(url)
 
     def test_parses_goofish_item_id_url(self):
         page_resp = Mock()

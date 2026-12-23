@@ -1,6 +1,5 @@
-import json
 import unittest
-from unittest.mock import patch, Mock
+from unittest.mock import patch
 
 from media_parsers.parsers.dewu_parser import DewuParser
 

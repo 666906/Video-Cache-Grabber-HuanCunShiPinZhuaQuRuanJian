@@ -1,6 +1,4 @@
-import json
 import unittest
-import urllib.parse
 from unittest.mock import patch
 
 from media_parsers.parsers.douyin_parser import DouyinParser
