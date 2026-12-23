@@ -38,6 +38,28 @@
 - **v5.0.0 新增功能启发说明（仍非代码出处，未复制源代码）**：清晰度/编码上限选择与自定义格式、HLS 主清单选流与 DRM 识别、DASH(MPD) 修复器、深度嗅探域名扩展/自动注入/JSON 嵌套清洗、MediaRecorder 分片上传、公众号/音乐页/图集兜底、CLI/本地 API/MCP 与批量重试，仅参考 cat-catch（GPL-3.0）、res-downloader（Apache-2.0）、N_m3u8DL-RE（MIT）、yt-dlp（Unlicense）等同类工具的公开行为与格式规范；相关新增代码（`src/format_policy.py`、`src/dash_repair.py`、`src/alt_media.py`、`src/vc_cli.py`、`src/vc_api.py`、`src/vc_mcp.py` 及 `app_core.py`/`browser_worker.py`/`browser_addon.py`/`hls_repair.py`/`douyin_helper.py` 的改动）均为独立编写，未移植、复制或改写其源代码；猫抓仍不在本项目代码来源列表中。
 - 如相关项目作者认为声明方式需要调整，请通过仓库 Issue 联系维护者修改。
 
+## v5.3.0 新增第三方代码、二进制与依赖
+
+v5.3.0 将以下项目直接纳入源码或 Windows 便携运行时；各项目的版权与许可归其原作者所有，许可原文已保存在 `licenses/` 目录。
+
+| 项目 | 作者/仓库 | 许可 | 本项目使用方式 | 许可文本 |
+|---|---|---|---|---|
+| media-parser | ucmao / https://github.com/ucmao/media-parser | MIT | **代码移植**：`src/media_parsers/` 移植上游全部 49 个解析器（覆盖 50 个中文平台）及必要支持模块（base_parser、parser_factory、parser_transport、cookie_manager、hongguo_protocol、web_fetcher、html_video_extractor、general_constants、business_config.json、signer JS 与脚本）；`tests/media_parsers/` 迁移上游 49 个解析器测试与夹具；`src/media_parser_bridge.py` 为独立新增桥接层（解析结果映射、显式代理解析上下文、Cookie 注入、直链流式下载、HLS/DASH 交由 N_m3u8DL-RE）；`src/app_core.py` 在链接下载所有既有路径未命中后调用该桥接层 | `licenses/media-parser-LICENSE.txt` |
+| N_m3u8DL-RE | nilaoda / https://github.com/nilaoda/N_m3u8DL-RE | MIT | **官方二进制**：便携 runtime 内置 `N_m3u8DL-RE.exe`（v0.6.0-beta 官方 win-x64 release，未修改）；`src/nmre_engine.py` 为其命令行封装（参数构造、输出探测、取消/超时/空闲看门狗、大文件确认），作为 HLS/DASH/直播第二引擎兜底；v4.6.0 起的功能启发声明继续有效 | `licenses/N_m3u8DL-RE-LICENSE.txt` |
+| quickjs-ng | quickjs-ng / https://github.com/quickjs-ng/quickjs | MIT | **官方二进制**：便携 runtime 内置 `qjs.exe`（v0.18.0 官方 `qjs-windows-x86_64.exe`，未修改），供 yt-dlp 通过 `--js-runtimes quickjs:<完整路径>` 解 YouTube 等 JS 挑战；`src/ytdlp_runtime.py` 只做本地探测与参数拼接 | `licenses/quickjs-ng-LICENSE.txt` |
+| yt-dlp-ejs | yt-dlp/ejs / https://github.com/yt-dlp/ejs | Unlicense（内置 meriyah / astring 分别为 ISC / MIT） | **PyPI 原包**：便携 runtime 安装 `yt-dlp-ejs==0.9.0`（未修改），yt-dlp 2026.12.12 的 YouTube JS 挑战脚本运行时 | `licenses/yt-dlp-ejs-UNLICENSE.txt`、`licenses/yt-dlp-ejs-THIRD-PARTY.txt` |
+| mini-racer | bpcreech / https://github.com/bpcreech/PyMiniRacer | ISC | **PyPI 原包**：便携 runtime 安装 `mini-racer==0.12.4`（未修改），供 media-parser 的抖音 a_bogus / 拼多多 anti-content / 腾讯频道 WAF 脚本执行；缺失时相关平台优雅降级 | `licenses/mini-racer-LICENSE.txt`、`licenses/mini-racer-AUTHORS.md` |
+
+其余随便携 runtime 新增安装的 PyPI 包均为官方发行包原样安装、未修改源码，其版权与许可原文随各自 `.dist-info` 一并保留：`requests 2.34.2`（Apache-2.0）、`urllib3 2.8.0`（MIT）、`curl-cffi 0.17.0`（MIT）、`websockets 17.4`（BSD-3-Clause）、`beautifulsoup4 4.15.0`（MIT）、`soupsieve 4.1.6`（MIT）、`lxml 6.2.1`（BSD-3-Clause）、`pycryptodome 3.20.0`（BSD-2-Clause / Public Domain）、`charset-normalizer 3.5.3`（MIT）、`idna 3.22`（BSD-3-Clause）；`yt-dlp 2026.12.12` 与 `yt-dlp-ejs 0.9.0` 为 Unlicense（yt-dlp-ejs 内置的 meriyah / astring 分别采用 ISC / MIT，见 `licenses/yt-dlp-ejs-THIRD-PARTY.txt`）。**`mutagen` 未被打包或声明为依赖**：其许可证为 GPL-2.0-or-later，与本项目仅纳入宽松许可（MIT / Apache-2.0 / BSD / Unlicense / ISC）的策略不兼容；yt-dlp 将其作为可选 extra，缺失不影响下载，自带后处理保持原行为。`PySide6-Essentials`、`mitmproxy` 等既有权重组件沿用其原发行许可。
+
+### media-parser 移植修改说明（MIT 许可要求保留版权与许可声明）
+
+- `src/media_parsers/` 由上游 `src/parsers/`（49 个解析器与 `base_parser.py`）、`src/parser_factory.py`、`src/utils/{parser_transport,cookie_manager,hongguo_protocol,proxy_manager}.py`、`configs/{general_constants,logging_config}.py`、`configs/business_config.json`、`utils/{web_fetcher,html_video_extractor}.py`、`utils/signer/**` 复制并展平为独立命名空间；
+- 仅将模块导入路径改为 `media_parsers.*`；移除上游 Web 后端依赖（Flask、数据库、代理池服务端）：`cookie_manager` 优先读取调用方通过 `with_platform_cookies` 注入的上下文 Cookie（仍兼容原环境变量），`logging_config` 不再创建日志文件或修改 root logger，`general_constants` 从同目录读取 `business_config.json`，`hongguo_protocol` 设备缓存目录优先取环境变量 `DY_MEDIA_PARSER_CACHE_DIR`（主程序指向用户数据目录）；
+- `py_mini_racer` 改为可选/延迟加载：缺失时相关解析器仍可导入，仅 JS 签名返回空或抛出可读错误；
+- 上游 49 个解析器测试与 `live_parser_samples.json` 迁移至 `tests/media_parsers/`，仅同步导入与单元测试 patch 路径，未修改测试断言；
+- 未改动任何上游解析器的平台解析业务逻辑；新增的 `src/media_parser_bridge.py`、`_media_parser_link_fallback` 与 `src/app_core.py` 兜底接入为独立编写代码（MIT 许可下可自由使用）。
+
 ## 非商业声明
 
-本仓库整体仍按根目录 `LICENSE`（Non-Commercial License）分发；上述第三方代码同时受其原许可（Apache-2.0 / MIT / Unlicense）约束。
+本仓库整体仍按根目录 `LICENSE`（Non-Commercial License）分发；上述第三方代码同时受其原许可（Apache-2.0 / MIT / BSD / ISC / Unlicense）约束。

@@ -44,6 +44,18 @@ import i18n as _i18n
 import proxy_policy as _proxy_policy
 import site_registry as _site_registry
 try:
+    import ytdlp_runtime as _ytdlp_runtime
+except Exception:
+    _ytdlp_runtime = None
+try:
+    import nmre_engine as _nmre_engine
+except Exception:
+    _nmre_engine = None
+try:
+    import media_parser_bridge as _media_parser_bridge
+except Exception:
+    _media_parser_bridge = None
+try:
     import site_extractors as _site_extractors
 except Exception:
     _site_extractors = None
@@ -278,6 +290,11 @@ def _localappdata():
 DATA_DIR = os.path.abspath(os.environ.get("DY_DATA_DIR") or os.path.join(_localappdata(), "DouyinVideoHelper"))
 CONFIG = os.path.join(DATA_DIR, "config.json")
 CAPTURE_ROOT = os.path.abspath(os.environ.get("DY_CAPTURE_ROOT") or os.path.join(DATA_DIR, "capture"))
+try:
+    os.environ.setdefault("DY_MEDIA_PARSER_CACHE_DIR",
+                      os.path.join(os.path.dirname(CAPTURE_ROOT), "media_parser"))
+except Exception:
+    pass
 FEATURE_FLAGS_FILE = os.path.join(CAPTURE_ROOT, "feature_flags.json")
 RUNTIME_SETTINGS = os.path.join(CAPTURE_ROOT, "runtime_settings.json")
 TLS_RULES_FILE = os.path.join(CAPTURE_ROOT, "tls_passthrough.txt")
@@ -7701,6 +7718,13 @@ def build_ytdlp_args(url, cfg, out_dir, proxy="", cookie_jar="", unique_names=Fa
         # v4.5.0：主通道失败后读取 Edge/Chrome 登录态重试（youtube / reddit / tumblr / vimeo 等
         # 需要登录 Cookie 的站点）。yt-dlp 自行解密并只在本进程内使用，不写入任务目录。
         args += ["--cookies-from-browser", str(cookies_from_browser)]
+    # v5.3.0：把便携 runtime 自带的 QuickJS-ng（或用户指定的 Deno/Node）交给 yt-dlp，
+    # 用于 YouTube 等站点的 JS 挑战求解（EJS）；没找到时不追加，保持旧行为。
+    if _ytdlp_runtime is not None:
+        try:
+            args += _ytdlp_runtime.js_runtime_args(runtime_dir=RUNTIME)
+        except Exception:
+            pass
     args.append(url)
     return args
 
@@ -8235,6 +8259,524 @@ def _postprocess_playlist_extras(files, url, cfg, on_line=None, cancel_event=Non
     return out, "\n".join(notes)
 
 
+def _nmre_link_fallback(url, cfg, on_line=None, on_progress=None, cancel_event=None,
+                        proc_holder=None):
+    """v5.3.0：HLS/DASH 直链的第二引擎兜底（N_m3u8DL-RE；仅 yt-dlp 失败后调用）。
+
+    返回 (成品文件路径, 错误文本)。严格遵守主流程规则：取消信号、大文件确认（暂停→弹窗→恢复/终止）、
+    代理策略（解析失败不静默直连）、直播限时（live_record_minutes）、产物校验与临时目录清理。
+    """
+    if _nmre_engine is None:
+        return "", ""
+    try:
+        exe = _nmre_engine.find_nmre(runtime_dir=RUNTIME, engine_dir=ENGINE)
+    except Exception:
+        exe = ""
+    if not exe:
+        return "", ""
+    try:
+        _kind = _nmre_engine.media_kind(url)
+    except Exception:
+        _kind = ""
+    if not _kind:
+        return "", ""
+    lg = _norm_language((cfg or {}).get("language", "zh"))
+    if (cancel_event is not None and cancel_event.is_set()) or shutdown_requested():
+        return "", "已取消下载"
+    ffmpeg = FFMPEG if os.path.isfile(FFMPEG) else ""
+    if not ffmpeg:
+        return "", ""
+    out_dir = (cfg or {}).get("link_dir") or "."
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except Exception as e:
+        return "", "无法创建链接下载目录：%r" % (e,)
+    try:
+        before = set(os.listdir(out_dir))
+    except Exception:
+        before = set()
+    tmp_root = ""
+    try:
+        try:
+            proxy, perr = resolve_link_proxy(url, cfg or {})
+        except Exception as e:
+            return "", "解析代理配置失败：%r" % (e,)
+        if perr:
+            return "", perr
+        hdr = {}
+        try:
+            hdr.update(_link_auth_headers(url, cfg))
+        except Exception:
+            pass
+        try:
+            _ck = _link_cookie_header_cfg(url, cfg)
+            if _ck:
+                hdr["Cookie"] = _ck
+        except Exception:
+            pass
+        # 直播/点播判定：轻量拉取清单；拿不到时按点播处理（取消仍可终止）
+        is_live = False
+        try:
+            is_live = bool(_nmre_engine.manifest_is_live(url, headers=hdr, proxy=proxy, timeout=8.0))
+        except Exception:
+            is_live = False
+        live_min = -1
+        max_sec = 0
+        if is_live:
+            try:
+                live_min = int((cfg or {}).get("live_record_minutes", -1))
+            except Exception:
+                live_min = -1
+            if live_min == 0:
+                return "", ""
+            if live_min > 0:
+                max_sec = live_min * 60
+        try:
+            _u = urllib.parse.urlparse(url)
+            _raw_base = urllib.parse.unquote(os.path.basename(_u.path or ""))
+            _raw_base = os.path.splitext(_raw_base)[0]
+            _title = (_raw_base or (_u.hostname or "") or url)[:120]
+            _site = _u.hostname or ""
+        except Exception:
+            _title, _site = url[:120], ""
+        tmp_root = os.path.join(out_dir, ".nmre_tmp_%d_%d" % (os.getpid(), int(time.time() * 1000)))
+        save_dir = os.path.join(tmp_root, "out")
+        tmp_dir = os.path.join(tmp_root, "tmp")
+        os.makedirs(save_dir, exist_ok=True)
+        os.makedirs(tmp_dir, exist_ok=True)
+        if on_line:
+            try:
+                on_line(_i18n.pick(
+                    lg, "yt-dlp 未成功，尝试 N_m3u8DL-RE 兜底下载…",
+                    "yt-dlp failed; trying N_m3u8DL-RE fallback…"))
+            except Exception:
+                pass
+        lc_state = {"allowed": False}
+        thr = 0
+        if _download_confirm is not None:
+            try:
+                thr = int(_download_confirm.threshold_bytes())
+            except Exception:
+                thr = 0
+
+        def _lc_confirm(proc, size):
+            if _download_confirm is None or lc_state["allowed"]:
+                return True, ""
+            try:
+                if not _download_confirm.needs_confirm(int(size or 0)):
+                    lc_state["allowed"] = True
+                    return True, ""
+            except Exception:
+                return True, ""
+            if on_line:
+                try:
+                    on_line(_i18n.pickf(
+                        lg, "检测到文件约 {s}（超过 {lim}），等待确认是否继续下载…",
+                        "File is about {s} (over {lim}); waiting for confirmation…",
+                        s=_download_confirm.format_size(int(size or 0)),
+                        lim=_download_confirm.threshold_text()))
+                except Exception:
+                    pass
+            try:
+                _allow, _why = _download_confirm.maybe_pause_and_confirm(
+                    proc, int(size or 0), title=_title, site=_site, kind="link",
+                    cancel_event=cancel_event)
+            except Exception:
+                return True, ""
+            if _allow:
+                lc_state["allowed"] = True
+                return True, ""
+            return False, _download_confirm.declined_message(int(size or 0), _why)
+
+        def _popen(cmd, **kw):
+            return _spawn_process(cmd, track=proc_holder, kind="download", **kw)
+
+        def _cancel_check():
+            return bool((cancel_event is not None and cancel_event.is_set())
+                        or shutdown_requested())
+
+        _ok_nm, _fp_nm, _err_nm = _nmre_engine.download(
+            url, save_dir, save_name="nmre_out", headers=hdr, proxy=proxy, ffmpeg_path=ffmpeg,
+            live=is_live, max_sec=max_sec, tmp_dir=tmp_dir,
+            thread_count=1 if is_live else 6, timeout=30, retry_count=3,
+            idle_timeout=120 if is_live else 0,
+            nmre_path=exe, popen=_popen, cancel_check=_cancel_check,
+            timeout_limit=(max_sec + 180.0) if (is_live and max_sec > 0) else None,
+            large_confirm=_lc_confirm, confirm_threshold=thr)
+        if (cancel_event is not None and cancel_event.is_set()) or shutdown_requested():
+            return "", "已取消下载"
+        if not _ok_nm or not _fp_nm or not os.path.isfile(_fp_nm):
+            return "", str(_err_nm or "")
+        ext = os.path.splitext(_fp_nm)[1].lower() or ".mp4"
+        if ext not in (".mp4", ".mkv", ".ts", ".m4a", ".flv", ".webm"):
+            ext = ".mp4"
+        base = sanitize_filename(_title, 80)
+        if not base or base == "视频":
+            base = sanitize_filename(_site or "视频", 60)
+        dest = os.path.join(out_dir, base + ext)
+        if os.path.basename(dest) in before or os.path.exists(dest):
+            for _i in range(1, 1000):
+                _cand = os.path.join(out_dir, "%s_%d%s" % (base, _i, ext))
+                if os.path.basename(_cand) not in before and not os.path.exists(_cand):
+                    dest = _cand
+                    break
+        try:
+            shutil.move(_fp_nm, dest)
+        except Exception as e:
+            return "", "保存 N_m3u8DL-RE 产物失败：%r" % (e,)
+        try:
+            _sz = os.path.getsize(dest)
+        except Exception:
+            _sz = 0
+        if _sz < 30 * 1024 or _is_non_media_payload(dest):
+            try:
+                os.remove(dest)
+            except Exception:
+                pass
+            return "", "N_m3u8DL-RE 兜底产物校验失败"
+        try:
+            append_download_history({"site": _site, "title": os.path.basename(dest), "file": dest,
+                                     "bytes": _sz, "kind": "live" if is_live else "link", "url": url})
+        except Exception:
+            pass
+        if on_progress:
+            try:
+                on_progress(100.0)
+            except Exception:
+                pass
+        if on_line:
+            try:
+                on_line("FILE:" + dest)
+            except Exception:
+                pass
+        return dest, ""
+    except Exception as e:
+        return "", "N_m3u8DL-RE 兜底异常：%r" % (e,)
+    finally:
+        try:
+            if isinstance(proc_holder, dict):
+                proc_holder.pop("proc", None)
+        except Exception:
+            pass
+        if tmp_root:
+            try:
+                if _nmre_engine is not None:
+                    _nmre_engine.remove_tree(tmp_root)
+                else:
+                    shutil.rmtree(tmp_root, ignore_errors=True)
+            except Exception:
+                pass
+
+
+def _media_parser_link_fallback(url, cfg, on_line=None, on_progress=None,
+                                cancel_event=None, proc_holder=None):
+    """v5.3.0：media-parser（MIT 移植）中文平台解析兜底。
+
+    仅在常规下载、N_m3u8DL-RE 直链兜底、非标准媒体适配都未命中后调用。
+    返回 (ok, message, first_file)；未识别平台时静默返回 (False, "", "")。
+    严格沿用主流程规则：显式代理策略、1GB 大文件确认、取消、磁盘空间检查、产物校验、
+    后处理与下载历史。
+    """
+    if _media_parser_bridge is None:
+        return False, "", ""
+    try:
+        if not _media_parser_bridge.available():
+            return False, "", ""
+        _plat = _media_parser_bridge.detect_platform(url)
+        if not _plat:
+            return False, "", ""
+    except Exception:
+        return False, "", ""
+    lg = _norm_language((cfg or {}).get("language", "zh"))
+    if (cancel_event is not None and cancel_event.is_set()) or shutdown_requested():
+        return False, "", ""
+    out_dir = (cfg or {}).get("link_dir") or "."
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except Exception as e:
+        return False, "无法创建链接下载目录：%r" % (e,), ""
+    try:
+        before = set(os.listdir(out_dir))
+    except Exception:
+        before = set()
+    try:
+        proxy, perr = resolve_link_proxy(url, cfg or {})
+    except Exception as e:
+        return False, "解析代理配置失败：%r" % (e,), ""
+    if perr:
+        return False, perr, ""
+    hdr = {"Referer": url}
+    try:
+        hdr.update(_link_auth_headers(url, cfg))
+    except Exception:
+        pass
+    _ck = ""
+    try:
+        _ck = _link_cookie_header_cfg(url, cfg) or ""
+    except Exception:
+        _ck = ""
+    if _ck:
+        hdr["Cookie"] = _ck
+    try:
+        if on_line:
+            on_line(_i18n.pickf(
+                lg, "常规下载未命中，尝试 media-parser 中文平台解析（{p}）…",
+                "Regular download missed; trying media-parser platform parser ({p})…",
+                p=_plat))
+    except Exception:
+        pass
+    try:
+        res = _media_parser_bridge.parse_url(url, proxy=proxy, cookie=_ck, timeout=30.0)
+    except Exception as e:
+        res = {"ok": False, "skipped": False, "error": "解析异常：%r" % (e,)}
+    if not res.get("ok"):
+        if res.get("skipped"):
+            return False, "", ""
+        return False, str(res.get("error") or "media-parser 未解析到媒体"), ""
+    if (cancel_event is not None and cancel_event.is_set()) or shutdown_requested():
+        return False, "已取消下载", ""
+    items = _media_parser_bridge.plan_items(res)
+    if not items:
+        return False, str(res.get("error") or "media-parser 未解析到可下载媒体"), ""
+    _title = str(res.get("title") or res.get("desc") or _plat or "视频")
+    base = sanitize_filename(_title, 80)
+    base = re.sub(r"(?i)\.(mp4|mov|mkv|webm|flv|m4v|ts|m4a|mp3|aac|jpg|jpeg|png|webp|gif)$", "", base).strip(" .") or "视频"
+    ffmpeg = FFMPEG if os.path.isfile(FFMPEG) else ""
+    nmre_path = ""
+    if _nmre_engine is not None:
+        try:
+            nmre_path = _nmre_engine.find_nmre(runtime_dir=RUNTIME, engine_dir=ENGINE) or ""
+        except Exception:
+            nmre_path = ""
+    tmp_root = os.path.join(out_dir, ".mp_tmp_%d_%d" % (os.getpid(), int(time.time() * 1000)))
+    save_dir = os.path.join(tmp_root, "out")
+    tmp_dir = os.path.join(tmp_root, "tmp")
+    try:
+        os.makedirs(save_dir, exist_ok=True)
+        os.makedirs(tmp_dir, exist_ok=True)
+    except Exception as e:
+        return False, "无法创建 media-parser 临时目录：%r" % (e,), ""
+    lc_state = {"allowed": False}
+    thr = 0
+    if _download_confirm is not None:
+        try:
+            thr = int(_download_confirm.threshold_bytes())
+        except Exception:
+            thr = 0
+
+    def _lc_confirm(proc, size):
+        if _download_confirm is None or lc_state["allowed"]:
+            return True, ""
+        try:
+            if not _download_confirm.needs_confirm(int(size or 0)):
+                lc_state["allowed"] = True
+                return True, ""
+        except Exception:
+            return True, ""
+        try:
+            if on_line:
+                on_line(_i18n.pickf(
+                    lg, "检测到文件约 {s}（超过 {lim}），等待确认是否继续下载…",
+                    "File is about {s} (over {lim}); waiting for confirmation…",
+                    s=_download_confirm.format_size(int(size or 0)),
+                    lim=_download_confirm.threshold_text()))
+        except Exception:
+            pass
+        try:
+            _allow, _why = _download_confirm.maybe_pause_and_confirm(
+                proc, int(size or 0), title=_title[:80], site=_plat, kind="link",
+                cancel_event=cancel_event)
+        except Exception:
+            return True, ""
+        if _allow:
+            lc_state["allowed"] = True
+            return True, ""
+        return False, _download_confirm.declined_message(int(size or 0), _why)
+
+    def _popen(cmd, **kw):
+        return _spawn_process(cmd, track=proc_holder, kind="download", **kw)
+
+    def _cancel_check():
+        return bool((cancel_event is not None and cancel_event.is_set())
+                    or shutdown_requested())
+
+    files = []
+    errs = []
+    notes = []
+    try:
+        n = len(items)
+        for idx, it in enumerate(items):
+            if _cancel_check():
+                return False, "已取消下载", ""
+            if it.get("kind") == "video" and _nmre_engine is not None:
+                _is_stream = False
+                try:
+                    _is_stream = bool(_nmre_engine.is_hls_or_dash_url(it["url"]))
+                except Exception:
+                    _is_stream = False
+                if _is_stream:
+                    _live = False
+                    try:
+                        _live = bool(_nmre_engine.manifest_is_live(
+                            it["url"], headers=hdr, proxy=proxy, timeout=8.0))
+                    except Exception:
+                        _live = False
+                    if _live:
+                        try:
+                            _lmin = int((cfg or {}).get("live_record_minutes", -1))
+                        except Exception:
+                            _lmin = -1
+                        if _lmin == 0:
+                            notes.append("直播录制已关闭，已跳过直播流")
+                            continue
+                        it = dict(it)
+                        it["_live"] = True
+                        it["_max_sec"] = (_lmin * 60) if _lmin > 0 else 0
+            save_name = base if n == 1 else "%s_%d" % (base, idx + 1)
+            _is_live_item = bool(it.get("_live"))
+            _max_sec = int(it.get("_max_sec") or 0)
+            _cb = None
+            if on_progress:
+                def _progress_cb(frac, _i=idx, _n=n, _func=on_progress):
+                    try:
+                        _func((_i + float(frac or 0)) * 100.0 / max(1, _n))
+                    except Exception:
+                        pass
+                _cb = _progress_cb
+            try:
+                _ok, _fp, _err = _media_parser_bridge.download_media_item(
+                    it["url"], save_dir, save_name, kind=it.get("kind", "video"),
+                    headers=hdr, proxy=proxy, ffmpeg_path=ffmpeg, nmre_path=nmre_path,
+                    tmp_dir=tmp_dir, cancel_check=_cancel_check, on_progress=_cb,
+                    timeout=30.0, large_confirm=_lc_confirm, confirm_threshold=thr,
+                    nmre_popen=_popen, live=_is_live_item, max_sec=_max_sec)
+            except Exception as e:
+                _ok, _fp, _err = False, "", "media-parser 下载异常：%r" % (e,)
+            if _cancel_check():
+                return False, "已取消下载", ""
+            if not _ok or not _fp or not os.path.isfile(_fp):
+                _emsg = str(_err or "下载失败")
+                if any(_tok in _emsg for _tok in ("等待用户确认", "用户取消下载", "已取消", "磁盘空间不足",
+                                                   "不允许", "拦截")):
+                    return False, _emsg, ""
+                errs.append("%s：%s" % (it.get("kind", "video"), _emsg[:160]))
+                continue
+            _ext = os.path.splitext(_fp)[1].lower()
+            if _ext not in (".mp4", ".mkv", ".ts", ".m4a", ".flv", ".webm", ".mp3",
+                            ".aac", ".ogg", ".wav", ".flac", ".jpg", ".jpeg", ".png",
+                            ".webp", ".gif", ".avif", ".bmp"):
+                _ext = {"video": ".mp4", "audio": ".m4a", "image": ".jpg"}.get(it.get("kind"), ".mp4")
+            dest = os.path.join(out_dir, save_name + _ext)
+            if os.path.basename(dest) in before or os.path.exists(dest):
+                for _i in range(1, 1000):
+                    _cand = os.path.join(out_dir, "%s_%d%s" % (save_name, _i, _ext))
+                    if os.path.basename(_cand) not in before and not os.path.exists(_cand):
+                        dest = _cand
+                        break
+            try:
+                shutil.move(_fp, dest)
+            except Exception as e:
+                errs.append("保存解析产物失败：%r" % (e,))
+                continue
+            try:
+                _sz = os.path.getsize(dest)
+            except Exception:
+                _sz = 0
+            _kind = it.get("kind", "video")
+            _valid = False
+            if _kind == "image":
+                try:
+                    _valid = _sz > 0 and bool(_media_parser_bridge.looks_like_image(dest))
+                except Exception:
+                    _valid = _sz > 0
+            elif _kind == "audio":
+                _valid = _sz >= 5 * 1024 and not _is_non_media_payload(dest)
+            else:
+                _valid = _sz >= 30 * 1024 and not _is_non_media_payload(dest)
+            if not _valid:
+                try:
+                    os.remove(dest)
+                except Exception:
+                    pass
+                errs.append("解析产物校验失败（%s）" % _kind)
+                continue
+            files.append(dest)
+            before.add(os.path.basename(dest))
+        if not files:
+            if notes and not errs:
+                return False, "；".join(notes)[:300], ""
+            _em = "；".join(errs)[:300] if errs else "未获取到可下载文件"
+            if notes:
+                _em = (_em + "；" + "；".join(notes))[:300]
+            return False, _em, ""
+        # 后处理（转码/抽音频/元数据/封面/字幕等设置）与下载历史
+        final_files = []
+        pp_notes = []
+        for _fp in files:
+            _nfp = _fp
+            try:
+                _nf2, _pnote = _apply_link_postprocess(
+                    _fp, url, cfg or {}, on_line=on_line, cancel_event=cancel_event)
+                if _nf2 and os.path.isfile(_nf2):
+                    _nfp = _nf2
+                if _pnote:
+                    pp_notes.append(_pnote)
+            except Exception as _pe:
+                pp_notes.append("后处理异常（保留原文件）：" + repr(_pe)[:100])
+            if _nfp not in final_files and os.path.isfile(_nfp):
+                final_files.append(_nfp)
+        if not final_files:
+            return False, "解析产物后处理失败", ""
+        for _fp in final_files:
+            try:
+                _sz = os.path.getsize(_fp)
+            except Exception:
+                _sz = 0
+            try:
+                append_download_history({
+                    "site": _plat, "title": os.path.basename(_fp), "file": _fp,
+                    "bytes": _sz, "kind": "link", "url": url})
+            except Exception:
+                pass
+            if on_line:
+                try:
+                    on_line("FILE:" + _fp)
+                except Exception:
+                    pass
+        if on_progress:
+            try:
+                on_progress(100.0)
+            except Exception:
+                pass
+        _msg = _i18n.pickf(
+            lg, "下载完成（media-parser 中文平台解析兜底，共 {n} 个文件）",
+            "Download complete ({n} files via media-parser fallback)",
+            n=len(final_files))
+        _extra = []
+        if errs:
+            _extra.append("部分条目失败：" + "；".join(errs)[:160])
+        if notes:
+            _extra.extend(notes)
+        if pp_notes:
+            _extra.extend(pp_notes)
+        if _extra:
+            _msg = (_msg + "\n" + "\n".join(_extra)).strip()[:900]
+        return True, _msg, final_files[0]
+    finally:
+        try:
+            if isinstance(proc_holder, dict):
+                proc_holder.pop("proc", None)
+        except Exception:
+            pass
+        try:
+            if _nmre_engine is not None:
+                _nmre_engine.remove_tree(tmp_root)
+            else:
+                shutil.rmtree(tmp_root, ignore_errors=True)
+        except Exception:
+            pass
+
+
 def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=None, proc_holder=None):
     """下载一个链接（阻塞，必须在后台线程调用）。返回 (ok, message, filepath)。
     v4.2.0：每次下载生成独立的临时 Cookie jar（只含该站关联域），结束后立即删除。"""
@@ -8268,6 +8810,42 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
                 fp = _pp_fp
             if _pp_note:
                 msg = ((msg or "") + "\n" + _pp_note).strip()[:900]
+        # v5.3.0：HLS/DASH 直链 yt-dlp 失败后的第二引擎兜底（N_m3u8DL-RE，仅内置可用时生效）
+        if (not ok and _nmre_engine is not None
+                and not (cancel_event is not None and cancel_event.is_set())
+                and not shutdown_requested()):
+            _nm_msg_s = str(msg or "")
+            _nm_skip = any(_tok in _nm_msg_s for _tok in (
+                "已取消", "用户取消", "等待用户确认", "等待确认", "拦截", "Blocked by the site filter",
+                "磁盘空间不足", "代理配置失败", "缺少 yt-dlp", "DRM", "Cancelled", "Canceled"))
+            if not _nm_skip:
+                try:
+                    _nm_fp, _nm_err = _nmre_link_fallback(
+                        url, cfg or {}, on_line=on_line, on_progress=on_progress,
+                        cancel_event=cancel_event, proc_holder=proc_holder)
+                except Exception as _nm_ex:
+                    _nm_fp, _nm_err = "", ("N_m3u8DL-RE 兜底异常：" + repr(_nm_ex)[:120])
+                if _nm_fp and os.path.isfile(_nm_fp):
+                    ok, fp = True, _nm_fp
+                    _nm_lg = _norm_language((cfg or {}).get("language", "zh"))
+                    msg = _i18n.pick(_nm_lg, "下载完成（N_m3u8DL-RE 兜底）",
+                                     "Download complete (via N_m3u8DL-RE fallback)")
+                    # 与主路径一致：成功后执行后处理（转码/抽音频/元数据等设置）
+                    try:
+                        _pp2_fp, _pp2_note = _apply_link_postprocess(
+                            fp, url, cfg or {}, on_line=on_line, cancel_event=cancel_event)
+                        if _pp2_fp:
+                            fp = _pp2_fp
+                        if _pp2_note:
+                            msg = ((msg or "") + "\n" + _pp2_note).strip()[:900]
+                    except Exception:
+                        pass
+                elif _nm_err:
+                    msg = ((msg or "") + "\nN_m3u8DL-RE 兜底：" + str(_nm_err)).strip()[:900]
+                    if (cancel_event is not None and cancel_event.is_set()):
+                        ok, msg, fp = False, _i18n.pick(
+                            _norm_language((cfg or {}).get("language", "zh")),
+                            "已取消", "Cancelled"), ""
         # v5.0.0：非标准媒体兜底（公众号文章/普通音乐页/图片图集；视频号仅做明确提示）
         if (not ok and feature_on(cfg, "alt_media_adapters") and _alt_media is not None
                 and not (cancel_event is not None and cancel_event.is_set())):
@@ -8354,6 +8932,29 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
                             msg = ((msg or "") + "\n" + str(_alt_res.get("error"))).strip()[:600]
                 except Exception as _ae:
                     msg = ((msg or "") + "\n非标准媒体适配异常：" + repr(_ae)[:120]).strip()[:600]
+        # v5.3.0：中文平台解析器兜底（media-parser MIT 移植；仅在以上路径全部未命中时生效）
+        if (not ok and _media_parser_bridge is not None
+                and not (cancel_event is not None and cancel_event.is_set())
+                and not shutdown_requested()):
+            _mp_msg_s = str(msg or "")
+            _mp_skip = any(_tok in _mp_msg_s for _tok in (
+                "已取消", "用户取消", "等待用户确认", "等待确认", "拦截", "Blocked by the site filter",
+                "磁盘空间不足", "代理配置失败", "DRM", "Cancelled", "Canceled"))
+            if not _mp_skip:
+                try:
+                    _mp_ok, _mp_msg, _mp_fp = _media_parser_link_fallback(
+                        url, cfg or {}, on_line=on_line, on_progress=on_progress,
+                        cancel_event=cancel_event, proc_holder=proc_holder)
+                except Exception as _mp_ex:
+                    _mp_ok, _mp_msg, _mp_fp = False, ("media-parser 兜底异常：" + repr(_mp_ex)[:120]), ""
+                if _mp_ok and _mp_fp and os.path.isfile(_mp_fp):
+                    return True, _mp_msg, _mp_fp
+                if _mp_msg:
+                    msg = ((msg or "") + "\nmedia-parser 兜底：" + str(_mp_msg)).strip()[:900]
+                if (cancel_event is not None and cancel_event.is_set()):
+                    ok, fp = False, ""
+                    msg = _i18n.pick(_norm_language((cfg or {}).get("language", "zh")),
+                                     "已取消", "Cancelled")
         # v5.0.0：所选清晰度/编码站点不提供时给出可执行的中文提示，而不是只抛英文 yt-dlp 错误
         if not ok and msg and "requested format is not available" in msg.lower():
             try:
@@ -8401,6 +9002,99 @@ def _extract_result_streams(res):
 def _safe_live_title(name):
     s = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(name or "直播")).strip(" .")
     return (s or "直播")[:60]
+
+
+def _nmre_record_live_stream(stream_url, hdr, out_dir, title, max_sec, proxy,
+                            on_line=None, cancel_event=None, proc_holder=None, lg="zh"):
+    """v5.3.0：原生直播链接（HLS/DASH 单流）的 N_m3u8DL-RE 兜底录制，返回 (path, err)。"""
+    if _nmre_engine is None:
+        return "", ""
+    try:
+        exe = _nmre_engine.find_nmre(runtime_dir=RUNTIME, engine_dir=ENGINE)
+    except Exception:
+        exe = ""
+    if not exe or not _nmre_engine.is_hls_or_dash_url(stream_url):
+        return "", ""
+    if not os.path.isfile(FFMPEG):
+        return "", ""
+    if (cancel_event is not None and cancel_event.is_set()) or shutdown_requested():
+        return "", "已取消下载"
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except Exception as e:
+        return "", "无法创建直播保存目录：%r" % (e,)
+    tmp_root = os.path.join(out_dir, ".nmre_live_%d_%d" % (os.getpid(), int(time.time() * 1000)))
+    save_dir = os.path.join(tmp_root, "out")
+    tmp_dir = os.path.join(tmp_root, "tmp")
+    try:
+        os.makedirs(save_dir, exist_ok=True)
+        os.makedirs(tmp_dir, exist_ok=True)
+        if on_line:
+            try:
+                on_line(_i18n.pick(
+                    lg, "直播录制改用 N_m3u8DL-RE 兜底尝试…",
+                    "Trying N_m3u8DL-RE fallback for live recording…"))
+            except Exception:
+                pass
+        hdr_l = {str(k).lower(): str(v) for k, v in (hdr or {}).items() if v is not None}
+        lim = max(0, int(max_sec or 0))
+
+        def _popen(cmd, **kw):
+            return _spawn_process(cmd, track=proc_holder, kind="download", **kw)
+
+        def _cancel_check():
+            return bool((cancel_event is not None and cancel_event.is_set())
+                        or shutdown_requested())
+
+        ok, fp, err = _nmre_engine.download(
+            stream_url, save_dir, save_name="nmre_live", headers=hdr_l, proxy=proxy,
+            ffmpeg_path=FFMPEG, live=True, max_sec=lim, tmp_dir=tmp_dir, thread_count=1,
+            timeout=30, retry_count=3, idle_timeout=120,
+            nmre_path=exe, popen=_popen, cancel_check=_cancel_check,
+            timeout_limit=(lim + 180.0) if lim > 0 else None)
+        if _cancel_check():
+            return "", "已取消下载"
+        if not ok or not fp or not os.path.isfile(fp):
+            return "", str(err or "")
+        ext = os.path.splitext(fp)[1].lower() or ".mp4"
+        if ext not in (".mp4", ".mkv", ".ts", ".m4a", ".webm"):
+            ext = ".mp4"
+        base = "%s_%d" % (_safe_live_title(title), int(time.time()))
+        dest = os.path.join(out_dir, base + ext)
+        for _i in range(1, 1000):
+            if not os.path.exists(dest):
+                break
+            dest = os.path.join(out_dir, "%s_%d%s" % (base, _i, ext))
+        try:
+            shutil.move(fp, dest)
+        except Exception as e:
+            return "", "保存 N_m3u8DL-RE 直播产物失败：%r" % (e,)
+        try:
+            _sz = os.path.getsize(dest)
+        except Exception:
+            _sz = 0
+        if _sz < 30 * 1024 or _is_non_media_payload(dest):
+            try:
+                os.remove(dest)
+            except Exception:
+                pass
+            return "", "N_m3u8DL-RE 直播产物校验失败"
+        return dest, ""
+    except Exception as e:
+        return "", "N_m3u8DL-RE 直播兜底异常：%r" % (e,)
+    finally:
+        try:
+            if isinstance(proc_holder, dict):
+                proc_holder.pop("proc", None)
+        except Exception:
+            pass
+        try:
+            if _nmre_engine is not None:
+                _nmre_engine.remove_tree(tmp_root)
+            else:
+                shutil.rmtree(tmp_root, ignore_errors=True)
+        except Exception:
+            pass
 
 
 def _record_native_live_link(stream_url, headers, out_dir, title, max_sec, proxy,
@@ -8505,6 +9199,19 @@ def _record_native_live_link(stream_url, headers, out_dir, title, max_sec, proxy
         except Exception:
             pass
         why = ferr.splitlines()[-1][:160] if ferr else ("直播流录制超时" if timed_out else "未收到直播媒体数据")
+        # v5.3.0：ffmpeg 失败且非超时/非取消时，HLS/DASH 单流改用 N_m3u8DL-RE 兜底录制
+        if not timed_out and _nmre_engine is not None:
+            try:
+                _nm_lp, _nm_le = _nmre_record_live_stream(
+                    stream_url, hdr, out_dir, title, max_sec, proxy,
+                    on_line=on_line, cancel_event=cancel_event, proc_holder=proc_holder, lg=lg)
+            except Exception as _nm_ex:
+                _nm_lp, _nm_le = "", ("N_m3u8DL-RE 直播兜底异常：" + repr(_nm_ex)[:100])
+            if _nm_lp and os.path.isfile(_nm_lp):
+                return True, _i18n.pick(lg, "下载完成（N_m3u8DL-RE 兜底）",
+                                        "Download complete (via N_m3u8DL-RE fallback)"), _nm_lp
+            if _nm_le:
+                why = ((why or "直播流录制失败") + "；N_m3u8DL-RE 兜底：" + _nm_le).strip("；")
         return False, (why or "直播流录制失败"), ""
     base = "%s_%d" % (_safe_live_title(title), int(time.time()))
     mp4 = os.path.join(out_dir, base + ".mp4")
@@ -9138,6 +9845,39 @@ def run_diagnostics(cfg, lang=None):
     add(P("便携程序目录", "Portable app folder"), os.path.isdir(RUNTIME), APP_DIR)
     ok_rt, rt_msg = _check_runtime_imports(lg)
     add(P("便携运行环境", "Portable runtime"), ok_rt, rt_msg)
+    if _ytdlp_runtime is not None:
+        try:
+            _ok_yt, _yt_msg = _ytdlp_runtime.describe_runtime_status(
+                "zh" if str(lg).lower().startswith("zh") else "en",
+                runtime_dir=RUNTIME, engine_dir=ENGINE)
+        except Exception as _e:
+            _ok_yt, _yt_msg = False, P("检测失败：", "Check failed: ") + repr(_e)
+        add(P("yt-dlp 增强组件（EJS / JS 运行时 / curl-cffi）", "yt-dlp add-ons (EJS / JS runtime / curl-cffi)"),
+            _ok_yt, _yt_msg)
+    if _nmre_engine is not None:
+        try:
+            _nm_path = _nmre_engine.find_nmre(runtime_dir=RUNTIME, engine_dir=ENGINE)
+        except Exception:
+            _nm_path = ""
+        add(P("N_m3u8DL-RE 备用引擎", "N_m3u8DL-RE backup engine"), True,
+            PF("已就绪：{p}（HLS/DASH/直播主通道失败时自动兜底）",
+               "Ready: {p} (automatic HLS/DASH/live fallback when the primary engine fails)",
+               p=_nm_path) if _nm_path else
+            P("未内置（不影响下载；仅使用内置主通道与 yt-dlp）",
+              "Not bundled (downloads keep using the built-in engine and yt-dlp)"))
+    if _media_parser_bridge is not None:
+        try:
+            _mp_diag_ok = bool(_media_parser_bridge.available())
+            _mp_diag_n = _media_parser_bridge.platform_count() if _mp_diag_ok else 0
+            _mp_diag_err = _media_parser_bridge.last_import_error() if not _mp_diag_ok else ""
+        except Exception as _e:
+            _mp_diag_ok, _mp_diag_n, _mp_diag_err = False, 0, repr(_e)
+        add(P("media-parser 中文平台解析器", "media-parser platform parsers"),
+            _mp_diag_ok and _mp_diag_n > 0,
+            PF("已加载 {n} 个平台解析器（常规下载失败时自动兜底）",
+               "Loaded {n} platform parsers (automatic fallback when regular download fails)",
+               n=_mp_diag_n) if (_mp_diag_ok and _mp_diag_n > 0) else
+            P("解析器不可用：", "Parser unavailable: ") + str(_mp_diag_err or "未知原因"))
     add(P("进程识别组件", "Process detection component"), psutil is not None,
         P("psutil 已加载（可识别抖音进程、端口占用并清理残留 worker）",
           "psutil loaded (detects Douyin processes, port owners and clears stale workers)")

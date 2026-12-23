@@ -6,12 +6,12 @@
 
 **抖音、B站、网页视频、视频链接、直播，一个软件全包。想存哪个就开哪个，打开就能用，新手小白也能直接上手。**
 
-**当前版本：v5.2.8 正式版（2026-12-23）**
+**当前版本：v5.2.8 正式版 + v5.3.0 下载引擎增强（2026-12-23）**
 
 [![Version](https://img.shields.io/badge/version-v5.2.8-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.8)
 [![Release](https://img.shields.io/badge/release-%E6%AD%A3%E5%BC%8F%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.8)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.8)
-[![Tests](https://img.shields.io/badge/tests-895%20passed-success)](tests/)
+[![Tests](https://img.shields.io/badge/tests-1213%20passed-success)](tests/)
 [![License](https://img.shields.io/badge/license-Non--Commercial-red)](LICENSE)
 
 **[⬇ 立即下载 v5.2.8 正式版 便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.8/Video-Cache-Grabber-v5.2.8-Portable.zip)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.8/video-cache-grabber-v5.2.8-source.zip) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
@@ -32,7 +32,10 @@
 - **多账号顺手用**：多个账号的登录状态保存成档案，下载时自动带上。
 - **定时任务单独一页**：一次、每天、每周，设好时间自动下载，不用守着电脑。
 - **帮助能搜**：171 条全功能说明，哪里不会搜哪里，中英文都有。
-- **真测过再发**：895 项自动化测试全部通过，真实窗口和虚拟桌面都跑过。
+- **下载失败自动兜底**：HLS / DASH / 直播链接主引擎失败时，自动调用内置 N_m3u8DL-RE 第二引擎重试，不改变任何操作方式。
+- **中文平台链接更全**：内置移植自开源 media-parser 的 50 个平台解析器，常见短视频、音频、图集链接多一层兜底。
+- **YouTube 等站点更稳**：便携包自带 QuickJS-ng、yt-dlp-ejs 与 curl-cffi，自动处理 JS 挑战与浏览器 TLS 指纹。
+- **真测过再发**：1213 项自动化测试全部通过，真实窗口和虚拟桌面都跑过。
 
 ## 三步上手
 
@@ -43,7 +46,16 @@
 ## 中文文档
 
 <details>
-<summary><b>更新日志（v5.2.8 正式版及历史版本）</b></summary>
+<summary><b>更新日志（v5.3.0 增强 / v5.2.8 正式版及历史版本）</b></summary>
+
+### v5.3.0 下载引擎增强（基于 v5.2.8，2026-12-23）
+
+- **在 v5.2.8 之上叠加，不回退任何修复**：任务库 SQLite+状态机+run_id、单写者、崩溃恢复、下载记录审查修复全部保留。
+- **不改变界面与操作方式**：仍是 6 页签、29 开关，全部能力后台自动生效。
+- **yt-dlp 运行时补齐**：便携包内置 QuickJS-ng、yt-dlp-ejs、curl-cffi、requests、urllib3、websockets，自动注入 `--js-runtimes`；诊断页新增组件状态。
+- **N_m3u8DL-RE 第二引擎**：HLS / DASH 直链与直播主路径失败后自动兜底；严格遵守取消、1 GB 大文件确认、代理策略、直播限时、产物校验与临时目录清理。
+- **media-parser 中文平台解析器**：移植 50 个平台解析器接入链接下载最后兜底，支持视频多 P / 音频 / 图集，支持 Cookie 注入、显式代理、大文件确认与磁盘空间预检。
+- **验证**：全量 pytest **1213 passed, 10 skipped, 342 subtests passed**（v5.2.8 基线 895 + 新增 318 项）。详见 `CHANGELOG.md` 与 `THIRD_PARTY_NOTICES.md`。
 
 ### v5.2.8 正式版 更新摘要（任务错乱根治 + 单写者状态机 + 崩溃恢复）
 
@@ -616,10 +628,19 @@ One app for Douyin, Bilibili, Edge/Chrome web videos, video links, and live stre
 
 **You watch. It saves.**
 
-**Current official release: v5.2.8 (2026-12-23)** — [Portable ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.8/Video-Cache-Grabber-v5.2.8-Portable.zip) · [Source ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.8/video-cache-grabber-v5.2.8-source.zip)
+**Current release: v5.2.8 official + v5.3.0 download-engine enhancement (2026-12-23)** — [Portable ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.8/Video-Cache-Grabber-v5.2.8-Portable.zip) · [Source ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.8/video-cache-grabber-v5.2.8-source.zip)
 
 <details>
-<summary><b>Changelog (v5.2.8 official and earlier)</b></summary>
+<summary><b>Changelog (v5.3.0 enhancement / v5.2.8 official and earlier)</b></summary>
+
+### What's New in v5.3.0 Download-Engine Enhancement (based on v5.2.8)
+
+- **Layered on v5.2.8 with no fix rolled back**: the SQLite task store, state machine, run IDs, single-writer commands, crash recovery and Download History review fixes are all kept.
+- **No UI or workflow changes**: still six tabs and 29 switches; everything works automatically in the background.
+- **yt-dlp runtime completed**: the portable package bundles QuickJS-ng, yt-dlp-ejs, curl-cffi, requests, urllib3 and websockets, and injects `--js-runtimes` automatically; Diagnostics shows each component.
+- **N_m3u8DL-RE second engine**: automatic fallback for direct HLS/DASH and live streams after the main engines fail; respects cancellation, the 1 GB large-file confirmation, proxy policy, live duration limits, output validation and temp cleanup.
+- **media-parser Chinese platform parsers**: 50 platforms ported as the last-resort fallback for link downloads, supporting multi-part videos, audio and image galleries, with cookie injection, explicit proxy, large-file confirmation and disk-space checks.
+- **Verification**: full pytest **1213 passed, 10 skipped, 342 subtests passed** (v5.2.8 baseline 895 + 318 new). See `CHANGELOG.md` and `THIRD_PARTY_NOTICES.md`.
 
 ### What's New in v5.2.8 Official (task consistency overhaul, single-writer state machine and crash recovery)
 

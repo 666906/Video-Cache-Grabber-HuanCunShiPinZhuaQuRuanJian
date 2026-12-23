@@ -1,5 +1,44 @@
 # Changelog
 
+## v5.3.0 下载引擎增强（基于 v5.2.8 正式版，2026-12-23）
+
+> 定位：在 v5.2.8 之上**只做加法**——不删改 v5.2.8 的任何修复（SQLite 任务库 + 状态机 + run_id、单写者命令、崩溃断链恢复、下载记录审查修复、大库自刷新），不改变界面/页签/开关与操作方式（`APP_VERSION` 随 v5.2.8 保持 `5.2.8`）。新增能力只在原有主路径失败后作为兜底触发，或为 yt-dlp 补齐运行时组件。
+
+### 1. yt-dlp 运行时增强（P0）
+- **便携 runtime 补齐官方 extras**：`yt-dlp-ejs 0.9.0`、`curl-cffi 0.17.0`、`requests 2.34.2`、`urllib3 2.8.0`、`websockets 17.4`，并内置 QuickJS-ng `v0.18.0`（`runtime/qjs.exe`，约 1.8 MB）；另为解析器补齐 `beautifulsoup4 4.15.0`、`lxml 6.2.1`、`pycryptodome 3.20.0`、`mini-racer 0.12.4` 及 `charset_normalizer`、`idna`、`soupsieve`。
+- **不打包 mutagen**：其许可证为 GPL-2.0-or-later，与本项目「只纳入 MIT / Apache-2.0 / BSD / Unlicense / ISC」的分发策略不兼容；yt-dlp 将其视为可选依赖，缺失不影响下载，原后处理链路不变。
+- **新增 `src/ytdlp_runtime.py`**：集中探测 JS 运行时（优先 `quickjs`，其次 `deno`/`node`；支持 `DY_JS_RUNTIME`；只查本地文件、不启动子进程、不扫系统 PATH），生成 `--js-runtimes quickjs:<完整路径>`；提供便携组件状态检查与 `ffprobe` 探测。
+- **统一接入**：`app_core.py::build_ytdlp_args`、`browser_worker.py` 的 3 处 yt-dlp 命令、`vc_cli.py::_probe_url` 全部注入 JS 运行时参数；找不到运行时则不追加，保持旧行为。
+- **诊断页新增**：「yt-dlp 增强组件」逐项显示依赖就绪状态与 JS 运行时路径。
+
+### 2. N_m3u8DL-RE 第二下载引擎兜底（P1）
+- **新增 `src/nmre_engine.py`**：封装 N_m3u8DL-RE `v0.6.0-beta`（便携包内置 `runtime/N_m3u8DL-RE.exe`；支持 `DY_NM3U8DL_RE` 覆盖）。按真实 release 实测移除该版本不支持的 `--no-config` 与 `--live-idle-timeout`（传了会直接 usage 错误），直播空闲看门狗改由 `run_command` 的 `idle_timeout` 实现；固定 `--use-system-proxy false`、`--no-log`、`--no-ansi-color`、`--ui-language en-US`。
+- **失败兜底接入（只把二引擎错误拼在原错误后，不覆盖主通道提示）**：
+  - `browser_worker.py`：直链 `.m3u8/.mpd` 在 yt-dlp 与内置修复器均失败后走 `_nmre_download_direct`；直播任务在 replay 前走 `_nmre_download_live`。
+  - `app_core.py`：直链 HLS/DASH 在 yt-dlp 失败后走 `_nmre_link_fallback`；原生直播链接在 ffmpeg 失败后走 `_nmre_record_live_stream`。
+- **规则与主流程一致**：取消信号、1 GB 大文件暂停/确认（复用现有确认框，拒绝或超限立即终止）、代理策略（解析失败不静默直连）、直播限时 `live_record_minutes`、产物校验、临时目录清理、文件名防冲突。
+- **实测**：真实 Linux 二进制端到端跑通点播 HLS（6 s → 206 KB mp4）与滑窗直播（4 s → 139 KB）。
+- **诊断页新增**：「N_m3u8DL-RE 第二引擎」。
+
+### 3. media-parser 中文平台解析器移植（P2）
+- **新增 `src/media_parsers/`**：从 MIT 许可的 media-parser 移植并展平 49 个解析器（注册 50 个平台），含签名脚本与 WAF 协议支持；内部 import 全部改为 `media_parsers.*`；上游 49 个解析器测试与样本迁入 `tests/media_parsers/`。
+- **安全与隔离适配**：日志改为不落盘、不改 root logger（`DY_MEDIA_PARSER_DEBUG=1` 才输出 stderr）；`cookie_manager` 移除上游数据库依赖，新增 `with_platform_cookies` 上下文注入；`mini-racer` 懒加载，缺失时相关平台优雅降级；红果设备缓存落到软件数据目录 `media_parser/`（`DY_MEDIA_PARSER_CACHE_DIR` 可覆盖）。
+- **新增 `src/media_parser_bridge.py`**：延迟加载、平台识别、统一解析结果（视频多 P/音频/图集去重保序、URL 统一 HTTPS）；显式代理（空代理 `proxies={}` + `trust_env=False`，不泄漏环境代理），解析异常转中文提示、不向调用方抛出。
+- **下载安全**：普通直链走 requests 流式（`Accept-Encoding: identity`、校验 Content-Type 与首块魔数拒绝 HTML/JSON/XML/播放列表；已知与 chunked 未知长度都支持 1 GB 大文件确认；磁盘空间预检并每 32 MB 复核；每块检查取消）；HLS/DASH 交给 `nmre_engine`（直播按 `live_record_minutes` 0 跳过 / >0 限时 / -1 不限制）；图片魔数校验；`.part` 失败清理。
+- **链接下载兜底接入**：`app_core.py::run_link_download` 在常规下载、N_m3u8DL-RE、alt_media 均未命中且未触发跳过令牌后调用；成功写下载历史、执行现有后处理并回报进度；失败把「media-parser 兜底：…」拼到原错误后；临时目录 finally 清理，文件名去扩展名并按已有文件防冲突。
+- **诊断页新增**：「media-parser 中文平台解析器」，显示已加载平台数或不可用原因。
+
+### 4. 与 v5.2.8 的合并方式（保证零回退）
+- 在 v5.2.8 提交 `f255b19` 之上重放 v5.3.0 提交，代码层只产生新增行：`src/app_core.py` +739/-0、`src/browser_worker.py` +255/-1（唯一「删除」是把 `-f`, selector, `--no-check-formats` 的收尾 `]` 改成 `] + _js_runtime_args()`），`src/ytdlp_runtime.py`、`src/nmre_engine.py`、`src/media_parser_bridge.py`、`src/media_parsers/**`、`tests/**` 全部为新增文件。
+- `src/app_core.py` 与 `src/douyin_helper.py` 在 v5.2.8 已统一为 LF，合并后保持 LF，不再混入 CRLF；`APP_VERSION` 保持 v5.2.8 的 `5.2.8`，全部既有版本断言与 GUI 脚本不改。
+- v5.2.8 全部新增函数、状态机迁移表、命令租约与重投逻辑逐项核对无缺失（脚本比对 `def` 集合为零差异）。
+
+### 5. 许可证、文档与便携版实装（P3）
+- `THIRD_PARTY_NOTICES.md` 新增 v5.3.0 第三方代码/二进制/依赖表与 media-parser 修改说明；`licenses/` 新增 N_m3u8DL-RE、quickjs-ng、yt-dlp-ejs（含内置 meriyah/astring 的 ISC/MIT）、media-parser、mini-racer 许可原件。
+- 便携版基于官方 `Video-Cache-Grabber-v5.2.8-Portable.zip` 解包，替换 `runtime/engine/` 中本次全部改动与新增模块（含 `media_parsers/` 包），安装 Windows Python 3.13 依赖 wheel，放入 `runtime/qjs.exe` 与 `runtime/N_m3u8DL-RE.exe`，同步根目录文档与 `docs/`，重新打包为 UTF-8 文件名的便携增强包。
+- **验证**：全量 pytest **1213 passed, 10 skipped, 342 subtests passed**（v5.2.8 基线 895 + 新增 318）。
+- **说明**：构建环境为 Linux，未在 Windows 实机启动便携版 exe；已做全部源码单测、真实 Linux 引擎端到端、Windows wheel 架构/依赖闭包/文件完整性与压缩包 UTF-8 结构校验。
+
 ## v5.2.8 正式版（2026-12-23）
 
 > 对比基准：v5.2.7。第一轮集中根治任务状态错乱、控制命令丢失/重放、暂停取消误伤新任务、链接队列重启复活等一致性问题；第二轮逐项修复外部审查指出的下载记录页 F1–F8 与文档残留问题，不改变既有界面布局与配置格式。

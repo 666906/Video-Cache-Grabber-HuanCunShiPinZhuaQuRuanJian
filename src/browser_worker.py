@@ -69,6 +69,16 @@ except Exception:
     site_extractors = None
 
 try:
+    import ytdlp_runtime as _ytdlp_runtime
+except Exception:
+    _ytdlp_runtime = None
+
+try:
+    import nmre_engine as _nmre_engine
+except Exception:
+    _nmre_engine = None
+
+try:
     import task_store as _task_store
 except Exception:
     _task_store = None
@@ -3274,6 +3284,19 @@ def _humanize_error(text):
     return (lines[-1] if lines else "未知错误")[:180]
 
 
+def _js_runtime_args():
+    """v5.3.0：便携 runtime 的 JS 运行时（QuickJS-ng / Deno / Node）传给 yt-dlp。
+
+    没有找到时返回 []，不影响任何既有参数组合（测试/旧运行环境行为不变）。
+    """
+    if _ytdlp_runtime is None:
+        return []
+    try:
+        return _ytdlp_runtime.js_runtime_args(engine_dir=HERE)
+    except Exception:
+        return []
+
+
 def _ytdlp_cmd(ytdlp, url, opts):
     if ytdlp and os.path.basename(ytdlp).lower().startswith("python"):
         return [ytdlp, "-m", "yt_dlp"]
@@ -3482,6 +3505,7 @@ def _run_bili_ytdlp(url, title_hint="", site="", referer="", user_agent="", ext_
     elif _flag("metadata_sidecar"):
         args += ["--write-info-json", "--write-thumbnail"]
     args += _extra_ytdlp_args(ffmpeg)
+    args += _js_runtime_args()
     # 第二次调用 yt-dlp 走 --load-info-json，Cookie / UA / Referer 不会从 info 自动恢复；
     # 不补这些参数会导致登录后的 1080P+/大会员流在真正下载时被 CDN 403。
     if jar:
@@ -4103,6 +4127,7 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
         elif _SAFE_MODE and _flag("safe_limit_rate"):
             a += ["--limit-rate", SAFE_YTDLP_LIMIT_RATE]
         a += _extra_ytdlp_args(ffmpeg)
+        a += _js_runtime_args()
         _sh = list(stream_headers or [])
         if auth_args:
             # 账号配置（Cookie 文件 + 自定义请求头 + UA）优先于浏览器临时 Cookie
@@ -4462,7 +4487,7 @@ def _ytdlp_live_info(job):
         "--no-playlist", "--no-warnings", "--skip-download", "--dump-single-json",
         "--encoding", "utf-8", "--socket-timeout", str(_dl_params()["dl_socket_timeout"]), "--retries", "2",
         "-f", selector, "--no-check-formats",
-    ]
+    ] + _js_runtime_args()
     jar = _write_cookie_jar()
     proxy = _proxy_for_request(url)
     if proxy:
@@ -5531,6 +5556,30 @@ def _process_live_job(job, live_info):
                 os.remove(temp_ts)
         except Exception:
             pass
+    # v5.3.0：N_m3u8DL-RE 直播第二引擎兜底（仅单个 HLS/DASH 流；主通道 ffmpeg 失败且
+    # 非取消/非正常结束/非超时/非缺 ffmpeg 时才尝试；取消信号与大文件冲突规则仍由主流程兜住）
+    if (not fp and err and _nmre_engine is not None and _nmre_path()
+            and not any(_tok in str(err) for _tok in (
+                "已取消", "等待用户确认", "没有新数据", "已结束", "超时", "缺少 ffmpeg",
+                "磁盘空间不足", "DRM"))):
+        try:
+            _nm_live_urls = [u for u in (urls or []) if u]
+            if len(_nm_live_urls) == 1:
+                _nm_lp, _nm_lerr = _nmre_download_live(
+                    _nm_live_urls, hdr, LIVE_MAX_SECONDS, proxy, safe, tag, site, key, title, kind)
+                if _nm_lp and os.path.isfile(_nm_lp):
+                    fp = _nm_lp
+                    err = ""
+                    _event("browser-progress", key=key, kind=kind, site=site,
+                           title=(title or safe)[:60],
+                           msg="直播已通过 N_m3u8DL-RE 兜底保存：" + os.path.basename(_nm_lp))
+                elif _nm_lerr:
+                    err = ((err or "直播流录制失败") + "；N_m3u8DL-RE 兜底：" + _nm_lerr).strip("；")
+        except _JobCancelled:
+            raise
+        except Exception as _nm_le:
+            _log({"t": _now_t(), "event": "worker-error",
+                  "err": "nmre live fallback: " + repr(_nm_le)[:180]})
     # v5.1.0：直播已结束/无数据时，按开关尝试回看/普通下载兜底（仅页面任务）
     if not fp and err and kind == "page" and os.environ.get("DY_LIVE_REPLAY_FALLBACK", "1") != "0":
         _low_err = str(err)
@@ -5824,6 +5873,198 @@ def _cleanup_live_procs():
             pass
 
 
+def _nmre_path():
+    """便携 runtime 中的 N_m3u8DL-RE 可执行文件；未内置/未找到返回空串。"""
+    if _nmre_engine is None:
+        return ""
+    try:
+        return _nmre_engine.find_nmre(engine_dir=HERE)
+    except Exception:
+        return ""
+
+
+def _nmre_headers(hdr):
+    """整理给 N_m3u8DL-RE 的请求头（小写键；安全模式下按同一规则消毒）。"""
+    out = {}
+    for k, v in (hdr or {}).items():
+        if v is None:
+            continue
+        out[str(k).lower()] = v
+    if _sanitize_active():
+        try:
+            out = _sanitize_headers(out)
+        except Exception:
+            pass
+    return out
+
+
+def _nmre_download_direct(url, out_ext, safe, keyhash, site, hdr, job, title):
+    """v5.3.0：HLS/DASH 直链的第二引擎兜底（yt-dlp 与内置修复器都失败后才调用）。
+
+    返回 (成品文件路径, 错误文本)；未启用/不适用/失败时返回 ("", 原因或空串)。
+    复用主流程全部规则：取消信号、大文件确认（暂停→弹窗→恢复/终止）、产物魔数校验、
+    临时目录清理、命名模板；失败只追加错误，不覆盖主通道错误。
+    """
+    exe = _nmre_path()
+    if not exe or _nmre_engine is None:
+        return "", ""
+    if not _nmre_engine.is_hls_or_dash_url(url):
+        return "", ""
+    ffmpeg = _ffmpeg_path()
+    if not ffmpeg:
+        return "", ""
+    _check_cancel()
+    key = job.get("key") or ""
+    cancel_event = _job_cancel_event(getattr(_CURRENT_JOB, "key", "") or key)
+    _p = _dl_params()
+    try:
+        proxy = _proxy_for_media_url(url)
+    except Exception:
+        proxy = ""
+    hdr_l = _nmre_headers(hdr)
+    tmp_root = os.path.join(ROOT, "nmre_%s_%d" % ((keyhash or "x")[:12], int(time.time() * 1000)))
+    save_dir = os.path.join(tmp_root, "out")
+    tmp_dir = os.path.join(tmp_root, "tmp")
+    try:
+        os.makedirs(save_dir, exist_ok=True)
+        os.makedirs(tmp_dir, exist_ok=True)
+        os.makedirs(OUT, exist_ok=True)
+        _event("browser-progress", key=key, kind=job.get("kind") or "direct", site=site,
+               title=(title or safe)[:60], msg="流媒体主通道失败，尝试 N_m3u8DL-RE 兜底下载…")
+        lc_state = {"allowed": False}
+        thr = 0
+        if _download_confirm is not None:
+            try:
+                thr = int(_download_confirm.threshold_bytes())
+            except Exception:
+                thr = 0
+
+        def _lc_confirm(proc, size):
+            if _download_confirm is None or lc_state["allowed"]:
+                return True, ""
+            try:
+                if not _download_confirm.needs_confirm(int(size or 0)):
+                    lc_state["allowed"] = True
+                    return True, ""
+                _allow, _why = _download_confirm.maybe_pause_and_confirm(
+                    proc, int(size or 0), title=(title or safe)[:120], site=site,
+                    kind="nmre", cancel_event=cancel_event)
+            except Exception:
+                return True, ""
+            if _allow:
+                lc_state["allowed"] = True
+                return True, ""
+            return False, _download_confirm.declined_message(int(size or 0), _why)
+
+        ok, fp, err = _nmre_engine.download(
+            url, save_dir, save_name="nmre_out", headers=hdr_l, proxy=proxy,
+            ffmpeg_path=ffmpeg, live=False, tmp_dir=tmp_dir,
+            thread_count=max(1, int(float(_frag_concurrency_arg() or 1))),
+            timeout=float(_p.get("dl_socket_timeout") or 30),
+            retry_count=int(_p.get("dl_retry_count") or 3),
+            nmre_path=exe, popen=_popen_tracked, cancel_check=_is_cancel_requested,
+            large_confirm=_lc_confirm, confirm_threshold=thr)
+        _check_cancel()
+        if not ok or not fp or not os.path.isfile(fp):
+            return "", str(err or "")
+        src_ext = os.path.splitext(fp)[1].lower() or ".mp4"
+        final_ext = out_ext if out_ext in (".mp4", ".mkv", ".ts", ".m4a", ".flv", ".webm") else ".mp4"
+        if not final_ext:
+            final_ext = src_ext
+        fields = {"title": safe, "id": keyhash, "site": site, "uploader": "",
+                  "date": time.strftime("%Y%m%d")}
+        dest = _unique_path(os.path.join(OUT, _render_save_name(
+            fields, final_ext, "%s_%s" % (safe, keyhash))))
+        shutil.move(fp, dest)
+        if not _quick_file_ok(dest, final_ext):
+            try:
+                os.remove(dest)
+            except Exception:
+                pass
+            return "", "N_m3u8DL-RE 兜底产物校验失败"
+        _log({"t": _now_t(), "event": "nmre-fallback-saved", "key": key,
+              "title": (title or safe)[:60], "file": os.path.basename(dest)})
+        return dest, ""
+    except _JobCancelled:
+        raise
+    except Exception as e:
+        return "", "N_m3u8DL-RE 兜底异常：" + _humanize_error(repr(e))[:160]
+    finally:
+        try:
+            _nmre_engine.remove_tree(tmp_root)
+        except Exception:
+            pass
+
+
+def _nmre_download_live(urls, hdr, max_sec, proxy, safe, tag, site, key, title, kind):
+    """v5.3.0：直播录制的第二引擎兜底（只处理单个 HLS/DASH 流，避免拆轨漏音/漏画）。"""
+    exe = _nmre_path()
+    if not exe or _nmre_engine is None:
+        return "", ""
+    all_u = [str(u) for u in (urls or []) if u]
+    if len(all_u) != 1:
+        return "", ""
+    url = all_u[0]
+    if not _nmre_engine.is_hls_or_dash_url(url):
+        return "", ""
+    ffmpeg = _ffmpeg_path()
+    if not ffmpeg:
+        return "", ""
+    _check_cancel()
+    hdr_l = _nmre_headers(hdr)
+    tmp_root = os.path.join(ROOT, "nmre_live_%s_%d" % (tag or "x", int(time.time() * 1000)))
+    save_dir = os.path.join(tmp_root, "out")
+    tmp_dir = os.path.join(tmp_root, "tmp")
+    try:
+        os.makedirs(save_dir, exist_ok=True)
+        os.makedirs(tmp_dir, exist_ok=True)
+        os.makedirs(OUT, exist_ok=True)
+        _event("browser-progress", key=key, kind=kind or "live", site=site,
+               title=(title or safe)[:60], msg="直播录制主通道失败，尝试 N_m3u8DL-RE 兜底录制…")
+        lim = max(0.0, float(max_sec or 0)) if max_sec is not None else 0.0
+        if lim > 0:
+            idle = int(min(LIVE_IDLE_TIMEOUT, max(20.0, lim + 15.0)))
+        else:
+            idle = int(LIVE_IDLE_TIMEOUT)
+        ok, fp, err = _nmre_engine.download(
+            url, save_dir, save_name="nmre_live", headers=hdr_l, proxy=proxy,
+            ffmpeg_path=ffmpeg, live=True, max_sec=lim, tmp_dir=tmp_dir,
+            idle_timeout=idle, thread_count=1,
+            timeout=float(_dl_params().get("dl_socket_timeout") or 30),
+            retry_count=int(_dl_params().get("dl_retry_count") or 3),
+            nmre_path=exe, popen=_popen_tracked, cancel_check=_is_cancel_requested,
+            timeout_limit=(lim + 180.0) if lim > 0 else None)
+        _check_cancel()
+        if not ok or not fp or not os.path.isfile(fp):
+            return "", str(err or "")
+        src_ext = os.path.splitext(fp)[1].lower() or ".mp4"
+        if src_ext not in (".mp4", ".mkv", ".ts", ".m4a", ".flv", ".webm"):
+            src_ext = ".mp4"
+        fields = {"title": safe, "id": tag, "site": site or "", "uploader": "",
+                  "date": time.strftime("%Y%m%d")}
+        dest = _unique_path(os.path.join(OUT, _render_save_name(
+            fields, src_ext, "%s_直播_%s" % (safe, tag))))
+        shutil.move(fp, dest)
+        if not _quick_file_ok(dest, src_ext):
+            try:
+                os.remove(dest)
+            except Exception:
+                pass
+            return "", "N_m3u8DL-RE 直播兜底产物校验失败"
+        _log({"t": _now_t(), "event": "nmre-live-saved", "key": key,
+              "title": (title or safe)[:60], "file": os.path.basename(dest)})
+        return dest, ""
+    except _JobCancelled:
+        raise
+    except Exception as e:
+        return "", "N_m3u8DL-RE 直播兜底异常：" + _humanize_error(repr(e))[:160]
+    finally:
+        try:
+            _nmre_engine.remove_tree(tmp_root)
+        except Exception:
+            pass
+
+
 def _save_direct_job(job):
     url = job.get("url") or ""
     hdr = dict(job.get("headers") or {})
@@ -5998,6 +6239,19 @@ def _save_direct_job(job):
                     _log({"t": _now_t(), "event": "worker-error",
                           "err": "dash repair failed: " + repr(_de)[:180]})
         if not fp:
+            # v5.3.0：第二引擎兜底（N_m3u8DL-RE）——仅在 yt-dlp 与内置修复器都失败后尝试；
+            # 用户取消/拒绝大文件/超时/磁盘不足/DRM/已取消 等场景直接跳过，绝不绕过确认规则。
+            _nm_err_s = str(err or "")
+            _nm_skip = any(_tok in _nm_err_s for _tok in (
+                "已取消下载", "用户取消下载", "等待用户确认超时", "下载超时", "磁盘空间不足", "DRM",
+                "已取消", "Cancelled"))
+            if not _nm_skip:
+                _nm_fp, _nm_err = _nmre_download_direct(
+                    url, ext, safe, keyhash, site, hdr, job, title)
+                if _nm_fp:
+                    return _nm_fp, ""
+                if _nm_err:
+                    err = ((err or "流媒体下载失败") + "；N_m3u8DL-RE 兜底：" + _nm_err).strip("；")
             return None, err or "流媒体下载失败"
         return fp, ""
     dest = _unique_path(os.path.join(OUT, _render_save_name(

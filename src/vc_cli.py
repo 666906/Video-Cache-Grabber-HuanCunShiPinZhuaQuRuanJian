@@ -29,6 +29,10 @@ if HERE not in sys.path:
 
 import app_core as core  # noqa: E402
 import format_policy as fmtp  # noqa: E402
+try:  # v5.3.0：与下载流程共用同一份 JS 运行时探测
+    import ytdlp_runtime as _ytdlp_runtime
+except Exception:
+    _ytdlp_runtime = None
 
 
 # v5.2.0：CLI 后处理参数 → 选项名（argparse dest, 选项名）
@@ -205,6 +209,11 @@ def _probe_url(url, cfg, timeout=90):
         return None, perr
     # 显式传入 --proxy（无上游时为空串），避免 yt-dlp 隐式读取系统/环境代理
     cmd += ["--proxy", proxy]
+    if _ytdlp_runtime is not None:
+        try:
+            cmd += _ytdlp_runtime.js_runtime_args(runtime_dir=core.RUNTIME)
+        except Exception:
+            pass
     cmd.append(url)
     env = os.environ.copy()
     for _k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",

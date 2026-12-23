@@ -4,5 +4,26 @@ mitmproxy==12.3.2
 yt-dlp==2026.12.12
 psutil==7.2.2
 
+# yt-dlp runtime extras (v5.3.0) — aligned with yt-dlp 2026.12.12's own pins:
+#   yt-dlp-ejs  : YouTube JS challenge solver (needs a JS runtime, bundled QuickJS-ng qjs.exe)
+#   curl-cffi   : browser TLS impersonation (--impersonate, TikTok etc.)
+#   requests/urllib3/websockets : yt-dlp optional extras + media-parser HTTP sessions
+yt-dlp-ejs==0.9.0
+curl-cffi==0.17.0
+requests==2.34.2
+urllib3==2.8.0
+websockets==17.4
+# mutagen is NOT bundled: its GPL-2.0-or-later license is incompatible with this project's
+# non-commercial distribution policy; yt-dlp treats it as an optional extra and works without it.
+
 # Optional packaging dependency:
 # PyInstaller==6.22.3
+
+# media-parser port dependencies (v5.3.0) — 中文平台解析器（MIT 移植）所需:
+#   beautifulsoup4 / lxml : 页面解析
+#   pycryptodome          : AES 解密（番茄小说/红果短剧协议）
+#   mini-racer            : 抖音 a_bogus / 拼多多 anti-content / 腾讯频道 WAF 的 JS 运行时
+beautifulsoup4==4.15.0
+lxml==6.2.1
+pycryptodome==3.20.0
+mini-racer==0.12.4

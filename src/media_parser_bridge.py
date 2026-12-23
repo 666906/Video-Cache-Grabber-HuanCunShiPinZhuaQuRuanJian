@@ -1,0 +1,691 @@
+"""media-parser 中文平台解析器桥接层（v5.3.0）。
+
+职责：
+1. 把 media-parser（MIT）的解析器包装成主程序可调用的纯 Python API（失败绝不抛异常）；
+2. 遵守主程序的显式代理策略（由调用方解析出 proxy 后传入，空串即显式直连，绝不偷读环境代理）；
+3. 提供直连媒体文件下载（requests 流式，支持取消/进度/大文件确认/磁盘空间保护）与
+   HLS/DASH 交由 N_m3u8DL-RE 下载的统一入口；
+4. 不依赖 Flask / 数据库 / 代理池 / py_mini_racer（可选依赖缺失时相关平台优雅失败）。
+"""
+import os
+import re
+import time
+import shutil
+from urllib.parse import urlparse
+
+import requests
+
+# 本模块被 app_core 以顶层模块方式导入（src 在 sys.path 中）
+try:
+    import nmre_engine as _nmre_engine
+except Exception:  # pragma: no cover - 测试环境桩
+    _nmre_engine = None
+
+_MEDIA_EXT_WHITELIST = (
+    ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".flv", ".ts",
+    ".m4a", ".mp3", ".aac", ".ogg", ".wav", ".flac",
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp",
+)
+_CT_EXT_MAP = {
+    "video/mp4": ".mp4", "video/webm": ".webm", "video/x-flv": ".flv",
+    "video/quicktime": ".mov", "video/x-matroska": ".mkv", "video/mp2t": ".ts",
+    "audio/mpeg": ".mp3", "audio/mp4": ".m4a", "audio/aac": ".aac",
+    "audio/ogg": ".ogg", "audio/wav": ".wav", "audio/x-wav": ".wav",
+    "audio/flac": ".flac",
+    "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/png": ".png",
+    "image/webp": ".webp", "image/gif": ".gif", "image/avif": ".avif",
+    "image/bmp": ".bmp",
+}
+_PLAYLIST_CT_HINTS = ("mpegurl", "dash+xml")
+_PLAYLIST_BODY_PREFIX = (b"#EXTM3U", b"<MPD", b"<?xml")
+_UA_DEFAULT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+
+_loaded = False
+_import_error = ""
+_mod = None
+
+
+def _load():
+    """延迟加载 media_parsers 包（避免主程序启动时就扫描 49 个解析器）。"""
+    global _loaded, _import_error, _mod
+    if _loaded:
+        return _mod
+    _loaded = True
+    try:
+        from media_parsers.web_fetcher import WebFetcher, UrlParser  # type: ignore
+        from media_parsers.parser_factory import ParserFactory  # type: ignore
+        from media_parsers.transport import Attempt, attempt_context  # type: ignore
+        from media_parsers.cookie_manager import with_platform_cookies  # type: ignore
+        _mod = {
+            "WebFetcher": WebFetcher, "UrlParser": UrlParser,
+            "ParserFactory": ParserFactory, "Attempt": Attempt,
+            "attempt_context": attempt_context,
+            "with_platform_cookies": with_platform_cookies,
+        }
+    except Exception as e:  # pragma: no cover
+        _import_error = repr(e)[:200]
+        _mod = None
+    return _mod
+
+
+def available() -> bool:
+    return _load() is not None
+
+
+def last_import_error() -> str:
+    if not _loaded:
+        _load()
+    return _import_error
+
+
+def platform_count() -> int:
+    """已注册的平台解析器数量（会触发一次解析器扫描，诊断用）。"""
+    m = _load()
+    if not m:
+        return 0
+    try:
+        m["ParserFactory"]._discover()
+        return len(m["ParserFactory"].platform_to_parser)
+    except Exception:
+        return 0
+
+
+def detect_platform(url: str) -> str:
+    """识别链接所属平台（无法识别返回空串；不发起网络请求）。"""
+    m = _load()
+    if not m:
+        return ""
+    try:
+        text = _extract_url(url)
+        if not text:
+            return ""
+        return m["UrlParser"].get_platform(text) or ""
+    except Exception:
+        return ""
+
+
+def _extract_url(text: str) -> str:
+    if not isinstance(text, str):
+        return ""
+    s = text.strip()
+    if not s:
+        return ""
+    try:
+        u = _load()["UrlParser"].get_url(s)
+        if u:
+            return u
+    except Exception:
+        pass
+    if re.match(r"^https?://", s, re.I):
+        return s
+    return ""
+
+
+class _BridgeProxy:
+    def __init__(self, url: str):
+        self.url = url
+        self.address = url
+        self.expires_at = time.time() + 86400.0
+
+
+class _BridgeManager:
+    """单次解析用的极简代理管理器（只做当前 proxy 的固定路由，不做池化/重试）。"""
+
+    def __init__(self):
+        self.enabled = False
+
+    def valid(self, proxy):
+        return True
+
+    def invalidate(self, proxy, reason=""):
+        return None
+
+
+def _cookie_mapping(cookie: str):
+    if not cookie:
+        return {}
+    try:
+        from media_parsers.cookie_manager import PLATFORM_COOKIE_ALIASES  # type: ignore
+        keys = set(PLATFORM_COOKIE_ALIASES.keys())
+        for aliases in PLATFORM_COOKIE_ALIASES.values():
+            for a in aliases:
+                n = str(a or "").lower().replace("_cookie", "").strip("_")
+                if n:
+                    keys.add(n)
+    except Exception:
+        keys = {"douyin", "xiaohongshu", "weibo", "zhihu", "kuaishou", "pinduoduo",
+                "wechat_channels", "yuanbao", "doubao", "jimeng"}
+    return {k: cookie for k in keys}
+
+
+def _safe_call(fn, default=None):
+    if not callable(fn):
+        return default
+    try:
+        return fn()
+    except Exception:
+        return default
+
+
+def _first_str(v):
+    if isinstance(v, str):
+        return v.strip()
+    return ""
+
+
+def author_name(author) -> str:
+    if isinstance(author, dict):
+        for k in ("nickname", "name", "author", "username", "unique_id", "user_id", "id"):
+            val = author.get(k)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return ""
+    if isinstance(author, str):
+        return author.strip()
+    return ""
+
+
+def _norm_image_list(imgs):
+    out = []
+    for it in imgs or []:
+        u = ""
+        if isinstance(it, str):
+            u = it.strip()
+        elif isinstance(it, dict):
+            u = _first_str(it.get("url") or it.get("src") or it.get("origin_url"))
+        if u and re.match(r"^https?://", u, re.I) and u not in out:
+            out.append(u)
+    return out
+
+
+def parse_url(url, *, proxy="", cookie="", timeout=25.0):
+    """解析分享链接/文本，返回统一字典；任何情况下都不抛异常。
+
+    返回键：ok/skipped/error/platform/resolved_url/title/desc/video_url/video_list/
+    audio_url/image_list/cover_url/author/author_name/subtitles/is_preview/full_duration。
+    """
+    res = {
+        "ok": False, "skipped": False, "error": "", "platform": "",
+        "resolved_url": "", "title": "", "desc": "", "video_url": "",
+        "video_list": [], "audio_url": "", "image_list": [], "cover_url": "",
+        "author": None, "author_name": "", "subtitles": None,
+        "is_preview": False, "full_duration": None,
+    }
+    m = _load()
+    if not m:
+        res["skipped"] = True
+        return res
+    share_url = _extract_url(url)
+    if not share_url:
+        res["skipped"] = True
+        return res
+    try:
+        platform = m["UrlParser"].get_platform(share_url)
+    except Exception:
+        platform = ""
+    if not platform:
+        res["skipped"] = True
+        return res
+    res["platform"] = platform
+    try:
+        deadline = time.monotonic() + max(3.0, float(timeout or 25.0))
+        attempt = m["Attempt"](deadline, _BridgeManager(),
+                               _BridgeProxy(proxy) if proxy else None)
+        with m["attempt_context"](attempt):
+            with m["with_platform_cookies"](_cookie_mapping(cookie)):
+                WebFetcher = m["WebFetcher"]
+                UrlParser = m["UrlParser"]
+                ParserFactory = m["ParserFactory"]
+
+                def _https(u):
+                    try:
+                        u2 = UrlParser.convert_to_https(u)
+                    except Exception:
+                        u2 = u
+                    return _first_str(u2)
+                redirect_url = WebFetcher.fetch_redirect_url(share_url)
+                attempt.check()
+                if not redirect_url:
+                    res["error"] = "分享链接无法访问或识别（可能需要 Cookie/代理）"
+                    return res
+                platform2 = UrlParser.get_platform(redirect_url)
+                if not platform2:
+                    res["error"] = "该链接尚未支持提取"
+                    return res
+                res["platform"] = platform2
+                res["resolved_url"] = redirect_url
+                parser = ParserFactory.create_parser(platform2, UrlParser.extract_video_address(redirect_url))
+                attempt.check()
+                # 小红书 Cookie 校验偶发失败，沿用上游重试 3 次
+                attempts = 3 if platform2 == "小红书" else 1
+                data = {}
+                for i in range(attempts):
+                    data = {
+                        "title": _safe_call(parser.get_title_content, ""),
+                        "desc": _safe_call(getattr(parser, "get_description", None), None),
+                        "video_url": _safe_call(parser.get_real_video_url, ""),
+                        "video_list": _safe_call(getattr(parser, "get_video_list", None), []),
+                        "cover_url": _safe_call(parser.get_cover_photo_url, ""),
+                        "author": _safe_call(parser.get_author_info, None),
+                        "image_list": _safe_call(getattr(parser, "get_image_list", None), []),
+                        "audio_url": _safe_call(getattr(parser, "get_audio_url", None), None),
+                        "subtitles": _safe_call(getattr(parser, "get_subtitles", None), None),
+                        "is_preview": _safe_call(lambda: getattr(parser, "is_preview", False), False),
+                        "full_duration": _safe_call(lambda: getattr(parser, "full_duration", None), None),
+                    }
+                    if (data["video_url"] or data["video_list"] or data["image_list"]
+                            or data["audio_url"]):
+                        break
+                    if i < attempts - 1:
+                        time.sleep(0.2)
+                attempt.check()
+                title = _first_str(data.get("title"))
+                desc = _first_str(data.get("desc"))
+                if not title and desc:
+                    title = desc
+                vids = []
+                primary = _https(data.get("video_url"))
+                if primary:
+                    vids.append(primary)
+                vlist = data.get("video_list") or []
+                if isinstance(vlist, str):
+                    vlist = [vlist]
+                if isinstance(vlist, (list, tuple)):
+                    for v in vlist:
+                        u = _https(v if isinstance(v, str) else (v.get("url") if isinstance(v, dict) else ""))
+                        if u and u not in vids:
+                            vids.append(u)
+                audio = _https(data.get("audio_url"))
+                imgs = [_https(u) for u in _norm_image_list(data.get("image_list"))]
+                imgs = [u for u in imgs if re.match(r"^https?://", u, re.I)]
+                res.update({
+                    "title": title, "desc": desc,
+                    "video_url": primary or (vids[0] if vids else ""),
+                    "video_list": vids,
+                    "audio_url": audio, "image_list": imgs,
+                    "cover_url": _https(data.get("cover_url")),
+                    "author": data.get("author"),
+                    "author_name": author_name(data.get("author")),
+                    "subtitles": data.get("subtitles"),
+                    "is_preview": bool(data.get("is_preview")),
+                    "full_duration": data.get("full_duration"),
+                })
+                if not (vids or audio or imgs):
+                    detail = getattr(parser, "terminal_error", None)
+                    if isinstance(detail, dict):
+                        res["error"] = _first_str(detail.get("detail_msg") or detail.get("notice")) \
+                            or "平台未返回可下载媒体"
+                    elif getattr(parser, "cookie_required", False):
+                        res["error"] = "该链接需要登录 Cookie 校验"
+                    else:
+                        res["error"] = "未解析到可下载的视频/音频/图片"
+                    return res
+                res["ok"] = True
+                return res
+    except Exception as e:
+        try:
+            res["error"] = _humanize_parse_error(e)
+        except Exception:
+            res["error"] = "解析异常：%s" % type(e).__name__
+        return res
+
+
+def _humanize_parse_error(e):
+    code = getattr(e, "code", "")
+    msg = str(getattr(e, "message", "") or e or "")
+    if code == "PARSE_TIMEOUT" or "解析超时" in msg:
+        return "解析超时，请稍后重试"
+    if type(e).__name__ == "ProxyAccessFailure":
+        return "代理访问失败：%s" % (msg or "代理不可用")
+    if "py_mini_racer" in msg:
+        return "该平台需要可选依赖 py_mini_racer 才能解析"
+    if "timed out" in msg.lower() or "timeout" in msg.lower():
+        return "解析超时，请稍后重试"
+    return "解析失败：%s" % (msg[:160] or type(e).__name__)
+
+
+def plan_items(parsed):
+    """从解析结果中规划下载条目：视频（一个或多个）优先，其次音频，最后图片。"""
+    if not isinstance(parsed, dict) or not parsed.get("ok"):
+        return []
+    items = []
+    seen = set()
+    vids = []
+    for u in list(parsed.get("video_list") or []) + [parsed.get("video_url") or ""]:
+        if isinstance(u, str) and re.match(r"^https?://", u.strip(), re.I):
+            u = u.strip()
+            if u not in vids:
+                vids.append(u)
+    if vids:
+        # 保持原顺序：video_url 优先
+        primary = _first_str(parsed.get("video_url"))
+        ordered = ([primary] if primary else []) + [u for u in vids if u != primary]
+        for u in ordered:
+            if u not in seen:
+                seen.add(u)
+                items.append({"url": u, "kind": "video"})
+        return items
+    audio = _first_str(parsed.get("audio_url"))
+    if audio and re.match(r"^https?://", audio, re.I):
+        return [{"url": audio, "kind": "audio"}]
+    for u in _norm_image_list(parsed.get("image_list")):
+        if u not in seen:
+            seen.add(u)
+            items.append({"url": u, "kind": "image"})
+    return items
+
+
+def _looks_like_image(path):
+    try:
+        with open(path, "rb") as f:
+            h = f.read(64)
+    except Exception:
+        return False
+    if h.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a", b"BM")):
+        return True
+    if h[:4] == b"RIFF" and h[8:12] == b"WEBP":
+        return True
+    if b"ftypavif" in h[:32] or b"ftypheic" in h[:32]:
+        return True
+    return False
+
+
+def looks_like_image(path):
+    return _looks_like_image(path)
+
+
+def _guess_ext(url, content_type=""):
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if ct in ("text/html", "application/json", "text/plain", "application/xml"):
+        return ""
+    try:
+        path = urlparse(url).path.lower()
+        root, ext = os.path.splitext(path)
+        if ext in _MEDIA_EXT_WHITELIST:
+            return ext
+    except Exception:
+        pass
+    if ct in _CT_EXT_MAP:
+        return _CT_EXT_MAP[ct]
+    if ct.startswith("video/"):
+        return ".mp4"
+    if ct.startswith("audio/"):
+        return ".m4a"
+    if ct.startswith("image/"):
+        return ".jpg"
+    return ""
+
+
+def _safe_base(name, fallback="media"):
+    s = re.sub(r"[\x00-\x1f\x7f]", " ", str(name or ""))
+    s = re.sub(r'[\\/:*?"<>|]', "", s)
+    s = re.sub(r"\.{2,}", ".", s)
+    s = re.sub(r"\s+", " ", s).strip(" .")[:80].strip(" .")
+    if not s:
+        s = fallback
+    if re.match(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", s, re.I):
+        s = "_" + s
+    return s
+
+
+def _human_size(n):
+    try:
+        v = float(n or 0)
+    except Exception:
+        v = 0.0
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if v < 1024 or unit == "TB":
+            return ("%d %s" % (int(v), unit)) if unit == "B" else ("%.1f %s" % (v, unit))
+        v /= 1024.0
+    return "%.1f TB" % v
+
+
+def _download_direct(url, save_dir, save_name, *, kind="video", headers=None, proxy="",
+                     cancel_check=None, on_progress=None, timeout=30.0,
+                     large_confirm=None, confirm_threshold=0):
+    """流式下载直链媒体文件，返回 (ok, filepath, err)。"""
+    cancel_check = cancel_check or (lambda: False)
+    if cancel_check():
+        return False, "", "已取消下载"
+    pu = urlparse(url)
+    if pu.scheme not in ("http", "https") or not pu.hostname:
+        return False, "", "不支持的媒体地址"
+    if proxy:
+        psch = urlparse(proxy).scheme.lower()
+        if psch not in ("http", "https"):
+            return False, "", "直连下载不支持该代理类型（%s），请使用 HTTP 代理" % (psch or "unknown")
+    sess = requests.Session()
+    try:
+        sess.trust_env = False
+        hdrs = {k: v for k, v in (headers or {}).items()
+                if str(k).lower() not in ("host", "content-length", "connection", "transfer-encoding",
+                                          "accept-encoding", "range", "if-range")}
+        if not any(str(k).lower() == "user-agent" for k in hdrs):
+            hdrs["User-Agent"] = _UA_DEFAULT
+        if not any(str(k).lower() == "accept" for k in hdrs):
+            hdrs["Accept"] = "*/*"
+        if not any(str(k).lower() == "accept-encoding" for k in hdrs):
+            hdrs["Accept-Encoding"] = "identity"
+        if proxy:
+            sess.proxies = {"http": proxy, "https": proxy}
+        else:
+            sess.proxies = {}
+        safe = _safe_base(save_name)
+        part = None
+        final = ""
+        confirmed = {"ok": False}
+        try:
+            resp = sess.get(url, headers=hdrs, stream=True, timeout=(min(15.0, timeout), timeout),
+                            allow_redirects=True)
+            try:
+                if cancel_check():
+                    return False, "", "已取消下载"
+                if resp.status_code >= 400:
+                    return False, "", "HTTP %d" % resp.status_code
+                ct = (resp.headers.get("Content-Type") or "").lower()
+                if any(h in ct for h in _PLAYLIST_CT_HINTS):
+                    return False, "", "该地址返回流媒体播放列表，需要 N_m3u8DL-RE 处理"
+                ct0 = ct.split(";", 1)[0].strip()
+                if ct0.startswith("text/") or ct0 in (
+                        "application/json", "application/xml", "application/javascript",
+                        "application/xhtml+xml"):
+                    return False, "", "该地址返回的是网页/JSON/文本而非媒体文件"
+                ext = _guess_ext(url, ct)
+                if not ext:
+                    ext = {"video": ".mp4", "audio": ".m4a", "image": ".jpg"}.get(kind, ".mp4")
+                try:
+                    total = int(resp.headers.get("Content-Length") or 0)
+                except Exception:
+                    total = 0
+                free = 0
+                try:
+                    free = shutil.disk_usage(save_dir).free
+                except Exception:
+                    free = 0
+                if free:
+                    reserve = 64 * 1024 * 1024
+                    need = (total if total > 0 else 0) + reserve
+                    if free < need:
+                        return False, "", "磁盘空间不足（剩余 %s，需要约 %s）" % (
+                            _human_size(free), _human_size(need))
+                if (total > 0 and large_confirm is not None and confirm_threshold > 0
+                        and total > confirm_threshold and not confirmed["ok"]):
+                    allow, why = large_confirm(None, total)
+                    if not allow:
+                        return False, "", (why or "用户取消下载")
+                    confirmed["ok"] = True
+                final = os.path.join(save_dir, safe + ext)
+                part = final + ".part"
+                got = 0
+                first = True
+                last_cb = 0.0
+                next_disk_check = 32 * 1024 * 1024
+                with open(part, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=256 * 1024):
+                        if cancel_check():
+                            raise _Canceled()
+                        if not chunk:
+                            continue
+                        if first:
+                            first = False
+                            head = chunk[:64].lstrip()
+                            if head.startswith(_PLAYLIST_BODY_PREFIX):
+                                raise _BadPayload("该地址返回播放列表/XML，需要 N_m3u8DL-RE 处理")
+                        f.write(chunk)
+                        got += len(chunk)
+                        if (large_confirm is not None and not confirmed["ok"]
+                                and confirm_threshold > 0 and got > confirm_threshold):
+                            allow, why = large_confirm(None, got)
+                            if not allow:
+                                raise _Declined(why or "用户取消下载")
+                            confirmed["ok"] = True
+                        if got >= next_disk_check:
+                            next_disk_check += 32 * 1024 * 1024
+                            try:
+                                if shutil.disk_usage(save_dir).free < 16 * 1024 * 1024:
+                                    raise _DiskFull()
+                            except OSError:
+                                pass
+                        now = time.monotonic()
+                        if on_progress and total > 0 and (now - last_cb) >= 0.2:
+                            last_cb = now
+                            try:
+                                on_progress(min(0.999, got / float(total)))
+                            except Exception:
+                                pass
+                if got <= 0:
+                    raise _BadPayload("下载内容为空")
+                # 魔数/类型校验
+                if kind == "image":
+                    if not _looks_like_image(part):
+                        raise _BadPayload("图片文件校验未通过")
+                else:
+                    with open(part, "rb") as f:
+                        head = f.read(512).lstrip(b"\xef\xbb\xbf \t\r\n")
+                    if not head:
+                        raise _BadPayload("下载内容为空")
+                    low = head[:256].lower()
+                    if head[:1] in (b"{", b"[") or low.startswith(
+                            (b"<!doctype", b"<html", b"<head", b"<body", b"<?xml", b"<svg")):
+                        raise _BadPayload("返回的是网页/JSON 而非媒体文件")
+                os.replace(part, final)
+                part = None
+                if on_progress:
+                    try:
+                        on_progress(1.0)
+                    except Exception:
+                        pass
+                return True, final, ""
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+        finally:
+            try:
+                if part and os.path.exists(part):
+                    os.remove(part)
+            except Exception:
+                pass
+    except _Canceled:
+        return False, "", "已取消下载"
+    except _Declined as e:
+        return False, "", str(e)
+    except _DiskFull:
+        return False, "", "磁盘空间不足"
+    except _BadPayload as e:
+        return False, "", str(e)
+    except requests.RequestException as e:
+        msg = str(e)
+        if cancel_check():
+            return False, "", "已取消下载"
+        return False, "", "下载失败：%s" % (msg[:180] or type(e).__name__)
+    except OSError as e:
+        if getattr(e, "errno", None) == 28 or "No space left" in str(e):
+            return False, "", "磁盘空间不足"
+        if cancel_check():
+            return False, "", "已取消下载"
+        return False, "", "写入失败：%s" % (str(e)[:180] or type(e).__name__)
+    except Exception as e:
+        if cancel_check():
+            return False, "", "已取消下载"
+        return False, "", "下载异常：%s" % (repr(e)[:180])
+    finally:
+        try:
+            sess.close()
+        except Exception:
+            pass
+
+
+class _Canceled(Exception):
+    pass
+
+
+class _Declined(Exception):
+    pass
+
+
+class _DiskFull(Exception):
+    pass
+
+
+class _BadPayload(Exception):
+    pass
+
+
+def download_media_item(url, save_dir, save_name, *, kind="video", headers=None, proxy="",
+                        ffmpeg_path="", nmre_path="", tmp_dir="", cancel_check=None,
+                        on_progress=None, timeout=30.0, large_confirm=None,
+                        confirm_threshold=0, nmre_popen=None, live=False, max_sec=0,
+                        idle_timeout=120.0):
+    """下载单个媒体条目，返回 (ok, filepath, err)。
+
+    HLS/DASH 且提供 N_m3u8DL-RE 时走 nmre_engine；其余直链走流式下载。
+    无回退静默直连：proxy 由调用方按主程序策略解析，空串即显式直连。
+    """
+    try:
+        os.makedirs(save_dir, exist_ok=True)
+    except Exception as e:
+        return False, "", "无法创建临时目录：%r" % (e,)
+    cancel_check = cancel_check or (lambda: False)
+    if cancel_check():
+        return False, "", "已取消下载"
+    is_stream = False
+    if _nmre_engine is not None:
+        try:
+            is_stream = bool(_nmre_engine.is_hls_or_dash_url(url))
+        except Exception:
+            is_stream = False
+    if is_stream:
+        if not nmre_path or not ffmpeg_path:
+            return False, "", "缺少 N_m3u8DL-RE 或 ffmpeg，无法下载 HLS/DASH 流"
+        if not tmp_dir:
+            tmp_dir = os.path.join(save_dir, "nmre_tmp")
+        try:
+            os.makedirs(tmp_dir, exist_ok=True)
+        except Exception:
+            pass
+
+        def _lc(proc, size):
+            if large_confirm is None:
+                return True, ""
+            return large_confirm(proc, size)
+
+        safe = _safe_base(save_name)
+        ok, fp, err = _nmre_engine.download(
+            url, save_dir, save_name=safe, headers=headers, proxy=proxy,
+            ffmpeg_path=ffmpeg_path, live=bool(live), max_sec=int(max_sec or 0),
+            tmp_dir=tmp_dir, thread_count=1 if live else 6, timeout=30, retry_count=3,
+            idle_timeout=(idle_timeout if live else 0), nmre_path=nmre_path,
+            popen=nmre_popen, cancel_check=cancel_check,
+            timeout_limit=(max_sec + 180.0) if (live and max_sec > 0) else None,
+            large_confirm=_lc, confirm_threshold=confirm_threshold)
+        if ok and fp and os.path.isfile(fp):
+            return True, fp, ""
+        if cancel_check():
+            return False, "", "已取消下载"
+        return False, "", str(err or "N_m3u8DL-RE 下载失败")
+    return _download_direct(url, save_dir, save_name, kind=kind, headers=headers, proxy=proxy,
+                            cancel_check=cancel_check, on_progress=on_progress, timeout=timeout,
+                            large_confirm=large_confirm, confirm_threshold=confirm_threshold)
