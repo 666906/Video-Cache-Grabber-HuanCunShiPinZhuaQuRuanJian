@@ -122,7 +122,8 @@ def test_native_site_adapters_flag_default_on_and_in_gui():
     assert core.feature_on({"feature_flags": {"native_site_adapters": False}}, "native_site_adapters") is False
     src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "douyin_helper.py"),
                encoding="utf-8").read()
-    assert '("native_site_adapters",' in src
+    assert any(row[0] == "native_site_adapters" for row in core.FEATURE_FLAG_HELP)
+    assert "core.FEATURE_FLAG_HELP" in src
 
 
 def test_engine_selection_map_and_native_lists():
@@ -154,7 +155,7 @@ def test_engine_selection_map_and_native_lists():
     assert sites["huya"].get("native", {}).get("live") is True
     assert sr.has_native_extractor("acfun") is True and sr.has_native_extractor("iqiyi") is True
     assert sr.has_native_extractor("sohu") is False
-    assert core.APP_VERSION == "5.1.1"
+    assert core.APP_VERSION == "5.2.6"
 
 
 def test_ytdlp_sites_never_run_native_extractor(monkeypatch):

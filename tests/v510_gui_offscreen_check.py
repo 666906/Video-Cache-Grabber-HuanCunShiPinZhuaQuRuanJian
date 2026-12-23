@@ -106,14 +106,17 @@ assert rt.get("postprocess", {}).get("post_container") == "mkv", rt
 assert rt.get("postprocess", {}).get("post_video_codec") == "h265"
 assert rt.get("global_rate_limit_kb") == 512
 
-# 3. 打开两个管理对话框（exec 被替换为立即返回，不阻塞）
+# 3. 账号管理对话框仍为弹窗；定时任务已独立成主界面一级页签（不再是设置里的对话框）
 orig_exec = QDialog.exec
 QDialog.exec = lambda self: 0
 try:
     win.open_accounts_dialog()
-    win.open_schedules_dialog()
 finally:
     QDialog.exec = orig_exec
+assert not hasattr(win, "open_schedules_dialog")
+assert win.tabs.indexOf(win.page_schedules) >= 0
+assert hasattr(win, "tree_schedules") and hasattr(win, "chk_schedule_enabled")
+win._refresh_schedules_ui()
 assoc = ap.add_profile({"name": "离屏测试", "domains": "bilibili.com", "cookie": "SESSDATA=x"})
 assert assoc["id"].startswith("acc-")
 

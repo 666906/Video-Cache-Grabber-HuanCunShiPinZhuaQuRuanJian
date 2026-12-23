@@ -33,7 +33,7 @@ def _clear_worker_flags():
 # 默认值 / 版本 / 校验
 # ----------------------------------------------------------------------
 def test_v49_version_flags_and_recommended_defaults():
-    assert core.APP_VERSION == "5.1.1"
+    assert core.APP_VERSION == "5.2.6"
     flags = core.DEFAULT_FEATURE_FLAGS
     assert len(flags) == 29
     assert list(flags.keys())[0] == "advanced_features"
@@ -317,7 +317,9 @@ def test_v49_addon_gates_for_advanced_features(monkeypatch, tmp_path):
 def test_v49_gui_has_master_switch_and_download_param_controls():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     src = open(os.path.join(root, "src", "douyin_helper.py"), "r", encoding="utf-8").read()
-    assert src.index('("advanced_features",') < src.index('("concurrent_fragments",')
+    keys = [row[0] for row in core.FEATURE_FLAG_HELP]
+    assert keys.index("advanced_features") < keys.index("concurrent_fragments")
+    assert "core.FEATURE_FLAG_HELP" in src
     assert "6 路" in src and "8 streams" not in src
     for name in ("spn_dl_frag_conc", "spn_dl_retries", "spn_dl_timeout", "spn_dl_backoff",
                  "spn_dl_conns", "spn_dl_minpart", "reset_recommended_params",

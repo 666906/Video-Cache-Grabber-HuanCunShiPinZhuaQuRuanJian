@@ -172,9 +172,10 @@ def test_v510_schedules_due_once_daily_weekly(tmp_path):
     assert auto.schedule_due({**daily, "last_run": t_due}, now=t_due + 3600) is False
     assert auto.schedule_due({**daily, "last_run": t_due}, now=t_due + 86400 + 10) is True
 
-    # 每周：周一 09:00；周二不应触发
+    # 每周：周一 09:00；周二不应触发（明确给定创建时间，避免测试用过去日期受“创建前不触发”保护影响）
     wk = auto.add_schedule({"url": "https://example.com/3", "at": "09:00", "repeat": "weekly",
-                            "weekday": 0}, root=root)
+                            "weekday": 0,
+                            "created": time.mktime(time.strptime("2026-12-20 08:00:00", "%Y-%m-%d %H:%M:%S"))}, root=root)
     tue = time.mktime(time.strptime("2026-12-22 10:00:00", "%Y-%m-%d %H:%M:%S"))  # 2026-12-22 周二
     mon = time.mktime(time.strptime("2026-12-21 09:05:00", "%Y-%m-%d %H:%M:%S"))  # 周一
     assert auto.schedule_due(wk, now=tue) is False

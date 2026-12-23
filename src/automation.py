@@ -30,6 +30,48 @@ def _now():
     return time.time()
 
 
+def _as_bool(v, default=True):
+    if isinstance(v, bool):
+        return v
+    if v is None:
+        return default
+    s = str(v).strip().lower()
+    if s in ("1", "true", "yes", "on", "是", "开启"):
+        return True
+    if s in ("0", "false", "no", "off", "否", "关闭"):
+        return False
+    return default
+
+
+def _safe_float(v, default=0.0):
+    try:
+        n = float(v)
+        if n != n or n in (float("inf"), float("-inf")):
+            return default
+        return n
+    except Exception:
+        return default
+
+
+def _write_json_atomic(path, obj, indent=None):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp-%s" % uuid.uuid4().hex[:8]
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            if indent is None:
+                json.dump(obj, f, ensure_ascii=False)
+            else:
+                json.dump(obj, f, ensure_ascii=False, indent=indent)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        raise
+
+
 def _automation_root(root=""):
     return os.path.abspath(root) if root else default_root()
 
@@ -72,6 +114,8 @@ def load_schedules(root=""):
     except Exception:
         return []
     items = data.get("schedules") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return []
     out = []
     for raw in items or []:
         s = sanitize_schedule(raw)
@@ -82,12 +126,8 @@ def load_schedules(root=""):
 
 def save_schedules(items, root=""):
     p = schedules_path(root)
-    os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
     clean = [s for s in (sanitize_schedule(x) for x in items or []) if s]
-    tmp = p + ".tmp-%s" % uuid.uuid4().hex[:6]
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"version": 1, "schedules": clean}, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, p)
+    _write_json_atomic(p, {"version": 1, "schedules": clean}, indent=2)
     return clean
 
 
@@ -113,12 +153,12 @@ def sanitize_schedule(raw):
         "url": url[:4096],
         "at": at[:64],
         "repeat": repeat,
-        "enabled": bool(raw.get("enabled", True)),
+        "enabled": _as_bool(raw.get("enabled", True), True),
         "priority": normalize_priority(raw.get("priority", "normal")),
         "title": str(raw.get("title") or "").strip()[:240],
         "profile": str(raw.get("profile") or "").strip()[:64],
-        "last_run": float(raw.get("last_run") or 0),
-        "created": float(raw.get("created") or _now()),
+        "last_run": _safe_float(raw.get("last_run"), 0.0),
+        "created": _safe_float(raw.get("created"), 0.0) or _now(),
     }
     if repeat == "weekly":
         wd = raw.get("weekday")
@@ -130,11 +170,17 @@ def sanitize_schedule(raw):
             except Exception:
                 pass
         if "weekday" not in s:
-            # 未指定星期时固定为创建当天，避免变成每天执行
+            # 未指定星期：HH:MM 计划取创建当天；具体日期/时间戳计划取目标日期当天，避免跑错星期
             try:
-                s["weekday"] = _dt.datetime.fromtimestamp(s["created"]).weekday()
+                if re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", s["at"]):
+                    s["weekday"] = _dt.datetime.fromtimestamp(s["created"]).weekday()
+                else:
+                    s["weekday"] = _dt.datetime.fromtimestamp(parse_at(s["at"], now=s["created"])).weekday()
             except Exception:
-                s["weekday"] = _dt.datetime.now().weekday()
+                try:
+                    s["weekday"] = _dt.datetime.fromtimestamp(s["created"]).weekday()
+                except Exception:
+                    s["weekday"] = _dt.datetime.now().weekday()
     return s
 
 
@@ -199,11 +245,30 @@ def schedule_due(schedule, now=None):
             m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", at)
             now_dt = _dt.datetime.fromtimestamp(now)
             today = now_dt.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=int(m.group(3) or 0), microsecond=0)
+            target_ts = today.timestamp()
+            try:
+                created = float(schedule.get("created") or 0)
+            except Exception:
+                created = 0.0
+            if repeat == "once":
+                # 一次性 HH:MM：按创建时刻推算下一次钟点；创建时当天钟点已过就等明天，绝不立即触发
+                base = created if created > 0 else now
+                try:
+                    due_ts = parse_at(at, now=base)
+                except Exception:
+                    due_ts = target_ts
+                return last <= 0 and now >= due_ts
             if repeat == "weekly":
                 if int(schedule.get("weekday", now_dt.weekday())) != now_dt.weekday():
                     return False
-                # 兼容 weekday 未设置：首次按创建日或今天匹配；UI 用具体日期可避免歧义
-            return now >= today.timestamp() and last < today.timestamp() - 0.5
+                # 当天目标时刻早于创建时刻：等下周同一天，避免刚建好就立即执行
+                if created > 0 and target_ts < created - 0.5:
+                    return False
+                return now >= target_ts and last < target_ts - 0.5
+            # daily：当天目标时刻早于创建时刻则从明天开始
+            if created > 0 and target_ts < created - 0.5:
+                return False
+            return now >= target_ts and last < target_ts - 0.5
         due_ts = parse_at(at, now=now)
         if repeat == "once":
             return last <= 0 and now >= due_ts
@@ -245,6 +310,8 @@ def read_text_lines(path, limit=10000):
         with open(path, "rb") as f:
             raw = f.read(2 * 1024 * 1024)
         for enc in ("utf-8-sig", "utf-16", "gb18030", "big5", "latin-1"):
+            if enc == "utf-16" and not raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+                continue
             try:
                 text = raw.decode(enc)
                 break
@@ -294,14 +361,27 @@ def import_links_file(path, limit=10000):
         lines = read_text_lines(path, limit=limit)
         try:
             reader = csv.DictReader(lines)
-            for row in reader:
-                item = _norm_item(row)
-                if item:
-                    items.append(item)
+            fields = {(str(f or "").strip().lower()) for f in (reader.fieldnames or [])}
+            known_cols = {"url", "link", "链接", "title", "标题", "save_dir", "目录",
+                          "priority", "优先级", "format", "格式", "profile", "account", "账号"}
+            if fields & known_cols:
+                for row in reader:
+                    item = _norm_item(row)
+                    if item:
+                        items.append(item)
+            else:
+                # 无表头的 CSV（每行一个 URL）按文本提取，避免 DictReader 把首行 URL 当表头吃掉
+                for line in lines:
+                    for u in _extract_urls_from_text(line):
+                        it = _norm_item({"url": u})
+                        if it:
+                            items.append(it)
         except Exception:
             for line in lines:
                 for u in _extract_urls_from_text(line):
-                    items.append(_norm_item({"url": u}))
+                    it = _norm_item({"url": u})
+                    if it:
+                        items.append(it)
     elif ext == ".url":
         for line in read_text_lines(path, limit=200):
             if line.strip().lower().startswith("url="):
@@ -374,11 +454,7 @@ def _watch_state_load(root=""):
 
 def _watch_state_save(state, root=""):
     p = watch_state_path(root)
-    os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
-    tmp = p + ".tmp-%s" % uuid.uuid4().hex[:6]
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False)
-    os.replace(tmp, p)
+    _write_json_atomic(p, state)
 
 
 def scan_watch_dirs(dirs, root="", move_processed=True, limit=500):
@@ -432,7 +508,14 @@ def scan_watch_dirs(dirs, root="", move_processed=True, limit=500):
                     pass
     # 清理 30 天前的记录，防止状态文件膨胀
     cutoff = now - 30 * 86400
-    state["processed"] = {k: v for k, v in seen.items() if float(v or 0) >= cutoff}
+    cleaned = {}
+    for k, v in seen.items():
+        try:
+            if _safe_float(v, 0.0) >= cutoff:
+                cleaned[k] = v
+        except Exception:
+            continue
+    state["processed"] = cleaned
     _watch_state_save(state, root)
     return out
 
@@ -446,26 +529,24 @@ def load_queue(root=""):
     except Exception:
         return []
     items = data.get("items") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return []
     out = []
-    for raw in items or []:
+    for raw in items:
         item = _norm_item(raw)
         if not item:
             continue
         if isinstance(raw, dict):
             item["status"] = str(raw.get("status") or "queued")[:24]
             item["id"] = str(raw.get("id") or "").strip() or ("q-" + uuid.uuid4().hex[:10])
-            item["added"] = float(raw.get("added") or _now())
+            item["added"] = _safe_float(raw.get("added"), 0.0) or _now()
         out.append(item)
     return out
 
 
 def save_queue(items, root=""):
     p = queue_path(root)
-    os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
-    tmp = p + ".tmp-%s" % uuid.uuid4().hex[:6]
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"version": 1, "items": list(items or [])}, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, p)
+    _write_json_atomic(p, {"version": 1, "items": list(items or [])}, indent=2)
     return list(items or [])
 
 

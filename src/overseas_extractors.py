@@ -2295,19 +2295,16 @@ def _live_soop(url, ctx):
     site = "soop"
     try:
         p = urllib.parse.urlsplit(str(url or ""))
-        host = (p.hostname or "").lower()
         segs = [s for s in (p.path or "").split("/") if s]
         q = urllib.parse.parse_qs(p.query or "")
     except Exception:
-        host, segs, q = "", [], {}
+        segs, q = [], {}
     bj_id = ""
     if segs:
         if segs[0].lower() == "station" and len(segs) >= 2:
             bj_id = segs[1]
         elif segs[0].lower() == "player" and len(segs) >= 2:
             bj_id = segs[-1]
-        elif host.startswith("play.") and len(segs) >= 1:
-            bj_id = segs[0]
         else:
             bj_id = segs[0]
     if not bj_id:

@@ -495,7 +495,7 @@ def test_snapshot_ignores_windowless_background_browser(tmp_path, monkeypatch):
 
 
 def test_closed_browser_waiting_message_is_localized():
-    zh = "自动保存已开启；浏览器当前未打开，不会主动弹出；打开后请点「网页视频」里的「重新打开所选浏览器」接入保存"
+    zh = "自动保存已开启；浏览器当前未打开，不会主动弹出；打开后请点「自动保存」页的「重新打开所选浏览器」接入保存"
     en = core.localize_ui_message(zh, lang="en")
     assert "not running and was not launched automatically" in en
     assert "Reopen selected browsers" in en

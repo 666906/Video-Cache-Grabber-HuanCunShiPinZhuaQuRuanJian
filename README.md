@@ -9,12 +9,79 @@
 > This project is for personal, educational and non-commercial use only. **Any commercial use is strictly prohibited** without prior written permission, including resale, paid distribution, paid services, advertising or monetization, commercial deployment, and integration into commercial products.
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue)
-![Version](https://img.shields.io/badge/version-v5.1.1-green)
+![Version](https://img.shields.io/badge/version-v5.2.6-green)
 ![License](https://img.shields.io/badge/license-Non--Commercial-red)
 
 ---
 
 ## 中文
+
+### v5.2.6 更新摘要（v5.2.5 自检逻辑修复）
+
+- **设置页全关不再残留旧服务**：运行中在设置页把最后一个自动保存目标清空后保存（如恢复默认设置/清空唯一客户端路径），直接安全停止自动保存并恢复正常联网，不再出现“界面和磁盘全关、后台仍按旧配置运行”。
+- **重启失败回滚四处一致**：新设置启动失败且旧服务已恢复时，明确区分 `applied / rolled_back / stopped / cancelled`；后台把旧配置写回磁盘，主线程恢复内存配置与界面，服务、内存、磁盘、界面四处保持一致。
+- **恢复默认设置不再跨栏**：只重置设置页字段，不再改动首页「客户端自动保存」「网页视频」两张卡片的勾选与重启方式，两栏各存各的。
+- **识别程序无隐式写盘**：`ensure_douyin_exe` / `ensure_bili_exe` 默认只更新内存配置，不落盘；仅显式 `save=True` 才写配置。
+- **验证**：新增 4 项后端/静态回归与 v5.2.6 自检离屏 GUI 专项；全量 pytest **851 passed**；离屏 GUI（v5.2.6/v5.2.5/v5.2.4/v5.2.3）通过；虚拟桌面便携版 `--smoke`、真实窗口交互与正常退出通过。
+
+---
+
+### v5.2.5 更新摘要（客户端与网页视频彻底拆分为两栏 + 独立开关）
+
+- **客户端自动保存栏**：独立卡片，含「抖音客户端自动保存」「B站客户端自动保存」两个独立复选框与「保存客户端选项」按钮，可只保存抖音、只保存 B站或全部关闭；关闭的客户端保持普通联网，不会被接管或重启。
+- **网页视频栏**：独立卡片，含「网页视频自动保存」总开关、Edge / Chrome 独立复选框、浏览器重启方式、支持站点、页面深度嗅探、保存网页选项与重新打开所选浏览器及运行状态。
+- **彻底拆开保存**：保存网页选项不再改写 B站/抖音客户端开关；新增 `douyin_capture` 配置（默认开启，旧配置兼容），启动、重启、守护、退出全链路遵守独立开关；全部目标关闭时运行中保存会直接停止自动保存并恢复普通联网，不再回滚旧设置；关闭抖音自动保存后退出绝不关闭用户自己的抖音。
+- **帮助与测试**：帮助页新增 2 条独立开关说明（共 16 组 169 条）；新增 11 项后端回归与 v5.2.5 离屏 GUI 专项检查；全量 pytest **847 passed**；离屏 GUI（v5.2.5/v5.2.4/v5.2.3）通过；虚拟桌面便携版 `--smoke`、真实窗口两栏截图与正常退出通过。
+
+---
+
+### v5.2.4 更新摘要（自动保存+网页视频合并页 + 独立定时任务页）
+
+- **合并页**：原「自动保存」与「网页视频」合为一个可滚动页面——总状态卡、网页视频与 B站客户端卡（支持站点、Edge/Chrome、重启方式、B站开关、深度嗅探、运行状态）、已保存视频卡、保存记录卡；全部原控件与配置读写保留，删除旧 `_build_browser` / `page_browser` 与独立页签残骸。
+- **独立定时任务页**：主界面新增一级页签「定时任务」（任务与记录之间），支持总开关随改随存、新建一次/每天/每周任务、星期选择、任务列表、启用停用、删除与刷新；彻底移除设置页定时任务开关/入口和旧 `open_schedules_dialog` 弹窗。
+- **定时逻辑修复**：HH:MM 计划创建时当天钟点已过改为从下次开始（不再立即触发）；每周+具体日期按实际日期显示/保存星期；一次性任务重新启用清空 `last_run`；到期触发后自动刷新页面。
+- **验证**：新增 v5.2.4 定时逻辑与离屏 GUI 专项测试；全量 pytest **836 passed**；离屏 GUI v5.2.4/v5.2.3/v5.2.0/v5.1.0 通过；`compileall`/`pyflakes` 零告警；虚拟桌面便携版 `--smoke`、真实窗口截图与正常退出通过。
+
+---
+
+### v5.2.3 更新摘要（帮助页全功能详解 + 作者关注入口恢复 + 死代码清理）
+
+- **帮助页重做**：顶部关键词搜索（空格分词、实时过滤并隐藏空分区、显示「显示 n / total 项」）+ 16 个分组卡片共 167 条「功能名 + 详细说明」，覆盖快速上手、客户端/浏览器、B站、链接下载、任务、记录/直播回看、画质命名、安全模式、代理/证书、直播录制、高级选项、29 项功能开关、后处理/预设、账号与自动化（CLI/API/MCP）、故障排查与边界。
+- **单一事实来源**：设置页开关标签与帮助页开关详解统一读取 `core.FEATURE_FLAG_HELP`，键名/顺序与 `DEFAULT_FEATURE_FLAGS` 对齐。
+- **恢复作者卡片**：帮助页底部重新显示作者头像、GitHub/Email 与「关注 GitHub（@666906）」按钮。
+- **清理**：删除 `_adv_hint` 及全部调用、废弃的 `_find_link_queue_item` 与 10 个无引用辅助函数；控件键、配置与旧 API 兼容不变。
+- **验证**：新增帮助页静态与离屏 GUI 专项测试；全量 pytest **828 passed**；离屏 GUI v5.2.3/v5.2.0/v5.1.0 通过；`compileall`/`pyflakes` 零告警；虚拟桌面便携版 `--smoke`、真实窗口截图验证通过；历史记录未改。
+
+---
+
+### v5.2.2 更新摘要（界面文字大幅精简）
+
+- **首页 / 页签 / 页脚**：副标题改为「抖音 / B站 / 网页 / 链接」；页签更名为「任务 / 记录 / 帮助」；页脚只保留版本、作者与 GitHub；移除重启方式下方说明、双击播放提示与长 tooltip。
+- **网页视频 / 链接 / 任务 / 记录**：删除大段功能介绍与长占位符示例；站点图例改为「蓝色：专用解析 · 灰色：通用嗅探」；按钮与选项统一为短名（如「网页视频自动保存」「B站客户端自动保存」「取消 / 重试 / 移除」）；运行时状态压缩为短状态两行。
+- **帮助 / 设置**：帮助页改为三步指引 + 6 张单句卡片；设置页移除所有冗长说明段落与逐项开关描述，功能开关改为两列 29 项短标签（键名与逻辑不变），高级选项隐藏长提示，后处理与自动化分组/按钮缩短，高级后处理对话框标签精简。
+- **兼容与验证**：控件 objectName、配置键、按钮回调不变；全量 pytest **824 passed**，离屏 GUI 检查通过，`compileall` 零告警，虚拟桌面便携版 `--smoke` 通过；历史版本记录保持不变。
+
+---
+
+### v5.2.1 更新摘要（全场审计修复与逻辑加固）
+
+- **账号档案接入链接下载全链路**：链接下载/图集/合集/直播/原生提取器/海外兜底统一合并账号档案的 Cookie、User-Agent 与自定义请求头（同名档案覆盖浏览器采集）；yt-dlp 参数按多 URL 正确插入；非标准媒体与合集第 2..N 个文件也执行后处理；CLI `vc media` 同步接入并向上游传递代理。
+- **配置单一路径与旧值迁移**：新增 `postprocess.option_key_for` 统一解析选项名/`post_*` 配置键/别名；修复旧版配置文件仅有 `remove_source` 时升级后被别名默认值覆盖；修复 GUI 保存设置时 `remove_source` 勾选不落盘与显式 `burn_subtitles` 字幕路径被覆盖为 `auto`。
+- **严格校验不静默降级**：API/MCP 对 `live_minutes`、`proxy_mode`、后处理选项、预设与未知 action 明确报错；GET 配置脱敏字幕/章节本地路径；CLI 预设导入支持别名与 `--from-json`；`probe` 非对象 JSON 明确报错；`schedules run-due` 透传账号档案。
+- **边界与死代码清理**：修复资源过滤无后缀 URL 绕过扩展名白名单；账号 Cookie jar 写入 `.domain TRUE` 使子域生效；自动化支持无表头 CSV/UTF-8 BOM、weekly 计算 weekday、原子写失败清理临时文件、损坏结构容错；清理站点提取器死分支与 SOOP 错误码提示；worker 后处理异常时撤销去重标记避免文件被误判已完成。
+- **验证**：新增 `tests/test_v521_audit_fixes.py`（17 项）；全量 **824 passed**；离屏 GUI（v5.2/v5.1/设置保存专项）通过；静态 `compileall`/`pyflakes` 零告警；虚拟桌面 `--smoke` 与真实窗口验证通过。历史版本记录保持不变。
+
+---
+
+### v5.2.0 更新摘要（专业后处理全量升级）
+
+- **48 项后处理选项**：容器/编码/画质（CRF/码率/预设/tune/位深/像素格式/缩放/分辨率/帧率）、硬件编码别名与 CPU 自动回退、精确轨道与语言选择（多音轨/多字幕/标题匹配）、HDR 检测与 tone-mapping、声道/采样率/EBU R128 响度归一化、文本字幕提取/格式转换/ASS 样式/烧录、命名模板、章节 JSON/FFMETADATA、元数据覆盖、截图/缩略图图集、封面提取。
+- **成片质检与安全**：便携版无 ffprobe 时用 `ffmpeg -i` 解析 + 无解码封装完整性校验，失败删除临时文件并保留源文件；WebM/MP4/WAV/Opus 等容器硬约束自动处理并给出 warning；裁剪时字幕时间轴同步。
+- **预设与全入口接入**：6 个内置预设 + 自定义预设 CRUD；GUI 新增高级后处理/预设四页对话框并通过取消回滚保护主界面；CLI 48 个 `--post-*`（支持 `--no-post-*`）与 `post-presets`；HTTP API `/v1/post-presets` 与 MCP `vcg_post_presets`/`vcg_download`；保持旧 API/旧配置/旧 `DY_PP_*` 环境变量兼容。
+- **对标与边界**：已移植/自研能力及无法直接移植项（ffprobe、杜比视界 RPU、位图字幕 OCR、硬件编码依赖驱动、DRM 边界）见 `docs/v5.2.0-专业后处理对标说明.md`。
+- **验证**：`tests/test_v520_postprocess.py`、`tests/test_v520_integration.py`、`tests/test_v510_features.py` 及全量 **807 passed**；离屏 GUI 检查、虚拟桌面 `--smoke` 与真实窗口启动截图通过；历史版本记录保持不变。
+
+---
 
 ### v5.1.1 更新摘要（真实联网测试修复）
 
@@ -484,6 +551,73 @@
 ---
 
 ## English
+
+### What's New in v5.2.6 (v5.2.5 self-review logic fixes)
+
+- **No stale service when Settings leaves no target**: while running, saving Settings with no usable auto-save target left (e.g. reset-to-defaults or clearing the only app path) now directly stops auto-save safely and restores normal networking instead of rolling back to the old service while disk/UI show everything off.
+- **Rollback keeps service, memory, disk and UI consistent**: `restart_capture_for_settings(..., with_outcome=True)` reports `applied / rolled_back / stopped / cancelled`; when a failed new setting rolls back to the restored old service, the old config is written back to disk in the worker and the UI rebuilds from `_pending_cfg_rollback` on the main thread.
+- **Reset defaults no longer crosses cards**: it only resets Settings fields, never touches the Auto-save page's independent Desktop apps / Web video switches or reopen-mode combos.
+- **No implicit config writes in exe detection**: `ensure_douyin_exe` / `ensure_bili_exe` default to `save=False` (memory only); only explicit `save=True` persists.
+- **Verification**: 4 new backend/static regressions plus the v5.2.6 self-check offscreen GUI script; full pytest **851 passed**; offscreen GUI checks (v5.2.6/v5.2.5/v5.2.4/v5.2.3) passed; virtual-desktop portable `--smoke`, real-window interactions and clean exit passed.
+
+---
+
+### What's New in v5.2.5 (separate Desktop apps / Web video cards with independent switches)
+
+- **Desktop app auto-save card**: a standalone card with independent "Douyin app auto-save" and "Bilibili app auto-save" checkboxes, a "Save app options" button, client reopen mode, "Reopen selected clients" and app runtime status; disabled apps stay on normal networking and are never taken over or reopened.
+- **Web video card**: a standalone card with the "Web video auto-save" master switch, independent Edge / Chrome checkboxes, browser reopen mode, supported sites, page deep sniff, "Save web options", "Reopen selected browsers" and web runtime status.
+- **Fully split persistence & lifecycle**: saving web options no longer rewrites Bilibili/Douyin app switches; new `douyin_capture` config (default on, backward compatible) is honored across start, restart, watchdog, worker env and exit paths; saving when every target is off now safely stops auto-save instead of rolling back to the old service; exiting never closes the user's Douyin when Douyin app capture is off.
+- **Help & verification**: Help gains 2 rows for the independent switches (16 groups, 169 rows total); new 11 backend regressions and a v5.2.5 offscreen GUI check; full pytest **847 passed**; offscreen GUI checks (v5.2.5/v5.2.4/v5.2.3) passed; virtual-desktop portable `--smoke`, real-window screenshots of both cards and clean exit passed.
+
+---
+
+### What's New in v5.2.4 (merged Auto-save/Web video page + standalone Schedules tab)
+
+- **Merged page**: the old Auto-save and Web video tabs are now one scrollable page — status card, Web video & Bilibili app card (supported sites, Edge/Chrome, reopen mode, Bilibili switch, deep sniff, runtime status), saved videos card and capture log card; all controls and config reads/writes are preserved, and the obsolete `_build_browser` / `page_browser` and separate tab are removed.
+- **Standalone Schedules tab**: a first-class Schedules tab between Tasks and History with immediate master-switch persistence, once/daily/weekly task form (URL, time, weekday, title), task list, toggle, delete and refresh; the Settings checkbox/button and legacy `open_schedules_dialog` are removed.
+- **Schedule logic fixes**: HH:MM schedules created after that clock time now wait for the next occurrence instead of firing immediately; weekly + exact-date tasks derive and display the weekday from the date; re-enabling a finished one-time task clears `last_run`; the list refreshes after due tasks fire.
+- **Verification**: new v5.2.4 logic and offscreen GUI tests; full pytest **836 passed**; offscreen GUI checks (v5.2.4/v5.2.3/v5.2.0/v5.1.0) passed; `compileall`/`pyflakes` clean; virtual-desktop portable `--smoke`, real-window screenshots and clean exit passed.
+
+---
+
+### What's New in v5.2.3 (searchable full Help guide, author card restored, dead code cleanup)
+
+- **Rebuilt Help page**: top keyword search (space-separated terms, live filtering that hides empty sections, "Showing n / total") plus 16 grouped cards with 167 "feature + detail" rows covering quick start, auto-save/apps, web video/browsers, Bilibili, link downloads, tasks, history/live replay, quality/naming, safety modes, proxy/certificates, live recording, advanced options, all 29 feature switches, post-processing/presets, accounts/automation (CLI/API/MCP) and troubleshooting/boundaries.
+- **Single source of truth**: Settings switch labels and the Help switch guide both read `core.FEATURE_FLAG_HELP`, aligned with `DEFAULT_FEATURE_FLAGS` keys and order.
+- **Author card restored**: avatar, GitHub/Email and the "Follow @666906 on GitHub" button are back at the bottom of Help.
+- **Cleanup**: removed `_adv_hint` and all calls, the unused `_find_link_queue_item` method and 10 unreferenced helper functions; widget keys, config and legacy APIs stay compatible.
+- **Verification**: new static and offscreen GUI tests for Help; full pytest **828 passed**; offscreen GUI checks (v5.2.3/v5.2.0/v5.1.0) passed; `compileall`/`pyflakes` clean; virtual-desktop portable `--smoke`, real-window screenshot and clean exit passed; historical entries untouched.
+
+---
+
+### What's New in v5.2.2 (concise UI text)
+
+- **Home / tabs / footer**: subtitle shortened to "Douyin / Bilibili / Web / Links"; tabs renamed to "Tasks / History / Help"; footer keeps only version, author and GitHub; removed long reopen hints, double-click hint and verbose tooltips.
+- **Web video / Links / Tasks / History**: removed long descriptions and example placeholders; site legend is now "Blue: adapter · Grey: generic sniff"; buttons and options use short names ("Web video auto-save", "Bilibili app auto-save", "Cancel / Retry / Remove"); runtime status compressed into two short lines.
+- **Help / Settings**: Help now shows 3 steps + six one-line cards; Settings drops all long explanatory paragraphs and per-switch descriptions; the 29 feature switches are a compact two-column list of short labels (all keys and logic unchanged); Advanced hints are hidden; post-processing/automation labels and the advanced post-processing dialog are shortened.
+- **Compatibility & verification**: widget objectNames, config keys and callbacks are unchanged; full pytest **824 passed**, offscreen GUI checks passed, `compileall` clean, virtual-desktop portable `--smoke` passed; historical entries untouched.
+
+---
+
+### What's New in v5.2.1 (full-codebase audit and logic hardening)
+
+- **Account profiles across the entire link-download chain**: link downloads/playlists/live streams/native and overseas extractors now merge profile cookies, User-Agent and custom headers (profile values override browser-captured ones); yt-dlp auth arguments are inserted correctly before multiple URLs; non-standard media and playlist items 2..N are post-processed; CLI `vc media` passes proxy and profile headers through.
+- **Single config source and legacy migration**: `postprocess.option_key_for` resolves option names, `post_*` keys and aliases; legacy configs that only had `remove_source` no longer lose the setting on upgrade; GUI saves now persist the `remove_source` checkbox and keep an explicit `burn_subtitles` path instead of overwriting it with `auto`.
+- **Strict validation instead of silent fallbacks**: API/MCP reject invalid `live_minutes`, `proxy_mode`, post-processing options, presets and unknown actions; config reads redact local subtitle/chapter paths; CLI preset import supports aliases and `--from-json`; non-object probe JSON is reported; `schedules run-due` forwards the account profile.
+- **Edge cases and dead code**: extension allow-list can no longer be bypassed by suffix-less URLs; cookie jars use `.domain TRUE` so subdomains receive cookies; automation handles headerless CSV/UTF-8 BOM, weekly weekday calculation, atomic-write failure cleanup and corrupt structures; dead branches and SOOP error hints were cleaned up; worker post-processing exceptions roll back the done marker.
+- **Verification**: new `tests/test_v521_audit_fixes.py` (17 tests); full suite **824 passed**; offscreen GUI checks passed; `compileall`/`pyflakes` clean; virtual-desktop `--smoke` and real-window launch passed. Historical changelog entries are left unchanged.
+
+---
+
+### What's New in v5.2.0 (professional post-processing upgrade)
+
+- **48 post-processing options**: container/codec/quality (CRF/bitrate/preset/tune/bit depth/pixel format/scale/resolution/fps), hardware encoder aliases with automatic CPU fallback, exact track and language selection (multi-audio/multi-subtitle/title matching), HDR detection and tone-mapping, channels/sample rate/EBU R128 loudness normalization, text subtitle extraction/conversion/ASS styling/burn-in, output naming templates, chapters JSON/FFMETADATA, metadata override, screenshots/contact sheet and cover extraction.
+- **Output verification and safety**: since the portable build has no ffprobe, stream/track data is parsed from `ffmpeg -i` and verified with a decode-free mux integrity pass; failed runs remove temp files and keep the source; container constraints for WebM/MP4/WAV/Opus are handled automatically with warnings; subtitle timing stays aligned when trimming.
+- **Presets and all entry points**: 6 built-in presets plus custom preset CRUD; a four-page advanced post-processing/presets dialog in the GUI with cancel rollback; 48 CLI `--post-*` flags (with `--no-post-*`) and `post-presets`; HTTP API `/v1/post-presets` and MCP `vcg_post_presets`/`vcg_download`. Old APIs, config keys and `DY_PP_*` environment variables remain compatible.
+- **Benchmark and boundaries**: ported/in-house capabilities and items that cannot be directly ported (ffprobe, Dolby Vision RPU, bitmap subtitle OCR, hardware encoders depending on drivers, DRM limits) are documented in `docs/v5.2.0-专业后处理对标说明.md`.
+- **Verification**: `tests/test_v520_postprocess.py`, `tests/test_v520_integration.py`, `tests/test_v510_features.py` plus the full suite **807 passed**; offscreen GUI checks, virtual-desktop `--smoke` and real-window launch screenshot passed; historical changelog entries are left unchanged.
+
+---
 
 ### What's New in v5.1.1 (live network test fixes)
 

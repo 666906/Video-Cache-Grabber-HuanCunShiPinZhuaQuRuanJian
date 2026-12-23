@@ -264,19 +264,19 @@ def check_url(url, mime="", size=None, rules=None):
     ext = url_extension(u)
     allow = r.get("ext_allow") or []
     block = r.get("ext_block") or []
+    mimes = r.get("mime_allow") or []
+    cm = str(mime or "").lower()
+    mime_ok = bool(cm and mimes and any(tok in cm for tok in mimes))
     if allow and ext and ext not in allow:
         return False, "ext_not_allowed"
     if allow and not ext:
-        # 无后缀 URL 无法按扩展名判定：交给 MIME/正文嗅探后的 ext_hint，但最终入队时 URL 仍无后缀；
-        # 如果用户显式设置了允许后缀，仅放行带允许后缀或 MIME 命中白名单的地址。
-        pass
+        # 无后缀 URL 无法按扩展名判定：只有 MIME 命中白名单才放行，避免显式设置允许后缀却被无后缀地址绕过
+        if not mime_ok:
+            return False, "ext_not_allowed"
     if block and ext in block:
         return False, "ext_blocked"
-    mimes = r.get("mime_allow") or []
-    if mimes:
-        cm = str(mime or "").lower()
-        if cm and not any(tok in cm for tok in mimes):
-            return False, "mime_not_allowed"
+    if mimes and cm and not mime_ok:
+        return False, "mime_not_allowed"
     try:
         sz = int(size or 0)
     except Exception:

@@ -34,7 +34,11 @@ _TOOLS = [
         "description": "探测一个视频链接有哪些可用清晰度/编码格式（只解析，不下载；需要 yt-dlp 的站点）。",
         "inputSchema": {
             "type": "object",
-            "properties": {"url": {"type": "string", "description": "视频页面 URL"}},
+            "properties": {
+                "url": {"type": "string", "description": "视频页面 URL"},
+                "proxy_mode": {"type": "string", "enum": ["smart", "upstream", "direct"], "description": "代理模式（可选）"},
+                "account_profile": {"type": "string", "description": "账号档案 id（可选）"},
+            },
             "required": ["url"],
             "additionalProperties": False,
         },
@@ -52,8 +56,26 @@ _TOOLS = [
                 "custom_format": {"type": "string", "description": "自定义 yt-dlp -f 表达式（可选）"},
                 "playlist": {"type": "boolean", "description": "是否允许合集/播放列表"},
                 "live_minutes": {"type": "integer", "description": "直播录制分钟数；-1 录到结束，0 不录"},
+                "proxy_mode": {"type": "string", "enum": ["smart", "upstream", "direct"], "description": "代理模式（可选）"},
+                "account_profile": {"type": "string", "description": "账号档案 id（可选）"},
+                "post_preset": {"type": "string", "description": "v5.2.0 后处理预设名（lossless/mp4-compatible/mobile-720p/audio-mp3/archive-mkv/hevc-compact 或自定义）"},
+                "postprocess": {"type": "object", "description": "v5.2.0 后处理选项覆盖（如 {resolution:'720p', video_codec:'h265', video_crf:'24', subtitle_lang:'zh', loudnorm:true}）"},
             },
             "required": ["url"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "vcg_post_presets",
+        "description": "v5.2.0 后处理预设管理：list 列出内置/自定义预设；show 查看预设；save 保存自定义预设；delete 删除自定义预设。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "show", "save", "delete"]},
+                "name": {"type": "string"},
+                "options": {"type": "object", "description": "save 时的选项字典（支持选项名或 post_* 配置键）"},
+            },
+            "required": ["action"],
             "additionalProperties": False,
         },
     },
@@ -160,9 +182,55 @@ def _cfg_from_args(args):
         cfg["link_playlist"] = True
     if args.get("live_minutes") is not None:
         try:
-            cfg["live_record_minutes"] = int(args["live_minutes"])
+            _lm = int(args["live_minutes"])
         except Exception:
-            pass
+            raise ValueError("live_minutes 必须为 -1 或 0–180 的整数")
+        if _lm != -1 and not (0 <= _lm <= 180):
+            raise ValueError("live_minutes 必须为 -1 或 0–180 的整数")
+        cfg["live_record_minutes"] = _lm
+    if str(args.get("proxy_mode") or "").strip():
+        _pm = str(args.get("proxy_mode")).strip()
+        if not core._proxy_policy.is_valid_proxy_mode(_pm):
+            raise ValueError("代理模式非法（可选：smart/upstream/direct）")
+        cfg["proxy_mode"] = core._norm_proxy_mode(_pm)
+    if str(args.get("account_profile") or args.get("active_account_profile") or "").strip():
+        cfg["active_account_profile"] = str(args.get("account_profile") or args.get("active_account_profile")).strip()[:64]
+    try:
+        import postprocess as pp
+    except Exception:
+        pp = None
+    if pp is not None:
+        changed = False
+        pn = str(args.get("post_preset") or "").strip()
+        if pn:
+            out = pp.apply_preset_to_config(cfg, pn)
+            if out is None:
+                raise ValueError("后处理预设不存在：" + pn)
+            cfg = out
+            cfg["post_preset"] = pn
+            changed = True
+        pin = args.get("postprocess")
+        if isinstance(pin, dict):
+            cur = pp.options_from_config(cfg)
+            bad = []
+            for k, v in pin.items():
+                opt = pp.option_key_for(k)
+                if not opt:
+                    bad.append(str(k))
+                    continue
+                cur[opt] = v
+            if bad:
+                raise ValueError("未知后处理选项：" + "、".join(bad[:6]))
+            errs = pp.validate_options(cur)
+            if errs:
+                raise ValueError("后处理参数有误：" + "；".join(str(e) for e in errs[:6]))
+            cfg.update(pp.config_from_options(pp.normalize_options(cur, env={})))
+            changed = True
+        if changed:
+            errs = pp.validate_options(pp.options_from_config(cfg))
+            if errs:
+                raise ValueError("后处理参数有误：" + "；".join(str(e) for e in errs[:6]))
+            cfg.update(core._norm_postprocess_cfg(cfg))
     return cfg
 
 
@@ -225,6 +293,7 @@ def call_tool(name, args):
         if act == "delete":
             ok = ap.delete_profile(str(args.get("id") or ""))
             return _text_result(json.dumps({"ok": bool(ok)}, ensure_ascii=False), not ok)
+        return _text_result(json.dumps({"ok": False, "error": "unknown action"}, ensure_ascii=False), True)
     if name == "vcg_schedules":
         import automation as auto
         act = str(args.get("action") or "list")
@@ -239,6 +308,7 @@ def call_tool(name, args):
         if act == "delete":
             ok = auto.delete_schedule(str(args.get("id") or ""))
             return _text_result(json.dumps({"ok": bool(ok)}, ensure_ascii=False), not ok)
+        return _text_result(json.dumps({"ok": False, "error": "unknown action"}, ensure_ascii=False), True)
     if name == "vcg_queue":
         import automation as auto
         act = str(args.get("action") or "list")
@@ -257,23 +327,83 @@ def call_tool(name, args):
             items, item = auto.queue_pop_next(auto.load_queue())
             auto.save_queue(items)
             return _text_result(json.dumps({"ok": bool(item), "item": item}, ensure_ascii=False), not bool(item))
+        return _text_result(json.dumps({"ok": False, "error": "unknown action"}, ensure_ascii=False), True)
+    if name == "vcg_post_presets":
+        import postprocess as pp
+        act = str(args.get("action") or "list").strip().lower()
+        pname = str(args.get("name") or "").strip()
+        try:
+            if act == "list":
+                raw = pp.list_presets()
+                items = [{"name": k, "builtin": bool((v or {}).get("builtin"))} for k, v in raw.items()]
+                return _text_result(json.dumps({"ok": True, "presets": items, "total": len(items)}, ensure_ascii=False))
+            if act == "show":
+                preset = pp.get_preset(pname)
+                if preset is None:
+                    return _text_result(json.dumps({"ok": False, "error": "preset not found", "name": pname}, ensure_ascii=False), True)
+                return _text_result(json.dumps({"ok": True, "name": pname, "builtin": pname in pp.BUILTIN_PRESETS,
+                                                "options": preset}, ensure_ascii=False))
+            if act == "save":
+                opts_in = args.get("options") if isinstance(args.get("options"), dict) else {}
+                if not opts_in and isinstance(args.get("payload"), dict):
+                    opts_in = args["payload"]
+                cur = {}
+                bad = []
+                for k, v in opts_in.items():
+                    opt = pp.option_key_for(k)
+                    if not opt:
+                        bad.append(str(k))
+                        continue
+                    cur[opt] = v
+                if bad:
+                    return _text_result(json.dumps({"ok": False, "error": "未知后处理选项：" + "、".join(bad[:6])},
+                                                   ensure_ascii=False), True)
+                errs = pp.validate_options(cur)
+                if errs:
+                    return _text_result(json.dumps({"ok": False, "error": "；".join(errs[:6])}, ensure_ascii=False), True)
+                fp = pp.save_preset(pname, cur)
+                return _text_result(json.dumps({"ok": True, "name": pname, "file": fp}, ensure_ascii=False))
+            if act == "delete":
+                ok = pp.delete_preset(pname)
+                return _text_result(json.dumps({"ok": bool(ok), "name": pname}, ensure_ascii=False), not ok)
+        except Exception as e:
+            return _text_result(json.dumps({"ok": False, "error": str(e)[:300]}, ensure_ascii=False), True)
+        return _text_result(json.dumps({"ok": False, "error": "unknown action"}, ensure_ascii=False), True)
     if name == "vcg_config":
         act = str(args.get("action") or "get")
+        try:
+            import postprocess as pp
+        except Exception:
+            pp = None
         allowed = {"global_rate_limit_kb", "max_concurrent_tasks", "link_format", "video_quality",
-                   "video_codec", "custom_format", "proxy_mode", "post_container", "post_audio_only",
-                   "post_video_codec", "post_audio_codec", "post_audio_bitrate", "burn_subtitles",
-                   "embed_subtitles", "embed_cover", "embed_metadata", "bili_danmaku", "remove_source",
+                   "video_codec", "custom_format", "proxy_mode", "post_preset",
                    "live_merge_segments", "live_record_chat", "live_replay_fallback",
                    "auto_resume_failed", "auto_resume_max", "active_account_profile"}
+        if pp is not None:
+            allowed |= set(pp.CFG_TO_OPTION.keys()) | {"post_remove_source"}
         cfg = core.load_config()
         if act == "get":
-            return _text_result(json.dumps({"ok": True, "config": {k: cfg.get(k) for k in sorted(allowed)}},
-                                           ensure_ascii=False))
+            out_cfg = {k: cfg.get(k) for k in sorted(allowed)}
+            for k in ("burn_subtitles", "chapters_file"):
+                v = out_cfg.get(k)
+                if isinstance(v, str) and v.strip() and v.strip().lower() != "auto":
+                    out_cfg[k] = os.path.basename(v.replace("\\", "/"))
+            return _text_result(json.dumps({"ok": True, "config": out_cfg}, ensure_ascii=False))
         if act == "set":
             vals = args.get("values") if isinstance(args.get("values"), dict) else {}
+            if pp is not None and str(vals.get("post_preset") or "").strip():
+                _pn = str(vals.get("post_preset")).strip()
+                out = pp.apply_preset_to_config(cfg, _pn)
+                if out is None:
+                    return _text_result(json.dumps({"ok": False, "error": "preset not found"}, ensure_ascii=False), True)
+                cfg = out
+                cfg["post_preset"] = _pn
             for k in list(vals.keys()):
-                if k in allowed:
+                if k in allowed and k != "post_preset":
                     cfg[k] = vals[k]
+                    if k in ("remove_source", "post_remove_source"):
+                        cfg["remove_source"] = vals[k]
+                        cfg["post_remove_source"] = vals[k]
             errs = core.validate_config(cfg)
             if errs:
                 return _text_result(json.dumps({"ok": False, "error": "; ".join(errs)[:400]}, ensure_ascii=False), True)
@@ -284,6 +414,7 @@ def call_tool(name, args):
                 pass
             return _text_result(json.dumps({"ok": True, "saved": sorted(k for k in vals if k in allowed)},
                                            ensure_ascii=False))
+        return _text_result(json.dumps({"ok": False, "error": "unknown action"}, ensure_ascii=False), True)
     if name == "vcg_tasks":
         try:
             limit = max(1, min(200, int(args.get("limit") or 30)))

@@ -31,6 +31,98 @@ import app_core as core  # noqa: E402
 import format_policy as fmtp  # noqa: E402
 
 
+# v5.2.0：CLI 后处理参数 → 选项名（argparse dest, 选项名）
+_CLI_POST_OPTS = [
+    ("post_container", "container"), ("post_audio_only", "audio_only"),
+    ("post_video_codec", "video_codec"), ("post_audio_codec", "audio_codec"),
+    ("post_audio_bitrate", "audio_bitrate"), ("post_burn_subtitles", "burn_subtitles"),
+    ("post_embed_subtitles", "embed_subtitles"), ("post_embed_cover", "embed_cover"),
+    ("post_embed_metadata", "embed_metadata"), ("post_bili_danmaku", "bili_danmaku"),
+    ("post_remove_source", "remove_source"), ("post_video_track", "video_track"),
+    ("post_audio_track", "audio_track"), ("post_audio_lang", "audio_lang"),
+    ("post_keep_all_audio", "keep_all_audio"), ("post_subtitle_tracks", "subtitle_tracks"),
+    ("post_subtitle_lang", "subtitle_lang"), ("post_subtitle_extract", "subtitle_extract"),
+    ("post_subtitle_convert", "subtitle_convert"), ("post_subtitle_style", "subtitle_style"),
+    ("post_quality_mode", "quality_mode"), ("post_video_crf", "video_crf"),
+    ("post_video_bitrate", "video_bitrate"), ("post_video_preset", "video_preset"),
+    ("post_video_tune", "video_tune"), ("post_bit_depth", "bit_depth"),
+    ("post_pix_fmt", "pix_fmt"), ("post_resolution", "resolution"), ("post_fps", "fps"),
+    ("post_start_time", "start_time"), ("post_end_time", "end_time"),
+    ("post_hardware_fallback", "hardware_fallback"), ("post_hdr_mode", "hdr_mode"),
+    ("post_tonemap", "tonemap"), ("post_audio_channels", "audio_channels"),
+    ("post_audio_sample_rate", "audio_sample_rate"), ("post_loudnorm", "loudnorm"),
+    ("post_loudnorm_i", "loudnorm_i"), ("post_loudnorm_tp", "loudnorm_tp"),
+    ("post_loudnorm_lra", "loudnorm_lra"), ("post_screenshots", "screenshots"),
+    ("post_contact_sheet", "contact_sheet"), ("post_extract_cover", "extract_cover"),
+    ("post_keep_chapters", "keep_chapters"), ("post_chapters_file", "chapters_file"),
+    ("post_metadata_override", "metadata_override"), ("post_output_template", "output_template"),
+    ("post_verify", "verify"),
+]
+_CLI_POST_BOOL = {
+    "post_audio_only", "post_embed_subtitles", "post_embed_cover", "post_embed_metadata",
+    "post_bili_danmaku", "post_remove_source", "post_keep_all_audio", "post_loudnorm",
+    "post_contact_sheet", "post_extract_cover",
+}
+_CLI_POST_BOOL_OPTIONAL = {"post_hardware_fallback", "post_keep_chapters", "post_verify"}
+
+
+def _add_post_args(parser):
+    """给子命令追加 v5.2.0 专业后处理参数。未传的参数继承当前配置。"""
+    g = parser.add_argument_group("post-processing (v5.2.0)")
+    g.add_argument("--post-preset", default="", help="套用后处理预设名（内置：lossless/mp4-compatible/mobile-720p/audio-mp3/archive-mkv/hevc-compact 或自定义）")
+    for dest, opt in _CLI_POST_OPTS:
+        flag = "--" + dest.replace("_", "-")
+        if dest == "post_burn_subtitles":
+            g.add_argument(flag, dest=dest, default=None, metavar="SPEC",
+                           help="硬字幕烧录：auto=自动外挂字幕 / 具体字幕文件路径 / 留空关闭")
+        elif dest in _CLI_POST_BOOL or dest in _CLI_POST_BOOL_OPTIONAL:
+            # 统一支持 --post-xxx / --no-post-xxx：套用预设后也能用显式参数把布尔开关关掉
+            g.add_argument(flag, dest=dest, action=argparse.BooleanOptionalAction, default=None)
+        elif dest in ("post_screenshots", "post_video_track"):
+            g.add_argument(flag, dest=dest, type=int, default=None)
+        elif dest in ("post_loudnorm_i", "post_loudnorm_tp", "post_loudnorm_lra"):
+            g.add_argument(flag, dest=dest, type=float, default=None)
+        else:
+            g.add_argument(flag, dest=dest, default=None, metavar="VALUE")
+    return parser
+
+
+def _apply_post_args(args, cfg):
+    try:
+        import postprocess as pp
+    except Exception as e:
+        raise ValueError("后处理模块不可用：%r" % (e,))
+    changed = False
+    preset_name = str(getattr(args, "post_preset", "") or "").strip()
+    if preset_name:
+        try:
+            out = pp.apply_preset_to_config(cfg, preset_name)
+        except ValueError as e:
+            raise ValueError(str(e))
+        if out is None:
+            raise ValueError("后处理预设不存在：%s" % preset_name)
+        cfg = out
+        changed = True
+    # 显式参数覆盖预设里的同名字段
+    for dest, opt in _CLI_POST_OPTS:
+        val = getattr(args, dest, None)
+        if val is not None:
+            ck = [k for k, o in pp.CFG_TO_OPTION.items() if o == opt]
+            if ck:
+                cfg[ck[0]] = val
+                # remove_source 同时写旧别名 post_remove_source：options_from_config 以别名为准，
+                # 只写规范键会被 load_config 带入的旧别名默认值压掉（CLI --post-remove-source 失效）。
+                if opt == "remove_source":
+                    cfg["post_remove_source"] = val
+                changed = True
+    if changed:
+        errs = pp.validate_options(pp.options_from_config(cfg))
+        if errs:
+            raise ValueError("后处理参数有误：" + "；".join(str(e) for e in errs[:6]))
+        cfg.update(core._norm_postprocess_cfg(cfg))
+    return cfg
+
+
 def _build_cfg(args):
     cfg = dict(core.load_config())
     if getattr(args, "out", None):
@@ -48,12 +140,16 @@ def _build_cfg(args):
     if getattr(args, "playlist", False):
         cfg["link_playlist"] = True
     if getattr(args, "live_minutes", None) is not None:
-        cfg["live_record_minutes"] = int(args.live_minutes)
+        _lm = int(args.live_minutes)
+        if _lm != -1 and not (0 <= _lm <= 180):
+            raise ValueError("直播录制分钟数必须为 -1（不限时）、0（不录制）或 1–180")
+        cfg["live_record_minutes"] = _lm
     if getattr(args, "proxy_mode", None):
         raw_pm = str(args.proxy_mode or "").strip()
         if not core._proxy_policy.is_valid_proxy_mode(raw_pm):
             raise ValueError("代理模式非法（可选：smart / upstream / direct）")
         cfg["proxy_mode"] = core._norm_proxy_mode(raw_pm)
+    cfg = _apply_post_args(args, cfg)
     return cfg
 
 
@@ -123,9 +219,12 @@ def _probe_url(url, cfg, timeout=90):
         detail = (r.stderr or r.stdout or "").strip().splitlines()
         return None, (detail[-1] if detail else "yt-dlp 解析失败")[:300]
     try:
-        return json.loads((r.stdout or "").strip().splitlines()[-1]), ""
+        data = json.loads((r.stdout or "").strip().splitlines()[-1])
     except Exception as e:
         return None, "解析 yt-dlp 输出失败：%r" % (e,)
+    if not isinstance(data, dict):
+        return None, "yt-dlp 输出不是 JSON 对象"
+    return data, ""
 
 
 def cmd_formats(args):
@@ -332,15 +431,50 @@ def cmd_media(args):
         print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
         return 2
     os.makedirs(cfg["link_dir"], exist_ok=True)
-    res = alt_media.fetch_and_extract(args.url, headers={"Referer": args.url})
+    try:
+        proxy, perr = core.resolve_link_proxy(args.url, cfg)
+    except Exception as e:
+        proxy, perr = "", "解析代理配置失败：%r" % (e,)
+    if perr:
+        print(json.dumps({"ok": False, "error": perr}, ensure_ascii=False, indent=2))
+        return 1
+    hdr = {"Referer": args.url}
+    try:
+        prof = core._link_auth_profile(args.url, cfg)
+        if prof:
+            import auth_profiles as ap
+            hdr.update(ap.headers_for(prof, url=args.url))
+    except Exception:
+        pass
+    try:
+        ck = core._link_cookie_header_cfg(args.url, cfg)
+        if ck:
+            hdr["Cookie"] = ck
+    except Exception:
+        pass
+    res = alt_media.fetch_and_extract(args.url, headers=hdr, proxy=proxy)
     if not res.get("ok") and not res.get("items"):
         out = {"ok": False, "kind": res.get("kind"), "error": res.get("error")}
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 1
     ff = core.FFMPEG if os.path.isfile(core.FFMPEG) else ""
-    files, err = alt_media.download_media(res, cfg["link_dir"], headers={"Referer": args.url}, ffmpeg_path=ff)
+    files, err = alt_media.download_media(res, cfg["link_dir"], headers=hdr, proxy=proxy, ffmpeg_path=ff)
+    notes = []
+    for item in files:
+        if not isinstance(item, dict) or str(item.get("type") or "") == "image":
+            continue
+        fp = str(item.get("file") or "")
+        if not fp or not os.path.isfile(fp):
+            continue
+        new_fp, note = core._apply_link_postprocess(fp, args.url, cfg)
+        if new_fp:
+            item["file"] = new_fp
+        if note:
+            notes.append(note)
     out = {"ok": bool(files), "kind": res.get("kind"), "title": res.get("title"),
            "total_items": len(res.get("items") or []), "files": files, "error": err}
+    if notes:
+        out["notes"] = notes
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0 if files else 1
 
@@ -436,12 +570,17 @@ def cmd_schedules(args):
             os.makedirs(cfg["link_dir"], exist_ok=True)
             results = []
             for i, s in enumerate(due):
-                res = _download_one(s["url"], cfg, index=i, total=len(due), quiet=True)
+                cfg_s = cfg
+                if str(s.get("profile") or "").strip():
+                    cfg_s = dict(cfg)
+                    cfg_s["active_account_profile"] = str(s["profile"]).strip()
+                res = _download_one(s["url"], cfg_s, index=i, total=len(due), quiet=True)
                 res["schedule_id"] = s.get("id", "")
                 results.append(res)
-            out = {"ok": all(r.get("ok") for r in results), "total": len(due), "results": results}
+            all_ok = all(r.get("ok") for r in results)
+            out = {"ok": all_ok, "total": len(due), "results": results}
             print(json.dumps(out, ensure_ascii=False, indent=2))
-            return 0
+            return 0 if all_ok else 1
     except Exception as e:
         print(json.dumps({"ok": False, "error": repr(e)[:300]}, ensure_ascii=False))
         return 1
@@ -517,6 +656,82 @@ def cmd_import_links(args):
         return 1
 
 
+def cmd_post_presets(args):
+    """v5.2.0：后处理预设管理（list/show/save/delete）。"""
+    import postprocess as pp
+    act = getattr(args, "action", "list") or "list"
+    name = str(getattr(args, "name", "") or "").strip()
+    try:
+        if act == "list":
+            items = pp.list_presets()
+            out = {}
+            for k, v in items.items():
+                out[k] = {"builtin": bool(v.get("builtin")),
+                          "options": v.get("options") if getattr(args, "verbose", False) else None}
+                if out[k]["options"] is None:
+                    out[k].pop("options")
+            print(json.dumps({"ok": True, "presets": out, "total": len(out)}, ensure_ascii=False, indent=2))
+            return 0
+        if act == "show":
+            if not name:
+                print(json.dumps({"ok": False, "error": "需要 --name"}, ensure_ascii=False)); return 2
+            preset = pp.get_preset(name)
+            if preset is None:
+                print(json.dumps({"ok": False, "error": "预设不存在", "name": name}, ensure_ascii=False)); return 1
+            print(json.dumps({"ok": True, "name": name, "builtin": name in pp.BUILTIN_PRESETS,
+                              "options": preset}, ensure_ascii=False, indent=2))
+            return 0
+        if act == "save":
+            if not name:
+                print(json.dumps({"ok": False, "error": "需要 --name"}, ensure_ascii=False)); return 2
+            base_raw = {}
+            fj = str(getattr(args, "from_json", "") or "").strip()
+            if fj:
+                with open(os.path.abspath(os.path.expanduser(fj)), "r", encoding="utf-8-sig") as f:
+                    base_raw = json.load(f)
+                if not isinstance(base_raw, dict):
+                    raise ValueError("--from-json 文件必须是 JSON 对象")
+            explicit = {}
+            for dest, opt in _CLI_POST_OPTS:
+                val = getattr(args, dest, None)
+                if val is not None:
+                    explicit[opt] = val
+            if not base_raw and not explicit:
+                print(json.dumps({"ok": False, "error": "需要至少一个后处理参数或 --from-json"}, ensure_ascii=False)); return 2
+            if isinstance(base_raw.get("options"), dict):
+                # 兼容直接保存 post-presets show 的输出 {"name":..., "options": {...}}
+                base_raw = dict(base_raw["options"])
+            mapped = {}
+            bad_keys = []
+            for k, v in base_raw.items():
+                opt = pp.option_key_for(k)
+                if not opt:
+                    bad_keys.append(str(k))
+                    continue
+                mapped[opt] = v
+            if bad_keys:
+                raise ValueError("未知后处理选项：" + "、".join(bad_keys[:6]))
+            # 命令行显式参数优先级最高（覆盖 JSON 里同义别名）
+            mapped.update(explicit)
+            errs = pp.validate_options(mapped)
+            if errs:
+                print(json.dumps({"ok": False, "error": "；".join(errs[:6])}, ensure_ascii=False)); return 2
+            saved = pp.save_preset(name, mapped)
+            print(json.dumps({"ok": True, "name": name, "file": saved}, ensure_ascii=False, indent=2))
+            return 0
+        if act == "delete":
+            if not name:
+                print(json.dumps({"ok": False, "error": "需要 --name"}, ensure_ascii=False)); return 2
+            ok = pp.delete_preset(name)
+            print(json.dumps({"ok": bool(ok), "name": name}, ensure_ascii=False))
+            return 0 if ok else 1
+        print(json.dumps({"ok": False, "error": "未知操作：" + str(act)}, ensure_ascii=False))
+        return 2
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)[:400]}, ensure_ascii=False))
+        return 1
+
+
 def cmd_export_records(args):
     import automation as auto
     import task_store
@@ -549,18 +764,20 @@ def build_parser():
     common.add_argument("--live-minutes", type=int, default=None, help="直播录制分钟数（-1=录到结束，0=不录）")
     common.add_argument("--proxy-mode", default="", choices=["", "smart", "upstream", "direct"],
                         help="代理模式：smart 智能分流（默认配置）/ upstream 全部走上游 / direct 仅直连")
+    post_args = argparse.ArgumentParser(add_help=False)
+    _add_post_args(post_args)
 
     f = sub.add_parser("formats", parents=[common], help="列出链接可用格式（不下载）")
     f.add_argument("url")
     f.set_defaults(func=cmd_formats)
 
-    d = sub.add_parser("download", parents=[common], help="下载单个链接")
+    d = sub.add_parser("download", parents=[common, post_args], help="下载单个链接")
     d.add_argument("url")
     d.add_argument("--json", action="store_true")
     d.add_argument("--quiet", action="store_true")
     d.set_defaults(func=cmd_download)
 
-    b = sub.add_parser("batch", parents=[common], help="从文本文件批量下载链接")
+    b = sub.add_parser("batch", parents=[common, post_args], help="从文本文件批量下载链接")
     b.add_argument("file", help="每行一个链接（# 开头为注释）")
     b.add_argument("--jobs", type=int, default=2, help="并发下载数（1-6，默认 2）")
     b.add_argument("--limit", type=int, default=0, help="最多处理前 N 条（0=全部）")
@@ -570,7 +787,7 @@ def build_parser():
     b.add_argument("--quiet", action="store_true")
     b.set_defaults(func=cmd_batch)
 
-    rf = sub.add_parser("retry-failed", parents=[common], help="读取 batch 的 JSON 报告并集中重试失败链接")
+    rf = sub.add_parser("retry-failed", parents=[common, post_args], help="读取 batch 的 JSON 报告并集中重试失败链接")
     rf.add_argument("report_file", help="batch --report 生成的 JSON 文件")
     rf.add_argument("--jobs", type=int, default=2, help="并发下载数（1-6，默认 2）")
     rf.add_argument("--limit", type=int, default=0, help="最多重试前 N 条（0=全部）")
@@ -579,7 +796,7 @@ def build_parser():
     rf.add_argument("--quiet", action="store_true")
     rf.set_defaults(func=cmd_retry_failed, priority="")
 
-    m2 = sub.add_parser("media", parents=[common], help="非标准媒体适配：公众号文章/普通音乐页/图片图集")
+    m2 = sub.add_parser("media", parents=[common, post_args], help="非标准媒体适配：公众号文章/普通音乐页/图片图集")
     m2.add_argument("url")
     m2.set_defaults(func=cmd_media)
 
@@ -630,6 +847,15 @@ def build_parser():
     er = sub.add_parser("export-records", help="把任务中心记录导出为 CSV")
     er.add_argument("-o", "--out", default="records.csv")
     er.set_defaults(func=cmd_export_records)
+
+    # v5.2.0：高级后处理预设管理
+    pp = sub.add_parser("post-presets", parents=[post_args],
+                        help="后处理预设管理（list/show/save/delete；内置：lossless/mp4-compatible/mobile-720p/audio-mp3/archive-mkv/hevc-compact）")
+    pp.add_argument("action", nargs="?", default="list", choices=["list", "show", "save", "delete"])
+    pp.add_argument("--name", default="", help="预设名称（save/show/delete 必填）")
+    pp.add_argument("--from-json", default="", help="save 时从 JSON 文件读取选项字典")
+    pp.add_argument("--verbose", action="store_true", help="list 时输出每个预设的完整选项")
+    pp.set_defaults(func=cmd_post_presets)
 
     s = sub.add_parser("serve", help="启动本地 HTTP API 服务（默认仅监听 127.0.0.1）")
     s.add_argument("--host", default="127.0.0.1")

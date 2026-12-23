@@ -123,14 +123,6 @@ def clean_task_fields(fields):
     return out
 
 
-def _task_id(value=""):
-    s = str(value or "").strip()
-    if s:
-        return s[:160]
-    seed = "%s|%s|%s" % (os.getpid(), time.time_ns(), hashlib.sha1(
-        str(os.urandom(8)).encode("ascii", "ignore")).hexdigest()[:6])
-    return "t-" + hashlib.sha1(seed.encode("utf-8", "replace")).hexdigest()[:16]
-
 
 class _FileLock:
     """跨进程互斥：O_EXCL 创建 lock 文件；锁文件超过 20 秒视为陈旧锁自动回收。"""

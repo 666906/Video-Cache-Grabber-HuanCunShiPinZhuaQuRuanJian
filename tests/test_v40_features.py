@@ -1181,8 +1181,10 @@ def test_gui_has_v40_controls_and_saves_all_of_them():
     assert "def add_live_watch_now(" in src and "def remove_live_watch_selected(" in src
     assert "core.add_live_watch(" in src and "core.remove_live_watch(" in src
     assert "core.set_queue_paused(" in src and "core.queue_paused()" in src
-    # 新功能开关已加入设置页
-    assert '"hls_ad_filter"' in src
+    # 新功能开关已加入共享开关清单（设置页与帮助页共用 core.FEATURE_FLAG_HELP）
+    core_src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "app_core.py"),
+                    encoding="utf-8").read()
+    assert '"hls_ad_filter"' in core_src and "core.FEATURE_FLAG_HELP" in src
 
 
 def test_gui_reset_defaults_covers_v40_controls():

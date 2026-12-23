@@ -1490,28 +1490,6 @@ def _expand_m3u8(http, url, headers=None, max_bytes=400_000):
     return [url]
 
 
-def _parse_m3u8_abs(txt, url):
-    out = []
-    if not txt:
-        return out
-    base = url.rsplit("/", 1)[0] + "/"
-    for ln in txt.splitlines():
-        ln = ln.strip()
-        if not ln or ln.startswith("#"):
-            continue
-        if ln.endswith(".m3u8") or ".m3u8?" in ln:
-            out.append(_abs(base, ln))
-    return _uniq(out)
-
-
-def _size_hint(url, default_quality=""):
-    q = str(default_quality or "")
-    if not q:
-        m = re.search(r"/(\d{3,4})[pP]/", str(url or ""))
-        if m:
-            q = m.group(1) + "P"
-    return q or "直播流"
-
 
 # ======================================================================
 # 三、DLR 剩余直播平台（全部）
@@ -3479,8 +3457,6 @@ def _live_soop_legacy(url, ctx):
             bj_id = segs[1]
         elif segs[0].lower() == "player" and len(segs) >= 2:
             bj_id = segs[-1]
-        elif host.startswith("play.") and len(segs) >= 1:
-            bj_id = segs[0]
         else:
             bj_id = segs[0]
     if not bj_id and host.endswith("sooplive.com"):
@@ -3522,14 +3498,15 @@ def _live_soop_legacy(url, ctx):
                 return _live(site, title="SOOP Live " + author, author=author, hls=hls,
                              referer=url, origin="https://play.sooplive.co.kr", ua=ua,
                              engine="soop_dlr_legacy_live", vid=bj_id)
-        # 19+ 需要 Cookie
-        if isinstance(j, dict) and _to_int(data.get("code"), 0) in (-3002, -3004):
+        # 19+ 需要 Cookie：兼容移动端 JSON 把错误码放在顶层 result 或 data.code 两种结构
+        _jcode = _to_int(j.get("result"), 0) if isinstance(j, dict) else 0
+        _dcode = _to_int(data.get("code"), 0) if isinstance(data, dict) else 0
+        _code = _dcode if _dcode not in (0, 1) else _jcode
+        if _code in (-3002, -3004):
             if not ctx.cookie:
                 return _fail(site, "SOOP 该房间需要登录 Cookie（19+），请在浏览器登录后重试")
-            if data.get("code") == -3004:
-                # 用已有 Cookie 走 player_live_api 取 aid/bno
-                pass
-        if isinstance(data, dict) and _to_int(data.get("code"), 0) == -3001:
+            # 已有 Cookie：继续走下方传统 player_live_api 取 aid/bno
+        elif _code == -3001:
             return _fail(site, "SOOP 主播当前未开播")
     # 2) 传统 player_live_api + CDN assign
     try:

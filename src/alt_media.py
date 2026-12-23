@@ -86,17 +86,6 @@ def _ext_of(url):
     return ""
 
 
-def _url_type(url, hint_type=""):
-    ext = _ext_of(url)
-    if ext:
-        return hint_type or _EXT_TYPE[ext], ext
-    low = str(url or "").lower()
-    if any(t in low for t in ("m3u8", "video", "mp4", "finder.video")):
-        return hint_type or "video", hint_type == "audio" and "m4a" or "mp4"
-    if any(t in low for t in ("audio", "music", "song", "mp3")):
-        return hint_type or "audio", "mp3"
-    return hint_type or "image", "jpg"
-
 
 def classify_url(url):
     try:

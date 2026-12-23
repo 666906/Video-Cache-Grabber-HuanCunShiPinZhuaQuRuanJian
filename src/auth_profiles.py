@@ -23,7 +23,8 @@ _FORBIDDEN_HEADERS = {
     "host", "content-length", "connection", "transfer-encoding", "upgrade",
     "proxy-connection", "keep-alive", "te", "trailer",
 }
-_SENSITIVE_HEADERS = {"cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token"}
+_SENSITIVE_HEADERS = {"cookie", "set-cookie", "authorization", "proxy-authorization",
+                      "x-api-key", "x-auth-token", "x-csrf-token", "x-xsrf-token", "x-session-id"}
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,80}$")
 _HEADER_VALUE_BAD_RE = re.compile(r"[\r\n\x00]")
 
@@ -45,6 +46,29 @@ def _clean_text(value, limit=4096):
     s = str(value or "")
     s = re.sub(r"[\r\n\x00]+", " ", s).strip()
     return s[:limit]
+
+
+def _as_bool(v, default=True):
+    if isinstance(v, bool):
+        return v
+    if v is None:
+        return default
+    s = str(v).strip().lower()
+    if s in ("1", "true", "yes", "on", "是", "开启"):
+        return True
+    if s in ("0", "false", "no", "off", "否", "关闭"):
+        return False
+    return default
+
+
+def _safe_float(v, default=0.0):
+    try:
+        n = float(v)
+        if n != n or n in (float("inf"), float("-inf")):
+            return default
+        return n
+    except Exception:
+        return default
 
 
 def _norm_domains(site):
@@ -124,6 +148,9 @@ def parse_headers(text):
             continue
         if _HEADER_VALUE_BAD_RE.search(val):
             continue
+        # 同名请求头不区分大小写去重，后者覆盖前者，避免同时发出 User-Agent / user-agent
+        for old_k in [x for x in out if x.lower() == lk]:
+            out.pop(old_k, None)
         out[key] = val[:2048]
     return out
 
@@ -139,7 +166,8 @@ def sanitize_profile(raw, existing_id=""):
     headers = parse_headers(raw.get("headers", {}))
     ua = _clean_text(raw.get("user_agent", ""), 512)
     if ua:
-        headers.pop("User-Agent", None)
+        for old_k in [x for x in headers if x.lower() == "user-agent"]:
+            headers.pop(old_k, None)
     p = {
         "id": _clean_text(raw.get("id") or existing_id, 64) or ("acc-" + uuid.uuid4().hex[:12]),
         "name": name or (domains[0] if domains else "default"),
@@ -147,9 +175,9 @@ def sanitize_profile(raw, existing_id=""):
         "cookie_header": cookie_header,
         "headers": headers,
         "user_agent": ua,
-        "enabled": bool(raw.get("enabled", True)),
+        "enabled": _as_bool(raw.get("enabled", True), True),
         "note": _clean_text(raw.get("note", ""), 240),
-        "updated": float(raw.get("updated") or _now()),
+        "updated": _safe_float(raw.get("updated"), 0.0) or _now(),
     }
     if not p["id"].replace("-", "").replace("_", "").isalnum():
         p["id"] = "acc-" + uuid.uuid4().hex[:12]
@@ -185,13 +213,21 @@ def save_profiles(profiles, path=None, mode=0o600):
         if prof:
             clean.append(prof)
     tmp = p + ".tmp-%s" % uuid.uuid4().hex[:8]
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"version": 1, "profiles": clean}, f, ensure_ascii=False, indent=2)
     try:
-        os.chmod(tmp, mode)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "profiles": clean}, f, ensure_ascii=False, indent=2)
+        try:
+            os.chmod(tmp, mode)
+        except Exception:
+            pass
+        os.replace(tmp, p)
     except Exception:
-        pass
-    os.replace(tmp, p)
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        raise
     return clean
 
 
@@ -335,7 +371,7 @@ def parse_netscape_cookies(text):
         cookies.append({
             "domain": domain.strip().lower(),
             "path": path or "/",
-            "secure": str(secure).upper() == "TRUE" or flag.upper() == "TRUE" and False,
+            "secure": str(secure).upper() == "TRUE",
             "expires": expires,
             "name": name.strip(),
             "value": value.strip(),
@@ -407,24 +443,33 @@ def export_netscape(profiles=None, path=None, only_profile_id=""):
     return "\n".join(lines) + "\n"
 
 
-def cookie_file_for(profile):
-    """写临时 Netscape cookies.txt，返回绝对路径；无 Cookie 返回空字符串。"""
+def cookie_file_for(profile, url=""):
+    """写临时 Netscape cookies.txt，返回绝对路径；无 Cookie 返回空字符串。
+    profile 未填域名时回退到本次 URL 主机名，避免“匹配所有站点”的档案反而导不出 Cookie。"""
     if not profile or not profile.get("cookie_header"):
         return ""
     pairs = _cookie_pairs(profile)
     if not pairs:
         return ""
-    domains = profile.get("domains") or [""]
-    dom = domains[0]
+    domains = profile.get("domains") or []
+    dom = domains[0] if domains else ""
+    if not dom:
+        try:
+            dom = (urllib.parse.urlparse(str(url or "")).hostname or "").lower().strip(".")
+        except Exception:
+            dom = ""
     if not dom:
         return ""
     dom_clean = dom.lstrip(".")
+    # Netscape 约定：.example.com + TRUE 表示包含子域名；裸域 + FALSE 只匹配完全相等主机，
+    # 会导致 www.example.com 访问时收不到给 example.com 配置的 Cookie。
+    dom_ns = "." + dom_clean
     fd, fp = tempfile.mkstemp(prefix="vcg_cookies_", suffix=".txt")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write("# Netscape HTTP Cookie File\n")
             for k, v in pairs:
-                f.write("\t".join([dom_clean, "FALSE", "/", "TRUE", "0", k, v]) + "\n")
+                f.write("\t".join([dom_ns, "TRUE", "/", "TRUE", "0", k, v]) + "\n")
         try:
             os.chmod(fp, 0o600)
         except Exception:
@@ -442,19 +487,19 @@ def cookie_file_for(profile):
     return fp
 
 
-def ytdlp_auth_args(profile):
+def ytdlp_auth_args(profile, url=""):
     """返回 (args, temp_cookie_path)；没有 profile 返回 ([], "")。"""
     if not profile:
         return [], ""
     args = []
-    cookie_file = cookie_file_for(profile)
+    cookie_file = cookie_file_for(profile, url=url)
     if cookie_file:
         args += ["--cookies", cookie_file]
     if profile.get("user_agent"):
         ua = _clean_text(profile["user_agent"], 512)
         if ua:
             args += ["--user-agent", ua]
-    for k, v in headers_for(profile).items():
+    for k, v in headers_for(profile, url=url).items():
         if k.lower() in ("cookie", "user-agent"):
             continue
         args += ["--add-header", "%s:%s" % (k, v)]

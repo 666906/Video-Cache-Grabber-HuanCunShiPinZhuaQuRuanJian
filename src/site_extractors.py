@@ -470,8 +470,6 @@ def _unescape_js_url(u):
     s = s.replace("&amp;", "&").replace("\\u0026", "&")
     if s.startswith("//"):
         s = "https:" + s
-    if s.startswith("http://") and any(h in s for h in ("bilivideo.com", "acfun.cn", "douyinliving.com", "huya.com")):
-        pass
     return s
 
 
@@ -504,8 +502,6 @@ def _mk_stream(url, quality="", height=0, ext="", size=0, backup=None, referer="
             ext_l = ".m3u8"
         elif low.endswith(".flv"):
             ext_l = ".flv"
-        elif low.endswith(".mp4"):
-            ext_l = ".mp4"
         else:
             ext_l = ".mp4"
     return {

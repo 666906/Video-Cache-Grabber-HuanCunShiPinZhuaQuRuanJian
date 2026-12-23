@@ -270,7 +270,7 @@ def _auth_ytdlp_args(url, explicit=""):
     if not prof:
         return [], ""
     try:
-        return _auth_profiles.ytdlp_auth_args(prof)
+        return _auth_profiles.ytdlp_auth_args(prof, url=url)
     except Exception:
         return [], ""
 
@@ -295,7 +295,16 @@ def _post_opts_now():
         raw = dict(rt)
     else:
         raw = {}
-    env_map = {
+    # 兼容直接写入的 runtime postprocess dict（含 post_* 配置键或旧选项名）以及旧 DY_PP_* 环境变量
+    defaults = getattr(_postprocess, "DEFAULT_POST_OPTIONS", {}) or {}
+    if hasattr(_postprocess, "options_from_config"):
+        raw_out = _postprocess.options_from_config(raw)
+    else:
+        raw_out = {}
+    for k in raw:
+        if k in defaults:
+            raw_out[k] = raw[k]
+    env_map = getattr(_postprocess, "ENV_KEYS", {}) or {
         "container": "DY_PP_CONTAINER", "audio_only": "DY_PP_AUDIO_ONLY",
         "video_codec": "DY_PP_VIDEO_CODEC", "audio_codec": "DY_PP_AUDIO_CODEC",
         "audio_bitrate": "DY_PP_AUDIO_BITRATE", "burn_subtitles": "DY_PP_BURN_SUBS",
@@ -304,9 +313,9 @@ def _post_opts_now():
         "remove_source": "DY_PP_REMOVE_SOURCE",
     }
     for k, ek in env_map.items():
-        if k not in raw and ek in os.environ:
-            raw[k] = os.environ.get(ek)
-    return _postprocess.normalize_options(raw)
+        if k not in raw_out and ek in os.environ:
+            raw_out[k] = os.environ.get(ek)
+    return _postprocess.normalize_options(raw_out)
 
 
 def _apply_postprocess(path, info=None, cancel=None):
@@ -354,10 +363,43 @@ def _apply_postprocess(path, info=None, cancel=None):
                     _POSTPROCESS_DONE.add(_out_ap)
                 except Exception:
                     pass
-                return [res["output"]] + [f for f in files if f != path]
-            if not res.get("ok") and res.get("error"):
-                _event("worker-log", msg="后处理跳过（保留原文件）: " + str(res.get("error"))[:160])
+                _extra_files = []
+                for _f in (res.get("files") or []):
+                    try:
+                        if os.path.isfile(_f) and os.path.normcase(os.path.abspath(_f)) not in (
+                                os.path.normcase(os.path.abspath(path)),
+                                os.path.normcase(os.path.abspath(res["output"]))):
+                            if _f not in _extra_files:
+                                _extra_files.append(_f)
+                    except Exception:
+                        pass
+                return [res["output"]] + _extra_files + [f for f in files if f != path]
+            if res.get("ok") and not res.get("changed"):
+                _extra_files = []
+                for _f in (res.get("files") or []):
+                    try:
+                        if os.path.isfile(_f) and os.path.normcase(os.path.abspath(_f)) != os.path.normcase(os.path.abspath(path)):
+                            if _f not in _extra_files:
+                                _extra_files.append(_f)
+                    except Exception:
+                        pass
+                if _extra_files:
+                    return [path] + _extra_files + [f for f in files if f != path]
+            if not res.get("ok"):
+                # 后处理失败/被取消：撤销“已处理”标记，后续重试或再次捕获同一路径时仍可重新后处理
+                if _ap:
+                    try:
+                        _POSTPROCESS_DONE.discard(_ap)
+                    except Exception:
+                        pass
+                if res.get("error"):
+                    _event("worker-log", msg="后处理跳过（保留原文件）: " + str(res.get("error"))[:160])
         except Exception as e:
+            if _ap:
+                try:
+                    _POSTPROCESS_DONE.discard(_ap)
+                except Exception:
+                    pass
             _event("worker-log", msg="后处理异常（保留原文件）: " + repr(e)[:160])
     return files
 
@@ -1355,16 +1397,6 @@ def _handle_control_command(cmd, state, processed):
             _task_store.update_task(task_id, status="queued", updated=now, detail="")
 
 
-def _is_key_running(keys):
-    with _CTL_LOCK:
-        active_key = _ACTIVE_NORMAL.get("key") or ""
-        for jk in keys or []:
-            if jk == active_key:
-                return True
-            if jk in _LIVE_ACTIVE or jk in _LIVE_CLASSIFY_PENDING:
-                return True
-    return False
-
 
 def _task_main_dispatch(job, key, state, processed, task_id="", force_normal=False):
     """主线程统一派发：处理手动等待/暂挂/取消，再分流直播候选或普通任务。"""
@@ -1923,25 +1955,6 @@ def _cookie_header_for_url(url, page_url="", site_id="", site=""):
     except Exception:
         return ""
 
-def _open_url(url, headers=None, timeout=45, use_range=True):
-    """构造带代理的 urllib opener 并返回 response。B站官方 CDN 直连，其余按上游代理策略。"""
-    handlers = []
-    _up = _proxy_for_media_url(url)
-    if _up:
-        handlers.append(urllib.request.ProxyHandler({"http": _up, "https": _up}))
-    else:
-        handlers.append(urllib.request.ProxyHandler({}))
-    handlers.append(_SafeRedirectHandler())
-    handlers.append(urllib.request.HTTPSHandler(context=_ssl_context()))
-    opener = urllib.request.build_opener(*handlers)
-    hdrs = dict(headers or {})
-    if not any(str(k).lower() == "accept-encoding" for k in hdrs):
-        hdrs["Accept-Encoding"] = "identity"
-    req = urllib.request.Request(url, headers=hdrs)
-    if use_range:
-        req.add_header("Range", "bytes=0-")
-    return opener.open(req, timeout=timeout)
-
 
 def _clean_media_url(url):
     """googlevideo 直链如果带 range 参数，改成完整范围；其余 URL 原样返回。"""
@@ -1963,19 +1976,6 @@ def _clean_media_url(url):
     except Exception:
         return url
 
-
-def _stream_response_to_file(resp, f, max_seconds=None):
-    total = 0
-    t0 = time.time()
-    while True:
-        chunk = resp.read(1024 * 256)
-        if not chunk:
-            break
-        f.write(chunk)
-        total += len(chunk)
-        if max_seconds and time.time() - t0 > max_seconds:
-            raise RuntimeError("下载超时")
-    return total
 
 
 def _retry_after_seconds(err):
@@ -2716,8 +2716,6 @@ def _humanize_error(text):
         return "网络超时（检查电脑上游代理的节点或稍后重试）"
     if "tunnel connection failed" in low or "proxy" in low and "error" in low:
         return "外部网络代理连接失败（检查电脑上的上游代理是否已开启并连接）"
-    if "unable to download" in low or "failed to download" in low:
-        pass
     # 取最后一条有意义的行
     lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
     for ln in reversed(lines):

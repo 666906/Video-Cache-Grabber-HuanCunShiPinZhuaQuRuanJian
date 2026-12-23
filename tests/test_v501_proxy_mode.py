@@ -356,7 +356,7 @@ def test_prepare_mitm_args_three_modes():
 # 4. app_core 配置 / 环境 / 状态识别
 # ======================================================================
 def test_v501_defaults_validation_and_env(tmp_path, monkeypatch):
-    assert core.APP_VERSION == "5.1.1"
+    assert core.APP_VERSION == "5.2.6"
     d = core.DEFAULT_CONFIG
     assert d["proxy_mode"] == "smart"
     assert core.validate_config(dict(d)) == []
@@ -683,8 +683,8 @@ def test_gui_settings_proxy_mode_wiring():
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "douyin_helper.py")
     src = open(path, encoding="utf-8").read()
     assert "self.cmb_proxy_mode = QComboBox()" in src
-    assert '"smart", "智能分流（默认推荐）：国内直连，海外走上游代理"' in src or "智能分流（默认推荐）" in src
+    assert '"smart", "智能分流"' in src
     assert '"proxy_mode": (self.cmb_proxy_mode.currentData()' in src
     assert '"capture_mode", "proxy_mode")' in src
     assert 'norm_proxy_mode(d.get("proxy_mode"' in src
-    assert "高级功能总开关（v5.1.0）" in src
+    assert '"advanced_features"' in src and 'core.FEATURE_FLAG_HELP' in src and 'FEATURE_FLAG_HELP' in open(path.replace("douyin_helper.py", "app_core.py"), encoding="utf-8").read()

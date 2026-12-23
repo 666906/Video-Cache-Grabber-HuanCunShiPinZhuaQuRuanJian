@@ -54,7 +54,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "5.1.1"
+APP_VERSION = "5.2.6"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -341,6 +341,96 @@ DEFAULT_FEATURE_FLAGS = {
     "deep_sniff_cache": True,        # 深度嗅探增强：缓存 m3u8 正文、收集疑似 key、手动针对任意页面触发
     "record_management": True,       # 识别记录管理：多选、失败重试、移除记录、复制链接
 }
+# 功能开关的界面名称与详细说明（单一事实来源：设置页短标签、帮助页详细说明共用）
+FEATURE_FLAG_HELP = [
+    ("advanced_features", "高级功能", "Advanced features",
+     "高级功能总开关：关闭后高级选项和下载参数改按推荐默认值执行，高级选项界面停用。",
+     "Master switch for advanced features: when off, advanced options and download parameters fall back to recommended defaults and the advanced panel is disabled."),
+    ("concurrent_fragments", "分片并发", "Parallel fragments",
+     "HLS/DASH 分片并发下载；普通模式 6 路，安全模式固定 1 路。",
+     "Concurrent HLS/DASH fragment downloads: 6 streams in Normal mode, fixed to 1 in Safe mode."),
+    ("parallel_range", "多连接下载", "Range download",
+     "直链大文件多连接 Range 分片下载，仅普通模式启用。",
+     "Multi-connection HTTP Range download for large direct files, enabled in Normal mode only."),
+    ("live_alternates", "直播失败降档", "Live fallback",
+     "直播首选流失败时按备选清晰度或协议自动降档重试。",
+     "When the preferred live stream fails, automatically fall back to alternate quality or protocol."),
+    ("metadata_sidecar", "元数据与封面", "Metadata + cover",
+     "下载时同时保存 info.json 和封面图，仅普通模式。",
+     "Also save info.json and the cover image beside the video, in Normal mode only."),
+    ("safe_limit_rate", "安全模式限速", "Safe: rate limit",
+     "安全模式下载限速：yt-dlp 与直链下载约 1 MB/s。",
+     "Rate limit in Safe mode: about 1 MB/s for yt-dlp and direct downloads."),
+    ("safe_task_delay", "安全模式任务间隔", "Safe: task delay",
+     "安全模式每个任务结束后稍等再处理下一个，降低请求密度。",
+     "In Safe mode, wait briefly after each task before starting the next to lower request density."),
+    ("safe_header_sanitize", "请求头消毒", "Header sanitize",
+     "安全模式清洗请求头：拦截黑名单项和控制字符，被拒后自动回退。",
+     "Safe mode sanitizes headers: blocks denylisted entries and control characters, falling back if rejected."),
+    ("safe_log_redaction", "日志脱敏", "Log redaction",
+     "安全模式诊断日志自动脱敏，不写入 Cookie 和签名参数。",
+     "Safe mode redacts diagnostics logs so cookies and signature parameters are never written."),
+    ("safe_cookie_ephemeral", "任务后删临时 Cookie", "Delete temp cookies",
+     "安全模式任务结束后立即删除临时 cookies.txt。",
+     "In Safe mode, delete the temporary cookies.txt immediately after each task."),
+    ("safe_live_conservative", "安全模式直播降档", "Safe: live fallback",
+     "安全模式直播最多只尝试 1 个备选流。",
+     "Safe mode tries at most one alternate live stream."),
+    ("safe_no_upgrade", "安全模式不重复下载", "Safe: no re-download",
+     "安全模式网页插件切到更高清晰度时不重复下载和替换。",
+     "In Safe mode, switching to a higher quality in the browser add-on does not re-download or replace the file."),
+    ("hls_ad_filter", "HLS 广告过滤", "HLS ad filter",
+     "按 #EXT-X-CUE-OUT/IN 和广告 URL 关键词剔除 HLS 广告分片。",
+     "Removes HLS ad segments using #EXT-X-CUE-OUT/IN markers and ad URL keywords."),
+    ("hls_strict_fragments", "HLS 缺片报错", "Strict HLS",
+     "点播 HLS 缺片时直接报错，不静默生成残缺视频。",
+     "VOD HLS fails loudly on missing fragments instead of silently producing an incomplete video."),
+    ("hls_manual_repair", "HLS 手动修复", "HLS repair",
+     "HLS 直链主通道失败时启用内置修复：手动 key/IV、分片重连、重封装。",
+     "When a direct HLS download fails, use the built-in repairer: manual key/IV, fragment reconnects and remuxing."),
+    ("dash_manual_repair", "DASH 修复", "DASH repair",
+     "DASH(MPD) 直链主通道失败时启用内置修复：SegmentTemplate/List、清晰度选择、ffmpeg 封装。",
+     "When a direct DASH (MPD) download fails, use the built-in repairer: SegmentTemplate/List, quality selection and ffmpeg muxing."),
+    ("alt_media_adapters", "公众号 / 音乐 / 图集", "WeChat / music / gallery",
+     "常规下载失败后尝试公众号文章、普通音乐页、图片图集等非标准媒体兜底（视频号只提示和嗅探）。",
+     "Falls back to non-standard media adapters for WeChat articles, music pages and image galleries (Channels only hints and sniffs)."),
+    ("selective_mitm", "TLS 解密", "TLS decrypt",
+     "选择性 TLS 解密：证书固定或敏感域名走直连隧道，其余正常抓流。",
+     "Selective TLS decryption: pinned or sensitive hosts use direct tunnels, while other traffic is captured normally."),
+    ("media_body_sniff", "正文嗅探", "Body sniff",
+     "对无后缀、文本或 JSON 响应做有限正文嗅探，识别 HLS/DASH、媒体魔数和 JSON 直链。",
+     "Limited body sniffing for suffix-less, text or JSON responses to find HLS/DASH, media magic bytes and JSON direct links."),
+    ("live_segment_recover", "直播断流重试", "Live retry",
+     "直播分片失败时自动刷新源、退避重试，并启用限时/不限时空闲看门狗。",
+     "Refreshes live sources, backs off and retries failed fragments, with timed/unlimited idle watchdogs."),
+    ("native_site_adapters", "专用站点提取器", "Site extractors",
+     "国内/海外逐站提取器与海外 lux/DTDA/DLR 原生兜底，失败后回退通用解析。",
+     "Dedicated domestic/overseas site extractors plus lux/DTDA/DLR fallbacks; failures fall back to generic parsing."),
+    ("capture_history", "识别记录", "History",
+     "保存、失败、跳过都写入识别记录，支持记录页过滤与预览。",
+     "Saved, failed and skipped captures are recorded for filtering and preview in the History tab."),
+    ("desktop_notifications", "桌面通知", "Notifications",
+     "保存完成、直播开始/录制完成、保存失败时发送桌面通知。",
+     "Desktop notifications for save completion, live start/end and save failures."),
+    ("page_deep_sniff", "页面深度嗅探", "Page deep sniff",
+     "在选定站点页面注入只读脚本，捕获 DOM、Performance、fetch、XHR、MSE、MediaRecorder、WebRTC 线索。",
+     "Injects a read-only script into allowlisted pages to collect DOM, Performance, fetch, XHR, MSE, MediaRecorder and WebRTC clues."),
+    ("deep_sniff_auto", "自动深度嗅探", "Auto deep sniff",
+     "未列入白名单但 HTML 明显含 video/m3u8/mpd 线索的页面也自动启用只读深度嗅探。",
+     "Automatically enables read-only deep sniffing on non-allowlisted pages whose HTML clearly contains video/m3u8/mpd clues."),
+    ("task_center", "任务管理", "Task center",
+     "统一任务中心与链接多任务队列：逐任务取消、重试、暂挂和候选资源手动开始。",
+     "Unified task center and link queue: per-task cancel, retry, pause and manual start for candidates."),
+    ("resource_filter", "资源过滤", "Resource filter",
+     "按后缀、MIME、大小、URL 正则过滤新嗅探的候选资源。",
+     "Filters newly sniffed candidates by extension, MIME, size and URL regex."),
+    ("deep_sniff_cache", "深度嗅探缓存", "Deep sniff cache",
+     "深度嗅探增强：缓存 m3u8 正文、收集疑似 key、支持对任意页面手动触发。",
+     "Deep-sniff enhancements: caches m3u8 bodies, collects suspected keys and allows manual triggering on any page."),
+    ("record_management", "记录批量管理", "History tools",
+     "识别记录管理：多选、失败重试、移除记录和复制链接。",
+     "History tools: multi-select, retry failed records, remove records and copy links."),
+]
 FEATURE_FLAG_ORDER = list(DEFAULT_FEATURE_FLAGS.keys())
 
 # 普通模式 HLS/DASH 分片并发数 / 安全模式 yt-dlp 限速参数（与 browser_worker.py 中常量保持一致）
@@ -454,6 +544,7 @@ DEFAULT_CONFIG = {
     "link_dir": os.path.join(_EXPORT_ROOT, "链接下载"),
     "douyin_exe": "",
     "bili_exe": "",
+    "douyin_capture": True,
     "bili_capture": True,
     "port": 8080,
     "use_watchdog": True,
@@ -537,6 +628,13 @@ DEFAULT_CONFIG = {
     "live_replay_fallback": True,       # 直播源拉流失败时尝试回看/普通下载兜底
     "keep_monitor_in_tray": False,      # 关闭主窗口时保留托盘与后台开播监控（需手动退出）
 }
+# v5.2.0：注册专业后处理全部默认配置键（与 postprocess.DEFAULT_POST_OPTIONS 单一事实来源）
+try:
+    import postprocess as _pp_defaults
+    DEFAULT_CONFIG.update(_pp_defaults.config_from_options(_pp_defaults.DEFAULT_POST_OPTIONS))
+except Exception:
+    pass
+DEFAULT_CONFIG.setdefault("post_preset", "")
 
 SITE_FILTER_MODES = ("off", "blacklist", "whitelist")
 SNIFF_QUEUE_MODES = ("auto", "manual")
@@ -722,36 +820,16 @@ def _norm_watch_dirs(v):
 
 
 def _norm_postprocess_cfg(cfg):
-    """规整后处理配置（委托 postprocess.normalize_options 保持校验一致）。"""
+    """规整后处理配置（委托 postprocess.normalize_options 保持校验一致，v5.2.0 含全部新字段）。"""
     try:
         import postprocess as _pp
-        raw = {
-            "container": cfg.get("post_container", "auto"),
-            "audio_only": cfg.get("post_audio_only", False),
-            "video_codec": cfg.get("post_video_codec", "copy"),
-            "audio_codec": cfg.get("post_audio_codec", "copy"),
-            "audio_bitrate": cfg.get("post_audio_bitrate", "192k"),
-            "burn_subtitles": cfg.get("burn_subtitles", ""),
-            "embed_subtitles": cfg.get("embed_subtitles", False),
-            "embed_cover": cfg.get("embed_cover", False),
-            "embed_metadata": cfg.get("embed_metadata", False),
-            "bili_danmaku": cfg.get("bili_danmaku", False),
-            "remove_source": cfg.get("remove_source", False),
-        }
+        raw = _pp.options_from_config(cfg or {})
         o = _pp.normalize_options(raw, env={})
-        return {
-            "post_container": o["container"],
-            "post_audio_only": bool(o["audio_only"]),
-            "post_video_codec": o["video_codec"],
-            "post_audio_codec": o["audio_codec"],
-            "post_audio_bitrate": o["audio_bitrate"],
-            "burn_subtitles": o["burn_subtitles"],
-            "embed_subtitles": bool(o["embed_subtitles"]),
-            "embed_cover": bool(o["embed_cover"]),
-            "embed_metadata": bool(o["embed_metadata"]),
-            "bili_danmaku": bool(o["bili_danmaku"]),
-            "remove_source": bool(o["remove_source"]),
-        }
+        out = _pp.config_from_options(o)
+        # 保留 preset 名称（仅记录 UI 最近选择，不覆盖其它字段）
+        preset = str((cfg or {}).get("post_preset") or "").strip()[:40]
+        out["post_preset"] = preset
+        return out
     except Exception:
         return {}
 
@@ -1009,6 +1087,14 @@ def load_config(path=None):
                         pass
                 elif isinstance(dv, list):
                     cfg[k] = normalize_site_list(v)
+                elif isinstance(dv, dict):
+                    # v5.2.0：字典型配置（如 post_metadata_override）不能因类型分支被丢弃
+                    if isinstance(v, dict):
+                        cfg[k] = v
+                    elif isinstance(v, str) and v.strip():
+                        cfg[k] = v  # 允许 JSON 字符串，交给后续 _norm_postprocess_cfg 解析
+                    else:
+                        cfg[k] = dict(dv)
                 elif isinstance(dv, str):
                     if isinstance(v, str):
                         if k == "capture_mode":
@@ -1052,6 +1138,10 @@ def load_config(path=None):
                             cfg[k] = _norm_dl_param(k, v)
                         else:
                             cfg[k] = v
+            # 旧版配置文件只有 remove_source（没有 v5.2 的 post_remove_source 别名）。DEFAULT_CONFIG 里
+            # 别名默认 False 会覆盖用户旧值，必须先按旧键迁移，避免升级后“成功后删除源文件”被悄悄关掉。
+            if isinstance(data, dict) and "post_remove_source" not in data and "remove_source" in data:
+                cfg["post_remove_source"] = _coerce_bool(data.get("remove_source"), False)
             for _pp in _norm_postprocess_cfg(cfg).items():
                 cfg[_pp[0]] = _pp[1]
             cfg["watch_dirs"] = "\n".join(_norm_watch_dirs(cfg.get("watch_dirs", "")))
@@ -1252,9 +1342,6 @@ def validate_config(cfg, require_douyin=False):
         errs.append(_i18n.pickf(lg, "找不到哔哩哔哩客户端：{bexe}", "Bilibili desktop app not found: {bexe}", bexe=bexe))
     if cfg.get("link_format") not in ("h264", "best"):
         errs.append(_i18n.pick(lg, "下载格式选项非法", "Invalid download format option"))
-    if _fmt_policy.norm_quality(cfg.get("video_quality", "best")) != str(cfg.get("video_quality", "best") or "").strip().lower():
-        # 允许中文/别名输入在保存时规整；只有显式给了无法识别的值时在下面报错
-        pass
     _raw_q = str(cfg.get("video_quality", "best") or "").strip().lower()
     if _raw_q not in ("", "best", "auto", "max", "source") and _raw_q not in _fmt_policy.QUALITY_CHOICES:
         errs.append(_i18n.pick(lg, "清晰度选项非法（可选：best/2160/1440/1080/720/480/360/audio）",
@@ -1300,6 +1387,13 @@ def validate_config(cfg, require_douyin=False):
     for _wd in _norm_watch_dirs(cfg.get("watch_dirs", "")):
         if os.path.exists(_wd) and not os.path.isdir(_wd):
             errs.append(_i18n.pickf(lg, "目录监控路径不是文件夹：{v}", "Watch folder path is not a folder: {v}", v=_wd[:120]))
+    # ---- v5.2.0 专业后处理参数校验（不受高级功能开关影响） ----
+    try:
+        import postprocess as _pp_val
+        for _e in _pp_val.validate_options(_pp_val.options_from_config(cfg or {}), env={}):
+            errs.append(_i18n.pickf(lg, "后处理：{e}", "Post-processing: {e}", e=_e))
+    except Exception:
+        pass
     # ---- v4.0.0 高级选项校验（v4.9.0：高级功能总开关关闭时跳过，运行时按推荐默认执行） ----
     if not feature_on(cfg, "advanced_features"):
         return errs
@@ -1460,10 +1554,12 @@ def save_runtime_settings(cfg):
             data["custom_format"] = _fmt_policy.norm_custom_format(cfg.get("custom_format"))
         if "proxy_mode" in cfg:
             data["proxy_mode"] = _norm_proxy_mode(cfg.get("proxy_mode"))
-        _pp_keys = ("post_container", "post_audio_only", "post_video_codec", "post_audio_codec",
-                    "post_audio_bitrate", "burn_subtitles", "embed_subtitles", "embed_cover",
-                    "embed_metadata", "bili_danmaku", "remove_source")
-        if any(k in cfg for k in _pp_keys):
+        try:
+            import postprocess as _pp_rt
+            _pp_cfg_keys = set(_pp_rt.CFG_TO_OPTION.keys())
+        except Exception:
+            _pp_cfg_keys = {"post_container"}
+        if any(k in cfg for k in _pp_cfg_keys):
             data["postprocess"] = _norm_postprocess_cfg(cfg)
         if "global_rate_limit_kb" in cfg:
             try:
@@ -1716,8 +1812,9 @@ def detect_douyin_exe(previous=""):
     return ""
 
 
-def ensure_douyin_exe(cfg, save=True):
-    """确保 cfg['douyin_exe'] 有效；无效时自动识别并写回配置。返回路径或空串。"""
+def ensure_douyin_exe(cfg, save=False):
+    """确保 cfg['douyin_exe'] 有效；无效时自动识别并写回内存中的 cfg。返回路径或空串。
+    默认不写盘，避免识别/恢复/重启路径产生意外的配置写入副作用；仅在显式传入 save=True 时保存。"""
     exe = cfg.get("douyin_exe") or ""
     if _is_douyin_exe(exe):
         return _norm_file(exe)
@@ -1906,8 +2003,9 @@ def detect_bili_exe(previous="", use_cache=True):
     return ""
 
 
-def ensure_bili_exe(cfg, save=True):
-    """确保 cfg['bili_exe'] 有效；无效时自动识别并写回配置。返回路径或空串。"""
+def ensure_bili_exe(cfg, save=False):
+    """确保 cfg['bili_exe'] 有效；无效时自动识别并写回内存中的 cfg。返回路径或空串。
+    默认不写盘，避免识别/恢复/重启路径产生意外的配置写入副作用；仅在显式传入 save=True 时保存。"""
     exe = cfg.get("bili_exe") or ""
     if _is_bili_exe(exe):
         _BILI_DETECT_CACHE.update({"ts": time.time(), "exe": _norm_file(exe)})
@@ -2405,6 +2503,12 @@ def _stale_mitm_pids(snap, keep_port):
             continue
         stale.append(pid)
     return stale
+
+
+def douyin_capture_enabled(cfg):
+    """是否启用抖音客户端自动保存：独立开关打开且已识别到有效抖音程序。"""
+    cfg = cfg or {}
+    return bool(cfg.get("douyin_capture", True)) and _is_douyin_exe(cfg.get("douyin_exe") or "")
 
 
 def _douyin_capture_state(cfg):
@@ -3620,6 +3724,16 @@ def selected_browsers(cfg):
     return res
 
 
+def has_capture_target(cfg):
+    """当前设置下是否至少存在一个可运行的自动保存目标（独立开关 + 已识别程序/浏览器）。"""
+    cfg = cfg or {}
+    if douyin_capture_enabled(cfg):
+        return True
+    if bool(cfg.get("bili_capture", True)) and _is_bili_exe(cfg.get("bili_exe") or ""):
+        return True
+    return bool(selected_browsers(cfg))
+
+
 _CLIP_SUPPRESS_UNTIL = 0.0
 
 
@@ -4058,7 +4172,7 @@ def restart_selected_clients(cfg, log=None):
     返回 (results, errors)。"""
     log = log or (lambda s: None)
     res, errs = [], []
-    if _is_douyin_exe(cfg.get("douyin_exe") or ""):
+    if cfg.get("douyin_capture", True) and _is_douyin_exe(cfg.get("douyin_exe") or ""):
         if not douyin_is_open(cfg):
             log("抖音当前未打开（仅后台驻留也算未打开），不自动拉起")
         else:
@@ -4299,7 +4413,7 @@ def _ensure_aux(cfg, log=None, start_ts=None):
     log = log or (lambda s: None)
     kill_aux(True, include_browser_worker=False)
     time.sleep(0.25)
-    has_douyin = _is_douyin_exe(cfg.get("douyin_exe") or "")
+    has_douyin = douyin_capture_enabled(cfg)
     client_auto_reopen = bool(cfg.get("client_auto_reopen", True))
     recover_service = bool(cfg.get("use_watchdog", True))
     # 自动重启模式：不主动弹抖音，但启动后你自己打开抖音时，守卫自动切到 --proxy-server 模式；
@@ -4357,7 +4471,7 @@ def _worker_env(out_dir, upstream="", cfg=None):
     except Exception:
         live_m = -1
     env["DY_LIVE_MAX_SECONDS"] = "-1" if live_m < 0 else str(live_m * 60)
-    env["DY_DOUYIN_CAPTURE"] = "1" if (cfg is None or _is_douyin_exe(cfg.get("douyin_exe") or "")) else "0"
+    env["DY_DOUYIN_CAPTURE"] = "1" if (cfg is None or douyin_capture_enabled(cfg)) else "0"
     # ---- v4.0.0 高级抓取选项（worker 按环境变量读取）；v4.9.0 受「高级功能」总开关控制 ----
     _adv_on = feature_on(cfg, "advanced_features") if cfg is not None else True
     env["DY_ADVANCED_FEATURES"] = "1" if _adv_on else "0"
@@ -4408,19 +4522,30 @@ def _worker_env(out_dir, upstream="", cfg=None):
         env["DY_DL_RETRY_BACKOFF_MS"] = str(_dl_p["dl_retry_backoff_ms"])
         env["DY_DL_PARALLEL_CONNECTIONS"] = str(_dl_p["dl_parallel_connections"])
         env["DY_DL_MIN_PART_MB"] = str(_dl_p["dl_min_part_mb"])
-        # v5.1.0：后处理 / 全局限速 / 账号 / 直播增强 / 自动续跑
-        _pp_o = _norm_postprocess_cfg(cfg or {})
-        env["DY_PP_CONTAINER"] = _pp_o.get("post_container", "auto")
-        env["DY_PP_AUDIO_ONLY"] = "1" if _pp_o.get("post_audio_only") else "0"
-        env["DY_PP_VIDEO_CODEC"] = _pp_o.get("post_video_codec", "copy")
-        env["DY_PP_AUDIO_CODEC"] = _pp_o.get("post_audio_codec", "copy")
-        env["DY_PP_AUDIO_BITRATE"] = _pp_o.get("post_audio_bitrate", "192k")
-        env["DY_PP_BURN_SUBS"] = _pp_o.get("burn_subtitles", "")
-        env["DY_PP_EMBED_SUBS"] = "1" if _pp_o.get("embed_subtitles") else "0"
-        env["DY_PP_EMBED_COVER"] = "1" if _pp_o.get("embed_cover") else "0"
-        env["DY_PP_EMBED_METADATA"] = "1" if _pp_o.get("embed_metadata") else "0"
-        env["DY_PP_BILI_DANMAKU"] = "1" if _pp_o.get("bili_danmaku") else "0"
-        env["DY_PP_REMOVE_SOURCE"] = "1" if _pp_o.get("remove_source") else "0"
+        # v5.1.0 / v5.2.0：后处理 / 全局限速 / 账号 / 直播增强 / 自动续跑
+        try:
+            import postprocess as _pp_mod
+            _pp_opts = _pp_mod.normalize_options(_pp_mod.options_from_config(cfg or {}), env={})
+            for _opt, _envk in _pp_mod.ENV_KEYS.items():
+                _v = _pp_opts.get(_opt)
+                if isinstance(_v, dict):
+                    _v = json.dumps(_v, ensure_ascii=False, separators=(",", ":"))
+                elif isinstance(_v, bool):
+                    _v = "1" if _v else "0"
+                env[_envk] = "" if _v is None else str(_v)
+        except Exception:
+            _pp_o = _norm_postprocess_cfg(cfg or {})
+            env["DY_PP_CONTAINER"] = _pp_o.get("post_container", "auto")
+            env["DY_PP_AUDIO_ONLY"] = "1" if _pp_o.get("post_audio_only") else "0"
+            env["DY_PP_VIDEO_CODEC"] = _pp_o.get("post_video_codec", "copy")
+            env["DY_PP_AUDIO_CODEC"] = _pp_o.get("post_audio_codec", "copy")
+            env["DY_PP_AUDIO_BITRATE"] = _pp_o.get("post_audio_bitrate", "192k")
+            env["DY_PP_BURN_SUBS"] = _pp_o.get("burn_subtitles", "")
+            env["DY_PP_EMBED_SUBS"] = "1" if _pp_o.get("embed_subtitles") else "0"
+            env["DY_PP_EMBED_COVER"] = "1" if _pp_o.get("embed_cover") else "0"
+            env["DY_PP_EMBED_METADATA"] = "1" if _pp_o.get("embed_metadata") else "0"
+            env["DY_PP_BILI_DANMAKU"] = "1" if _pp_o.get("bili_danmaku") else "0"
+            env["DY_PP_REMOVE_SOURCE"] = "1" if _pp_o.get("remove_source") else "0"
         try:
             import download_limits as _dlim
             env["DY_GLOBAL_RATE_KB"] = str(_dlim.effective_rate_kb(
@@ -4707,14 +4832,6 @@ def _runtime_missing(cfg=None):
     return miss
 
 
-def _any_browser_proxied_ours(cfg):
-    port = int(cfg.get("port", 8080))
-    return any(browser_proxied_on_port(k, port) for k in ("edge", "chrome"))
-
-
-def _browser_names_selected(cfg):
-    return [b["name"] for b in selected_browsers(cfg)]
-
 
 def _launch_mitm_worker(cfg, up_url, log=None):
     """启动视频保存服务（mitmproxy worker）。成功返回 (True, '', proc)，失败返回 (False, msg, None)。"""
@@ -4801,7 +4918,8 @@ def start_capture(cfg, log=None):
     if psutil is None:
         return False, ("程序组件 psutil 加载失败，无法可靠识别进程与端口；请使用完整便携版运行，"
                        "或重新安装本软件。")
-    if not _is_douyin_exe(cfg.get("douyin_exe") or ""):
+    douyin_setting_on = bool(cfg.get("douyin_capture", True))
+    if douyin_setting_on and not _is_douyin_exe(cfg.get("douyin_exe") or ""):
         found = ensure_douyin_exe(cfg)
         if found:
             log(f"已自动识别抖音：{found}")
@@ -4809,19 +4927,21 @@ def start_capture(cfg, log=None):
         found_b = ensure_bili_exe(cfg)
         if found_b:
             log(f"已自动识别哔哩哔哩客户端：{found_b}")
-    has_douyin = _is_douyin_exe(cfg.get("douyin_exe") or "")
+    has_douyin = douyin_capture_enabled(cfg)
     has_bili = bool(cfg.get("bili_capture", True)) and _is_bili_exe(cfg.get("bili_exe") or "")
     installed = detect_browsers()
     bkeys = [b["key"] for b in selected_browsers(cfg)]
     browser_setting_on = bool(cfg.get("browser_capture", True))
     browser_auto_reopen = bool(cfg.get("browser_auto_reopen", True))
     client_auto_reopen = bool(cfg.get("client_auto_reopen", True))
-    if not has_douyin and not has_bili and not bkeys:
+    if not has_douyin and not has_bili and not (browser_setting_on and bkeys):
         if not browser_setting_on:
-            return False, "未找到抖音或哔哩哔哩客户端，且「网页视频」已关闭：请到「设置」识别客户端，或在「网页视频」勾选开启。"
+            if not douyin_setting_on and not cfg.get("bili_capture", True):
+                return False, "抖音客户端、B站客户端和网页视频自动保存都已关闭：请在「自动保存」页至少开启一项后再试。"
+            return False, "没有可用的保存目标：请在「自动保存」页的客户端和网页视频区勾选开启，或到「设置」识别客户端程序。"
         if not any(installed.values()):
-            return False, "未找到抖音或哔哩哔哩客户端，也没有检测到 Edge / Chrome 浏览器。请安装浏览器，或在「设置」手动选择客户端程序。"
-        return False, "没有可用的保存目标：请在「网页视频」勾选 Edge/Chrome，或在「设置」识别抖音/哔哩哔哩客户端。"
+            return False, "没有可用的保存目标：没有检测到 Edge / Chrome 浏览器，请安装浏览器，或在「设置」手动选择客户端程序。"
+        return False, "没有可用的保存目标：请在「自动保存」页的网页视频区勾选已安装的 Edge/Chrome，或在「客户端自动保存」区开启客户端。"
     errs = validate_config(cfg, require_douyin=False)
     if errs:
         return False, "；".join(errs)
@@ -4832,6 +4952,22 @@ def start_capture(cfg, log=None):
     save_runtime_settings(cfg)
     port = int(cfg["port"])
     snap = snapshot(cfg)
+    # 0) 客户端开关关闭时，释放仍挂在旧保存服务上的抖音，避免它继续被拦截或断网
+    if not douyin_setting_on:
+        try:
+            if get_douyin_proxied_procs(cfg):
+                exe = cfg.get("douyin_exe") or ""
+                if not os.path.isfile(exe):
+                    exe = ensure_douyin_exe(cfg) or exe
+                if os.path.isfile(exe):
+                    log("抖音客户端自动保存已关闭，正在把抖音恢复为普通联网…")
+                    ok_dp, msg_dp = restart_douyin(cfg, False, log, launch_if_missing=False)
+                    if not ok_dp:
+                        log("⚠ " + msg_dp)
+                    else:
+                        snap = snapshot(cfg)
+        except Exception as e:
+            log(f"⚠ 恢复抖音普通联网失败：{e}")
 
     # 1) 已有视频保存服务在运行 → 复用（确保证书受信任、抖音/浏览器连的是当前端口、自动恢复与保存任务在位）
     if snap["running"]:
@@ -4879,7 +5015,10 @@ def start_capture(cfg, log=None):
                 else:
                     log("抖音当前未打开；手动重启模式：不会自动弹出或接管抖音，打开后请点首页「重新打开所选客户端」接入保存")
         else:
-            log("未检测到抖音程序，跳过抖音自动保存（网页视频/B站客户端保存不受影响）")
+            if douyin_setting_on:
+                log("未检测到抖音程序，跳过抖音自动保存（网页视频/B站客户端保存不受影响）")
+            else:
+                log("抖音客户端自动保存已关闭，跳过抖音接管（网页视频/B站客户端保存不受影响）")
         upstream = worker_upstream_now(port)
         worker_ok = True
         browser_errs = []
@@ -4908,7 +5047,7 @@ def start_capture(cfg, log=None):
                     if not browser_is_open(key):
                         browser_waiting.append(BROWSER_NAMES[key])
                         log(f"{BROWSER_NAMES[key]} 当前未打开；自动重启不会主动弹出浏览器，"
-                            "你自己打开后可点「网页视频」页的「重新打开所选浏览器」接入保存")
+                            "你自己打开后可点「自动保存」页的「重新打开所选浏览器」接入保存")
                         continue
                     log(f"检测到 {BROWSER_NAMES[key]} 已打开，正在按自动重启设置重开并接入保存…")
                     ok_b, msg_b = restart_browser(cfg, key, True, log, exe=installed.get(key),
@@ -4927,11 +5066,11 @@ def start_capture(cfg, log=None):
             if not names:
                 if browser_waiting:
                     log("浏览器当前未打开（" + "、".join(browser_waiting) + "）；自动重启不会主动弹出，"
-                        "打开后请点「网页视频」页的「重新打开所选浏览器」接入保存")
+                        "打开后请点「自动保存」页的「重新打开所选浏览器」接入保存")
                 elif browser_restart_errs:
-                    log("浏览器自动重启没有成功；请点「网页视频」页的「重新打开所选浏览器」重试")
+                    log("浏览器自动重启没有成功；请点「自动保存」页的「重新打开所选浏览器」重试")
                 elif bkeys and not browser_auto_reopen:
-                    log("手动重启模式：浏览器不会自动打开或重启；需要保存网页视频时，请点「网页视频」页的「重新打开所选浏览器」")
+                    log("手动重启模式：浏览器不会自动打开或重启；需要保存网页视频时，请点「自动保存」页的「重新打开所选浏览器」")
         browser_target_ok = bool(browser_setting_on and bkeys and worker_ok and
                                  (not browser_auto_reopen or names or
                                   (browser_waiting and not browser_restart_errs)))
@@ -4960,12 +5099,12 @@ def start_capture(cfg, log=None):
                         base_msg += "；手动重启模式：打开抖音后请点首页「重新打开所选客户端」接入保存"
         if browser_setting_on and bkeys:
             if browser_restart_errs:
-                base_msg += "；浏览器自动重启失败，请点「网页视频」里的「重新打开所选浏览器」重试"
+                base_msg += "；浏览器自动重启失败，请点「自动保存」页的「重新打开所选浏览器」重试"
             elif browser_auto_reopen and browser_waiting and not names:
-                base_msg += ("；浏览器当前未打开，不会主动弹出；打开后请点「网页视频」里的"
+                base_msg += ("；浏览器当前未打开，不会主动弹出；打开后请点「自动保存」页的"
                              "「重新打开所选浏览器」接入保存")
             if not browser_auto_reopen and not names:
-                base_msg += ("；手动重启模式：浏览器不会自动打开，需要保存网页视频时，请点「网页视频」里的"
+                base_msg += ("；手动重启模式：浏览器不会自动打开，需要保存网页视频时，请点「自动保存」页的"
                              "「重新打开所选浏览器」")
         if not aux_ok and (has_douyin or cfg.get("use_watchdog", True)):
             base_msg += "；后台自动接管/恢复组件未启动，请查看日志"
@@ -5125,7 +5264,10 @@ def start_capture(cfg, log=None):
             else:
                 log("抖音当前未打开；手动重启模式：不会自动弹出或接管抖音，打开后请点首页「重新打开所选客户端」接入保存")
     else:
-        log("未检测到抖音程序，跳过抖音自动保存（网页视频/B站客户端保存不受影响）")
+        if douyin_setting_on:
+            log("未检测到抖音程序，跳过抖音自动保存（网页视频/B站客户端保存不受影响）")
+        else:
+            log("抖音客户端自动保存已关闭，跳过抖音接管（网页视频/B站客户端保存不受影响）")
 
     # 9) 启动视频保存任务（网页视频 + 哔哩哔哩客户端日志监听）
     # 哔哩哔哩客户端不需要代理，开启时也【不】关闭/重开它：日志监听在 worker 启动后才读取新增日志，
@@ -5162,7 +5304,7 @@ def start_capture(cfg, log=None):
                 if not browser_is_open(key):
                     browser_waiting.append(BROWSER_NAMES[key])
                     log(f"{BROWSER_NAMES[key]} 当前未打开；自动重启不会主动弹出浏览器，"
-                        "你自己打开后可点「网页视频」页的「重新打开所选浏览器」接入保存")
+                        "你自己打开后可点「自动保存」页的「重新打开所选浏览器」接入保存")
                     continue
                 log(f"检测到 {BROWSER_NAMES[key]} 已打开，正在按自动重启设置重开并接入保存…")
                 ok_b, msg_b = restart_browser(cfg, key, True, log, exe=installed.get(key),
@@ -5182,11 +5324,11 @@ def start_capture(cfg, log=None):
         if not browser_names:
             if browser_waiting:
                 log("浏览器当前未打开（" + "、".join(browser_waiting) + "）；自动重启不会主动弹出，"
-                    "打开后请点「网页视频」页的「重新打开所选浏览器」接入保存")
+                    "打开后请点「自动保存」页的「重新打开所选浏览器」接入保存")
             elif browser_restart_errs:
-                log("浏览器自动重启没有成功；请点「网页视频」页的「重新打开所选浏览器」重试")
+                log("浏览器自动重启没有成功；请点「自动保存」页的「重新打开所选浏览器」重试")
             elif bkeys and not browser_auto_reopen:
-                log("手动重启模式：浏览器不会自动打开或重启；需要保存网页视频时，请点「网页视频」页的「重新打开所选浏览器」")
+                log("手动重启模式：浏览器不会自动打开或重启；需要保存网页视频时，请点「自动保存」页的「重新打开所选浏览器」")
     else:
         log("网页视频保存已在设置中关闭" + ("，仅启用客户端自动保存" if (has_douyin or has_bili) else ""))
 
@@ -5262,12 +5404,12 @@ def start_capture(cfg, log=None):
         final += "；哔哩哔哩客户端自动重启没有成功，请点首页「重新打开所选客户端」重试"
     if browser_setting_on and bkeys:
         if browser_restart_errs:
-            final += "；浏览器自动重启失败，请点「网页视频」里的「重新打开所选浏览器」重试"
+            final += "；浏览器自动重启失败，请点「自动保存」页的「重新打开所选浏览器」重试"
         elif browser_auto_reopen and browser_waiting and not browser_names:
-            final += ("；浏览器当前未打开，不会主动弹出；打开后请点「网页视频」里的"
+            final += ("；浏览器当前未打开，不会主动弹出；打开后请点「自动保存」页的"
                       "「重新打开所选浏览器」接入保存")
         if not browser_auto_reopen and not browser_names:
-            final += ("；手动重启模式：浏览器不会自动打开，需要保存网页视频时，请点「网页视频」里的"
+            final += ("；手动重启模式：浏览器不会自动打开，需要保存网页视频时，请点「自动保存」页的"
                       "「重新打开所选浏览器」")
     if not aux_ok and (has_douyin or cfg.get("use_watchdog", True)):
         final += "；后台自动接管/恢复组件未启动，请查看日志"
@@ -5582,7 +5724,7 @@ def stop_capture(cfg, log=None, restart_douyin_plain=True, restore_browsers=True
         log(n)
     errs = []
     dy_proxied = get_douyin_proxied_procs(cfg)
-    if close_douyin_on_exit:
+    if close_douyin_on_exit and bool(cfg.get("douyin_capture", True)):
         ok, msg = close_douyin(cfg, log)
         if not ok:
             errs.append("关闭抖音失败：" + msg)
@@ -5620,14 +5762,23 @@ def stop_capture(cfg, log=None, restart_douyin_plain=True, restore_browsers=True
     return True, "自动保存已关闭，已恢复正常联网" + extra
 
 
-def restart_capture_for_settings(old_cfg, new_cfg, log=None):
+def restart_capture_for_settings(old_cfg, new_cfg, log=None, with_outcome=False):
     """运行中应用新设置：只重启后台保存服务与自动恢复组件，不主动关闭或重启客户端（设置重启本身触发）。
     端口不变时，仍在运行的抖音/浏览器保持连接，新设置立即生效且不会弹出新窗口；
     端口变化时按客户端/浏览器各自的自动或手动重启设置处理；哔哩哔哩不依赖代理，不重复重开。
-    """
+
+    with_outcome=True 时返回 (ok, msg, outcome)，outcome 取值：
+      applied / rolled_back / stopped / cancelled。
+      rolled_back 表示新设置启动失败但旧配置已恢复运行，调用方必须把磁盘配置与界面状态同步回滚到 old_cfg。"""
     log = log or (lambda s: None)
+
+    def _ret(ok, msg, outcome):
+        if with_outcome:
+            return ok, msg, outcome
+        return ok, msg
+
     if shutdown_requested():
-        return False, "软件正在退出，已取消应用设置"
+        return _ret(False, "软件正在退出，已取消应用设置", "cancelled")
     try:
         old_port = int(old_cfg.get("port", 8080))
     except Exception:
@@ -5653,7 +5804,7 @@ def restart_capture_for_settings(old_cfg, new_cfg, log=None):
         # 否则会留下指向死端口的代理导致浏览器/抖音直接断网。
         log("⚠ 新设置没有生效：" + str(msg or "未知原因"))
         if shutdown_requested():
-            return False, str(msg or "新设置未生效")
+            return _ret(False, str(msg or "新设置未生效"), "stopped")
         restored_ok, restored_msg = False, ""
         try:
             restored_ok, restored_msg = start_capture(dict(old_cfg), log)
@@ -5661,13 +5812,13 @@ def restart_capture_for_settings(old_cfg, new_cfg, log=None):
             restored_msg = repr(e)
         if restored_ok:
             log("已自动恢复原自动保存设置，浏览器与抖音保持可联网")
-            return False, (str(msg or "新设置未生效") + "；已自动恢复原设置继续运行")
+            return _ret(False, (str(msg or "新设置未生效") + "；已自动恢复原设置继续运行"), "rolled_back")
         try:
             _cleanup_proxy(old_cfg, log)
         except Exception:
             pass
         log("⚠ 原自动保存设置恢复失败（" + str(restored_msg or "未知原因") + "），已恢复普通联网")
-        return False, (str(msg or "新设置未生效") + "；原自动保存未能恢复，已恢复普通联网")
+        return _ret(False, (str(msg or "新设置未生效") + "；原自动保存未能恢复，已恢复普通联网"), "stopped")
     # 被用户取消勾选/关闭网页视频的浏览器要恢复普通联网；仍勾选且端口未变的保持连接、不重启窗口。
     try:
         new_sel = {b["key"] for b in selected_browsers(new_cfg)} if new_cfg.get("browser_capture", True) else set()
@@ -5680,10 +5831,10 @@ def restart_capture_for_settings(old_cfg, new_cfg, log=None):
             new_port = old_port
         if (new_port != old_port and any(k in new_sel for k in old_proxied)
                 and not bool(new_cfg.get("browser_auto_reopen", True))):
-            log("保存端口已变化：已打开的浏览器仍指向旧端口，请点「网页视频」页的「重新打开所选浏览器」重新连接")
+            log("保存端口已变化：已打开的浏览器仍指向旧端口，请点「自动保存」页的「重新打开所选浏览器」重新连接")
     except Exception:
         pass
-    return ok, msg
+    return _ret(ok, msg, "applied")
 
 
 def emergency_restore(cfg, log=None):
@@ -6076,12 +6227,20 @@ _UI_MSG_EN_EXACT = {
         "The new proxy is unavailable; kept the previous network path and restored auto-save — refresh the current page",
     "保存服务切换网络路径后没有运行，请重新点击开启":
         "The capture service is not running after switching networks; click Start again",
-    "未找到抖音或哔哩哔哩客户端，且「网页视频」已关闭：请到「设置」识别客户端，或在「网页视频」勾选开启。":
-        "Douyin and the Bilibili desktop app were not found and Web video is off. Detect apps in Settings or enable Web video.",
+    "抖音客户端、B站客户端和网页视频自动保存都已关闭：请在「自动保存」页至少开启一项后再试。":
+        "Douyin app, Bilibili app and web video auto-save are all off. Enable at least one on the Auto-save tab and try again.",
+    "没有可用的保存目标：请在「自动保存」页的客户端和网页视频区勾选开启，或到「设置」识别客户端程序。":
+        "No capture target is available: enable an app or browser in the Auto-save tab, or detect an app in Settings.",
+    "没有可用的保存目标：没有检测到 Edge / Chrome 浏览器，请安装浏览器，或在「设置」手动选择客户端程序。":
+        "No capture target is available: no Edge/Chrome browser was detected. Install a browser or select an app manually in Settings.",
+    "没有可用的保存目标：请在「自动保存」页的网页视频区勾选已安装的 Edge/Chrome，或在「客户端自动保存」区开启客户端。":
+        "No capture target is available: select an installed Edge/Chrome under Web video on the Auto-save tab, or enable an app under Desktop app auto-save.",
+    "未找到抖音或哔哩哔哩客户端，且「自动保存」页里的网页视频已关闭：请到「设置」识别客户端，或在「自动保存」页勾选开启。":
+        "Douyin and the Bilibili desktop app were not found and Web video is off on the Auto-save tab. Detect apps in Settings or enable it on the Auto-save tab.",
     "未找到抖音或哔哩哔哩客户端，也没有检测到 Edge / Chrome 浏览器。请安装浏览器，或在「设置」手动选择客户端程序。":
         "Douyin and the Bilibili desktop app were not found, and no Edge/Chrome browser was detected. Install a browser or select an app manually in Settings.",
-    "没有可用的保存目标：请在「网页视频」勾选 Edge/Chrome，或在「设置」识别抖音/哔哩哔哩客户端。":
-        "No capture target is available: select Edge/Chrome under Web video or detect Douyin/Bilibili in Settings.",
+    "没有可用的保存目标：请在「自动保存」页的网页视频区勾选 Edge/Chrome，或在「设置」识别抖音/哔哩哔哩客户端。":
+        "No capture target is available: select Edge/Chrome under Web video on the Auto-save tab, or detect Douyin/Bilibili in Settings.",
     "安全证书已受信任": "Security certificate is trusted",
     "安全证书已自动安装并受信任": "Security certificate installed and trusted automatically",
     "HTTPS 自检通过 (200)": "HTTPS self-test passed (200)",
@@ -6176,20 +6335,22 @@ _UI_MSG_EN_SUBS = (
      "; Douyin is open but not in capture mode (normal mode or old port); close and reopen it to enable auto-save"),
     ("；检测到抖音当前不是自动保存状态（普通模式或旧端口），关闭后重新打开会自动启用保存",
      "; Douyin is currently not in capture mode (normal mode or old port); close and reopen it to enable auto-save"),
-    ("；浏览器自动重启失败，请点「网页视频」里的「重新打开所选浏览器」重试",
-     "; browser auto-reopen failed; click \"Reopen selected browsers\" on the Web video tab to retry"),
-    ("；手动重启模式：浏览器不会自动打开，需要保存网页视频时，请点「网页视频」里的「重新打开所选浏览器」",
-     "; manual reopen mode: browsers are not opened automatically; to capture web video, click \"Reopen selected browsers\" on the Web video tab"),
-    ("；浏览器当前未打开，不会主动弹出；打开后请点「网页视频」里的「重新打开所选浏览器」接入保存",
-     "; browser is not running and was not launched automatically; open it yourself, then click \"Reopen selected browsers\" on the Web video tab to connect"),
-    ("手动重启模式：浏览器不会自动打开或重启；需要保存网页视频时，请点「网页视频」页的「重新打开所选浏览器」",
-     "Manual reopen mode: browsers are not opened or restarted automatically; to capture web video, click \"Reopen selected browsers\" on the Web video tab"),
-    ("浏览器自动重启没有成功；请点「网页视频」页的「重新打开所选浏览器」重试",
-     "Browser auto-reopen did not succeed; click \"Reopen selected browsers\" on the Web video tab to retry"),
+    ("；浏览器自动重启失败，请点「自动保存」页的「重新打开所选浏览器」重试",
+     "; browser auto-reopen failed; click \"Reopen selected browsers\" on the Auto-save tab to retry"),
+    ("；手动重启模式：浏览器不会自动打开，需要保存网页视频时，请点「自动保存」页的「重新打开所选浏览器」",
+     "; manual reopen mode: browsers are not opened automatically; to capture web video, click \"Reopen selected browsers\" on the Auto-save tab"),
+    ("；浏览器当前未打开，不会主动弹出；打开后请点「自动保存」页的「重新打开所选浏览器」接入保存",
+     "; browser is not running and was not launched automatically; open it yourself, then click \"Reopen selected browsers\" on the Auto-save tab to connect"),
+    ("手动重启模式：浏览器不会自动打开或重启；需要保存网页视频时，请点「自动保存」页的「重新打开所选浏览器」",
+     "Manual reopen mode: browsers are not opened or restarted automatically; to capture web video, click \"Reopen selected browsers\" on the Auto-save tab"),
+    ("浏览器自动重启没有成功；请点「自动保存」页的「重新打开所选浏览器」重试",
+     "Browser auto-reopen did not succeed; click \"Reopen selected browsers\" on the Auto-save tab to retry"),
         ("；后台自动接管/恢复组件未启动，请查看日志",
      "; background takeover/recovery component did not start; check the log"),
-    ("保存端口已变化：已打开的浏览器仍指向旧端口，请点「网页视频」页的「重新打开所选浏览器」重新连接",
-     "Save port changed: open browsers still point to the old port; click \"Reopen selected browsers\" on the Web video tab to reconnect"),
+    ("保存端口已变化：已打开的浏览器仍指向旧端口，请点「自动保存」页的「重新打开所选浏览器」重新连接",
+     "Save port changed: open browsers still point to the old port; click \"Reopen selected browsers\" on the Auto-save tab to reconnect"),
+    ("抖音客户端自动保存已关闭，跳过抖音接管", "Douyin app auto-save is off; skipping Douyin capture"),
+    ("抖音客户端自动保存已关闭，正在把抖音恢复为普通联网…", "Douyin app auto-save is off; restoring Douyin to normal networking…"),
     ("；打开抖音时会自动启用保存", "; auto-save turns on automatically when you open Douyin"),
     ("里播放的视频会自动保存", " are saved automatically"),
     ("（浏览器部分未启用）", " (browser capture not enabled)"),
@@ -6620,7 +6781,7 @@ def open_url_for_deep_sniff(cfg, url, log=None):
     port = int(cfg.get("port", 8080))
     browsers = selected_browsers(cfg)
     if not browsers:
-        return False, "「网页视频」未启用或未选择 Edge/Chrome，无法打开深度嗅探页面"
+        return False, "「自动保存」页的网页视频未启用或未选择 Edge/Chrome，无法打开深度嗅探页面"
     open_browsers = [b for b in browsers if browser_is_open(b["key"])]
     proxied_open = [b for b in open_browsers if browser_proxied_ours(b["key"], port)]
     if proxied_open:
@@ -6628,7 +6789,7 @@ def open_url_for_deep_sniff(cfg, url, log=None):
     elif open_browsers:
         pick = open_browsers[0]
         return False, (f"检测到 {pick['name']} 正在运行但没有走本软件抓流服务；"
-                       "请到「网页视频」点「重新打开所选浏览器」后重试（不会自动打开其他浏览器）")
+                       "请到「自动保存」页点「重新打开所选浏览器」后重试（不会自动打开其他浏览器）")
     else:
         # 用户明确点击“打开深度嗅探页面”且当前没有任何浏览器窗口：只启动所选列表里的第一个浏览器，绝不同时拉起两个
         pick = browsers[0]
@@ -7163,9 +7324,6 @@ def remove_live_watch(key_or_url, path=None):
 def is_douyin_video_url(u):
     return _douyin_share.is_douyin_video_url(u)
 
-
-def _mp4_quick_ok(path):
-    return _douyin_share.mp4_quick_ok(path)
 
 
 # Author / 作者: Glum Ghost (666906) — https://github.com/666906（欢迎关注 / Follow）
@@ -7822,8 +7980,48 @@ def _link_cookie_records(url):
     return sorted(recs.values(), key=lambda r: (r[0], r[2], r[5]))
 
 
-def _link_cookie_header(url):
-    """把匹配该 URL 主机的 Cookie 拼成 Cookie 请求头（给原生提取器使用）。"""
+def _link_auth_profile(url, cfg=None):
+    """v5.2.1：按 cfg.active_account_profile 或 URL 域名自动匹配账号档案。"""
+    try:
+        import auth_profiles as _ap
+        pid = str((cfg or {}).get("active_account_profile") or "").strip()
+        prof = _ap.find_profile(url, profile_id=pid) if pid else None
+        if prof is None:
+            prof = _ap.find_profile(url)
+        return prof
+    except Exception:
+        return None
+
+
+def _profile_cookie_domain(profile, url=""):
+    domains = [str(d or "").strip().lstrip(".") for d in ((profile or {}).get("domains") or [])]
+    domains = [d for d in domains if d]
+    host = ""
+    try:
+        host = (urllib.parse.urlparse(str(url or "")).hostname or "").lower().strip(".")
+    except Exception:
+        host = ""
+    if host:
+        for d in sorted(domains, key=len, reverse=True):
+            if host == d or host.endswith("." + d):
+                return d
+        if domains:
+            return domains[0]
+        return host
+    return domains[0] if domains else ""
+
+
+def _domain_family_overlap(a, b):
+    a = str(a or "").lstrip(".").lower()
+    b = str(b or "").lstrip(".").lower()
+    if not a or not b:
+        return False
+    return a == b or a.endswith("." + b) or b.endswith("." + a)
+
+
+def _link_cookie_header(url, cfg=None):
+    """把匹配该 URL 主机的 Cookie 拼成 Cookie 请求头（给原生提取器使用）。
+    v5.2.1：合并账号档案 Cookie（同名覆盖浏览器采集 Cookie）。"""
     host = ""
     try:
         host = (urllib.parse.urlparse(str(url or "")).hostname or "").lower().strip(".")
@@ -7833,8 +8031,14 @@ def _link_cookie_header(url):
         req_path = urllib.parse.urlparse(str(url or "")).path or "/"
     except Exception:
         req_path = "/"
-    parts = []
-    seen = set()
+    ordered = []
+    index = {}
+    def _put(name, value):
+        if name in index:
+            ordered[index[name]] = (name, value)
+        else:
+            index[name] = len(ordered)
+            ordered.append((name, value))
     for rec in _link_cookie_records(url):
         dom_col, include, path, secure, expires, name, value, ts = rec
         host_only = (include == "FALSE")
@@ -7845,28 +8049,113 @@ def _link_cookie_header(url):
         ck_path = str(path or "/")
         if ck_path != "/" and not (req_path == ck_path or req_path.startswith(ck_path.rstrip("/") + "/")):
             continue
-        if name in seen:
-            continue
-        seen.add(name)
-        parts.append("%s=%s" % (name, value))
-    return "; ".join(parts)
+        _put(name, value)
+    prof = _link_auth_profile(url, cfg)
+    if prof:
+        try:
+            import auth_profiles as _ap
+            for k, v in _ap.parse_cookie_header(prof.get("cookie_header", "")):
+                _put(k, v)
+        except Exception:
+            pass
+    return "; ".join("%s=%s" % (k, v) for k, v in ordered)
 
 
-def _link_cookie_jar_for(url):
+def _link_cookie_header_cfg(url, cfg=None):
+    """兼容旧测试/调用方 monkeypatch 的单参数 _link_cookie_header。"""
+    try:
+        return _link_cookie_header(url, cfg)
+    except TypeError:
+        return _link_cookie_header(url)
+
+
+def _link_auth_headers(url, cfg=None):
+    """账号档案中的请求头/UA/Cookie（requests/alt_media 用）。"""
+    prof = _link_auth_profile(url, cfg)
+    if not prof:
+        return {}
+    try:
+        import auth_profiles as _ap
+        return _ap.headers_for(prof, url=url)
+    except Exception:
+        return {}
+
+
+def _link_auth_ytdlp_args(url, cfg=None):
+    """账号档案里的 UA/自定义请求头 → yt-dlp 参数（Cookie 已合并进临时 cookie_jar）。"""
+    prof = _link_auth_profile(url, cfg)
+    if not prof:
+        return []
+    out = []
+    try:
+        import auth_profiles as _ap
+        ua = str(prof.get("user_agent") or "").strip()
+        if ua:
+            out += ["--user-agent", ua]
+        for k, v in _ap.headers_for(prof, url=url).items():
+            if k.lower() in ("cookie", "user-agent"):
+                continue
+            out += ["--add-header", "%s:%s" % (k, v)]
+    except Exception:
+        return []
+    return out
+
+
+def _insert_before_urls(args, extra):
+    """把额外 yt-dlp 参数插到末尾 URL 列表之前（支持一个或多个 URL）。"""
+    if not extra or not args:
+        return list(args)
+    idx = len(args)
+    while idx > 0 and isinstance(args[idx - 1], str) and args[idx - 1].startswith(("http://", "https://")):
+        idx -= 1
+    return list(args[:idx]) + list(extra) + list(args[idx:])
+
+
+def _link_cookie_jar_for(url, cfg=None):
     """为单次链接下载生成独立临时 Netscape cookies.txt；无可用 Cookie 时返回空串。
-    使用 mkstemp 唯一文件名，多个下载并发进行时互不覆盖、不删别人的文件。"""
+    使用 mkstemp 唯一文件名，多个下载并发进行时互不覆盖、不删别人的文件。
+    v5.2.1：合并账号档案 Cookie（同名同族域覆盖浏览器采集 Cookie）。"""
     recs = _link_cookie_records(url)
-    if not recs:
+    prof = _link_auth_profile(url, cfg)
+    prof_pairs = []
+    prof_dom = ""
+    if prof:
+        try:
+            import auth_profiles as _ap
+            prof_pairs = _ap.parse_cookie_header(prof.get("cookie_header", ""))
+        except Exception:
+            prof_pairs = []
+        prof_dom = _profile_cookie_domain(prof, url)
+    if not recs and not prof_pairs:
         return ""
+    if not prof_pairs or not prof_dom:
+        prof_pairs = []
+    prof_names = {k for k, _v in prof_pairs}
     lines = ["# Netscape HTTP Cookie File", "# generated by Video Cache Grabber (temporary)"]
     for dom_col, include, path, secure, expires, name, value, ts in recs:
+        if prof_pairs and name in prof_names and _domain_family_overlap(dom_col, prof_dom):
+            continue
         lines.append("\t".join([dom_col, include, path, secure, str(expires), name, value]))
+    dom_ns = "." + prof_dom.lstrip(".")
+    for k, v in prof_pairs:
+        lines.append("\t".join([dom_ns, "TRUE", "/", "TRUE", "0", k, v]))
+    fd, path = -1, ""
     try:
         fd, path = tempfile.mkstemp(prefix="vcg_cookies_", suffix=".txt")
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(lines) + "\n")
         return path
     except Exception:
+        try:
+            if fd >= 0:
+                os.close(fd)
+        except Exception:
+            pass
+        try:
+            if path:
+                os.remove(path)
+        except Exception:
+            pass
         return ""
 
 
@@ -7879,19 +8168,7 @@ def _apply_link_postprocess(filepath, url, cfg, on_line=None, cancel_event=None)
         import postprocess as _pp
     except Exception:
         return filepath, ""
-    raw = {
-        "container": cfg.get("post_container", "auto"),
-        "audio_only": cfg.get("post_audio_only", False),
-        "video_codec": cfg.get("post_video_codec", "copy"),
-        "audio_codec": cfg.get("post_audio_codec", "copy"),
-        "audio_bitrate": cfg.get("post_audio_bitrate", "192k"),
-        "burn_subtitles": cfg.get("burn_subtitles", ""),
-        "embed_subtitles": cfg.get("embed_subtitles", False),
-        "embed_cover": cfg.get("embed_cover", False),
-        "embed_metadata": cfg.get("embed_metadata", False),
-        "bili_danmaku": cfg.get("bili_danmaku", False),
-        "remove_source": cfg.get("remove_source", False),
-    }
+    raw = _pp.options_from_config(cfg or {})
     try:
         opts = _pp.normalize_options(raw, env={})
     except Exception:
@@ -7922,9 +8199,35 @@ def _apply_link_postprocess(filepath, url, cfg, on_line=None, cancel_event=None)
             notes.append("后处理完成：" + os.path.basename(out_file))
         elif not res.get("ok") and res.get("error"):
             notes.append("后处理跳过（保留原文件）：" + str(res.get("error"))[:160])
+        _extras = res.get("extras") or []
+        if res.get("ok") and _extras:
+            notes.append("附加产物 %d 个：%s" % (len(_extras), ", ".join(os.path.basename(x) for x in _extras[:3])))
+        for _w in (res.get("warnings") or [])[:3]:
+            notes.append("提示：" + str(_w)[:120])
     except Exception as e:
         notes.append("后处理异常（保留原文件）：" + repr(e)[:120])
     return out_file, "；".join(notes)
+
+
+def _postprocess_playlist_extras(files, url, cfg, on_line=None, cancel_event=None):
+    """合集/图集多文件：返回的单个 fp 由 run_link_download 后处理；这里处理第 2..N 个文件。
+    返回 (新的文件列表, 汇总说明)。"""
+    out = list(files or [])
+    notes = []
+    for i in range(1, len(out)):
+        fp = out[i]
+        if not fp or not os.path.isfile(fp):
+            continue
+        try:
+            nf, note = _apply_link_postprocess(fp, url, cfg or {}, on_line=on_line,
+                                               cancel_event=cancel_event)
+            if nf:
+                out[i] = nf
+            if note:
+                notes.append(note)
+        except Exception as e:
+            notes.append("后处理异常（保留原文件）：" + repr(e)[:120])
+    return out, "\n".join(notes)
 
 
 def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=None, proc_holder=None):
@@ -7932,7 +8235,10 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
     v4.2.0：每次下载生成独立的临时 Cookie jar（只含该站关联域），结束后立即删除。"""
     cookie_jar = ""
     try:
-        cookie_jar = _link_cookie_jar_for(url)
+        try:
+            cookie_jar = _link_cookie_jar_for(url, cfg or {})
+        except TypeError:
+            cookie_jar = _link_cookie_jar_for(url)
     except Exception:
         cookie_jar = ""
     # v5.0.2：全部走上游模式下没有可用上游代理时直接给出明确错误，绝不静默改走直连
@@ -7974,7 +8280,11 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
                 try:
                     _alt_hdr = {"Referer": url}
                     try:
-                        _ck = _link_cookie_header(url)
+                        _alt_hdr.update(_link_auth_headers(url, cfg))
+                    except Exception:
+                        pass
+                    try:
+                        _ck = _link_cookie_header_cfg(url, cfg)
                         if _ck:
                             _alt_hdr["Cookie"] = _ck
                     except Exception:
@@ -7996,6 +8306,22 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
                                 cancel_event=cancel_event,
                                 progress=(lambda d, t: on_progress(100.0 * d / max(1, t))) if on_progress else None)
                             if _alt_files:
+                                _alt_notes = []
+                                for _af in _alt_files:
+                                    _afp = _af.get("file") if isinstance(_af, dict) else ""
+                                    if not _afp or not os.path.isfile(_afp):
+                                        continue
+                                    if str(_af.get("type") or "") == "image":
+                                        continue
+                                    try:
+                                        _nf, _note = _apply_link_postprocess(
+                                            _afp, url, cfg or {}, on_line=on_line, cancel_event=cancel_event)
+                                        if _nf:
+                                            _af["file"] = _nf
+                                        if _note:
+                                            _alt_notes.append(_note)
+                                    except Exception as _pe:
+                                        _alt_notes.append("后处理异常（保留原文件）：" + repr(_pe)[:100])
                                 try:
                                     if on_progress:
                                         on_progress(100.0)
@@ -8015,6 +8341,8 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
                                     "下载完成（非标准媒体适配共 {n} 个文件）",
                                     "Download complete ({n} files via non-standard media adapter)",
                                     n=len(_alt_files))
+                                if _alt_notes:
+                                    _alms = (_alms + "\n" + "\n".join(_alt_notes)).strip()[:900]
                                 return True, _alms, _first
                             msg = ((msg or "") + "\n" + (_alt_err or "非标准媒体适配未获取到文件")).strip()[:600]
                         elif _alt_res.get("error"):
@@ -8211,6 +8539,10 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
     lg = _norm_language(cfg.get("language"))
     on_line = on_line or (lambda s: None)
     on_progress = on_progress or (lambda p: None)
+    try:
+        _auth_yt_args = _link_auth_ytdlp_args(url, cfg)
+    except Exception:
+        _auth_yt_args = []
     out_dir = cfg["link_dir"]
     os.makedirs(out_dir, exist_ok=True)
     try:
@@ -8271,7 +8603,7 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
             and _site_extractors.has_live_extractor(_sid_live)
             and int(cfg.get("live_record_minutes", -1)) != 0):
         try:
-            _lc = _link_cookie_header(url)
+            _lc = _link_cookie_header_cfg(url, cfg)
         except Exception:
             _lc = ""
         try:
@@ -8309,7 +8641,9 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
     if not has_ytdlp():
         return False, _i18n.pickf(lg, "缺少 yt-dlp（便携 runtime 不完整）：{p}",
                                   "yt-dlp is missing (incomplete portable runtime): {p}", p=SITE_PACKAGES), ""
-    base_args = build_ytdlp_args(url, cfg, out_dir, proxy=link_proxy, cookie_jar=cookie_jar)
+    base_args = _insert_before_urls(
+        build_ytdlp_args(url, cfg, out_dir, proxy=link_proxy, cookie_jar=cookie_jar),
+        _auth_yt_args)
     _adv_on_link = feature_on(cfg, "advanced_features")
     _link_playlist_on = bool(cfg.get("link_playlist", False)) and _adv_on_link
     # v4.3.0：只有 yt-dlp 未覆盖/更弱的站点（抖音、快手、好看、Threads/OK/Kwai/Triller 等）
@@ -8329,7 +8663,7 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
         try:
             _nx_cookie = ""
             try:
-                _nx_cookie = _link_cookie_header(url)
+                _nx_cookie = _link_cookie_header_cfg(url, cfg)
             except Exception:
                 _nx_cookie = ""
             _nx = _site_extractors.extract(url, timeout=10.0, proxy=link_proxy, cookie=_nx_cookie)
@@ -8346,6 +8680,7 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                     _nargs = list(_nargs[:-1]) + list(_hdr_args) + (list(_nx_urls) if _nx_multi else [_nx_urls[0]])
                 elif _nx_multi:
                     _nargs = list(_nargs[:-1]) + list(_nx_urls)
+                _nargs = _insert_before_urls(_nargs, _auth_yt_args)
                 native_args = _nargs
                 if _nx_multi:
                     on_line(_i18n.pickf(lg, "图集/合集共 {n} 项，将逐项全部下载…",
@@ -8386,7 +8721,7 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
             on_line(_i18n.pick(lg, "yt-dlp 未成功，尝试站点原生兜底适配…",
                                "yt-dlp failed; trying native site fallback…"))
             try:
-                _fb_cookie = _link_cookie_header(url)
+                _fb_cookie = _link_cookie_header_cfg(url, cfg)
             except Exception:
                 _fb_cookie = ""
             try:
@@ -8407,6 +8742,7 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                     _fb_args = list(_fb_args[:-1]) + list(_fb_hdrs) + (list(_fb_urls) if _fb_multi else [_fb_urls[0]])
                 elif _fb_multi:
                     _fb_args = list(_fb_args[:-1]) + list(_fb_urls)
+                _fb_args = _insert_before_urls(_fb_args, _auth_yt_args)
                 _plan_base = _fb_args
                 _plan_overseas_fallback = True
                 if _fb_multi:
@@ -8476,8 +8812,8 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                 on_line(_i18n.pickf(lg, "yt-dlp 未成功，尝试读取 {b} 登录 Cookie 重试…",
                                     "yt-dlp failed; retrying with {b} browser cookies…",
                                     b=("Edge" if _bname == "edge" else "Chrome")))
-            # 重试参数必须插在 URL 之前
-            args = list(base_args[:-1]) + list(extra_args) + [base_args[-1]] if extra_args else list(base_args)
+            # 重试参数必须插在 URL 之前（base_args 可能含多个 URL 的合集/图集）
+            args = _insert_before_urls(base_args, extra_args) if extra_args else list(base_args)
             try:
                 proc = _spawn_process(args, track=proc_holder, kind="download", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                       stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
@@ -8638,6 +8974,8 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                         on_progress(100.0)
                     except Exception:
                         pass
+                    done_files, _pp_extra = _postprocess_playlist_extras(
+                        done_files, url, cfg, on_line=on_line, cancel_event=cancel_event)
                     for _fp in done_files:
                         try:
                             append_download_history({"site": "", "title": os.path.basename(_fp), "file": _fp,
@@ -8646,8 +8984,14 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                         except Exception:
                             pass
                     if len(done_files) > 1:
-                        return True, _i18n.pickf(lg, "下载完成（合集共 {n} 个文件）", "Download complete ({n} files in playlist)", n=len(done_files)), done_files[0]
-                    return True, _i18n.pick(lg, "下载完成", "Download complete"), done_files[0]
+                        _pl_msg = _i18n.pickf(lg, "下载完成（合集共 {n} 个文件）", "Download complete ({n} files in playlist)", n=len(done_files))
+                        if _pp_extra:
+                            _pl_msg = (_pl_msg + "\n" + _pp_extra).strip()[:900]
+                        return True, _pl_msg, done_files[0]
+                    _one_msg = _i18n.pick(lg, "下载完成", "Download complete")
+                    if _pp_extra:
+                        _one_msg = (_one_msg + "\n" + _pp_extra).strip()[:900]
+                    return True, _one_msg, done_files[0]
                 _cleanup_partial_files(out_dir, before_files)
                 return False, _i18n.pick(lg, "下载失败", "Download failed"), ""
             if done_files:
@@ -8656,6 +9000,8 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                     on_progress(100.0)
                 except Exception:
                     pass
+                done_files, _pp_extra = _postprocess_playlist_extras(
+                    done_files, url, cfg, on_line=on_line, cancel_event=cancel_event)
                 for _fp in done_files:
                     try:
                         append_download_history({"site": "", "title": os.path.basename(_fp), "file": _fp,
@@ -8663,7 +9009,10 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                                                  "kind": "link", "url": url})
                     except Exception:
                         pass
-                return True, _i18n.pickf(lg, "合集部分下载完成：成功 {n} 个，其余条目失败", "Playlist partially downloaded: {n} succeeded, some items failed", n=len(done_files)), done_files[0]
+                _part_msg = _i18n.pickf(lg, "合集部分下载完成：成功 {n} 个，其余条目失败", "Playlist partially downloaded: {n} succeeded, some items failed", n=len(done_files))
+                if _pp_extra:
+                    _part_msg = (_part_msg + "\n" + _pp_extra).strip()[:900]
+                return True, _part_msg, done_files[0]
             recent_text = "\n".join(tail[-20:])
             _cookie_decrypt_failed = bool(
                 _is_cookie_decrypt_error(recent_text) and (_att or {}).get("kind") == "cookie")
@@ -8817,9 +9166,20 @@ def run_diagnostics(cfg, lang=None):
         else P("缺少 runtime\\engine\\worker_download.py 或 douyin_share.py",
                "Missing runtime\\engine\\worker_download.py or douyin_share.py"))
     exe = cfg.get("douyin_exe") or ""
-    add(P("抖音程序", "Douyin app"), _is_douyin_exe(exe),
-        exe if exe else P("尚未识别（点「设置 → 自动识别」；没有抖音也可只用网页视频/B站客户端保存）",
-                          "Not detected (use Settings → Auto-detect; web video / Bilibili desktop capture also work without Douyin)"))
+    dy_installed = _is_douyin_exe(exe)
+    dy_enabled = bool(cfg.get("douyin_capture", True))
+    if not dy_installed:
+        dy_ok = not dy_enabled
+        dy_detail = P("未检测到抖音客户端（自动保存已关闭）", "Douyin app not found (auto-save disabled)") if not dy_enabled else \
+            P("尚未识别（点「设置 → 自动识别」；没有抖音也可只用网页视频/B站客户端保存）",
+              "Not detected (use Settings → Auto-detect; web video / Bilibili desktop capture also work without Douyin)")
+    elif not dy_enabled:
+        dy_ok = True
+        dy_detail = PF("{exe}（自动保存已关闭）", "{exe} (auto-save disabled)", exe=exe)
+    else:
+        dy_ok = True
+        dy_detail = exe
+    add(P("抖音客户端", "Douyin app"), dy_ok, dy_detail)
     snap = snapshot(cfg)
     bili = snap.get("bili") or {}
     bexe = bili.get("exe") or ""

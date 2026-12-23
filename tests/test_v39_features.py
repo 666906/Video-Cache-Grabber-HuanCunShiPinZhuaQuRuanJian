@@ -1104,9 +1104,9 @@ def test_gui_flag_rows_match_default_feature_flags():
     import re as _re
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "douyin_helper.py")
     src = open(path, encoding="utf-8").read()
-    m = _re.search(r"_flag_rows = \[(.*?)\n        \]", src, _re.S)
-    assert m, "_flag_rows not found in douyin_helper.py"
-    keys = _re.findall(r'\("([a-z_]+)",', m.group(1))
+    m = _re.search(r"_flag_rows = \[\(fk, T\(fzh, fen\)\) for fk, fzh, fen, _dzh, _den in core\.FEATURE_FLAG_HELP\]", src)
+    assert m, "_flag_rows must be generated from core.FEATURE_FLAG_HELP"
+    keys = [row[0] for row in core.FEATURE_FLAG_HELP]
     assert keys == list(core.DEFAULT_FEATURE_FLAGS.keys())
     assert '"feature_flags": ({k: bool(c.isChecked())' in src
     assert "for _c in self._flag_checks.values():" in src
