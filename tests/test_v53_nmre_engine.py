@@ -260,7 +260,10 @@ def test_download_large_confirm_denied_and_allowed(tmp_path):
 
 
 def test_download_missing_exe_and_url(tmp_path):
-    ok, fp, err = ne.download("https://x/a.m3u8", str(tmp_path), nmre_path="")
+    # 显式给空 runtime/engine 目录，避免便携版 runtime\python.exe 旁的随包 NMRE 污染测试。
+    empty = str(tmp_path / "no_runtime")
+    ok, fp, err = ne.download("https://x/a.m3u8", str(tmp_path), nmre_path="",
+                              runtime_dir=empty, engine_dir=empty)
     assert not ok and "未找到" in err
     ok, fp, err = ne.download("", str(tmp_path), nmre_path=sys.executable)
     assert not ok and "缺少" in err
