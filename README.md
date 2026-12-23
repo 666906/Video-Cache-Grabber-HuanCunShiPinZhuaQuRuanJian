@@ -6,15 +6,15 @@
 
 **抖音、B 站、网页视频、复制出来的链接、直播一个软件全包。面对同类工具，最大优势就一句：抓国外网站的视频更稳——别家漏抓、断流、卡证书，我们照样把完整视频带回来。想存哪个开哪个，新手小白打开就能用。**
 
-**当前版本：v5.2.9 增强版 修订（2026-12-23）**
+**当前版本：v5.2.9 增强版 修订 3（四审修复，2026-12-24）**
 
-[![Version](https://img.shields.io/badge/version-v5.2.9-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced2)
-[![Release](https://img.shields.io/badge/release-%E5%A2%9E%E5%BC%BA%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced2)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced2)
-[![Tests](https://img.shields.io/badge/tests-1253%20passed-success)](tests/)
+[![Version](https://img.shields.io/badge/version-v5.2.9-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced3)
+[![Release](https://img.shields.io/badge/release-%E5%A2%9E%E5%BC%BA%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced3)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced3)
+[![Tests](https://img.shields.io/badge/tests-Windows%201276%20passed%20%2F%20Linux%201266%20passed-success)](tests/)
 [![License](https://img.shields.io/badge/license-Non--Commercial-red)](LICENSE)
 
-**[⬇ 立即下载 v5.2.9 增强版 修订 便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9-enhanced2/Video-Cache-Grabber-v5.2.9-Portable-Enhanced.zip)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9-enhanced2/video-cache-grabber-v5.2.9-enhanced-source.zip) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
+**[⬇ 立即下载 v5.2.9 增强版 修订 3 便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9-enhanced3/Video-Cache-Grabber-v5.2.9-Portable-Enhanced.zip)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9-enhanced3/video-cache-grabber-v5.2.9-enhanced-source.zip) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
 
 > **你负责看视频，剩下的交给它。** 不用学，不用配，不用折腾。
 >
@@ -34,9 +34,11 @@
 - **帮助能搜**：172 条全功能说明，哪里不会搜哪里，中英文都有。
 - **下载失败自动兜底**：HLS / DASH / 直播链接主引擎失败时，自动调用内置 N_m3u8DL-RE 第二引擎重试，不改变任何操作方式。
 - **中文平台链接更全**：内置移植自开源 media-parser 的 50 个平台解析器，常见短视频、音频、图集链接多一层兜底。
+- **登录态不乱给**：内置 N_m3u8DL-RE、HLS/DASH 修复器和平台解析器全部接入本地安全网关与逐目标裁剪：跨 CDN、302 跳转、跨端口、HTTPS→HTTP 只保留 UA、Referer 等必要头，Cookie、Authorization、自定义认证头一律不出站。
+- **中文、空格路径真能跑**：签名器依赖在中文便携目录下自动切到纯英文临时缓存加载，不再 V8 崩溃；短小但合法的 MP4 / TS / FLV 成品也不再被体积门槛误拒。
 - **视频 / 音频 / 背景音乐 / 图片分开下**：粘贴链接点「解析媒体列表」，视频、音频、背景音乐、图片各自成列，想下哪个下哪个；短视频没有独立音轨时，「视频原声」自动从视频里抽出完整人声，绝不用背景音乐冒充；图文帖默认下载全部图片，不再只下配乐；同页条目可分别排队、暂停、取消，重启不丢。
 - **YouTube 等站点更稳**：便携包自带 QuickJS-ng、yt-dlp-ejs 与 curl-cffi，自动处理 JS 挑战与浏览器 TLS 指纹。
-- **真测过再发**：1253 项自动化测试全部通过，Windows 实机启动、真实窗口和虚拟桌面都跑过。
+- **真测过再发**：Windows 实机全量 1276 项通过（0 失败、0 跳过，342 项子测试通过），Linux 1266 项通过、10 项按平台跳过；Windows 真实窗口启动/退出、随包 N_m3u8DL-RE 双端口下载、中文便携目录签名器和便携 ffmpeg 成品探流都实测过。
 
 ## 三步上手
 
@@ -49,7 +51,16 @@
 <details>
 <summary><b>更新日志（v5.2.9 增强版及历史版本）</b></summary>
 
-### v5.2.9 增强版 修订（2026-12-23）
+### v5.2.9 增强版 修订 3（四审修复，2026-12-24）
+
+- **内置 N_m3u8DL-RE 不再直接拿到登录态**：新增本机环回安全网关，NMRE 只能访问随机的 127.0.0.1 入口；网关按真实目标逐跳裁剪请求头，跨主机分片、302、多级跳转、HLS 密钥/MAP、DASH MPD 都只带 UA/Referer 等安全头，原站仍保留完整凭据；直播刷新与 Range 续传同样走网关。
+- **其余残留一次清掉**：HLS 修复器按变体/分片/密钥/MAP 逐 URI 裁剪；DASH 修复器、站点提取器接入安全重定向并按目标裁剪分片头；HTTPS 页面不再把凭据发给 HTTP 或不同端口的媒体地址，同主机不同端口一并拦截。
+- **不再把普通 MP4 当播放列表乱探测**：带 `.mp4/.mov/.mkv/...` 等直链扩展名的地址即使路径含 `live/v/play/stream` 也直接单次 GET，一次性签名链接只命中一次；`text/plain` 或带 BOM 的播放清单、以及伪装成图片的 SVG 都有明确边界处理。
+- **中文路径签名器不崩**：便携目录含中文时，`py_mini_racer` 自动复制到纯 ASCII 临时目录加载；复制失败宁可明确报不可用，也不再让 V8 在 C 层带崩进程；拼多多样式签名器改为懒加载。
+- **短小成品与同名覆盖**：成品判定从固定 30KB 改为容器结构校验（MP4 顶层盒、TS 同步与 PES、FLV tag）+ ffprobe/随包 ffmpeg 探流；合法的小体积 MP4/TS/FLV 不再误拒，`ftyp+moov+全零 mdat` 伪视频会被随包 ffmpeg 拒绝；同名旧文件被更小的合法新文件覆盖也能正确认领。
+- **验证**：Windows 实机全量 pytest **1276 passed, 342 subtests passed（0 failed，0 skipped；PATH 含随包 ffmpeg）**；Linux 全量 **1266 passed, 10 skipped, 342 subtests passed**；新增 `tests/test_v529_enhanced3_fixes.py` 13 项 E1–E9 回归；随包 `N_m3u8DL-RE.exe 0.6.0` + `ffmpeg.exe 9.0.2` 双端口跨主机/302 实测、中文便携目录签名器实测、便携 ffmpeg 伪 MP4 拒绝与 1,847 字节真实 MP4 通过均通过。
+
+### v5.2.9 增强版 修订 2（2026-12-23）
 
 - **无扩展名签名地址也能识别**：`/hls/abc?token=...`、`/vod/abc`、`/v/abc?format=m3u8` 等无扩展名 HLS/DASH 地址会按路径分词与查询参数识别，并保留正文/Content-Type 响应驱动的 NMRE 兜底，不再空手而归；普通无扩展名直链仍只发 1 次 GET。
 - **跨源跳转不再漏自定义认证头**：统一引入安全头白名单策略，主机/端口/协议任一变化或 HTTPS→HTTP 降级时只保留 UA、Referer、Range 等必要头，Cookie、Authorization、X-API-Key、X-Weibo-Token、X-Custom-Auth 等一律剥离；覆盖 NMRE、alt_media、直链下载 requests 重定向、浏览器 worker、HLS 修复与跨站媒体头裁剪。

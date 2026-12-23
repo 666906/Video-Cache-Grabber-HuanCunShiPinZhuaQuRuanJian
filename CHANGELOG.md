@@ -1,6 +1,22 @@
 # Changelog
 
-## v5.2.9 增强版 修订（2026-12-23）
+## v5.2.9 增强版 修订 3（四审修复，2026-12-24）
+
+> 基于已发布的 v5.2.9 增强版 修订 2（commit `3247e6d`）修复四次审查报告 E1–E9 全部缺陷；界面版本号仍为 v5.2.9（下载引擎 5.3.0），不改变操作方式。
+
+- **E1（高）内置 N_m3u8DL-RE 外部进程全局认证头泄露**：新增 `src/safe_stream_gateway.py` 本机环回安全网关（随机端口 + 随机路径令牌）。`nmre_engine.download()` 检测到 Cookie/Authorization/自定义认证头时启动网关，NMRE 只收到本地 `127.0.0.1` 地址与白名单安全头，不再通过命令行 `-H` 拿到任何敏感头，且强制 `--use-system-proxy false`；网关按入口 URL 对每个实际目标 origin 逐跳裁剪：同源保留完整请求头，跨主机、跨端口、HTTPS→HTTP 只保留 UA/Referer 等安全头；逐跳处理 302/多级跳转，重写 HLS 主/媒体清单与 `URI="..."`（KEY/MAP）、DASH MPD 的绝对地址并注入顶层 BaseURL 支持相对 SegmentTemplate；Range 透传、流式转发、清单禁缓存、直播刷新回源；遇到 SOCKS 等非 HTTP(S) 代理明确报错，不静默直连。保留 `build_command()` 原始行为兼容既有断言与调试用途。
+- **E2（中高）hls_repair / dash_repair 跨主机目标仍带凭据**：`hls_repair` 新增 `_headers_for_target()`，`_load_media_playlist()` 的跨主机变体、缓存主清单变体、`_SegmentFetcher` 的密钥/MAP/分片全部按入口 URL 逐 URI 裁剪；`dash_repair._download_rep()` 对 init 段与所有分片逐 URI 裁剪并修正 base_url；`repair_dash_to_file` 以重定向后的最终 MPD URL 作为相对地址基准。
+- **E3（中）dash_repair / site_extractors 裸重定向**：`dash_repair` 增加 `_SafeDashRedirectHandler`，`_http_get` 支持 `return_final=True`；`site_extractors._Http` 增加 `_SafeSiteRedirectHandler`，跨源重定向剥离旧 Cookie/Authorization/自定义头。
+- **E4（中）M1 路径分词导致一次性签名直链多发探测**：`nmre_engine._url_looks_manifest_path()` 增加 `_DIRECT_MEDIA_EXTS`（mp4/m4v/mov/mkv/webm/flv/ts/m4a/mp3/aac/ogg/oga/wav/opus/3gp/avi/wmv/m2ts/mts），已知直链媒体扩展名跳过 `live/v/vod/play/stream` 等路径分词预探测；明确清单扩展或 `format=...m3u8/hls/dash` 仍探测；`/live/clip.mp4?token=once` 只命中一次。
+- **E5（中低）响应驱动兜底边界**：`media_parser_bridge` 统一剥 BOM 并做正文前缀嗅探（`#EXTM3U`/`<mpd`）；`text/plain`、`application/xml`、`text/xml` 延后拒绝先嗅探首块；`kind="image"` 跳过播放列表提示/嗅探、强制 `is_stream=False`，SVG 等按图片校验失败，不再错误转交 NMRE。
+- **E6（中）同站 HTTP 降级与跨端口仍发凭据**：`app_core._media_url_trusted_for_credentials()` 增加 scheme 与端口（默认端口归一化）一致性检查；HTTPS 页面不再向 HTTP 或不同端口的媒体地址发送 Cookie/Authorization/自定义头；保留同站 HTTPS 子域与 profile domains 逻辑。
+- **E7（高）默认中文路径下 py_mini_racer 崩溃**：重写 `src/media_parsers/js_runtime.py`，非 ASCII 包路径复制到纯 ASCII 缓存目录（temp / 8.3 短路径 / PUBLIC / ProgramData / SystemDrive\Temp，目录指纹 `<root>/vcg_mini_racer_<hash>/py_mini_racer`，带 `.vcg_staged_ok`，临时目录原子替换），从缓存导入；非 ASCII 路径 staging 失败直接返回 None，绝不回退直接导入（避免 V8 C 层终止进程）；`pinduoduo/anti_signer.py` 移除顶层 py_mini_racer import，改为 `_init_runtime` 内 `require_mini_racer()`。
+- **E8（中低）短小成品误拒、便携无 ffprobe、同名覆盖更小合法文件误报**：`nmre_engine` 去掉固定 30KB/4096 门槛；`recorded_output_usable` 按容器结构校验（MP4 顶层盒 ftyp/styp + moov + mdat/moof；TS 同步 + PES；FLV 头 + tag），再 `_media_probe_usable`：有 ffprobe 用 ffprobe，无则用 ffmpeg `-v error -nostdin -i path -map 0:v? -map 0:a? -c copy -t 0.5 -f null -` 探流；`find_output_file` 快照改为 `{abspath:{size,mtime_ns,sig}}`（首尾各 64KB sha256），接受新出现/大小/mtime/指纹变化，同名覆盖为更小合法文件通过；`hls_repair` 增加 `_output_structure_ok`/`_mp4_container_ok` 替换 30KB 门槛；`dash_repair.MIN_OUTPUT_BYTES=64` 并按结构校验；`browser_worker._quick_file_ok` 门槛 1024、`_mp4_structure_ok` 最小 64、直链最小 512；`app_core` 三处 30KB 视频门槛降为 1024（音频 5KB→256），保留 `_is_non_media_payload`。
+- **E9（中低）Windows 实机全量测试 3 项失败**：`tests/test_v529_review_fixes.py::test_nmre_idle_timeout_with_tiny_partial_file_is_failure` 改用 monkeypatch `build_command` 注入 `[sys.executable, helper]`，不再用 shell 脚本假 exe；`test_v530_review_fixes.py` 与 `test_v531_review_fixes.py` 的 `LIVE_SCRIPT` 支持 `FAKE_PAYLOAD_FILE`，测试改用临时文件传 40KB payload，不再塞入超过 Windows 32,767 字符上限的环境变量。
+- **验证（真实分平台）**：Windows 实机全量 pytest **1276 passed, 342 subtests passed（0 failed，0 skipped；PATH 含随包 ffmpeg）**；未加 ffmpeg 到 PATH 时为 1275 passed, 1 skipped（仅跳过 1 项真实 ffmpeg 探流测试）。Linux 全量 pytest **1266 passed, 10 skipped, 342 subtests passed**。新增 `tests/test_v529_enhanced3_fixes.py` 13 项 E1–E9 定向回归。Windows 实机额外实测：中文便携目录用随包 runtime 调 `BogusSigner().get_abogus` 返回 164 字符签名、exit 0（staging 路径为 `%TEMP%\vcg_mini_racer_<hash>`）；随包 `N_m3u8DL-RE.exe 0.6.0` + `ffmpeg.exe 9.0.2` 双端口服务器下，直指跨主机变体与 302 跳转两种场景均成功产出 MP4，A 收到完整 7 类请求头、B 仅收到 Host/Connection/Accept-Encoding/Referer/UA；随包 ffmpeg 探流将 40,000 字节 `ftyp+moov+全零 mdat` 伪 MP4 判为 False，将 1,847 字节 0.4 秒真实 MP4 判为 True；Windows 实机 exe smoke、真实窗口启动/正常退出与便携目录全量文件 CRC/源码一致性校验见发布记录。`pyflakes` 改动源码零告警。
+
+
+## v5.2.9 增强版 修订 2（2026-12-23）
 
 > 基于已发布的 v5.2.9 增强版（commit `da77237`）修复三次审查报告 M1 / R3 / L1b 全部缺陷；界面版本号仍为 v5.2.9（下载引擎 5.3.0），不改变操作方式。
 
