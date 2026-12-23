@@ -67,6 +67,10 @@ except Exception:  # pragma: no cover
 
 APP_NAME = "缓存视频抓取软件"
 APP_VERSION = "5.2.8"
+# v5.3.0：在同一版本号（5.2.8，与上游正式版一致）上叠加下载引擎增强，界面/文档单独标注，
+# 避免用户以为“打开还是 5.2.8，说明没更新”。
+APP_EDITION_ZH = "增强版（下载引擎 5.3.0）"
+APP_EDITION_EN = "Enhanced (download engine 5.3.0)"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -8535,9 +8539,26 @@ def _media_parser_link_fallback(url, cfg, on_line=None, on_progress=None,
         return False, str(res.get("error") or "media-parser 未解析到媒体"), ""
     if (cancel_event is not None and cancel_event.is_set()) or shutdown_requested():
         return False, "已取消下载", ""
-    items = _media_parser_bridge.plan_items(res)
+    # v5.3.0：尊重「清晰度上限」的仅音频设定；平台只给整段视频时由后处理抽音轨
+    _q_sel = "best"
+    try:
+        _q_sel = _fmt_policy.norm_quality((cfg or {}).get("video_quality", "best"))
+    except Exception:
+        _q_sel = "best"
+    items = _media_parser_bridge.plan_items(res, prefer_audio=(_q_sel == "audio"))
     if not items:
         return False, str(res.get("error") or "media-parser 未解析到可下载媒体"), ""
+    # v5.3.0：平台解析器内部已按平台最优档取流，不再暴露多档位，故上限无法在这一层裁剪；
+    # 明确告知用户，避免以为「清晰度上限」失效（仅音频已在上面的 prefer_audio 处理）。
+    if _q_sel not in ("best", "audio"):
+        try:
+            if on_line:
+                on_line(_i18n.pickf(
+                    lg, "提示：该平台解析兜底按平台提供的最优清晰度下载，不受「清晰度上限 {q}p」限制。",
+                    "Note: this platform-parser fallback uses the platform's best rendition; "
+                    "the {q}p cap does not apply here.", q=_q_sel))
+        except Exception:
+            pass
     _title = str(res.get("title") or res.get("desc") or _plat or "视频")
     base = sanitize_filename(_title, 80)
     base = re.sub(r"(?i)\.(mp4|mov|mkv|webm|flv|m4v|ts|m4a|mp3|aac|jpg|jpeg|png|webp|gif)$", "", base).strip(" .") or "视频"
@@ -9863,8 +9884,11 @@ def run_diagnostics(cfg, lang=None):
             PF("已就绪：{p}（HLS/DASH/直播主通道失败时自动兜底）",
                "Ready: {p} (automatic HLS/DASH/live fallback when the primary engine fails)",
                p=_nm_path) if _nm_path else
-            P("未内置（不影响下载；仅使用内置主通道与 yt-dlp）",
-              "Not bundled (downloads keep using the built-in engine and yt-dlp)"))
+            P("未找到（若刚更新过，请检查 runtime\\N_m3u8DL-RE.exe 是否被杀毒软件隔离，"
+              "恢复并加入白名单后重启；不影响普通下载，只是失去 HLS/DASH 第二引擎兜底）",
+              "Not found (if you just updated, check whether runtime\\N_m3u8DL-RE.exe was quarantined "
+              "by antivirus, restore it and whitelist it, then restart; normal downloads still work, "
+              "only the HLS/DASH second-engine fallback is unavailable)"))
     if _media_parser_bridge is not None:
         try:
             _mp_diag_ok = bool(_media_parser_bridge.available())

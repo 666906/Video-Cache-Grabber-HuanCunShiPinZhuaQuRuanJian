@@ -1,10 +1,10 @@
-缓存视频抓取软件 v5.2.8 正式版 + v5.3.0 下载引擎增强（便携版）使用说明
+缓存视频抓取软件 v5.2.8 增强版（下载引擎 5.3.0）（便携版）使用说明
 Cache Video Capture v5.2.8 + v5.3.0 Enhancement (Portable) — Bilingual User Guide
 ============================================================
 
 【作者水印 / Author Watermark】作者：Glum Ghost (666906) · GitHub：https://github.com/666906（欢迎关注 / Follow） · 邮箱：1909572420@qq.com
 
-【v5.3.0 下载引擎增强摘要（在 v5.2.8 之上叠加，不改变界面、开关与操作方式，不回退 v5.2.8 任何修复）】① yt-dlp 运行时：便携包内置 QuickJS-ng、yt-dlp-ejs、curl-cffi、requests、urllib3、websockets，自动为 yt-dlp 注入 JS 运行时，诊断页显示组件状态；② N_m3u8DL-RE 第二引擎：HLS / DASH 直链与直播主路径失败后自动兜底，遵守取消、1 GB 大文件确认、代理策略、直播限时、产物校验与临时目录清理；③ media-parser 中文平台解析器：移植 50 个平台解析器接入链接下载最后兜底，支持视频多 P / 音频 / 图集、Cookie 注入、显式代理、大文件确认与磁盘预检。全量 pytest 1213 passed, 10 skipped, 342 subtests passed（v5.2.8 基线 895 + 新增 318）；许可证与修改说明见 THIRD_PARTY_NOTICES.md 与 licenses/。
+【v5.3.0 下载引擎增强摘要（在 v5.2.8 之上叠加，不改变界面、开关与操作方式，不回退 v5.2.8 任何修复）】① yt-dlp 运行时：便携包内置 QuickJS-ng、yt-dlp-ejs、curl-cffi、requests、urllib3、websockets，自动为 yt-dlp 注入 JS 运行时，诊断页显示组件状态；② N_m3u8DL-RE 第二引擎：HLS / DASH 直链与直播主路径失败后自动兜底，遵守取消、1 GB 大文件确认、代理策略、直播限时、产物校验与临时目录清理；③ media-parser 中文平台解析器：移植 50 个平台解析器接入链接下载最后兜底，支持视频多 P / 音频 / 图集、Cookie 注入、显式代理、大文件确认与磁盘预检。④ 稳定性硬化：yt-dlp 一律强制使用随包 qjs（先 --no-js-runtimes 再显式启用，避免用户机器上残缺的 deno/node 抢先导致偶发失败；如需原生行为可设环境变量 DY_JS_ALLOW_SYSTEM=1）；「清晰度上限」设为仅音频时解析兜底优先只下独立音轨；设了清晰度上限时解析兜底会明确提示「按平台最优档下载、不受上限限制」；诊断页把新增模块与 N_m3u8DL-RE/qjs 一并自检，缺失会提示可能被杀毒软件隔离。全量 pytest 1217 passed, 10 skipped, 342 subtests passed（v5.2.8 基线 895 + 新增 322）；许可证与修改说明见 THIRD_PARTY_NOTICES.md 与 licenses/。
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 一、中文说明

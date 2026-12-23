@@ -345,12 +345,21 @@ def _humanize_parse_error(e):
     return "解析失败：%s" % (msg[:160] or type(e).__name__)
 
 
-def plan_items(parsed):
-    """从解析结果中规划下载条目：视频（一个或多个）优先，其次音频，最后图片。"""
+def plan_items(parsed, *, prefer_audio=False):
+    """从解析结果中规划下载条目：视频（一个或多个）优先，其次音频，最后图片。
+
+    ``prefer_audio=True``（用户把「清晰度上限」设成“仅音频”时）：
+    平台若给了独立音轨，只下一份音频，不再下载整段视频；没有独立音轨时仍下视频，
+    由后处理的「仅提取音频」抽出音轨，结果一致但会多耗流量。
+    """
     if not isinstance(parsed, dict) or not parsed.get("ok"):
         return []
     items = []
     seen = set()
+    if prefer_audio:
+        _a = _first_str(parsed.get("audio_url"))
+        if _a and re.match(r"^https?://", _a, re.I):
+            return [{"url": _a, "kind": "audio"}]
     vids = []
     for u in list(parsed.get("video_list") or []) + [parsed.get("video_url") or ""]:
         if isinstance(u, str) and re.match(r"^https?://", u.strip(), re.I):

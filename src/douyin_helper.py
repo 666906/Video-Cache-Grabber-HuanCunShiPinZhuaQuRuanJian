@@ -4689,9 +4689,11 @@ class MainWindow(QMainWindow):
         al.addWidget(self._btn(T("关注 GitHub（@666906）", "Follow @666906 on GitHub"),
                                lambda: QDesktopServices.openUrl(QUrl(gh_url)), kind="green", bold=True))
         vl.addWidget(author)
-        self.lbl_help_foot = QLabel(TF("v{ver}  ·  全部功能说明以当前版本为准；设置项名称与设置页一致。",
-                                       "v{ver}  ·  This guide matches the current version; setting names follow Settings.",
-                                       ver=getattr(core, "APP_VERSION", "")))
+        self.lbl_help_foot = QLabel(TF("v{ver} {ed}  ·  全部功能说明以当前版本为准；设置项名称与设置页一致。",
+                                       "v{ver} {ed}  ·  This guide matches the current version; setting names follow Settings.",
+                                       ver=getattr(core, "APP_VERSION", ""),
+                                       ed=T(getattr(core, "APP_EDITION_ZH", ""),
+                                            getattr(core, "APP_EDITION_EN", ""))))
         self.lbl_help_foot.setObjectName("hint")
         self.lbl_help_foot.setWordWrap(True)
         vl.addWidget(self.lbl_help_foot)

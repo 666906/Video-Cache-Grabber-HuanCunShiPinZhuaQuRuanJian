@@ -34,8 +34,9 @@ def test_find_js_runtime_quickjs_preferred_and_full_exe_path(tmp_path):
     kind, path = rt.find_js_runtime(runtime_dir=str(tmp_path))
     assert kind == "quickjs"
     assert path == os.path.abspath(str(qjs))  # 必须传完整 exe 路径（yt-dlp 传目录不会补 .exe）
+    # v5.3.0 修复：先清空 yt-dlp 默认运行器（deno），再显式启用随包 qjs
     assert rt.js_runtime_args(runtime_dir=str(tmp_path)) == [
-        "--js-runtimes", "quickjs:%s" % os.path.abspath(str(qjs))]
+        "--no-js-runtimes", "--js-runtimes", "quickjs:%s" % os.path.abspath(str(qjs))]
 
 
 def test_find_js_runtime_deno_fallback_and_subdir(tmp_path):
@@ -49,7 +50,7 @@ def test_find_js_runtime_node_when_no_qjs_deno(tmp_path):
     _touch(node)
     assert rt.find_js_runtime(runtime_dir=str(tmp_path)) == ("node", os.path.abspath(str(node)))
     assert rt.js_runtime_args(runtime_dir=str(tmp_path)) == [
-        "--js-runtimes", "node:%s" % os.path.abspath(str(node))]
+        "--no-js-runtimes", "--js-runtimes", "node:%s" % os.path.abspath(str(node))]
 
 
 def test_js_runtime_env_file_and_dir(monkeypatch, tmp_path):
@@ -139,7 +140,8 @@ def test_worker_js_runtime_args_and_live_info(tmp_path, monkeypatch):
     _touch(qjs)
     os.makedirs(str(engine), exist_ok=True)
     monkeypatch.setattr(bw, "HERE", str(engine))
-    assert bw._js_runtime_args() == ["--js-runtimes", "quickjs:%s" % os.path.abspath(str(qjs))]
+    assert bw._js_runtime_args() == ["--no-js-runtimes", "--js-runtimes",
+                                     "quickjs:%s" % os.path.abspath(str(qjs))]
 
     # 直播探测（dump-single-json）同样带上 --js-runtimes
     seen = {}
@@ -196,3 +198,49 @@ def test_requirements_lists_ytdlp_extras():
     req = open(os.path.join(root, "requirements.txt"), encoding="utf-8").read()
     for pkg in ("yt-dlp-ejs", "curl-cffi", "requests", "urllib3", "websockets"):
         assert pkg in req, pkg
+
+def test_js_runtime_args_forces_bundled_and_env_optout(tmp_path, monkeypatch):
+    """v5.3.0 修复：默认禁用系统 deno/node，避免残缺运行器被优先选中；可用环境变量恢复。"""
+    monkeypatch.delenv("DY_JS_RUNTIME", raising=False)
+    monkeypatch.delenv("DY_RUNTIME_DIR", raising=False)
+    monkeypatch.delenv("DY_JS_ALLOW_SYSTEM", raising=False)
+    qjs = tmp_path / "qjs.exe"
+    _touch(qjs)
+    args = rt.js_runtime_args(runtime_dir=str(tmp_path))
+    assert args[0] == "--no-js-runtimes"
+    assert args[1] == "--js-runtimes"
+    # --no-js-runtimes 必须在 --js-runtimes 之前，否则 yt-dlp 会先清空我们的条目
+    assert args.index("--no-js-runtimes") < args.index("--js-runtimes")
+    monkeypatch.setenv("DY_JS_ALLOW_SYSTEM", "1")
+    args = rt.js_runtime_args(runtime_dir=str(tmp_path))
+    assert args == ["--js-runtimes", "quickjs:%s" % os.path.abspath(str(qjs))]
+
+
+def test_engine_component_status_reports_new_modules(tmp_path, monkeypatch):
+    """v5.3.0：引擎新增模块与原生程序纳入自检；缺失时给出可操作提示（不阻断启动）。"""
+    engine = tmp_path / "engine"
+    os.makedirs(str(engine), exist_ok=True)
+    # 不像本程序的目录 → 不误报
+    assert rt.engine_component_status(engine_dir=str(engine)) == {}
+    _touch(engine / "app_core.py")
+    st = rt.engine_component_status(engine_dir=str(engine))
+    assert st["N_m3u8DL-RE 第二引擎"] is False
+    assert st["中文平台解析器桥"] is False
+    assert st["中文平台解析器包"] is False
+    _touch(engine / "nmre_engine.py")
+    _touch(engine / "media_parser_bridge.py")
+    os.makedirs(str(engine / "media_parsers"), exist_ok=True)
+    rt_dir = tmp_path / "runtime"
+    os.makedirs(str(rt_dir / "Lib" / "site-packages"), exist_ok=True)
+    _touch(rt_dir / "N_m3u8DL-RE.exe")
+    _touch(rt_dir / "qjs.exe")
+    st = rt.engine_component_status(engine_dir=str(engine), runtime_dir=str(rt_dir))
+    assert all(st.values()), st
+    # 诊断摘要要提示“可能被杀毒软件隔离”
+    ok, detail = rt.describe_runtime_status("zh", runtime_dir=str(rt_dir), engine_dir=str(engine))
+    assert "增强模块缺失" not in detail
+    os.remove(str(rt_dir / "N_m3u8DL-RE.exe"))
+    ok, detail = rt.describe_runtime_status("zh", runtime_dir=str(rt_dir), engine_dir=str(engine))
+    assert "N_m3u8DL-RE" in detail and "隔离" in detail
+    ok, detail_en = rt.describe_runtime_status("en", runtime_dir=str(rt_dir), engine_dir=str(engine))
+    assert "quarantined" in detail_en

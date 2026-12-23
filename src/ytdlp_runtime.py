@@ -36,6 +36,22 @@ RUNTIME_COMPONENTS = (
 # 环境变量可显式指定 JS 运行时文件或所在目录
 JS_RUNTIME_ENV = "DY_JS_RUNTIME"
 
+# 设为 1 时不禁用 yt-dlp 的默认运行器（默认：只用本次探测到的运行器，结果可复现）
+JS_ALLOW_SYSTEM_ENV = "DY_JS_ALLOW_SYSTEM"
+
+# 便携 engine 目录中的增强模块（诊断页显示；缺失不影响主流程启动）
+ENGINE_COMPONENTS = (
+    ("nmre_engine.py", "N_m3u8DL-RE 第二引擎", "HLS/DASH 直链第二引擎兜底"),
+    ("media_parser_bridge.py", "中文平台解析器桥", "media-parser 解析兜底"),
+    ("media_parsers", "中文平台解析器包", "50 个平台解析器（含签名/协议）"),
+)
+
+# 便携 runtime 目录中新增的原生可执行文件（诊断页显示）
+RUNTIME_BINARIES = (
+    ("N_m3u8DL-RE.exe", "N_m3u8DL-RE"),
+    ("qjs.exe", "QuickJS-ng"),
+)
+
 # runtime 目录内候选文件名（按优先级排列）；kind 必须是 yt-dlp --js-runtimes 认识的名字
 _BUNDLED_CANDIDATES = (
     ("quickjs", ("qjs.exe", "qjs", "quickjs.exe", "quickjs")),
@@ -151,7 +167,16 @@ def find_js_runtime(runtime_dir=None, engine_dir=None):
 
 
 def js_runtime_args(runtime_dir=None, engine_dir=None):
-    """生成 yt-dlp 的 ``--js-runtimes`` 参数；没有发现运行时返回 ``[]``。"""
+    """生成 yt-dlp 的 JS 运行时参数；没有发现运行时返回 ``[]``。
+
+    v5.3.0 修复：yt-dlp 的运行器优先级固定为 deno > node > quickjs，且只会选
+    「启用且可用」里优先级最高的那个，失败也不会回落。用户机器上若有残缺的
+    deno/node（装了但跑不起来、被拦截、版本过旧），会优先于我们随包自带的
+    qjs.exe 被选中，表现为「YouTube 高清/风控站偶发失败」，很难排查。
+    因此这里先 ``--no-js-runtimes`` 清空默认（deno）与之前累积的条目，再显式
+    只启用本次探测到的绝对路径，保证任何机器上都用同一个可执行文件。
+    需要恢复 yt-dlp 原生行为时设环境变量 ``DY_JS_ALLOW_SYSTEM=1``。
+    """
     kind, path = find_js_runtime(runtime_dir=runtime_dir, engine_dir=engine_dir)
     if not kind or not path:
         return []
@@ -162,7 +187,9 @@ def js_runtime_args(runtime_dir=None, engine_dir=None):
         spec = "%s:%s" % (kind, path)
     else:
         return []
-    return ["--js-runtimes", spec]
+    if str(os.environ.get(JS_ALLOW_SYSTEM_ENV, "")).strip() in ("1", "true", "yes", "on"):
+        return ["--js-runtimes", spec]
+    return ["--no-js-runtimes", "--js-runtimes", spec]
 
 
 def _module_present(site_packages, name):
@@ -213,6 +240,69 @@ def runtime_component_status(runtime_dir=None, engine_dir=None):
     }
 
 
+def _engine_dir_of(engine_dir=None):
+    """推导 engine 目录并确认确实是本程序目录（含 app_core.py），否则返回 ""。
+
+    显式传入 engine_dir 时只认它（校验失败返回空串，不静默换成别处），
+    避免调用方传错目录却拿到一份“看起来正常”的自检结果。
+    """
+    cands = []
+    if engine_dir:
+        cands.append(str(engine_dir))
+    else:
+        cands.append(os.path.dirname(os.path.abspath(__file__)))
+        try:
+            cands.append(os.path.dirname(os.path.abspath(sys.argv[0])))
+        except Exception:
+            pass
+    for d in cands:
+        try:
+            if d and os.path.isfile(os.path.join(d, "app_core.py")):
+                return os.path.abspath(d)
+        except Exception:
+            continue
+    return ""
+
+
+def engine_component_status(engine_dir=None, runtime_dir=None):
+    """检查 v5.3.0 新增的引擎模块与原生可执行文件是否就位（诊断页显示用）。
+
+    返回 ``{名称: bool}``；无法确定 engine 目录时返回空 dict（不误报）。
+    缺失通常意味着：只复制了部分文件、解压不完整，或 N_m3u8DL-RE/qjs 被杀毒软件隔离。
+    """
+    ed = _engine_dir_of(engine_dir)
+    if not ed:
+        return {}
+    out = {}
+    for name, disp, _desc in ENGINE_COMPONENTS:
+        p = os.path.join(ed, name)
+        try:
+            out[disp] = os.path.isdir(p) if name == "media_parsers" else os.path.isfile(p)
+        except Exception:
+            out[disp] = False
+    rt = ""
+    for d in _candidate_runtime_dirs(runtime_dir, ed):
+        try:
+            if os.path.isdir(os.path.join(d, "Lib", "site-packages")):
+                rt = d
+                break
+        except Exception:
+            continue
+    for fname, disp in RUNTIME_BINARIES:
+        found = False
+        for base in ([rt] if rt else []) + [ed, os.path.dirname(ed)]:
+            if not base:
+                continue
+            try:
+                if os.path.isfile(os.path.join(base, fname)):
+                    found = True
+                    break
+            except Exception:
+                continue
+        out[disp] = found
+    return out
+
+
 def describe_runtime_status(lang="zh", runtime_dir=None, engine_dir=None):
     """生成给诊断页显示的中英文摘要 ``(ok, detail)``。"""
     st = runtime_component_status(runtime_dir=runtime_dir, engine_dir=engine_dir)
@@ -224,10 +314,16 @@ def describe_runtime_status(lang="zh", runtime_dir=None, engine_dir=None):
         jr_txt = "未找到（建议放入 runtime\\qjs.exe）" if zh else "not found (put qjs.exe in runtime\\)"
     comp = st.get("components") or {}
     missing = [disp for name, disp, _ in RUNTIME_COMPONENTS if not comp.get(name)]
+    # v5.3.0：新增引擎模块/原生程序也纳入自检，缺失时明确提示（常见原因：杀毒隔离/解压不全）
+    extra = engine_component_status(engine_dir=engine_dir, runtime_dir=runtime_dir)
+    lost = [k for k, v in extra.items() if not v]
     if zh:
+        tail = ""
+        if lost:
+            tail = "；增强模块缺失：%s（可能是解压不完整或被杀毒软件隔离，请恢复并加入白名单）" % "、".join(lost)
         if st.get("ok"):
-            extra = ("；缺少可选：" + "、".join(missing)) if missing else ""
-            return True, "JS 运行时：%s；EJS/curl-cffi 已就绪%s" % (jr_txt, extra)
+            _e = ("；缺少可选：" + "、".join(missing)) if missing else ""
+            return True, "JS 运行时：%s；EJS/curl-cffi 已就绪%s%s" % (jr_txt, _e, tail)
         miss_core = []
         if not comp.get("yt_dlp_ejs"):
             miss_core.append("yt-dlp-ejs")
@@ -235,11 +331,14 @@ def describe_runtime_status(lang="zh", runtime_dir=None, engine_dir=None):
             miss_core.append("JS 运行时")
         if not comp.get("curl_cffi"):
             miss_core.append("curl-cffi")
-        return False, "缺少 %s（YouTube 部分格式/高清或风控站可能受限；JS 运行时：%s）" % (
-            "、".join(miss_core), jr_txt)
+        return False, "缺少 %s（YouTube 部分格式/高清或风控站可能受限；JS 运行时：%s）%s" % (
+            "、".join(miss_core), jr_txt, tail)
+    tail = ""
+    if lost:
+        tail = "; missing engine parts: %s (incomplete unzip or quarantined by antivirus; restore and whitelist)" % ", ".join(lost)
     if st.get("ok"):
-        extra = ("; missing optional: " + ", ".join(missing)) if missing else ""
-        return True, "JS runtime: %s; EJS/curl-cffi ready%s" % (jr_txt, extra)
+        _e = ("; missing optional: " + ", ".join(missing)) if missing else ""
+        return True, "JS runtime: %s; EJS/curl-cffi ready%s%s" % (jr_txt, _e, tail)
     miss_core = []
     if not comp.get("yt_dlp_ejs"):
         miss_core.append("yt-dlp-ejs")
@@ -247,8 +346,8 @@ def describe_runtime_status(lang="zh", runtime_dir=None, engine_dir=None):
         miss_core.append("JS runtime")
     if not comp.get("curl_cffi"):
         miss_core.append("curl-cffi")
-    return False, "Missing %s (some YouTube formats or protected sites may be limited; JS runtime: %s)" % (
-        ", ".join(miss_core), jr_txt)
+    return False, "Missing %s (some YouTube formats or protected sites may be limited; JS runtime: %s)%s" % (
+        ", ".join(miss_core), jr_txt, tail)
 
 
 def which_ffprobe(runtime_dir=None, engine_dir=None):

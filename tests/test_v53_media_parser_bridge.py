@@ -424,7 +424,7 @@ class _FakeBridge:
         self.calls["parse"].append((url, kw))
         return {k: v for k, v in self.res.items() if not k.startswith("_")}
 
-    def plan_items(self, res):
+    def plan_items(self, res, **kw):
         return list(self.res.get("_items", []))
 
     def download_media_item(self, url, save_dir, save_name, **kw):
@@ -674,3 +674,55 @@ def test_core_link_fallback_live_stream_respects_live_minutes(monkeypatch, tmp_p
     assert ok is True and fb.calls["download"][-1][2]["live"] is True
     assert fb.calls["download"][-1][2]["max_sec"] == 0
     assert not any(n.startswith(".mp_tmp_") for n in os.listdir(str(out)))
+
+def test_plan_items_prefer_audio_for_audio_only_quality():
+    """v5.3.0：「清晰度上限=仅音频」时优先只下独立音轨，没有音轨才退回视频+后处理抽音频。"""
+    parsed = {"ok": True, "video_url": "https://v.example/a.mp4",
+              "video_list": ["https://v.example/a.mp4"],
+              "audio_url": "https://v.example/a.m4a", "image_list": []}
+    assert [it["kind"] for it in mpb.plan_items(parsed)] == ["video"]
+    audio_items = mpb.plan_items(parsed, prefer_audio=True)
+    assert audio_items == [{"url": "https://v.example/a.m4a", "kind": "audio"}]
+    # 没有独立音轨时不能把整条任务判成空
+    parsed2 = {"ok": True, "video_url": "https://v.example/b.mp4",
+               "video_list": [], "audio_url": "", "image_list": []}
+    assert [it["kind"] for it in mpb.plan_items(parsed2, prefer_audio=True)] == ["video"]
+    # 解析失败/图片贴同样保持原行为
+    assert mpb.plan_items({"ok": False}, prefer_audio=True) == []
+
+
+def test_core_link_fallback_audio_only_and_resolution_notice(monkeypatch, tmp_path):
+    """v5.3.0：兜底尊重「仅音频」；设置清晰度上限时明确提示该路径不裁剪清晰度。"""
+    import app_core as core
+    out = tmp_path / "out"
+    out.mkdir()
+    _patch_core_for_mp(core, monkeypatch, tmp_path)
+    seen = {}
+
+    class _B(_FakeBridge):
+        def plan_items(self, res, **kw):
+            seen["prefer_audio"] = kw.get("prefer_audio")
+            items = list(self.res.get("_items", []))
+            if kw.get("prefer_audio"):
+                return [{"url": "https://cdn.example/a.m4a", "kind": "audio"}]
+            return items
+
+    res = {"ok": True, "platform": "小红书", "title": "曲子", "desc": "",
+           "video_url": "https://cdn.example/v.mp4", "video_list": ["https://cdn.example/v.mp4"],
+           "_items": [{"url": "https://cdn.example/v.mp4", "kind": "video"}]}
+    bridge = _B(res)
+    monkeypatch.setattr(core, "_media_parser_bridge", bridge)
+    lines = []
+    cfg = {"language": "zh", "link_dir": str(out), "video_quality": "audio",
+           "feature_flags": {"alt_media_adapters": False}}
+    ok, msg, fp = core.run_link_download(
+        "https://www.xiaohongshu.com/explore/abc", cfg, on_line=lines.append)
+    assert ok is True and seen["prefer_audio"] is True
+    assert bridge.calls["download"][-1][0] == "https://cdn.example/a.m4a"
+    # 设了清晰度上限（非最佳/非仅音频）时给出一行提示，避免用户以为上限失效
+    lines2 = []
+    cfg2 = dict(cfg, video_quality="720")
+    ok2, _m2, _f2 = core.run_link_download(
+        "https://www.xiaohongshu.com/explore/abc", cfg2, on_line=lines2.append)
+    assert ok2 is True
+    assert any("清晰度上限" in s and "720" in s for s in lines2), lines2

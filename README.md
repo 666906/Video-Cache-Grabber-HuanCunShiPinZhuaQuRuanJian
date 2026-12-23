@@ -6,15 +6,15 @@
 
 **抖音、B站、网页视频、视频链接、直播，一个软件全包。想存哪个就开哪个，打开就能用，新手小白也能直接上手。**
 
-**当前版本：v5.2.8 正式版 + v5.3.0 下载引擎增强（2026-12-23）**
+**当前版本：v5.2.8 增强版（下载引擎 5.3.0，2026-12-23）**
 
 [![Version](https://img.shields.io/badge/version-v5.2.8-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.8)
 [![Release](https://img.shields.io/badge/release-%E6%AD%A3%E5%BC%8F%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.8)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.8)
-[![Tests](https://img.shields.io/badge/tests-1213%20passed-success)](tests/)
+[![Tests](https://img.shields.io/badge/tests-1217%20passed-success)](tests/)
 [![License](https://img.shields.io/badge/license-Non--Commercial-red)](LICENSE)
 
-**[⬇ 立即下载 v5.2.8 正式版 便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.8/Video-Cache-Grabber-v5.2.8-Portable.zip)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.8/video-cache-grabber-v5.2.8-source.zip) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
+**[⬇ 官方 v5.2.8 便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.8/Video-Cache-Grabber-v5.2.8-Portable.zip)**（不含增强；增强包见 Releases 附件 `Video-Cache-Grabber-v5.2.8-Portable-Enhanced.zip`） · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.8/video-cache-grabber-v5.2.8-source.zip) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
 
 > **你负责看视频，剩下的交给它。** 不用学，不用配，不用折腾。
 >
