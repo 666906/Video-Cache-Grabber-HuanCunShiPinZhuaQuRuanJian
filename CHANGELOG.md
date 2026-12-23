@@ -1,5 +1,16 @@
 # Changelog
 
+## v5.2.9 增强版 修订 4（五审修复，2026-12-24）
+
+> 基于 `v5.2.9` 增强版修订 3（commit `d069056`）逐项闭环五次审查报告：E8 成品真实性校验彻底重做、E1 网关 CookieJar 回归、E5 慢速 chunked 清单、E4 一次性签名 URL 单请求/响应复用及低优先级边界；界面版本号仍为 `v5.2.9`（下载引擎 5.3.0），不改变操作方式。
+
+- **E8（高）成品真实性校验与真实样本测试**：新增 `src/media_validation.py`（MP4/MOV/fMP4 顶层盒、`moov` 轨道表、`moof`/`mfra`、`mdat` 非零抽样，TS 全包 `0x47`/适配字段/PAT/PMT/PES/非零载荷，FLV/Matroska/Ogg/WAV/ID3/ADTS 校验）；`probe_media_with_ffmpeg` 做 ffprobe 流确认、ffmpeg 全文件 `-c copy` stderr 错误模式检查与真实解码探测（≤64MB 全解，>64MB 首/中/尾 1.2 秒采样）；`find_probe_binary` 仅接受真实 ffmpeg/ffprobe 文件名，避免 `sys.executable` 占位误判和便携 Python 误把 `runtime\python.exe` 当 ffmpeg。`recorded_output_usable` 有真实 ffmpeg 时只接受 probe 成功，拒绝「合法 moov + 全零 mdat」「合法 moov + 中段损坏 mdat」与截断文件；`hls_repair`/`dash_repair` 在 ffmpeg 失败后仅在最终结构可用时回退，不再裸复制 raw，32 字节伪 MP4、32 字节伪 fMP4、376 字节伪 TS 全部拒绝；`dash_repair.MIN_OUTPUT_BYTES=512`；`browser_worker`/`app_core` 成品校验同步接入。测试固定资产全部由真实 ffmpeg 4.4.2 生成（16 个文件，`tests/fixtures/media/`），新增合法 moov+全零 mdat、合法 moov+中段损坏 mdat、仅容器头无载荷等负样本，旧测试的空壳 moov/零负载 TS 全部替换。
+- **E1（中）网关 CookieJar 回归**：`safe_stream_gateway` 新增 `_OriginScopedCookieJar`，按完整 origin（scheme+host+port）维护独立 CookieJar，支持 `Set-Cookie` 会话 Cookie 在同源后续清单/分片自动注入（按 path 隔离）；捕获的请求 Cookie 按清单最终 origin 预置；响应头白名单仍不含 `Set-Cookie`，NMRE 本地侧看不到上游 Cookie；跨主机、跨端口、HTTPS→HTTP 仍剥离认证头与 Cookie。修复真实便携端到端验收新发现的跨端口泄漏（A 端口 `Set-Cookie: froma=leak` 不再发给同主机 B 端口），并新增同主机不同端口隔离回归。
+- **E5（中）慢速 chunked 清单**：`media_parser_bridge._download_direct` 累积嗅探到 4096 字节或 EOF 再判定清单/文本类型，不再只看首个响应块；命中清单立即读取完整正文（上限 8MB）并携最终 URL、Content-Type 与 Cookie 抛出转入 NMRE 本地虚拟清单；下载完成前对 `.part` 前 8KB 再做清单/文本/HTML/JSON 复查，慢速 `application/octet-stream` 或慢速 `text/plain` 均不会保存为成功视频。
+- **E4（中）一次性签名 URL**：`probe_media_kind` 不发送 Range，完整抓取清单正文/最终 URL/Cookie 缓存 30 秒（16 条），`nmre_engine.download()` 复用缓存并登记本地虚拟清单，避免探测+下载双请求；`_url_looks_manifest_path` 去掉 `;jsessionid` 参数与尾斜杠并收紧关键词集合；真实端到端验收中 `/api/get?token=once`、`/play/index?token=once` 与慢速 chunked 清单入口均只命中 1 次且下载成功，`/live/clip.mp4;jsessionid=ABC`、尾斜杠、`/live/stream` 等直链不再误探测。
+- **低优先级补齐**：网关 SOCKS5/SOCKS5H 上游代理通过本地 HTTP 分流器支持（`_StrictProxyHandler` 忽略 NO_PROXY），HEAD 请求原样转发上游不预读 64KB，UTF-16 LE/BE 清单解码；`recorded_output_usable` 支持无 `ftyp` 旧 QuickTime MOV；`before_outputs` 快照改为首/1/4/中/3/4/尾五段 64KB 哈希且仅 mtime 变化不算新产物；`js_runtime` `_LOAD_ATTEMPTED` 真正短路，缓存按关键二进制源大小校验并在损坏时删除重建，清理旧版本/陈旧 staging 缓存；`ytdlp_runtime` 仅在调用方未显式指定运行目录时才追加 `sys.executable` 兄弟目录，修复便携 runtime Python 下 6 项测试隔离失败。
+- **验证**：Linux 全量 pytest **1283 passed, 10 skipped, 342 subtests passed**（112.15s）；Windows 系统 Python 3.13.16 全量 **1292 passed, 1 skipped, 342 subtests passed**（156.41s）；Windows 便携 `runtime\python.exe` 全量 **1292 passed, 1 skipped, 342 subtests passed**（152.47s），均 0 failed；新增 `tests/test_v529_enhanced4_fixes.py` 16 项五审回归、16 个真实 ffmpeg 固定资产与运行时目录隔离回归。真实 Windows 便携包端到端验收（随包 ffmpeg 9.0.2 + NMRE 0.6.0）全部通过：有效 MP4/TS 通过、全零 mdat/中段损坏 mdat/32 字节伪 MP4/伪 fMP4/376 字节伪 TS 全部拒绝；Set-Cookie HLS 同源成功且跨端口无 Cookie/认证头泄漏；慢速 chunked 清单与一次性签名直链/已知清单/未知清单均只命中 1 次；中文 TEMP/TMP 路径签名器返回 164/355 字符；便携 exe `--smoke` EXIT=0，真实窗口启动/正常退出通过。`pyflakes` 改动源码零告警。
+
 ## v5.2.9 增强版 修订 3（四审修复，2026-12-24）
 
 > 基于已发布的 v5.2.9 增强版 修订 2（commit `3247e6d`）修复四次审查报告 E1–E9 全部缺陷；界面版本号仍为 v5.2.9（下载引擎 5.3.0），不改变操作方式。
