@@ -574,6 +574,9 @@ class KuaishouParser(BaseParser):
             logger.error(f"Author parse error: {e}")
         return None
 
+    def get_audio_role(self):
+        return "bgm"
+
     def get_audio_url(self):
         """
         获取独立的音频链接。

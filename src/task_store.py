@@ -73,6 +73,7 @@ _ALLOWED_FIELDS = {
     "bytes", "total", "speed", "file", "err", "why", "ts", "updated", "started",
     "finished", "live", "attempt", "parent", "via", "ext", "media_type", "key_clues",
     "cached_m3u8", "detail", "duration", "target", "headers_hint", "run_id",
+    "media_sel",
 }
 _INT_FIELDS = ("bytes", "total", "attempt", "duration")
 _FLOAT_FIELDS = ("progress", "speed")
@@ -80,7 +81,7 @@ _STR_LIMITS = {
     "id": 160, "source": 24, "kind": 24, "url": 4096, "page_url": 2048,
     "site": 64, "title": 240, "status": 24, "file": 1024, "err": 600, "why": 600,
     "via": 60, "ext": 16, "media_type": 24, "detail": 1200, "target": 40,
-    "parent": 160, "cached_m3u8": 1024, "run_id": 80,
+    "parent": 160, "cached_m3u8": 1024, "run_id": 80, "media_sel": 8000,
 }
 _TRUE_TEXTS = ("1", "true", "yes", "on", "是", "开启")
 

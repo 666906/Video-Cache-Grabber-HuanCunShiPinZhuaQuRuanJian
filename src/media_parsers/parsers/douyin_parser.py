@@ -1496,6 +1496,10 @@ class DouyinParser(BaseParser):
 
         return None
 
+    def get_audio_role(self):
+        """音乐页 audio_url 是主音频；普通视频页 audio_url 只是配乐/原声 BGM。"""
+        return "audio" if self.is_music else "bgm"
+
     def get_audio_url(self):
         try:
             data_dict = self.data

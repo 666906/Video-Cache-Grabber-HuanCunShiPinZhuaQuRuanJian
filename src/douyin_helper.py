@@ -11,7 +11,7 @@
 
 六个页签：
   · 自动保存：一键开启 / 停止、「客户端自动保存」与「网页视频」两栏独立开关、深度嗅探
-  · 链接下载：粘贴链接 / 自动识别剪贴板抖音链接，无水印原片/单文件 MP4 直下
+  · 链接下载：粘贴链接 / 自动识别剪贴板抖音链接，无水印原片/单文件 MP4 直下；支持把链接解析成「视频 / 音频 / 背景音乐」三列表分别下载
   · 下载记录：统一展示任务、下载记录、已保存视频与保存日志，并标明下载方式
   · 定时任务：总开关、新建 / 停用 / 删除定时下载计划
   · 帮助：全功能说明与 FAQ
@@ -457,6 +457,16 @@ class MainWindow(QMainWindow):
         self._link_paused = {}
         self._link_active = None
         self._link_seq = 0
+        # v5.2.9 链接页三列表：视频 / 音频 / 背景音乐分别下载
+        self._link_lists = {"video": [], "audio": [], "bgm": []}
+        self._link_lists_page_url = ""
+        self._link_lists_title = ""
+        self._link_lists_platform = ""
+        self._link_lists_msg = ""
+        self._link_lists_error = ""
+        self._link_lists_multi = False
+        self._link_lists_busy = False
+        self._link_lists_token = 0
         self._closing = False
         self.clip_handled = set()
         self.clip_initialized = False
@@ -1593,6 +1603,69 @@ class MainWindow(QMainWindow):
         cl.addLayout(row2)
         lay.addWidget(card)
 
+        # v5.2.9：解析链接后把「视频 / 音频 / 背景音乐」拆成三个独立列表，可分别下载
+        lwrap = QFrame()
+        lwrap.setObjectName("infoBox")
+        ll = QVBoxLayout(lwrap)
+        ll.setContentsMargins(12, 8, 12, 8)
+        ll.setSpacing(6)
+        ltop = QHBoxLayout()
+        ltop.setSpacing(8)
+        lm = QLabel(T("视频 / 音频 / 背景音乐（三列表）", "Video / Audio / Background music"))
+        lm.setStyleSheet("font-weight:600;")
+        ltop.addWidget(lm)
+        self.lbl_link_lists_hint = QLabel("")
+        self.lbl_link_lists_hint.setObjectName("hint")
+        self.lbl_link_lists_hint.setWordWrap(True)
+        ltop.addWidget(self.lbl_link_lists_hint, 1)
+        self.btn_link_parse = self._btn(T("🔍 解析三列表", "🔍 Parse media lists"),
+                                        self.parse_link_lists, kind="outline", bold=True)
+        ltop.addWidget(self.btn_link_parse)
+        ll.addLayout(ltop)
+
+        lcols = QHBoxLayout()
+        lcols.setSpacing(8)
+        self.lst_link_media = {}
+        self.lbl_link_media_head = {}
+        self.btn_link_media_sel = {}
+        self.btn_link_media_all = {}
+        for _lk, _zh, _en in (("video", "视频", "Video"),
+                              ("audio", "音频", "Audio"),
+                              ("bgm", "背景音乐", "Background music")):
+            _box = QFrame()
+            _box.setStyleSheet("QFrame { border:1px solid #e5e7eb; border-radius:6px; }")
+            _bl = QVBoxLayout(_box)
+            _bl.setContentsMargins(8, 6, 8, 6)
+            _bl.setSpacing(4)
+            _head = QLabel(T(_zh, _en))
+            _head.setStyleSheet("font-weight:600; border:none;")
+            _bl.addWidget(_head)
+            _lst = QListWidget()
+            _lst.setSelectionMode(QAbstractItemView.ExtendedSelection)
+            _lst.setMinimumHeight(88)
+            _lst.setMaximumHeight(112)
+            _lst.itemDoubleClicked.connect(
+                lambda _it, _k=_lk: self._download_link_list(
+                    _k, False, from_double_click=True, clicked_item=_it))
+            _bl.addWidget(_lst)
+            _brow = QHBoxLayout()
+            _brow.setSpacing(4)
+            _bs = self._btn(T("下载所选", "Download selected"),
+                            lambda _ok=False, _k=_lk: self._download_link_list(_k, False))
+            _ba = self._btn(T("下载全部", "Download all"),
+                            lambda _ok=False, _k=_lk: self._download_link_list(_k, True), kind="outline")
+            _brow.addWidget(_bs)
+            _brow.addWidget(_ba)
+            _bl.addLayout(_brow)
+            lcols.addWidget(_box, 1)
+            self._link_lists[_lk] = self._link_lists.get(_lk, [])
+            self.lst_link_media[_lk] = _lst
+            self.lbl_link_media_head[_lk] = _head
+            self.btn_link_media_sel[_lk] = _bs
+            self.btn_link_media_all[_lk] = _ba
+        ll.addLayout(lcols)
+        lay.addWidget(lwrap)
+
         qwrap = QFrame()
         qwrap.setObjectName("infoBox")
         ql = QVBoxLayout(qwrap)
@@ -1615,6 +1688,10 @@ class MainWindow(QMainWindow):
         bar.setSpacing(8)
         bar.addWidget(self._btn(T("打开下载文件夹", "Open download folder"), self.open_link_folder))
         lay.addLayout(bar)
+        try:
+            self._update_link_lists_ui()
+        except Exception:
+            pass
 
     def _link_input_text(self):
         try:
@@ -1669,19 +1746,327 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _link_item_media(self, it):
+        """取队列项里的媒体条目选择（视频/音频/背景音乐单条）；普通链接返回 None。"""
+        if not isinstance(it, dict):
+            return None
+        mi = it.get("media_item")
+        if isinstance(mi, dict):
+            lk = str(mi.get("list_key") or "").strip()
+            mu = str(mi.get("url") or "").strip()
+            if lk in ("video", "audio", "bgm") and mu.startswith(("http://", "https://")):
+                try:
+                    idx = max(0, int(mi.get("index", 0)))
+                except Exception:
+                    idx = 0
+                return {
+                    "list_key": lk, "index": idx, "url": mu,
+                    "kind": str(mi.get("kind") or ("video" if lk == "video" else "audio"))[:16],
+                    "role": str(mi.get("role") or lk)[:16],
+                    "extract_audio": bool(mi.get("extract_audio")),
+                    "label": str(mi.get("label") or "")[:120],
+                }
+        return None
+
+    def _link_queue_display(self, it):
+        u = str((it or {}).get("url") or "")
+        mi = self._link_item_media(it)
+        if mi:
+            lb = str(mi.get("label") or mi.get("list_key") or "").strip()
+            if lb:
+                return "%s [%s]" % (u, lb)
+        return u
+
+    def _link_queue_key(self, it, media_item=None):
+        """队列去重/持久化键：普通链接=URL；三列表条目=页面URL + 列表类型/序号/媒体URL。"""
+        if isinstance(it, dict):
+            u = str(it.get("url") or "").strip()
+            mi = self._link_item_media(it) if media_item is None else media_item
+        else:
+            u = str(it or "").strip()
+            mi = media_item
+        if not u:
+            return ""
+        if isinstance(mi, dict) and mi.get("list_key") in ("video", "audio", "bgm"):
+            try:
+                idx = max(0, int(mi.get("index", 0)))
+            except Exception:
+                idx = 0
+            return "%s#media:%s:%d:%s" % (u, mi.get("list_key"), idx, str(mi.get("url") or "").strip())
+        return u
+
+    def _link_task_media_item(self, task):
+        raw = str((task or {}).get("media_sel") or "").strip()
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return None
+        return self._link_item_media({"media_item": data})
+
     def _link_known_urls(self):
+        """普通（整条链接）任务占用的 URL 集合；三列表单条任务不阻塞同页其它条目。"""
         urls = set()
         try:
             if getattr(self, "_link_active", None):
-                urls.add(self._link_active.get("url") or "")
+                it = self._link_active
+                if self._link_item_media(it) is None:
+                    urls.add(it.get("url") or "")
         except Exception:
             pass
         for it in getattr(self, "_link_queue", []) or []:
-            urls.add(it.get("url") or "")
+            if self._link_item_media(it) is None:
+                urls.add(it.get("url") or "")
         for it in (getattr(self, "_link_paused", {}) or {}).values():
-            urls.add(it.get("url") or "")
+            if self._link_item_media(it) is None:
+                urls.add(it.get("url") or "")
         urls.discard("")
         return urls
+
+    def _link_known_keys(self):
+        keys = set()
+        try:
+            if getattr(self, "_link_active", None):
+                keys.add(self._link_queue_key(self._link_active))
+        except Exception:
+            pass
+        for it in getattr(self, "_link_queue", []) or []:
+            keys.add(self._link_queue_key(it))
+        for it in (getattr(self, "_link_paused", {}) or {}).values():
+            keys.add(self._link_queue_key(it))
+        keys.discard("")
+        return keys
+
+    def _update_link_lists_ui(self):
+        if not hasattr(self, "lst_link_media"):
+            return
+        data = getattr(self, "_link_lists", None) or {}
+        for lk, zh, en in (("video", "视频", "Video"), ("audio", "音频", "Audio"),
+                           ("bgm", "背景音乐", "Background music")):
+            items = list(data.get(lk) or [])
+            head = (getattr(self, "lbl_link_media_head", {}) or {}).get(lk)
+            if head is not None:
+                head.setText("%s (%d)" % (T(zh, en), len(items)))
+            lst = (getattr(self, "lst_link_media", {}) or {}).get(lk)
+            if lst is not None:
+                lst.clear()
+                for idx, it in enumerate(items):
+                    label = str(it.get("label") or "").strip() or ("%s %d" % (T(zh, en), idx + 1))
+                    row = QListWidgetItem(label)
+                    row.setData(Qt.UserRole, idx)
+                    if it.get("extract_audio"):
+                        row.setToolTip(T("下载视频后自动提取完整原声（人声/解说），不会用背景音乐冒充",
+                                         "Downloads the video then extracts the complete original audio (voice/narration); never substitutes background music"))
+                    elif lk == "bgm":
+                        row.setToolTip(T("平台单独提供的背景音乐/配乐，可与视频分开下载",
+                                         "Background music supplied separately by the platform; downloadable independently from the video"))
+                    elif lk == "audio":
+                        row.setToolTip(T("独立音频文件，可直接下载", "Standalone audio file; download directly"))
+                    lst.addItem(row)
+            bs = (getattr(self, "btn_link_media_sel", {}) or {}).get(lk)
+            ba = (getattr(self, "btn_link_media_all", {}) or {}).get(lk)
+            if bs is not None:
+                bs.setEnabled(bool(items))
+            if ba is not None:
+                ba.setEnabled(bool(items))
+        hint = getattr(self, "lbl_link_lists_hint", None)
+        if hint is not None:
+            if getattr(self, "_link_lists_busy", False):
+                hint.setText(T("正在解析链接，请稍候…", "Parsing link…"))
+            elif getattr(self, "_link_lists_error", ""):
+                hint.setText(T("解析失败：", "Parse failed: ") + str(self._link_lists_error)[:240])
+            elif getattr(self, "_link_lists_page_url", ""):
+                _data = getattr(self, "_link_lists", None) or {}
+                _msg = TF(
+                    "{p} · {t} — 视频 {v} / 音频 {a} / 背景音乐 {b}（单击选择，可多选，双击直接下载）",
+                    "{p} · {t} — Video {v} / Audio {a} / Background music {b} (click to select, multi-select supported, double-click to download)",
+                    p=getattr(self, "_link_lists_platform", "") or "-",
+                    t=getattr(self, "_link_lists_title", "") or "-",
+                    v=len(_data.get("video") or []), a=len(_data.get("audio") or []),
+                    b=len(_data.get("bgm") or []))
+                if getattr(self, "_link_lists_multi", False):
+                    _msg += T("；一次解析一条，已解析第一条链接。", "; one link per parse; parsed the first link.")
+                hint.setText(_msg)
+            else:
+                hint.setText(T("粘贴链接后点「解析三列表」，视频、音频、背景音乐分开显示，可分别下载。",
+                               "Paste a link and click \"Parse media lists\" to split video, audio and background music into separately downloadable lists."))
+        btn = getattr(self, "btn_link_parse", None)
+        if btn is not None:
+            busy = bool(getattr(self, "_link_lists_busy", False))
+            btn.setEnabled(not busy)
+            btn.setText(T("解析中…", "Parsing…") if busy else T("🔍 解析三列表", "🔍 Parse media lists"))
+
+    def parse_link_lists(self):
+        """后台解析当前输入框第一条链接，填充 视频 / 音频 / 背景音乐 三个列表。"""
+        if getattr(self, "_link_lists_busy", False):
+            self.set_msg(T("正在解析上一条链接，请稍候。", "Still parsing the previous link; please wait."), ok=True)
+            return
+        urls = self._extract_link_urls(self._link_input_text().strip())
+        if not urls:
+            QMessageBox.information(self, T("没有链接", "No link"),
+                                    T("请先在输入框粘贴一条视频链接，再点「解析三列表」。",
+                                      "Paste a video link first, then click \"Parse media lists\"."))
+            return
+        page_url = urls[0]
+        try:
+            self._link_lists_token = int(getattr(self, "_link_lists_token", 0) or 0) + 1
+        except Exception:
+            self._link_lists_token = 1
+        token = self._link_lists_token
+        self._link_lists_busy = True
+        self._link_lists = {"video": [], "audio": [], "bgm": []}
+        self._link_lists_page_url = page_url
+        self._link_lists_title = ""
+        self._link_lists_platform = ""
+        self._link_lists_msg = ""
+        self._link_lists_error = ""
+        self._link_lists_multi = len(urls) > 1
+        self._update_link_lists_ui()
+        cfg_snapshot = dict(self.cfg)
+        try:
+            self.txt_dl.append(TF("正在解析三列表：{u}", "Parsing media lists: {u}", u=page_url))
+        except Exception:
+            pass
+
+        def worker():
+            try:
+                res = core.preview_link_media_lists(page_url, cfg_snapshot)
+            except Exception as e:
+                res = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+            if not isinstance(res, dict):
+                res = {"ok": False, "error": "解析组件返回了无效结果"}
+            self.bridge.sig.emit("link_lists_done", (token, page_url, res))
+
+        try:
+            threading.Thread(target=worker, daemon=True, name="link-lists-parse").start()
+        except Exception as e:
+            self._link_lists_busy = False
+            self._link_lists_msg = T("启动解析线程失败：", "Failed to start parser thread: ") + str(e)
+            self._update_link_lists_ui()
+
+    def _on_link_lists_done(self, data):
+        try:
+            token, page_url, res = data
+        except Exception:
+            return
+        if token != getattr(self, "_link_lists_token", -1):
+            return
+        self._link_lists_busy = False
+        if not isinstance(res, dict) or not res.get("ok"):
+            err = str((res or {}).get("error") or T("未知错误", "Unknown error"))
+            self._link_lists = {"video": [], "audio": [], "bgm": []}
+            self._link_lists_page_url = str(page_url or "")
+            self._link_lists_title = ""
+            self._link_lists_platform = ""
+            self._link_lists_error = err[:400]
+            self._link_lists_msg = ""
+            self._update_link_lists_ui()
+            try:
+                self.txt_dl.append(T("✖ 三列表解析失败：", "✖ Media list parse failed: ") + err[:300])
+            except Exception:
+                pass
+            return
+        def _clean(key):
+            out = []
+            for it in (res.get(key) or []):
+                if not isinstance(it, dict) or not str(it.get("url") or "").startswith(("http://", "https://")):
+                    continue
+                d = {
+                    "url": str(it.get("url") or ""),
+                    "kind": str(it.get("kind") or ("video" if key == "video" else "audio")),
+                    "role": str(it.get("role") or key),
+                    "extract_audio": bool(it.get("extract_audio")),
+                    "list_key": key,
+                    "index": len(out),
+                    "label": str(it.get("label") or "")[:120] or ("%s %d" % (
+                        T({"video": "视频", "audio": "音频", "bgm": "背景音乐"}[key],
+                          {"video": "Video", "audio": "Audio", "bgm": "Background music"}[key]), len(out) + 1)),
+                }
+                out.append(d)
+            return out
+        self._link_lists = {"video": _clean("video"), "audio": _clean("audio"), "bgm": _clean("bgm")}
+        self._link_lists_page_url = str(page_url or "")
+        self._link_lists_platform = str(res.get("platform") or "")
+        self._link_lists_title = str(res.get("title") or "")
+        self._link_lists_error = ""
+        _v, _a, _b = len(self._link_lists["video"]), len(self._link_lists["audio"]), len(self._link_lists["bgm"])
+        _msg = TF("{p} · {t} — 视频 {v} / 音频 {a} / 背景音乐 {b}（单击选择，可多选，双击直接下载）",
+                  "{p} · {t} — Video {v} / Audio {a} / Background music {b} (click to select, multi-select supported, double-click to download)",
+                  p=self._link_lists_platform or "-", t=self._link_lists_title or "-",
+                  v=_v, a=_a, b=_b)
+        if getattr(self, "_link_lists_multi", False):
+            _msg += T("；一次解析一条，已解析第一条链接。", "; one link per parse; parsed the first link.")
+        self._link_lists_msg = _msg
+        self._update_link_lists_ui()
+        try:
+            self.txt_dl.append(T("✔ 三列表解析完成：", "✔ Media lists parsed: ") + _msg)
+        except Exception:
+            pass
+
+    def _selected_link_list_items(self, list_key):
+        items = list((getattr(self, "_link_lists", {}) or {}).get(list_key) or [])
+        lst = (getattr(self, "lst_link_media", {}) or {}).get(list_key)
+        if lst is None:
+            return []
+        out = []
+        for row in lst.selectedItems():
+            try:
+                idx = int(row.data(Qt.UserRole))
+            except Exception:
+                continue
+            if 0 <= idx < len(items):
+                out.append(items[idx])
+        return out
+
+    def _download_link_list(self, list_key, download_all=False, from_double_click=False,
+                            clicked_item=None):
+        page_url = str(getattr(self, "_link_lists_page_url", "") or "").strip()
+        items = list((getattr(self, "_link_lists", {}) or {}).get(list_key) or [])
+        if not page_url or not items:
+            QMessageBox.information(
+                self, T("还没有可下载条目", "No downloadable items"),
+                T("请先在输入框粘贴链接并点「解析三列表」，等下方列表出现条目后再下载。",
+                  "Paste a link and click \"Parse media lists\"; download after items appear in the lists."))
+            return
+        if download_all:
+            chosen = list(items)
+        elif from_double_click and clicked_item is not None:
+            chosen = []
+            try:
+                idx = int(clicked_item.data(Qt.UserRole))
+                if 0 <= idx < len(items):
+                    chosen = [items[idx]]
+            except Exception:
+                chosen = []
+            if not chosen:
+                chosen = self._selected_link_list_items(list_key)
+        else:
+            chosen = self._selected_link_list_items(list_key)
+            if not chosen:
+                QMessageBox.information(
+                    self, T("请先选择条目", "Select an item first"),
+                    T("请先在对应列表里选中要下载的条目（可按住 Ctrl/Shift 多选），或直接点「下载全部」。",
+                      "Select the item(s) to download in the list (Ctrl/Shift for multiple), or click \"Download all\"."))
+                return
+        try:
+            os.makedirs(self.cfg["link_dir"], exist_ok=True)
+        except Exception as e:
+            QMessageBox.critical(self, T("目录不可用", "Folder unavailable"),
+                                 TF("链接下载目录无法创建：{e}", "Could not create the link download folder: {e}", e=e))
+            return
+        jobs = []
+        for it in chosen:
+            mi = dict(it)
+            mi["list_key"] = list_key
+            jobs.append({"url": page_url, "media_item": mi,
+                         "title": str(getattr(self, "_link_lists_title", "") or "")})
+        added = self._enqueue_link_jobs(jobs, pump=True)
+        if added:
+            self.set_msg(TF("已加入 {n} 个列表条目到下载队列。",
+                            "{n} list item(s) added to the download queue.", n=added), ok=True)
+        else:
+            self.set_msg(T("所选条目已经在下载队列里了。", "The selected item(s) are already in the download queue."), ok=True)
 
     def _update_link_queue_ui(self):
         try:
@@ -1691,14 +2076,14 @@ class MainWindow(QMainWindow):
             active = getattr(self, "_link_active", None)
             q = list(getattr(self, "_link_queue", []) or [])
             if active:
-                it = QListWidgetItem(TF("▶ 正在下载：{u}", "▶ Downloading: {u}", u=active.get("url") or ""))
+                it = QListWidgetItem(TF("▶ 正在下载：{u}", "▶ Downloading: {u}", u=self._link_queue_display(active)))
                 self.lst_link_queue.addItem(it)
             for i, item in enumerate(q, 1):
-                it = QListWidgetItem(TF("⏳ 等待 {n}：{u}", "⏳ Waiting {n}: {u}", n=i, u=item.get("url") or ""))
+                it = QListWidgetItem(TF("⏳ 等待 {n}：{u}", "⏳ Waiting {n}: {u}", n=i, u=self._link_queue_display(item)))
                 self.lst_link_queue.addItem(it)
             paused_items = list((getattr(self, "_link_paused", {}) or {}).values())
             for item in paused_items:
-                it = QListWidgetItem(TF("⏸ 已暂挂：{u}", "⏸ Paused: {u}", u=item.get("url") or ""))
+                it = QListWidgetItem(TF("⏸ 已暂挂：{u}", "⏸ Paused: {u}", u=self._link_queue_display(item)))
                 self.lst_link_queue.addItem(it)
             try:
                 self.lbl_dl_queue.setText(TF("进行中 {a} · 等待 {q} · 暂挂 {p}", "Active {a} · Waiting {q} · Paused {p}",
@@ -1709,36 +2094,46 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-    def _sync_persist_queue(self, remove_url=None):
-        """v5.1.0：把内存链接队列同步到 capture/link_queue.json（进程退出后可恢复）。"""
+    def _sync_persist_queue(self, remove_url=None, remove_key=None):
+        """把内存链接队列同步到 capture/link_queue.json（三列表条目按“页面URL+列表类型/序号/媒体URL”区分）。"""
         try:
             import automation as auto
             items = auto.load_queue()
-            if remove_url:
-                items = [it for it in items if it.get("url") != remove_url]
-            active_url = (getattr(self, "_link_active", None) or {}).get("url")
-            paused_urls = {str((pit or {}).get("url") or "") for pit in (getattr(self, "_link_paused", {}) or {}).values()}
-            paused_urls.discard("")
+            if remove_key:
+                items = [it for it in items if self._link_queue_key(it) != remove_key]
+            elif remove_url:
+                # 兼容旧调用：只移除普通（无媒体选择）的同 URL 项，避免误删同页其它列表条目
+                items = [it for it in items
+                         if not (it.get("url") == remove_url and self._link_item_media(it) is None)]
+            active = getattr(self, "_link_active", None)
+            active_key = self._link_queue_key(active) if active else ""
+            paused_items = list((getattr(self, "_link_paused", {}) or {}).values())
+            paused_keys = {self._link_queue_key(p) for p in paused_items if p}
+            paused_keys.discard("")
             local = {}
             for it in list(getattr(self, "_link_queue", []) or []):
-                u = it.get("url") or ""
-                if u and u != active_url and u != remove_url and u not in paused_urls:
-                    local[u] = it
-            if paused_urls:
-                items = [it for it in items if (it.get("url") or "") not in paused_urls]
-            known = {it.get("url") for it in items}
+                k = self._link_queue_key(it)
+                if k and k != active_key and k != remove_key and k not in paused_keys:
+                    local[k] = it
+            if paused_keys:
+                items = [it for it in items if self._link_queue_key(it) not in paused_keys]
+            known = {self._link_queue_key(it) for it in items}
             # 已存在的队列项：若本地显式指定了非默认优先级（如导入清单为 high），同步升级
             for it in items:
-                it_local = local.get(it.get("url") or "")
+                it_local = local.get(self._link_queue_key(it))
                 if it_local:
                     pr = it_local.get("priority") or "normal"
                     if pr != "normal":
                         it["priority"] = auto.normalize_priority(pr)
-            for u, it in local.items():
-                if u not in known:
-                    items, new_it = auto.queue_add(items, {"url": u, "priority": it.get("priority") or "normal"})
+            for k, it in local.items():
+                if k not in known:
+                    raw = {"url": it.get("url") or "", "priority": it.get("priority") or "normal"}
+                    mi = self._link_item_media(it)
+                    if mi:
+                        raw["media_item"] = mi
+                    items, new_it = auto.queue_add(items, raw)
                     if new_it:
-                        known.add(u)
+                        known.add(k)
             items = auto.sort_queue_by_priority([it for it in items if it.get("status") == "queued"])
             auto.save_queue(items[:500])
         except Exception:
@@ -1752,30 +2147,39 @@ class MainWindow(QMainWindow):
             import automation as auto
             items = auto.load_queue()
             queued = [it for it in items if it.get("status") == "queued"]
-            urls = []
+            pending = []
             prio = {}
-            seen_urls = set()
+            seen_keys = set()
             for it in queued:
                 u = str(it.get("url") or "").strip()
-                if not u or u in seen_urls:
+                if not u:
                     continue
-                seen_urls.add(u)
-                urls.append(u)
-                prio[u] = it.get("priority") or "normal"
+                mi = self._link_item_media(it)
+                key = self._link_queue_key(u, mi)
+                if not key or key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                job = {"url": u, "priority": it.get("priority") or "normal"}
+                if mi:
+                    job["media_item"] = mi
+                pending.append(job)
+                prio[key] = it.get("priority") or "normal"
             hints = {}
-            paused_urls = set()
+            paused_keys = set()
+            now = time.time()
             if _task_store is not None and self._task_store_enabled():
                 try:
                     old = _task_store.load_tasks(limit=0, source="link")
                 except Exception:
                     old = []
-                now = time.time()
                 for t in old:
                     u = str((t or {}).get("url") or "").strip()
                     st = str((t or {}).get("status") or "").lower()
                     if not u:
                         continue
                     tid_old = str(t.get("id") or "")
+                    mi = self._link_task_media_item(t)
+                    key = self._link_queue_key(u, mi)
                     if st in ("downloading", "recording"):
                         # 上一次进程已退出，GUI 链接任务不可能仍在运行
                         self._task_upsert_safe(tid_old, status="failed",
@@ -1784,47 +2188,54 @@ class MainWindow(QMainWindow):
                                                run_id=t.get("run_id") or "")
                         continue
                     if st == "paused":
-                        if u in paused_urls:
+                        if key in paused_keys:
                             self._task_upsert_safe(tid_old, status="cancelled",
                                                    err="重复暂挂占位已清理", why="重复暂挂占位已清理",
                                                    finished=now, updated=now, bump_run=True)
                             continue
-                        paused_urls.add(u)
+                        paused_keys.add(key)
                         if not hasattr(self, "_link_paused") or self._link_paused is None:
                             self._link_paused = {}
                         try:
                             host = urllib.parse.urlparse(u).hostname or "链接下载"
                         except Exception:
                             host = "链接下载"
-                        self._link_paused[tid_old] = {
+                        _pi = {
                             "seq": 0, "url": u, "task_id": tid_old,
                             "run_id": str(t.get("run_id") or ""),
                             "cancel": threading.Event(), "proc_holder": {},
                             "site": host, "priority": "normal",
                         }
+                        if mi:
+                            _pi["media_item"] = mi
+                        self._link_paused[tid_old] = _pi
                         continue
                     if st == "queued":
-                        if u in hints:
-                            # 同一 URL 的历史重复排队占位：清理多余行
+                        if key in hints:
+                            # 同一 URL/同一条目的历史重复排队占位：清理多余行
                             self._task_upsert_safe(tid_old, status="cancelled",
                                                    err="重复队列占位已清理", why="重复队列占位已清理",
                                                    finished=now, updated=now, bump_run=True)
                             continue
-                        hints[u] = t
-                        if u not in seen_urls:
-                            seen_urls.add(u)
-                            urls.append(u)
-                            prio[u] = "normal"
+                        hints[key] = t
+                        if key not in seen_keys:
+                            seen_keys.add(key)
+                            job = {"url": u, "priority": "normal", "task_hint": t}
+                            if mi:
+                                job["media_item"] = mi
+                            pending.append(job)
+                            prio[key] = "normal"
             # DB 明确为 paused 的链接不再从旧持久化队列复活成 queued（老版本暂停时没清 link_queue.json）
-            if paused_urls:
-                urls = [u for u in urls if u not in paused_urls]
-                prio = {u: pr for u, pr in prio.items() if u not in paused_urls}
-            if urls:
-                self._enqueue_link_urls(urls, pump=False, priority_by_url=prio, task_hints=hints)
-                self.set_msg(TF("已恢复上次未完成的 {n} 条下载队列", "{n} unfinished queued download(s) restored", n=len(urls)), ok=True)
+            if paused_keys:
+                pending = [j for j in pending if self._link_queue_key(j) not in paused_keys]
+                prio = {k: pr for k, pr in prio.items() if k not in paused_keys}
+            if pending:
+                self._enqueue_mixed_jobs(pending, pump=False, priority_by_key=prio,
+                                         hints_by_key=hints)
+                self.set_msg(TF("已恢复上次未完成的 {n} 条下载队列", "{n} unfinished queued download(s) restored", n=len(pending)), ok=True)
             # 任务库里没被真正恢复到内存队列的残留 queued/downloading/recording 行：纠正掉，避免永远卡在进行中
             self._reconcile_link_tasks_after_restore(now=now)
-            if paused_urls:
+            if paused_keys:
                 try:
                     self._sync_persist_queue()
                 except Exception:
@@ -1860,9 +2271,9 @@ class MainWindow(QMainWindow):
             return 0
         fixed = 0
         try:
-            known_urls = self._link_known_urls()
+            known_keys = self._link_known_keys()
         except Exception:
-            known_urls = set()
+            known_keys = set()
         for t in tasks or []:
             tid = str((t or {}).get("id") or "")
             if not tid or tid in live_ids:
@@ -1875,7 +2286,8 @@ class MainWindow(QMainWindow):
                                        run_id=t.get("run_id") or "")
                 fixed += 1
             elif st == "queued":
-                if url and url in known_urls:
+                _key = self._link_queue_key(url, self._link_task_media_item(t))
+                if _key and _key in known_keys:
                     self._task_upsert_safe(tid, status="cancelled", err="重复排队占位已清理",
                                            why="重复排队占位已清理", finished=now, updated=now,
                                            run_id=t.get("run_id") or "", bump_run=True)
@@ -1961,29 +2373,35 @@ class MainWindow(QMainWindow):
             if limit <= 0:
                 return
             failed = _task_store.load_tasks(limit=200, status="failed")
-            urls = []
-            hints = {}
+            jobs = []
             seen = set()
             for t in failed:
-                if len(urls) >= limit:
+                if len(jobs) >= limit:
                     break
                 if str((t or {}).get("source") or "").strip().lower() != "link":
                     continue
                 u = str((t or {}).get("url") or "").strip()
-                if not u.startswith(("http://", "https://")) or u in seen:
+                if not u.startswith(("http://", "https://")):
                     continue
-                seen.add(u)
-                urls.append(u)
-                hints[u] = t
-            if urls:
+                mi = self._link_task_media_item(t)
+                key = self._link_queue_key(u, mi)
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                job = {"url": u, "task_hint": t}
+                if mi:
+                    job["media_item"] = mi
+                jobs.append(job)
+            if jobs:
                 try:
-                    known = set(self._link_known_urls())
+                    known = self._link_known_keys()
                 except Exception:
                     known = set()
-                fresh = [u for u in urls if u not in known]
+                fresh = [j for j in jobs if self._link_queue_key(j) not in known]
                 if fresh:
-                    self._enqueue_link_urls(fresh, pump=False, task_hints={u: hints.get(u) or {} for u in fresh})
-                    self.set_msg(TF("已自动重新入队 {n} 条上次失败的任务", "{n} previously failed task(s) queued for retry", n=len(fresh)), ok=True)
+                    added = self._enqueue_mixed_jobs(fresh, pump=False)
+                    if added:
+                        self.set_msg(TF("已自动重新入队 {n} 条上次失败的任务", "{n} previously failed task(s) queued for retry", n=added), ok=True)
         except Exception:
             pass
 
@@ -2024,24 +2442,78 @@ class MainWindow(QMainWindow):
     def _enqueue_link_urls(self, urls, pump=True, priority_by_url=None, task_hints=None):
         priority_by_url = priority_by_url or {}
         task_hints = task_hints or {}
-        added = 0
-        queued_sites = []
-        seen_in_call = set()
-        try:
-            known_urls = self._link_known_urls()
-        except Exception:
-            known_urls = set()
+        jobs = []
         for u in urls or []:
             u = str(u or "").strip()
-            if not u or u in seen_in_call:
+            if not u:
                 continue
-            seen_in_call.add(u)
-            if u in known_urls:
-                # 定时任务/目录监控/批量入口重复触发同一链接时不重复排队（start_download 也只过滤输入框）
+            job = {"url": u, "priority": priority_by_url.get(u) or "normal"}
+            if task_hints.get(u):
+                job["task_hint"] = task_hints.get(u)
+            jobs.append(job)
+        return self._enqueue_link_jobs(jobs, pump=pump)
+
+    def _enqueue_mixed_jobs(self, jobs, pump=True, priority_by_key=None, hints_by_key=None):
+        """普通链接走旧入口（保持既有调用/测试桩兼容），含三列表条目时走统一任务入队。"""
+        priority_by_key = priority_by_key or {}
+        hints_by_key = hints_by_key or {}
+        jobs = [j for j in (jobs or []) if isinstance(j, dict)]
+        if not jobs:
+            return 0
+        if all(self._link_item_media(j) is None for j in jobs):
+            urls = []
+            prio = {}
+            hints = {}
+            for j in jobs:
+                u = str(j.get("url") or "").strip()
+                if not u:
+                    continue
+                urls.append(u)
+                k = self._link_queue_key(u, None)
+                if priority_by_key.get(k):
+                    prio[u] = priority_by_key.get(k)
+                elif j.get("priority"):
+                    prio[u] = j.get("priority")
+                if j.get("task_hint"):
+                    hints[u] = j.get("task_hint")
+                elif hints_by_key.get(k):
+                    hints[u] = hints_by_key.get(k)
+            if pump and not prio and not hints:
+                # 与旧调用保持一致（仅传 URL），兼容既有的轻量测试桩/包装
+                return self._enqueue_link_urls(urls)
+            return self._enqueue_link_urls(urls, pump=pump, priority_by_url=prio, task_hints=hints)
+        return self._enqueue_link_jobs(jobs, pump=pump, priority_by_key=priority_by_key,
+                                       hints_by_key=hints_by_key)
+
+    def _enqueue_link_jobs(self, jobs, pump=True, priority_by_key=None, hints_by_key=None):
+        """统一入队入口：普通链接与三列表（视频/音频/背景音乐）单条任务，按队列键去重。"""
+        priority_by_key = priority_by_key or {}
+        hints_by_key = hints_by_key or {}
+        added = 0
+        seen_in_call = set()
+        try:
+            known_keys = self._link_known_keys()
+        except Exception:
+            known_keys = set()
+        for raw in jobs or []:
+            if not isinstance(raw, dict):
                 continue
+            u = str(raw.get("url") or "").strip()
+            if not u.lower().startswith(("http://", "https://")):
+                continue
+            mi = self._link_item_media(raw)
+            key = self._link_queue_key(u, mi)
+            if not key or key in seen_in_call:
+                continue
+            seen_in_call.add(key)
+            if key in known_keys:
+                # 定时任务/目录监控/批量入口重复触发同一链接/条目时不重复排队
+                continue
+            hint = raw.get("task_hint") or hints_by_key.get(key) or {}
+            if not isinstance(hint, dict):
+                hint = {}
             self._link_seq += 1
             seq = self._link_seq
-            hint = task_hints.get(u) or {}
             tid = ("link-%d-%d" % (int(time.time() * 1000), seq))
             if hint.get("id"):
                 tid = str(hint.get("id"))
@@ -2061,22 +2533,36 @@ class MainWindow(QMainWindow):
                     rid = _task_store.new_run_id()
                 except Exception:
                     rid = ""
+            priority = str(raw.get("priority") or priority_by_key.get(key) or "normal")
             item = {"seq": seq, "url": u, "task_id": tid, "run_id": rid,
                     "cancel": threading.Event(), "proc_holder": {}, "site": host,
-                    "priority": str(priority_by_url.get(u) or "normal")}
+                    "priority": priority}
+            if mi:
+                item["media_item"] = dict(mi)
             self._link_queue.append(item)
-            queued_sites.append(host)
+            _lb = str(mi.get("label") or mi.get("list_key") or "").strip() if mi else ""
+            _detail = ("等待下载（%s）" % _lb) if _lb else "等待下载"
             if hint:
-                fields = dict(status="queued", progress=0, bytes=0, updated=now, detail="等待下载")
+                fields = dict(status="queued", progress=0, bytes=0, updated=now, detail=_detail)
             else:
-                fields = dict(source="link", kind="link", url=u, site=host, title=u, status="queued",
-                              progress=0, bytes=0, ts=now, updated=now, attempt=0, detail="等待下载")
+                _base_t = str(raw.get("title") or "").strip()
+                if mi:
+                    _title = (("%s · %s" % (_base_t, _lb)).strip(" ·")
+                              if _base_t else ("%s · %s" % (_lb, u)))
+                else:
+                    _title = u
+                fields = dict(source="link", kind="link", url=u, site=host, title=_title[:240],
+                              status="queued", progress=0, bytes=0, ts=now, updated=now,
+                              attempt=0, detail=_detail)
+            if mi and (not hint or not hint.get("media_sel")):
+                fields["media_sel"] = json.dumps(mi, ensure_ascii=False, separators=(",", ":"))
             if rid:
                 fields["run_id"] = rid
             self._task_upsert_safe(tid, **fields)
             added += 1
             try:
-                self.txt_dl.append(TF("＋ 已加入队列：{u}", "＋ Queued: {u}", u=u))
+                self.txt_dl.append(TF("＋ 已加入队列：{u}", "＋ Queued: {u}",
+                                      u=self._link_queue_display(item)))
             except Exception:
                 pass
         if added:
@@ -2102,7 +2588,7 @@ class MainWindow(QMainWindow):
         item = self._link_queue.pop(0)
         url = item.get("url") or ""
         try:
-            self._sync_persist_queue(remove_url=url)
+            self._sync_persist_queue(remove_key=self._link_queue_key(item))
         except Exception:
             pass
         job = item.get("seq") or 0
@@ -2115,11 +2601,16 @@ class MainWindow(QMainWindow):
         item["proc_holder"] = self.dl_proc_holder
         self.dl_pct = 0.0
         now = time.time()
+        _mi = self._link_item_media(item)
+        _detail = ("正在解析链接（%s）…" % (_mi.get("label") or _mi.get("list_key"))) if _mi else "正在解析链接…"
         self._task_upsert_safe(item.get("task_id") or "", status="downloading", progress=1,
-                               started=now, updated=now, err="", why="", detail="正在解析链接…",
+                               started=now, updated=now, err="", why="", detail=_detail,
                                run_id=item.get("run_id") or "")
         try:
             self.txt_dl.append(TF("链接：{url}", "Link: {url}", url=url))
+            if _mi:
+                self.txt_dl.append(TF("条目：{lb}", "Item: {lb}",
+                                      lb=_mi.get("label") or _mi.get("list_key")))
             self.pb.setValue(0)
             self.lbl_dl.setText(T("正在解析链接…", "Resolving link…"))
             self.lbl_dl.setStyleSheet("color:#6b7280;")
@@ -2129,16 +2620,26 @@ class MainWindow(QMainWindow):
             pass
         self._update_link_queue_ui()
         cfg_snapshot = dict(item.get("cfg") or self.cfg)
+        _selection = dict(_mi) if _mi else None
 
         def worker():
             try:
-                ok, msg, path = core.run_link_download(
-                    url, cfg_snapshot,
-                    on_line=lambda s: self.bridge.sig.emit("dl_line", (job, s)),
-                    on_progress=lambda p: self.bridge.sig.emit("dl_progress", (job, p)),
-                    cancel_event=self.dl_cancel,
-                    proc_holder=self.dl_proc_holder,
-                )
+                if _selection:
+                    ok, msg, path = core.run_media_list_item(
+                        url, _selection, cfg_snapshot,
+                        on_line=lambda s: self.bridge.sig.emit("dl_line", (job, s)),
+                        on_progress=lambda p: self.bridge.sig.emit("dl_progress", (job, p)),
+                        cancel_event=self.dl_cancel,
+                        proc_holder=self.dl_proc_holder,
+                    )
+                else:
+                    ok, msg, path = core.run_link_download(
+                        url, cfg_snapshot,
+                        on_line=lambda s: self.bridge.sig.emit("dl_line", (job, s)),
+                        on_progress=lambda p: self.bridge.sig.emit("dl_progress", (job, p)),
+                        cancel_event=self.dl_cancel,
+                        proc_holder=self.dl_proc_holder,
+                    )
                 self.bridge.sig.emit("dl_done", (job, ok, msg, path))
             except Exception as e:
                 self.bridge.sig.emit("dl_done", (job, False, f"{type(e).__name__}: {e}", ""))
@@ -3249,6 +3750,8 @@ class MainWindow(QMainWindow):
             return
         now = time.time()
         link_urls = []
+        link_jobs = []
+        link_keys = set()
         replace_tids = []
         queued = 0
         bad = 0
@@ -3258,6 +3761,10 @@ class MainWindow(QMainWindow):
             known_urls = set(self._link_known_urls())
         except Exception:
             known_urls = set()
+        try:
+            known_keys = set(self._link_known_keys())
+        except Exception:
+            known_keys = set()
         live_link_tids = set()
         try:
             if getattr(self, "_link_active", None):
@@ -3292,13 +3799,26 @@ class MainWindow(QMainWindow):
                 if str(task.get("source") or "").lower() == "link":
                     u = self._hub_pick_url(r) or str(task.get("url") or "").strip()
                     if u.lower().startswith(("http://", "https://")):
-                        if u in known_urls or u in link_urls:
-                            # 同一链接已在队列/下载/暂挂中：不再重复入队；旧失败占位稍后清理，避免一行变两行
+                        _mi = self._link_task_media_item(task)
+                        _key = self._link_queue_key(u, _mi)
+                        if _mi is None:
+                            _is_dup = (u in known_urls or u in link_urls)
+                        else:
+                            _is_dup = (_key in known_keys or _key in link_keys)
+                        if _is_dup:
+                            # 同一链接/同一条目已在队列/下载/暂挂中：不再重复入队；旧失败占位稍后清理，避免一行变两行
                             replace_tids.extend(_old_failed_ids(r))
                             handled_duplicate += 1
                             continue
-                        known_urls.add(u)
-                        link_urls.append(u)
+                        known_keys.add(_key)
+                        link_keys.add(_key)
+                        if _mi is None:
+                            known_urls.add(u)
+                            link_urls.append(u)
+                        _job = {"url": u}
+                        if _mi:
+                            _job["media_item"] = _mi
+                        link_jobs.append(_job)
                         replace_tids.extend(r.get("task_ids") or ([tid] if tid else []))
                     else:
                         self._task_upsert_safe(tid, detail="缺少来源链接，无法重试", updated=now)
@@ -3323,14 +3843,16 @@ class MainWindow(QMainWindow):
                         replace_tids.extend(_old_failed_ids(r))
                         handled_duplicate += 1
                         continue
+                    known_keys.add(u)
                     known_urls.add(u)
                     link_urls.append(u)
+                    link_jobs.append({"url": u})
+                    link_keys.add(u)
                     replace_tids.extend(r.get("task_ids") or ([tid] if tid else []))
 
-        # 双重去重（调用方已按 known_urls 过滤），并保持原顺序
-        link_urls = list(dict.fromkeys(link_urls))
+        # 双重去重，并保持原顺序
         replace_tids = list(dict.fromkeys([x for x in replace_tids if x]))
-        added = self._enqueue_link_urls(link_urls) if link_urls else 0
+        added = self._enqueue_mixed_jobs(link_jobs) if link_jobs else 0
         if replace_tids and _task_store is not None:
             # 旧失败/重复占位由新排队任务接替，或链接本就在队列中清理掉旧失败行，避免同一 URL 留两行
             try:
@@ -3352,7 +3874,7 @@ class MainWindow(QMainWindow):
         elif blocked_auto:
             # 已经在上方提示“请先开启自动保存”，不再追加误导性的“没有可重试的记录”
             return
-        elif not link_urls:
+        elif not link_jobs:
             QMessageBox.information(self, T("没有可重试的记录", "Nothing to retry"),
                                     T("请先选择状态为失败、取消或跳过，且带来源链接/任务的记录。",
                                       "Select a failed, cancelled or skipped item that has a task or source link."))
@@ -3488,7 +4010,7 @@ class MainWindow(QMainWindow):
                 self._task_upsert_safe(task_id, status="paused", detail="已暂挂，点继续后排队", updated=time.time(),
                                        run_id=it.get("run_id") or "")
                 try:
-                    self._sync_persist_queue(remove_url=it.get("url") or "")
+                    self._sync_persist_queue(remove_key=self._link_queue_key(it))
                 except Exception:
                     pass
                 self._update_link_queue_ui()
@@ -3537,7 +4059,7 @@ class MainWindow(QMainWindow):
                                        finished=now, updated=now, run_id=it.get("run_id") or "",
                                        bump_run=True)
                 try:
-                    self._sync_persist_queue(remove_url=it.get("url") or "")
+                    self._sync_persist_queue(remove_key=self._link_queue_key(it))
                 except Exception:
                     pass
                 self._update_link_queue_ui()
@@ -3549,7 +4071,7 @@ class MainWindow(QMainWindow):
                                    finished=now, updated=now, run_id=pit.get("run_id") or "",
                                    bump_run=True)
             try:
-                self._sync_persist_queue(remove_url=pit.get("url") or "")
+                self._sync_persist_queue(remove_key=self._link_queue_key(pit))
             except Exception:
                 pass
             self._update_link_queue_ui()
@@ -3582,15 +4104,23 @@ class MainWindow(QMainWindow):
         u = self._hub_pick_url(row) or str(task.get("url") or "").strip()
         if not u.lower().startswith(("http://", "https://")):
             return False
-        if u in self._link_known_urls():
-            # 同一链接已经在队列/下载中，不再重复排队；删掉过期的占位任务
+        _mi = self._link_task_media_item(task)
+        if _mi:
+            _dup = self._link_queue_key(u, _mi) in self._link_known_keys()
+        else:
+            _dup = u in self._link_known_urls()
+        if _dup:
+            # 同一链接/同一条目已经在队列/下载中，不再重复排队；删掉过期的占位任务
             if _task_store is not None:
                 try:
                     _task_store.delete_tasks([tid])
                 except Exception:
                     pass
             return True
-        added = self._enqueue_link_urls([u])
+        if _mi:
+            added = self._enqueue_link_jobs([{"url": u, "media_item": _mi}])
+        else:
+            added = self._enqueue_link_urls([u])
         if added:
             if _task_store is not None:
                 try:
@@ -4201,6 +4731,9 @@ class MainWindow(QMainWindow):
                      (T("多链接队列", "Multi-link queue"),
                       T("在「链接下载」粘贴一条或多条链接，按换行或空格分隔，按顺序排队；每条任务可单独取消、重试或查看进度。",
                         "Paste one or more links separated by new lines or spaces on the Link download tab; tasks queue in order and can be cancelled, retried or inspected individually.")),
+                     (T("三列表：视频 / 音频 / 背景音乐", "Three lists: video / audio / background music"),
+                      T("粘贴链接后点「解析三列表」，下方会拆成视频、音频、背景音乐三个独立列表：单击选择（Ctrl/Shift 可多选），双击某条直接下载，或点「下载所选 / 下载全部」。背景音乐是平台单独提供的配乐，不会冒充完整人声；短视频没有独立音轨时，音频列表提供「视频原声（提取音频）」，下载视频后自动抽出完整原声并删除源视频。同一条链接的视频、音频、背景音乐可以分别入队、单独暂停/继续/取消，重启后自动恢复队列。",
+                        "Paste a link and click Parse media lists to split it into separate Video, Audio and Background music lists: click to select (Ctrl/Shift for multiple), double-click to download one item, or use Download selected / Download all. Background music is the separate soundtrack supplied by the platform and is never treated as full voice audio; when a video has no standalone audio track, the Audio list offers Extract audio from video, which downloads the video then extracts the complete soundtrack and removes the source video. Items from the same link queue independently, pause/resume/cancel separately, and survive restarts.")),
                      (T("抖音无水印原片", "Douyin watermark-free original"),
                       T("抖音分享链接可直接保存无水印原片，免登录；复制分享链接时若开启剪贴板识别会自动加入队列。",
                         "Douyin share links save the watermark-free original without login; with clipboard detection on they are queued automatically when copied.")),
@@ -6840,6 +7373,9 @@ class MainWindow(QMainWindow):
             if kind == "record_thumb":
                 self._on_hub_thumb(data)
                 return
+            if kind == "link_lists_done":
+                self._on_link_lists_done(data)
+                return
             if kind == "busy_log":
                 if get_language() == "zh":
                     self.set_msg(f"⏳ {self.busy_text}  {data}", ok=True)
@@ -6922,13 +7458,18 @@ class MainWindow(QMainWindow):
                 tid = act.get("task_id") or ""
                 now = time.time()
                 arid = act.get("run_id") or ""
+                _msg_s = str(msg or "").strip()
+                _was_cancelled = bool(
+                    (self.dl_cancel is not None and self.dl_cancel.is_set())
+                    or _msg_s in ("已取消", "Cancelled", "Canceled", "已取消下载")
+                    or _msg_s.startswith(("已取消", "Cancelled", "Canceled")))
                 if ok:
                     self._task_upsert_safe(tid, status="saved", progress=100, file=str(path or ""),
                                            title=os.path.basename(str(path or "")) or (act.get("url") or ""),
                                            bytes=(os.path.getsize(path) if path and os.path.isfile(path) else 0),
                                            finished=now, updated=now, err="", why="", detail="下载完成",
                                            run_id=arid)
-                elif msg in ("已取消", "Cancelled"):
+                elif _was_cancelled:
                     self._task_upsert_safe(tid, status="cancelled", err="已取消下载", why="已取消下载",
                                            finished=now, updated=now, run_id=arid)
                 else:
@@ -6956,7 +7497,7 @@ class MainWindow(QMainWindow):
                         TF("{name} 已保存\n{p}", "{name} saved\n{p}",
                            name=os.path.basename(str(path or "")) or str(path or ""), p=path),
                         "info")
-                elif msg in ("已取消", "Cancelled"):
+                elif _was_cancelled:
                     self.lbl_dl.setText(T("已取消", "Cancelled"))
                     self.lbl_dl.setStyleSheet("color:#d97706;")
                     self.txt_dl.append(T("已取消下载", "Download cancelled"))

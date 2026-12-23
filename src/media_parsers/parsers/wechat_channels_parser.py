@@ -200,5 +200,8 @@ class WeChatChannelsParser(BaseParser):
     def get_image_list(self):
         return self.data["image_list"]
 
+    def get_audio_role(self):
+        return "bgm"
+
     def get_audio_url(self):
         return self.data["audio_url"]

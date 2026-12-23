@@ -427,7 +427,7 @@ def _looks_like_payload(ext, head):
 
 
 def download_media(result, out_dir, headers=None, proxy="", timeout=20.0, max_items=100,
-                   progress=None, cancel_event=None, ffmpeg_path=""):
+                   progress=None, cancel_event=None, ffmpeg_path="", header_for_url=None):
     """把 fetch_and_extract 的结果下载到 out_dir；返回 (saved_file_list, error)。"""
     try:
         os.makedirs(out_dir, exist_ok=True)
@@ -452,6 +452,13 @@ def download_media(result, out_dir, headers=None, proxy="", timeout=20.0, max_it
         ext = str(it.get("ext") or "jpg").lower()
         if not u:
             continue
+        # 每个媒体条目独立裁剪请求头：解析出的异域 CDN 地址不携带页面站点的 Cookie/Authorization
+        try:
+            item_hdr = header_for_url(u) if callable(header_for_url) else hdr
+        except Exception:
+            item_hdr = hdr
+        if not isinstance(item_hdr, dict):
+            item_hdr = hdr
         tmp = ""
         try:
             suffix = "" if total == 1 else "_%03d" % (idx + 1)
@@ -469,7 +476,7 @@ def download_media(result, out_dir, headers=None, proxy="", timeout=20.0, max_it
                     n += 1
                     fp = "%s_%d%s" % (base, n, ext2)
                 _okp, _errp = hls_repair.repair_hls_to_file(
-                    u, fp, headers=hdr, proxy=proxy, ffmpeg_path=ffmpeg_path, timeout=timeout)
+                    u, fp, headers=item_hdr, proxy=proxy, ffmpeg_path=ffmpeg_path, timeout=timeout)
                 if _okp and os.path.isfile(_okp):
                     saved.append({"file": _okp, "url": u, "type": typ, "bytes": os.path.getsize(_okp)})
                 else:
@@ -480,7 +487,7 @@ def download_media(result, out_dir, headers=None, proxy="", timeout=20.0, max_it
                     except Exception:
                         pass
                 continue
-            data, rh, status = _http_get(u, hdr, proxy, timeout, max_bytes=1024 * 1024 * 1024)
+            data, rh, status = _http_get(u, item_hdr, proxy, timeout, max_bytes=1024 * 1024 * 1024)
             if len(data) < 512:
                 errors.append("第 %d 项过小" % (idx + 1))
                 continue

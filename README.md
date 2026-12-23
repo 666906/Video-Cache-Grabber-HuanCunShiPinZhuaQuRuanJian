@@ -6,17 +6,15 @@
 
 **抖音、B 站、网页视频、复制出来的链接、直播一个软件全包。面对同类工具，最大优势就一句：抓国外网站的视频更稳——别家漏抓、断流、卡证书，我们照样把完整视频带回来。想存哪个开哪个，新手小白打开就能用。**
 
-**当前版本：v5.2.8 正式版（2026-12-23）**
+**当前版本：v5.2.9 正式版（2026-12-23）**
 
-[![Version](https://img.shields.io/badge/version-v5.2.8-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.8)
-[![Release](https://img.shields.io/badge/release-%E6%AD%A3%E5%BC%8F%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.8)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.8)
-[![Tests](https://img.shields.io/badge/tests-1217%20passed-success)](tests/)
+[![Version](https://img.shields.io/badge/version-v5.2.9-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9)
+[![Release](https://img.shields.io/badge/release-%E6%AD%A3%E5%BC%8F%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9)
+[![Tests](https://img.shields.io/badge/tests-1234%20passed-success)](tests/)
 [![License](https://img.shields.io/badge/license-Non--Commercial-red)](LICENSE)
 
-**[⬇ 立即下载 v5.2.8 正式版 便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.8/Video-Cache-Grabber-v5.2.8-Portable.zip)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.8/video-cache-grabber-v5.2.8-source.zip) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
-
-> 想要下载引擎升级版（QuickJS 加速、N_m3u8DL-RE 第二引擎、50 个中文平台解析器兜底）？见 [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) 里的 **v5.2.8 增强版**。
+**[⬇ 立即下载 v5.2.9 正式版 便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9/Video-Cache-Grabber-v5.2.9-Portable.zip)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9/video-cache-grabber-v5.2.9-source.zip) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
 
 > **你负责看视频，剩下的交给它。** 不用学，不用配，不用折腾。
 >
@@ -33,11 +31,12 @@
 - **下完自动处理**：合并声音、转 MP4、提字幕、带封面、压体积、整理文件名，自带 6 套现成方案，直接选。
 - **多账号顺手用**：多个账号的登录状态保存成档案，下载时自动带上。
 - **定时任务单独一页**：一次、每天、每周，设好时间自动下载，不用守着电脑。
-- **帮助能搜**：171 条全功能说明，哪里不会搜哪里，中英文都有。
+- **帮助能搜**：172 条全功能说明，哪里不会搜哪里，中英文都有。
 - **下载失败自动兜底**：HLS / DASH / 直播链接主引擎失败时，自动调用内置 N_m3u8DL-RE 第二引擎重试，不改变任何操作方式。
 - **中文平台链接更全**：内置移植自开源 media-parser 的 50 个平台解析器，常见短视频、音频、图集链接多一层兜底。
+- **视频 / 音频 / 背景音乐分开下**：粘贴链接点「解析三列表」，视频、音频、背景音乐各自成列，想下哪个下哪个；短视频没有独立音轨时，「视频原声」自动从视频里抽出完整人声，绝不用背景音乐冒充；同页条目可分别排队、暂停、取消，重启不丢。
 - **YouTube 等站点更稳**：便携包自带 QuickJS-ng、yt-dlp-ejs 与 curl-cffi，自动处理 JS 挑战与浏览器 TLS 指纹。
-- **真测过再发**：1217 项自动化测试全部通过，真实窗口和虚拟桌面都跑过。
+- **真测过再发**：1234 项自动化测试全部通过，真实窗口和虚拟桌面都跑过。
 
 ## 三步上手
 
@@ -48,7 +47,14 @@
 ## 中文文档
 
 <details>
-<summary><b>更新日志（v5.3.0 增强 / v5.2.8 正式版及历史版本）</b></summary>
+<summary><b>更新日志（v5.2.9 正式版及历史版本）</b></summary>
+
+### v5.2.9 正式版（2026-12-23）
+
+- **视频 / 音频 / 背景音乐三列表**：链接页粘贴后点「解析三列表」，三列分开显示、可多选、可双击单下、可整列下载；背景音乐单独成列，不再把配乐当人声；没有独立音轨时音频列提供「视频原声（提取音频）」，下载后强制抽出完整音轨并删除源视频；同一条链接的多个条目分别排队、分别暂停/继续/取消，重启自动恢复且复用原任务 ID。
+- **审查报告 N1–N9 全清零**：仅音频/视频原声不再误下背景音乐；下载历史改到后处理完成之后写入，不再产生指向旧文件的幽灵记录；平台 Cookie/Authorization 不再发给异域 CDN（含 alt_media 与重定向）；诊断页如实显示 N_m3u8DL-RE 与解析器导入错误；单个解析器模块依赖缺失不再拖垮全部 50 个平台；NMRE 空闲超时残片不再误报成功；大文件确认目录扫描统一节流；无扩展名签名 HLS 与未知直播流启用安全看护；兜底命名遵守命名模板、图集图片跳过后处理。
+- **二轮加固**：共享托管域（github.io / vercel.app / pages.dev 等）跨子域绝不共享登录态，https→http 重定向剥离凭据；超长签名 URL 的 media_sel 不再被截断为非法 JSON；取消活动链接任务正确标为已取消；升级为 v5.2.9，内置下载引擎 5.3.0 合并为正式版能力。
+- **验证**：全量 pytest **1234 passed, 10 skipped, 342 subtests passed**；新增 17 项审查修复回归与 v5.2.9 离屏 GUI 三列表全链路检查；v524/v527/v528 旧离屏 GUI 回归全部通过。
 
 ### v5.3.0 下载引擎增强（基于 v5.2.8，2026-12-23）
 

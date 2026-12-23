@@ -116,6 +116,9 @@ class KwaiyingParser(BaseParser):
             "avatar": avatar,
         }
 
+    def get_audio_role(self):
+        return "bgm"
+
     def get_audio_url(self):
         """提取音频地址。"""
         music = self.resource_data.get("music") or {}

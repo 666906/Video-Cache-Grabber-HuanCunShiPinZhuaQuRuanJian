@@ -343,7 +343,7 @@ def _norm_item(raw, default_title=""):
     url = str(raw.get("url") or raw.get("link") or raw.get("链接") or "").strip()
     if not re.match(r"^https?://", url, re.I):
         return None
-    return {
+    item = {
         "url": url[:4096],
         "title": str(raw.get("title") or raw.get("标题") or default_title or "").strip()[:240],
         "priority": normalize_priority(raw.get("priority") or raw.get("优先级") or "normal"),
@@ -351,6 +351,25 @@ def _norm_item(raw, default_title=""):
         "format": str(raw.get("format") or raw.get("格式") or "").strip()[:32],
         "profile": str(raw.get("profile") or raw.get("account") or raw.get("账号") or "").strip()[:64],
     }
+    mi = raw.get("media_item")
+    if isinstance(mi, dict):
+        lk = str(mi.get("list_key") or "").strip()
+        mu = str(mi.get("url") or "").strip()
+        if lk in ("video", "audio", "bgm") and re.match(r"^https?://", mu, re.I):
+            try:
+                idx = int(mi.get("index", 0))
+            except Exception:
+                idx = 0
+            item["media_item"] = {
+                "list_key": lk,
+                "index": max(0, idx),
+                "url": mu[:4096],
+                "kind": str(mi.get("kind") or ("video" if lk == "video" else "audio"))[:16],
+                "role": str(mi.get("role") or lk)[:16],
+                "extract_audio": bool(mi.get("extract_audio")),
+                "label": str(mi.get("label") or "")[:120],
+            }
+    return item
 
 
 def import_links_file(path, limit=10000):

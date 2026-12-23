@@ -29,6 +29,7 @@ import subprocess
 import threading
 import time
 import urllib.parse
+import urllib.request
 
 try:
     import ytdlp_runtime as _ytdlp_runtime
@@ -114,6 +115,112 @@ def media_kind(url, content_type=""):
 
 def is_hls_or_dash_url(url, content_type=""):
     return bool(media_kind(url, content_type))
+
+
+_REDIRECT_STRIP_HEADERS = frozenset((
+    "cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token",
+    "x-csrf-token", "x-xsrf-token", "x-session-id",
+))
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """跨站/降级重定向时剥离 Cookie/Authorization 等凭据，避免流地址 302 到异域 CDN 时泄露。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        try:
+            old_u = urllib.parse.urlparse(req.full_url)
+            new_u = urllib.parse.urlparse(new.full_url or newurl)
+            old_host = (old_u.hostname or "").lower().strip(".")
+            new_host = (new_u.hostname or "").lower().strip(".")
+            downgrade = (old_u.scheme.lower() == "https" and new_u.scheme.lower() != "https")
+            if old_host != new_host or downgrade:
+                for store in (new.headers, new.unredirected_hdrs):
+                    for name in list(store.keys()):
+                        if str(name).strip().lower() in _REDIRECT_STRIP_HEADERS:
+                            store.pop(name, None)
+        except Exception:
+            pass
+        return new
+
+
+def _build_safe_opener(proxy=""):
+    pxy = str(proxy or "").strip()
+    if pxy.lower().startswith(("http://", "https://")):
+        ph = urllib.request.ProxyHandler({"http": pxy, "https": pxy})
+    else:
+        ph = urllib.request.ProxyHandler({})
+    return urllib.request.build_opener(ph, _SafeRedirectHandler())
+
+
+def _url_looks_manifest_path(url):
+    """仅看路径是否可能指向 HLS/DASH（无扩展名签名地址返回 False 之外的未知，不直接拒绝）。"""
+    try:
+        path = urllib.parse.urlparse(str(url or "").strip()).path.lower()
+    except Exception:
+        return False
+    return any(tok in path for tok in ("stream", "m3u8", "manifest", "playlist", "master", ".mpd"))
+
+
+def probe_media_kind(url, headers=None, proxy="", timeout=6.0):
+    """对无扩展名签名地址做一次轻量嗅探，返回 ``"hls"`` / ``"dash"`` / ``""``。
+
+    只读取响应头与前 4 KB（带 Range），用于识别 ``/stream?token=...`` 这类地址。
+    """
+    kind = media_kind(url)
+    if kind:
+        return kind
+    import urllib.request
+    s = str(url or "").strip()
+    if not s.lower().startswith(("http://", "https://")):
+        return ""
+    hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                         "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"}
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            name = clean_header_value(k)
+            low = name.lower()
+            if not name or low in _SKIP_HEADERS or low == "accept-encoding":
+                continue
+            val = clean_header_value(v)
+            if val:
+                hdr[name] = val
+    hdr["Accept-Encoding"] = "identity"
+    hdr["Range"] = "bytes=0-4095"
+    try:
+        opener = _build_safe_opener(proxy)
+        req = urllib.request.Request(s, headers=hdr)
+        with opener.open(req, timeout=float(timeout or 6.0)) as resp:
+            ctype = ""
+            try:
+                ctype = str(resp.headers.get("Content-Type") or "")
+            except Exception:
+                pass
+            kind = media_kind(s, ctype)
+            if kind:
+                return kind
+            try:
+                data = resp.read(4096)
+            except Exception:
+                data = b""
+        low = data.decode("utf-8", "replace").lstrip("\ufeff \t\r\n").lower()
+        if low.startswith("#extm3u"):
+            return "hls"
+        if "<mpd" in low[:2048] or (low.startswith("<?xml") and "<mpd" in low[:2048]):
+            return "dash"
+    except Exception:
+        return ""
+    return ""
+
+
+def detect_media_kind(url, headers=None, proxy="", timeout=6.0, content_type=""):
+    """扩展名/Content-Type 优先；无法判断时再对地址做一次轻量内容嗅探。"""
+    kind = media_kind(url, content_type)
+    if kind:
+        return kind
+    return probe_media_kind(url, headers=headers, proxy=proxy, timeout=timeout)
 
 
 def format_hms(seconds):
@@ -384,6 +491,9 @@ def run_command(cmd, cwd=None, cancel_check=None, timeout=None, on_line=None,
     _last_growth = time.monotonic()
     _last_size = -1
     _last_size_check = 0.0
+    # 大文件确认与空闲监测共用同一份目录体积结果；统一节流，避免每 0.15s 全目录 os.walk。
+    _last_confirm_check = 0.0
+    _size_scan_interval = 0.5
     while proc.poll() is None:
         if cancel_check is not None:
             try:
@@ -401,25 +511,29 @@ def run_command(cmd, cwd=None, cancel_check=None, timeout=None, on_line=None,
                     break
             except Exception:
                 pass
-        if _thr > 0 and not confirmed and large_confirm is not None:
-            _cur = _dir_size(work_dirs)
-            if _cur >= _thr:
-                try:
-                    _allow, _why = large_confirm(proc, _cur)
-                except Exception:
-                    _allow, _why = True, ""
-                if _allow:
-                    confirmed = True
-                else:
-                    declined = True
-                    decline_err = str(_why or "用户取消下载")
-                    _kill(proc)
-                    break
-        if _idle_limit > 0 and work_dirs:
-            _now_m = time.monotonic()
-            if (_now_m - _last_size_check) >= 0.5:
+        _now_m = time.monotonic()
+        _need_confirm = (_thr > 0 and not confirmed and large_confirm is not None
+                         and (_now_m - _last_confirm_check) >= _size_scan_interval)
+        _need_idle = (_idle_limit > 0 and bool(work_dirs)
+                      and (_now_m - _last_size_check) >= _size_scan_interval)
+        if _need_confirm or _need_idle:
+            _cur_sz = _dir_size(work_dirs)
+            if _need_confirm:
+                _last_confirm_check = _now_m
+                if _cur_sz >= _thr:
+                    try:
+                        _allow, _why = large_confirm(proc, _cur_sz)
+                    except Exception:
+                        _allow, _why = True, ""
+                    if _allow:
+                        confirmed = True
+                    else:
+                        declined = True
+                        decline_err = str(_why or "用户取消下载")
+                        _kill(proc)
+                        break
+            if _need_idle:
                 _last_size_check = _now_m
-                _cur_sz = _dir_size(work_dirs)
                 if _cur_sz > _last_size:
                     _last_size = _cur_sz
                     _last_growth = _now_m
@@ -511,9 +625,8 @@ def download(url, save_dir, save_name="", headers=None, proxy="", ffmpeg_path=""
                       confirm_threshold=confirm_threshold,
                       work_dirs=[save_dir, use_tmp], idle_timeout=idle_timeout)
     if res.get("idle_stopped"):
-        fp = find_output_file(save_dir, save_name=save_name)
-        if fp:
-            return True, fp, ""
+        # 空闲超时说明下载被强制中断，残留的 16 字节/截断残片绝不是成功成品；
+        # 由调用方决定是否清理临时文件，绝不在这里误报成功。
         return False, "", "N_m3u8DL-RE 长时间没有新数据（空闲超时）"
     if not res.get("ok"):
         return False, "", str(res.get("err") or "N_m3u8DL-RE 下载失败")
@@ -542,12 +655,7 @@ def fetch_manifest_text(url, headers=None, proxy="", timeout=10.0, max_bytes=512
                 hdr[name] = val
     hdr["Accept-Encoding"] = "identity"
     try:
-        pxy = str(proxy or "").strip()
-        if pxy.lower().startswith(("http://", "https://")):
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": pxy, "https": pxy}))
-        else:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener = _build_safe_opener(proxy)
         req = urllib.request.Request(s, headers=hdr)
         with opener.open(req, timeout=float(timeout or 10.0)) as resp:
             data = resp.read(int(max_bytes))
@@ -559,6 +667,8 @@ def fetch_manifest_text(url, headers=None, proxy="", timeout=10.0, max_bytes=512
 def manifest_is_live(url, headers=None, proxy="", timeout=8.0):
     """经清单内容判断是否直播流：返回 True/False，无法判断返回 None。"""
     kind = media_kind(url)
+    if not kind:
+        kind = probe_media_kind(url, headers=headers, proxy=proxy, timeout=min(6.0, float(timeout or 6.0)))
     if not kind:
         return None
     text = fetch_manifest_text(url, headers=headers, proxy=proxy, timeout=timeout)

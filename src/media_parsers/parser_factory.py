@@ -9,6 +9,7 @@ from media_parsers.base_parser import BaseParser
 class ParserFactory:
     platform_to_parser: Dict[str, Type[BaseParser]] = {}
     _discovered = False
+    _discover_errors = []
     _lock = threading.Lock()
 
     @classmethod
@@ -18,17 +19,36 @@ class ParserFactory:
 
     @classmethod
     def _discover(cls):
-        """自动扫描并载入 media_parsers.parsers 下的所有解析器模块（线程安全）。"""
+        """自动扫描并载入 media_parsers.parsers 下的所有解析器模块（线程安全）。
+
+        单个平台模块缺少可选依赖（bs4 / pycryptodome / py_mini_racer 等）时只跳过该模块并
+        记录原因，绝不拖垮其余平台；扫描结果只做一次，失败原因通过 discovery_errors() 暴露。
+        """
         if cls._discovered:
             return
         with cls._lock:
             if cls._discovered:
                 return
             package = _parsers_pkg
-            for _, module_name, _ in pkgutil.iter_modules(package.__path__):
-                if module_name != "base_parser" and not module_name.startswith("_"):
+            errors = []
+            mods = sorted(
+                (module_name for _, module_name, _ in pkgutil.iter_modules(package.__path__)
+                 if module_name != "base_parser" and not module_name.startswith("_"))
+            )
+            for module_name in mods:
+                try:
                     importlib.import_module(f"media_parsers.parsers.{module_name}")
+                except Exception as exc:
+                    errors.append("%s: %s: %s" % (
+                        module_name, type(exc).__name__, str(exc)[:160] or "导入失败"))
+            cls._discover_errors = errors
             cls._discovered = True
+
+    @classmethod
+    def discovery_errors(cls):
+        """返回本次扫描中导入失败的模块及原因列表（副本）。"""
+        cls._discover()
+        return list(cls._discover_errors)
 
     @classmethod
     def get_parser_class(cls, platform: str):

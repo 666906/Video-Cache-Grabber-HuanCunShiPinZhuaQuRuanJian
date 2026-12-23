@@ -43,6 +43,8 @@ _UA_DEFAULT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 _loaded = False
 _import_error = ""
+_platform_errors = []
+_last_platform_error = ""
 _mod = None
 
 
@@ -79,16 +81,65 @@ def last_import_error() -> str:
     return _import_error
 
 
+def _refresh_platform_errors(factory):
+    """读取解析器工厂的单模块发现错误（兼容无该接口的测试桩）。"""
+    global _platform_errors, _last_platform_error
+    _platform_errors = []
+    _last_platform_error = ""
+    try:
+        fn = getattr(factory, "discovery_errors", None)
+        if callable(fn):
+            errs = fn()
+            if isinstance(errs, (list, tuple)):
+                _platform_errors = [str(x) for x in errs if str(x).strip()]
+    except Exception as e:
+        _last_platform_error = "%s: %s" % (type(e).__name__, e)
+
+
 def platform_count() -> int:
     """已注册的平台解析器数量（会触发一次解析器扫描，诊断用）。"""
+    global _last_platform_error
     m = _load()
     if not m:
         return 0
     try:
-        m["ParserFactory"]._discover()
-        return len(m["ParserFactory"].platform_to_parser)
-    except Exception:
+        factory = m["ParserFactory"]
+        factory._discover()
+        _refresh_platform_errors(factory)
+        return len(factory.platform_to_parser)
+    except Exception as e:
+        _last_platform_error = repr(e)[:300]
         return 0
+
+
+def platform_errors() -> list:
+    """返回解析器扫描时单个模块导入失败的原因列表。"""
+    m = _load()
+    if not m:
+        return []
+    try:
+        factory = m["ParserFactory"]
+        factory._discover()
+        _refresh_platform_errors(factory)
+    except Exception as e:
+        global _last_platform_error
+        _last_platform_error = repr(e)[:300]
+    return list(_platform_errors)
+
+
+def last_platform_error() -> str:
+    """返回平台解析器整体发现失败原因（单模块失败用 platform_errors()）。"""
+    if not _loaded:
+        _load()
+    if _import_error:
+        return _import_error
+    if not _platform_errors and not _last_platform_error:
+        platform_count()
+    if _last_platform_error:
+        return _last_platform_error
+    if _platform_errors:
+        return "；".join(_platform_errors[:3])
+    return ""
 
 
 def detect_platform(url: str) -> str:
@@ -208,7 +259,7 @@ def parse_url(url, *, proxy="", cookie="", timeout=25.0):
     res = {
         "ok": False, "skipped": False, "error": "", "platform": "",
         "resolved_url": "", "title": "", "desc": "", "video_url": "",
-        "video_list": [], "audio_url": "", "image_list": [], "cover_url": "",
+        "video_list": [], "audio_url": "", "audio_role": "", "image_list": [], "cover_url": "",
         "author": None, "author_name": "", "subtitles": None,
         "is_preview": False, "full_duration": None,
     }
@@ -255,7 +306,23 @@ def parse_url(url, *, proxy="", cookie="", timeout=25.0):
                     return res
                 res["platform"] = platform2
                 res["resolved_url"] = redirect_url
-                parser = ParserFactory.create_parser(platform2, UrlParser.extract_video_address(redirect_url))
+                try:
+                    parser = ParserFactory.create_parser(
+                        platform2, UrlParser.extract_video_address(redirect_url))
+                except ValueError as _ce:
+                    # 平台模块因缺少可选依赖（bs4 / pycryptodome / py_mini_racer 等）导入失败时，
+                    # 工厂只会报“不支持的平台”；这里把真实的模块导入原因透出给用户和诊断页。
+                    _derr = []
+                    try:
+                        _fn = getattr(ParserFactory, "discovery_errors", None)
+                        if callable(_fn):
+                            _derr = [str(x) for x in (_fn() or []) if str(x).strip()]
+                    except Exception:
+                        _derr = []
+                    if _derr and "不支持的平台" in str(_ce):
+                        res["error"] = "平台解析器模块加载失败：" + "；".join(_derr[:3])[:300]
+                        return res
+                    raise
                 attempt.check()
                 # 小红书 Cookie 校验偶发失败，沿用上游重试 3 次
                 attempts = 3 if platform2 == "小红书" else 1
@@ -270,6 +337,7 @@ def parse_url(url, *, proxy="", cookie="", timeout=25.0):
                         "author": _safe_call(parser.get_author_info, None),
                         "image_list": _safe_call(getattr(parser, "get_image_list", None), []),
                         "audio_url": _safe_call(getattr(parser, "get_audio_url", None), None),
+                        "audio_role": _safe_call(getattr(parser, "get_audio_role", None), ""),
                         "subtitles": _safe_call(getattr(parser, "get_subtitles", None), None),
                         "is_preview": _safe_call(lambda: getattr(parser, "is_preview", False), False),
                         "full_duration": _safe_call(lambda: getattr(parser, "full_duration", None), None),
@@ -303,7 +371,10 @@ def parse_url(url, *, proxy="", cookie="", timeout=25.0):
                     "title": title, "desc": desc,
                     "video_url": primary or (vids[0] if vids else ""),
                     "video_list": vids,
-                    "audio_url": audio, "image_list": imgs,
+                    "audio_url": audio,
+                    "audio_role": infer_audio_role(res.get("platform", ""),
+                                                   data.get("audio_role"), bool(vids or imgs)),
+                    "image_list": imgs,
                     "cover_url": _https(data.get("cover_url")),
                     "author": data.get("author"),
                     "author_name": author_name(data.get("author")),
@@ -345,42 +416,118 @@ def _humanize_parse_error(e):
     return "解析失败：%s" % (msg[:160] or type(e).__name__)
 
 
-def plan_items(parsed, *, prefer_audio=False):
-    """从解析结果中规划下载条目：视频（一个或多个）优先，其次音频，最后图片。
+# 这些平台的 audio_url 是视频配乐/原声 BGM，不是视频里完整的对白/解说音轨。
+_BGM_PLATFORMS = frozenset({"抖音", "快手", "视频号", "微信视频号", "剪映", "快影", "快手影记"})
 
-    ``prefer_audio=True``（用户把「清晰度上限」设成“仅音频”时）：
-    平台若给了独立音轨，只下一份音频，不再下载整段视频；没有独立音轨时仍下视频，
-    由后处理的「仅提取音频」抽出音轨，结果一致但会多耗流量。
-    """
-    if not isinstance(parsed, dict) or not parsed.get("ok"):
-        return []
-    items = []
-    seen = set()
-    if prefer_audio:
-        _a = _first_str(parsed.get("audio_url"))
-        if _a and re.match(r"^https?://", _a, re.I):
-            return [{"url": _a, "kind": "audio"}]
+
+def infer_audio_role(platform, explicit="", has_visual=False) -> str:
+    """返回 audio_url 的语义：``"bgm"``（背景音乐/配乐）或 ``"audio"``（独立主音频）。"""
+    r = str(explicit or "").strip().lower()
+    if r in ("bgm", "audio"):
+        return r
+    if str(platform or "").strip() in _BGM_PLATFORMS and has_visual:
+        return "bgm"
+    return "audio"
+
+
+def _ordered_video_urls(parsed):
     vids = []
     for u in list(parsed.get("video_list") or []) + [parsed.get("video_url") or ""]:
         if isinstance(u, str) and re.match(r"^https?://", u.strip(), re.I):
             u = u.strip()
             if u not in vids:
                 vids.append(u)
-    if vids:
-        # 保持原顺序：video_url 优先
-        primary = _first_str(parsed.get("video_url"))
-        ordered = ([primary] if primary else []) + [u for u in vids if u != primary]
-        for u in ordered:
-            if u not in seen:
-                seen.add(u)
-                items.append({"url": u, "kind": "video"})
+    primary = _first_str(parsed.get("video_url"))
+    if primary and primary in vids:
+        vids = [primary] + [u for u in vids if u != primary]
+    return vids
+
+
+def media_lists(parsed):
+    """把解析结果拆成三个可独立下载的列表：视频 / 音频 / 背景音乐。
+
+    - 视频：平台返回的全部视频流（已按主视频优先去重）；
+    - 音频：独立主音频（音乐/公众号语音等）；若平台只给背景音乐且视频自带完整人声，
+      则提供一个“视频原声（从视频提取）”条目，下载视频后强制抽出完整音轨；
+    - 背景音乐：抖音/快手/视频号等平台单独返回的 BGM/配乐直链，绝不冒充完整音频。
+    每个条目带 ``list_key`` 与列表内 ``index``，供界面选择后精确重下。
+    """
+    empty = {"video": [], "audio": [], "bgm": []}
+    if not isinstance(parsed, dict) or not parsed.get("ok"):
+        return empty
+    vids = _ordered_video_urls(parsed)
+    audio = _first_str(parsed.get("audio_url"))
+    if audio and not re.match(r"^https?://", audio, re.I):
+        audio = ""
+    imgs = _norm_image_list(parsed.get("image_list"))
+    role = infer_audio_role(parsed.get("platform", ""), parsed.get("audio_role"),
+                            bool(vids or imgs))
+    video_items = [
+        {"url": u, "kind": "video", "role": "video", "list_key": "video", "index": i,
+         "label": "视频 %d" % (i + 1)}
+        for i, u in enumerate(vids)
+    ]
+    audio_items = []
+    bgm_items = []
+    if audio:
+        if role == "bgm":
+            bgm_items.append({"url": audio, "kind": "audio", "role": "bgm", "list_key": "bgm",
+                              "index": 0, "label": "背景音乐"})
+        else:
+            audio_items.append({"url": audio, "kind": "audio", "role": "audio", "list_key": "audio",
+                                "index": 0, "label": "音频"})
+    # 没有独立完整音轨、但有视频时，提供“视频原声”下载：先下视频再强制抽取完整音轨，
+    # 避免把配乐当人声、也避免出现无法单独下音频的情况。
+    if vids and (role == "bgm" or not audio):
+        audio_items.append({"url": vids[0], "kind": "video", "role": "audio",
+                            "extract_audio": True, "list_key": "audio",
+                            "index": len(audio_items), "label": "视频原声（提取音频）"})
+    return {"video": video_items, "audio": audio_items, "bgm": bgm_items}
+
+
+def plan_items(parsed, *, prefer_audio=False):
+    """从解析结果中规划下载条目：视频优先，其次音频，最后图片。
+
+    ``prefer_audio=True``（用户把「清晰度上限」设成“仅音频”时）：
+    - 平台给了独立主音频时只下一份音频；
+    - 抖音/快手/视频号等只有 BGM 的视频，绝不再把 BGM 当完整音频返回，
+      而是下载视频并标记 ``extract_audio=True``，由后处理强制抽出完整原声；
+    - 仅图片+BGM 且无视频时，BGM 是唯一音频，才作为退路返回。
+    """
+    if not isinstance(parsed, dict) or not parsed.get("ok"):
+        return []
+    def _plan_item(it):
+        d = {"url": it["url"], "kind": it.get("kind") or "video"}
+        if it.get("extract_audio"):
+            d["extract_audio"] = True
+        return d
+
+    lists = media_lists(parsed)
+    if prefer_audio:
+        for it in lists["audio"]:
+            if it.get("role") == "audio" and not it.get("extract_audio"):
+                return [_plan_item(it)]
+        for it in lists["audio"]:
+            if it.get("extract_audio"):
+                return [_plan_item(it)]
+        if lists["bgm"]:
+            return [_plan_item(lists["bgm"][0])]
+        if lists["video"]:
+            return [_plan_item(lists["video"][0])]
+    s = set()
+    items = []
+    if lists["video"]:
+        for it in lists["video"]:
+            if it["url"] not in s:
+                s.add(it["url"])
+                items.append(_plan_item(it))
         return items
     audio = _first_str(parsed.get("audio_url"))
     if audio and re.match(r"^https?://", audio, re.I):
         return [{"url": audio, "kind": "audio"}]
     for u in _norm_image_list(parsed.get("image_list")):
-        if u not in seen:
-            seen.add(u)
+        if u not in s:
+            s.add(u)
             items.append({"url": u, "kind": "image"})
     return items
 
@@ -663,12 +810,16 @@ def download_media_item(url, save_dir, save_name, *, kind="video", headers=None,
     is_stream = False
     if _nmre_engine is not None:
         try:
-            is_stream = bool(_nmre_engine.is_hls_or_dash_url(url))
+            fn = getattr(_nmre_engine, "detect_media_kind", None)
+            if callable(fn):
+                is_stream = bool(fn(url, headers=headers, proxy=proxy))
+            else:
+                is_stream = bool(_nmre_engine.is_hls_or_dash_url(url))
         except Exception:
             is_stream = False
     if is_stream:
         if not nmre_path or not ffmpeg_path:
-            return False, "", "缺少 N_m3u8DL-RE 或 ffmpeg，无法下载 HLS/DASH 流"
+            return False, "", "该地址返回流媒体播放列表，需要 N_m3u8DL-RE 处理"
         if not tmp_dir:
             tmp_dir = os.path.join(save_dir, "nmre_tmp")
         try:

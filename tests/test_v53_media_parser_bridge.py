@@ -482,9 +482,10 @@ def test_core_link_fallback_success_history_collision_and_postprocess(monkeypatc
     assert any(x.startswith("FILE:" + fp) for x in lines)
     assert prog and prog[-1] == 100.0
     assert fb.calls["parse"][0][1]["cookie"] == "sid=1"
-    # 下载时带 Referer + Cookie
+    # 跨域 CDN：保留 Referer，但平台 Cookie 绝不能转发到异域媒体地址
     _, _, kw = fb.calls["download"][0]
-    assert kw["headers"]["Cookie"] == "sid=1"
+    assert "Cookie" not in kw["headers"]
+    assert "Authorization" not in kw["headers"]
     assert kw["headers"]["Referer"].startswith("https://www.xiaohongshu.com/")
     hist = [json.loads(l) for l in open(core.HISTORY_FILE, encoding="utf-8") if l.strip()]
     assert hist and hist[-1]["file"] == fp and hist[-1]["site"] == "小红书"

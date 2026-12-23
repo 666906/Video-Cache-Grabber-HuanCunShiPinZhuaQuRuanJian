@@ -108,7 +108,7 @@ def _events():
 # 1. 默认开关 / 配置 / 持久化
 # ======================================================================
 def test_v47_defaults_flags_config_and_validation():
-    assert core.APP_VERSION == "5.2.8"
+    assert core.APP_VERSION == "5.2.9"
     flags = core.DEFAULT_FEATURE_FLAGS
     for name in ("capture_history", "desktop_notifications", "page_deep_sniff"):
         assert flags.get(name) is True

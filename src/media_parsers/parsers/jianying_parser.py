@@ -265,6 +265,9 @@ class JianyingParser(BaseParser):
             "description": author.get("description") or "",
         }
 
+    def get_audio_role(self):
+        return "bgm"
+
     def get_audio_url(self):
         return ((self.template.get("music_info") or {}).get("play_url"))
 
