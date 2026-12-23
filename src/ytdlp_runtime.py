@@ -82,12 +82,16 @@ def _candidate_runtime_dirs(runtime_dir=None, engine_dir=None):
             cands.append(parent)
         cands.append(os.path.join(origin, "runtime"))
         cands.append(origin)
-    try:
-        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
-        if exe_dir and exe_dir not in ("/", "\\"):
-            cands.append(exe_dir)
-    except Exception:
-        pass
+    # 仅当调用方没有显式指定 runtime_dir / engine_dir 时，才把解释器所在目录
+    # 作为兜底候选。否则便携版自带 runtime\python.exe 的真实随包二进制会污染
+    # 显式目录探测（测试里传入空 tmp_path 仍找到 qjs / N_m3u8DL-RE）。
+    if not runtime_dir and not engine_dir:
+        try:
+            exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+            if exe_dir and exe_dir not in ("/", "\\"):
+                cands.append(exe_dir)
+        except Exception:
+            pass
     out = []
     seen = set()
     for d in cands:

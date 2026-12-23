@@ -3,6 +3,7 @@
 
 import json
 import os
+import sys
 
 import pytest
 
@@ -24,6 +25,16 @@ def _clean_env(monkeypatch):
 def test_find_js_runtime_none_when_runtime_empty(tmp_path):
     assert rt.find_js_runtime(runtime_dir=str(tmp_path)) == ("", "")
     assert rt.js_runtime_args(runtime_dir=str(tmp_path)) == []
+
+
+def test_explicit_runtime_dir_does_not_leak_interpreter_sibling(tmp_path):
+    """便携版 runtime\\python.exe 旁边就是真实随包组件，显式目录探测不能被它污染。"""
+    exe_dir = os.path.normcase(os.path.abspath(os.path.dirname(sys.executable)))
+    explicit = [os.path.normcase(p) for p in rt.candidate_runtime_dirs(runtime_dir=str(tmp_path))]
+    assert exe_dir not in explicit
+    implicit = [os.path.normcase(p) for p in rt.candidate_runtime_dirs()]
+    if exe_dir not in ("/", "\\"):
+        assert exe_dir in implicit
 
 
 def test_find_js_runtime_quickjs_preferred_and_full_exe_path(tmp_path):
