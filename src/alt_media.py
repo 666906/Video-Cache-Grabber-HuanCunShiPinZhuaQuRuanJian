@@ -21,6 +21,8 @@ import re
 import urllib.parse
 import urllib.request
 
+import safe_headers
+
 _VIDEO_EXT = ("mp4", "m3u8", "webm", "flv", "mov", "m4v", "ts", "mkv")
 _AUDIO_EXT = ("mp3", "m4a", "aac", "flac", "wav", "ogg", "opus")
 _IMAGE_EXT = ("jpg", "jpeg", "png", "webp", "gif", "avif", "bmp")
@@ -326,39 +328,17 @@ def extract_media_from_html(html_text, base_url="", preferred=""):
     return {"title": title, "kind": kind, "items": items, "preferred": pref}
 
 
-_ALT_REDIRECT_STRIP_HEADERS = frozenset((
-    "cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token",
-    "x-csrf-token", "x-xsrf-token", "x-session-id",
-))
-
-
 class _SafeAltRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """跨站/HTTPS→HTTP 降级重定向时剥离 Cookie/Authorization 等凭据（R1）。"""
+    """跨源/跨端口/降级重定向时只保留安全头白名单，任意自定义认证头一并剥离（R1/R3）。"""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is None:
             return None
-        def _org(u):
-            su = urllib.parse.urlsplit(str(u or ""))
-            sc = (su.scheme or "").lower()
-            ho = (su.hostname or "").lower().strip(".")
-            try:
-                po = su.port
-            except Exception:
-                po = None
-            if po is None:
-                po = 443 if sc == "https" else (80 if sc == "http" else None)
-            return sc, ho, po
         try:
-            old_o = _org(req.full_url)
-            new_o = _org(new.full_url or newurl)
-            downgrade = (old_o[0] == "https" and new_o[0] != "https")
-            if old_o != new_o or downgrade:
+            if safe_headers.redirect_requires_header_strip(req.full_url, new.full_url or newurl):
                 for store in (new.headers, new.unredirected_hdrs):
-                    for name in list(store.keys()):
-                        if str(name).strip().lower() in _ALT_REDIRECT_STRIP_HEADERS:
-                            store.pop(name, None)
+                    safe_headers.strip_unsafe_headers_in_place(store)
         except Exception:
             pass
         return new

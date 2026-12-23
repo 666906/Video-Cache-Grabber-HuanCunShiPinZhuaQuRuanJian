@@ -1,5 +1,15 @@
 # Changelog
 
+## v5.2.9 增强版 修订（2026-12-23）
+
+> 基于已发布的 v5.2.9 增强版（commit `da77237`）修复三次审查报告 M1 / R3 / L1b 全部缺陷；界面版本号仍为 v5.2.9（下载引擎 5.3.0），不改变操作方式。
+
+- **M1（中）无扩展名签名 HLS/DASH 识别回归**：`_url_looks_manifest_path()` 改为路径分词 + 查询参数识别，覆盖 `/hls/abc?token=...`、`/vod/abc`、`/v/abc?format=m3u8`、`/dash/...`、`/live/...` 等；同时 `media_parser_bridge.download_media_item()` 增加响应驱动兜底，直连首次 GET 发现播放列表 Content-Type 或 `#EXTM3U`/`<MPD` 正文时自动转交 NMRE；普通无扩展名直链仍只发 1 次 GET。
+- **R3（中/低）跨源白名单**：新增 `src/safe_headers.py`，统一按「同源保留、跨源/跨端口/HTTPS→HTTP 降级仅保留安全头」策略处理；NMRE、alt_media、app_core 跨站媒体头、browser_worker、hls_repair 全部接入；`media_parser_bridge._download_direct()` 改用自定义 `requests.Session`，跨端口重定向不再把 `X-API-Key`、`X-Weibo-Token`、`X-Custom-Auth` 等自定义认证头带给目标。
+- **L1b（低）录制成品边界**：`recorded_output_usable()` 去掉「ftyp + 全零填充 ≥32KB」兼容分支；`_mp4_top_level_types()` 只收录边界完整的顶层盒，截断 mdat 不再算有效；存在 ffprobe 时追加流校验；`download()` 开始前记录旧文件快照，仅接受本次运行新出现或体积增长的文件，预置同名旧文件不再误报成功。
+- **验证**：全量 pytest **1253 passed, 10 skipped, 342 subtests passed**；新增 `tests/test_v531_review_fixes.py` 8 项定向回归；v510/v520/v523/v524/v525/v526/v527/v528/v529 离屏 GUI 虚拟桌面检查全部通过；`pyflakes` 改动文件零告警。
+
+
 ## v5.2.9 增强版（2026-12-23）
 
 > 基于 v5.2.9 正式版修复二次审查报告 L1–L8 / R1–R2 全部缺陷；与 v5.2.9 正式版同版本号发布为增强版，保留正式版全部能力、不回退任何修复。

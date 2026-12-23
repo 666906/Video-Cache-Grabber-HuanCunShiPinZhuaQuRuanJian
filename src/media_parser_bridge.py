@@ -15,6 +15,8 @@ from urllib.parse import urlparse
 
 import requests
 
+import safe_headers
+
 # 本模块被 app_core 以顶层模块方式导入（src 在 sys.path 中）
 try:
     import nmre_engine as _nmre_engine
@@ -40,6 +42,24 @@ _PLAYLIST_CT_HINTS = ("mpegurl", "dash+xml")
 _PLAYLIST_BODY_PREFIX = (b"#EXTM3U", b"<MPD", b"<?xml")
 _UA_DEFAULT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+
+
+class _SafeMediaSession(requests.Session):
+    """跨源/跨端口/降级重定向时仅保留安全头，requests 默认会原样转发 X-API-Key 等自定义头。"""
+
+    def rebuild_auth(self, prepared_request, response):
+        try:
+            old_req = getattr(response, "request", None)
+            src = getattr(old_req, "url", "") if old_req is not None else ""
+            dst = getattr(prepared_request, "url", "")
+            if safe_headers.redirect_requires_header_strip(src, dst):
+                safe_headers.strip_unsafe_headers_in_place(prepared_request.headers)
+        except Exception:
+            pass
+        try:
+            super().rebuild_auth(prepared_request, response)
+        except Exception:
+            pass
 
 _loaded = False
 _import_error = ""
@@ -612,7 +632,7 @@ def _human_size(n):
 
 def _download_direct(url, save_dir, save_name, *, kind="video", headers=None, proxy="",
                      cancel_check=None, on_progress=None, timeout=30.0,
-                     large_confirm=None, confirm_threshold=0):
+                     large_confirm=None, confirm_threshold=0, _raise_needs_stream=False):
     """流式下载直链媒体文件，返回 (ok, filepath, err)。"""
     cancel_check = cancel_check or (lambda: False)
     if cancel_check():
@@ -624,7 +644,7 @@ def _download_direct(url, save_dir, save_name, *, kind="video", headers=None, pr
         psch = urlparse(proxy).scheme.lower()
         if psch not in ("http", "https"):
             return False, "", "直连下载不支持该代理类型（%s），请使用 HTTP 代理" % (psch or "unknown")
-    sess = requests.Session()
+    sess = _SafeMediaSession()
     try:
         sess.trust_env = False
         hdrs = {k: v for k, v in (headers or {}).items()
@@ -654,7 +674,7 @@ def _download_direct(url, save_dir, save_name, *, kind="video", headers=None, pr
                     return False, "", "HTTP %d" % resp.status_code
                 ct = (resp.headers.get("Content-Type") or "").lower()
                 if any(h in ct for h in _PLAYLIST_CT_HINTS):
-                    return False, "", "该地址返回流媒体播放列表，需要 N_m3u8DL-RE 处理"
+                    raise _NeedsStream()
                 ct0 = ct.split(";", 1)[0].strip()
                 if ct0.startswith("text/") or ct0 in (
                         "application/json", "application/xml", "application/javascript",
@@ -700,7 +720,7 @@ def _download_direct(url, save_dir, save_name, *, kind="video", headers=None, pr
                             first = False
                             head = chunk[:64].lstrip()
                             if head.startswith(_PLAYLIST_BODY_PREFIX):
-                                raise _BadPayload("该地址返回播放列表/XML，需要 N_m3u8DL-RE 处理")
+                                raise _NeedsStream()
                         f.write(chunk)
                         got += len(chunk)
                         if (large_confirm is not None and not confirmed["ok"]
@@ -763,6 +783,10 @@ def _download_direct(url, save_dir, save_name, *, kind="video", headers=None, pr
         return False, "", str(e)
     except _DiskFull:
         return False, "", "磁盘空间不足"
+    except _NeedsStream:
+        if _raise_needs_stream:
+            raise
+        return False, "", "该地址返回流媒体播放列表，需要 N_m3u8DL-RE 处理"
     except _BadPayload as e:
         return False, "", str(e)
     except requests.RequestException as e:
@@ -803,6 +827,11 @@ class _BadPayload(Exception):
     pass
 
 
+class _NeedsStream(Exception):
+    """响应头/正文表明该地址实际是 HLS/DASH 播放列表，需要改走 NMRE。"""
+    pass
+
+
 def download_media_item(url, save_dir, save_name, *, kind="video", headers=None, proxy="",
                         ffmpeg_path="", nmre_path="", tmp_dir="", cancel_check=None,
                         on_progress=None, timeout=30.0, large_confirm=None,
@@ -833,13 +862,12 @@ def download_media_item(url, save_dir, save_name, *, kind="video", headers=None,
                 is_stream = False
     else:
         is_stream = bool(is_stream)
-    if is_stream:
-        if not nmre_path or not ffmpeg_path:
+    def _download_via_nmre():
+        if not nmre_path or not ffmpeg_path or _nmre_engine is None:
             return False, "", "该地址返回流媒体播放列表，需要 N_m3u8DL-RE 处理"
-        if not tmp_dir:
-            tmp_dir = os.path.join(save_dir, "nmre_tmp")
+        use_tmp = tmp_dir or os.path.join(save_dir, "nmre_tmp")
         try:
-            os.makedirs(tmp_dir, exist_ok=True)
+            os.makedirs(use_tmp, exist_ok=True)
         except Exception:
             pass
 
@@ -852,7 +880,7 @@ def download_media_item(url, save_dir, save_name, *, kind="video", headers=None,
         ok, fp, err = _nmre_engine.download(
             url, save_dir, save_name=safe, headers=headers, proxy=proxy,
             ffmpeg_path=ffmpeg_path, live=bool(live), max_sec=int(max_sec or 0),
-            tmp_dir=tmp_dir, thread_count=1 if live else 6, timeout=30, retry_count=3,
+            tmp_dir=use_tmp, thread_count=1 if live else 6, timeout=30, retry_count=3,
             idle_timeout=(idle_timeout if live else 0), nmre_path=nmre_path,
             popen=nmre_popen, cancel_check=cancel_check,
             timeout_limit=(max_sec + 180.0) if (live and max_sec > 0) else None,
@@ -862,6 +890,15 @@ def download_media_item(url, save_dir, save_name, *, kind="video", headers=None,
         if cancel_check():
             return False, "", "已取消下载"
         return False, "", str(err or "N_m3u8DL-RE 下载失败")
-    return _download_direct(url, save_dir, save_name, kind=kind, headers=headers, proxy=proxy,
-                            cancel_check=cancel_check, on_progress=on_progress, timeout=timeout,
-                            large_confirm=large_confirm, confirm_threshold=confirm_threshold)
+
+    if is_stream:
+        return _download_via_nmre()
+    try:
+        return _download_direct(
+            url, save_dir, save_name, kind=kind, headers=headers, proxy=proxy,
+            cancel_check=cancel_check, on_progress=on_progress, timeout=timeout,
+            large_confirm=large_confirm, confirm_threshold=confirm_threshold,
+            _raise_needs_stream=True)
+    except _NeedsStream:
+        # 响应驱动兜底：地址路径不显眼但实际返回播放列表时，自动转交 NMRE。
+        return _download_via_nmre()

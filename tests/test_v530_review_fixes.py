@@ -14,7 +14,13 @@ import alt_media
 import media_parser_bridge as mpb
 import nmre_engine as nmre
 
-MP4_BYTES = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 40000
+def _mp4_box(tag, payload=b""):
+    return (8 + len(payload)).to_bytes(4, "big") + tag + payload
+
+
+MP4_BYTES = (_mp4_box(b"ftyp", b"mp42\x00\x00\x00\x00mp42isom")
+             + _mp4_box(b"moov", b"\x00" * 16)
+             + _mp4_box(b"mdat", b"\x00" * 40000))
 JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"\x00" * 2000
 LIVE_SCRIPT = r'''
 import base64, os, sys, time

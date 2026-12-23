@@ -6,15 +6,15 @@
 
 **抖音、B 站、网页视频、复制出来的链接、直播一个软件全包。面对同类工具，最大优势就一句：抓国外网站的视频更稳——别家漏抓、断流、卡证书，我们照样把完整视频带回来。想存哪个开哪个，新手小白打开就能用。**
 
-**当前版本：v5.2.9 增强版（2026-12-23）**
+**当前版本：v5.2.9 增强版 修订（2026-12-23）**
 
-[![Version](https://img.shields.io/badge/version-v5.2.9-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced)
-[![Release](https://img.shields.io/badge/release-%E5%A2%9E%E5%BC%BA%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced)
-[![Tests](https://img.shields.io/badge/tests-1245%20passed-success)](tests/)
+[![Version](https://img.shields.io/badge/version-v5.2.9-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced2)
+[![Release](https://img.shields.io/badge/release-%E5%A2%9E%E5%BC%BA%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced2)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced2)
+[![Tests](https://img.shields.io/badge/tests-1253%20passed-success)](tests/)
 [![License](https://img.shields.io/badge/license-Non--Commercial-red)](LICENSE)
 
-**[⬇ 立即下载 v5.2.9 增强版 便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9-enhanced/Video-Cache-Grabber-v5.2.9-Portable-Enhanced.zip)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9-enhanced/video-cache-grabber-v5.2.9-enhanced-source.zip) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
+**[⬇ 立即下载 v5.2.9 增强版 修订 便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9-enhanced2/Video-Cache-Grabber-v5.2.9-Portable-Enhanced.zip)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9-enhanced2/video-cache-grabber-v5.2.9-enhanced-source.zip) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
 
 > **你负责看视频，剩下的交给它。** 不用学，不用配，不用折腾。
 >
@@ -36,7 +36,7 @@
 - **中文平台链接更全**：内置移植自开源 media-parser 的 50 个平台解析器，常见短视频、音频、图集链接多一层兜底。
 - **视频 / 音频 / 背景音乐 / 图片分开下**：粘贴链接点「解析媒体列表」，视频、音频、背景音乐、图片各自成列，想下哪个下哪个；短视频没有独立音轨时，「视频原声」自动从视频里抽出完整人声，绝不用背景音乐冒充；图文帖默认下载全部图片，不再只下配乐；同页条目可分别排队、暂停、取消，重启不丢。
 - **YouTube 等站点更稳**：便携包自带 QuickJS-ng、yt-dlp-ejs 与 curl-cffi，自动处理 JS 挑战与浏览器 TLS 指纹。
-- **真测过再发**：1245 项自动化测试全部通过，Windows 实机启动、真实窗口和虚拟桌面都跑过。
+- **真测过再发**：1253 项自动化测试全部通过，Windows 实机启动、真实窗口和虚拟桌面都跑过。
 
 ## 三步上手
 
@@ -48,6 +48,13 @@
 
 <details>
 <summary><b>更新日志（v5.2.9 增强版及历史版本）</b></summary>
+
+### v5.2.9 增强版 修订（2026-12-23）
+
+- **无扩展名签名地址也能识别**：`/hls/abc?token=...`、`/vod/abc`、`/v/abc?format=m3u8` 等无扩展名 HLS/DASH 地址会按路径分词与查询参数识别，并保留正文/Content-Type 响应驱动的 NMRE 兜底，不再空手而归；普通无扩展名直链仍只发 1 次 GET。
+- **跨源跳转不再漏自定义认证头**：统一引入安全头白名单策略，主机/端口/协议任一变化或 HTTPS→HTTP 降级时只保留 UA、Referer、Range 等必要头，Cookie、Authorization、X-API-Key、X-Weibo-Token、X-Custom-Auth 等一律剥离；覆盖 NMRE、alt_media、直链下载 requests 重定向、浏览器 worker、HLS 修复与跨站媒体头裁剪。
+- **直播成品判定更严谨**：拒绝「ftyp + 全零填充」伪 MP4、拒绝声明长度超过实际文件尾的截断 mdat；有 ffprobe 时追加流校验；下载前记录目录快照，同名旧文件不会被误认成本次录制成果。
+- **验证**：全量 pytest **1253 passed, 10 skipped, 342 subtests passed**；新增 8 项三次审查回归与 9 套离屏 GUI 虚拟桌面检查全部通过。
 
 ### v5.2.9 增强版（2026-12-23）
 

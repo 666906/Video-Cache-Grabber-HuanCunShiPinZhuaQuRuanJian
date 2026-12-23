@@ -43,6 +43,7 @@ import alt_media as _alt_media
 import i18n as _i18n
 import proxy_policy as _proxy_policy
 import site_registry as _site_registry
+import safe_headers as _safe_headers
 try:
     import ytdlp_runtime as _ytdlp_runtime
 except Exception:
@@ -8192,10 +8193,6 @@ def _link_cookie_jar_for(url, cfg=None):
         return ""
 
 
-_SENSITIVE_FORWARD_HEADERS = frozenset((
-    "cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token",
-    "x-csrf-token", "x-xsrf-token", "x-session-id",
-))
 _MULTI_PART_SUFFIXES = frozenset((
     # 国家/地区多段公共后缀
     "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "co.uk", "org.uk", "ac.uk",
@@ -8275,13 +8272,13 @@ def _media_url_trusted_for_credentials(media_url, page_url, cfg=None):
 
 
 def _headers_for_media_target(media_url, page_url, headers, cfg=None):
-    """按目标媒体主机裁剪敏感请求头：跨域 CDN 只保留 UA/Referer/Accept 等非凭据头。"""
+    """按目标媒体主机裁剪请求头：跨域 CDN 仅保留安全白名单头，任意自定义认证头一并剥离。"""
     h = dict(headers or {})
     if not h:
         return {}
     if _media_url_trusted_for_credentials(media_url, page_url, cfg):
         return h
-    return {k: v for k, v in h.items() if str(k).strip().lower() not in _SENSITIVE_FORWARD_HEADERS}
+    return _safe_headers.filter_cross_origin_headers(h)
 
 
 def _link_named_basename(cfg, fallback, ext="", *, title="", site="", uploader="",

@@ -34,6 +34,8 @@ import urllib.parse
 import urllib.request
 import zlib
 
+import safe_headers
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
@@ -2196,8 +2198,8 @@ def _cookie_path_matches(req_path, cookie_path):
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """下载重定向保护：跨主机跳转时不把 Cookie 原样带到新主机；
-    有 cookie_provider 时按新 URL 重新计算该带的 Cookie，否则直接剥离。"""
+    """下载重定向保护：跨源/跨端口/HTTPS→HTTP 降级时只保留安全头白名单（含自定义认证头剥离）；
+    有 cookie_provider 时按新 URL 重新计算该带的 Cookie，同源跳转仍保留原有行为。"""
 
     def __init__(self, cookie_provider=None):
         super().__init__()
@@ -2207,33 +2209,30 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is None:
             return None
-        try:
-            old_u = urllib.parse.urlparse(req.full_url)
-            new_u = urllib.parse.urlparse(newurl)
-            old_host = (old_u.hostname or "").lower()
-            new_host = (new_u.hostname or "").lower()
-            downgrade = (old_u.scheme or "").lower() == "https" and (new_u.scheme or "").lower() == "http"
-        except Exception:
-            old_host = new_host = ""
-            downgrade = False
-        cross_host = (old_host != new_host)
         new_ck = ""
         if self.cookie_provider is not None:
             try:
                 new_ck = self.cookie_provider(newurl) or ""
             except Exception:
                 new_ck = ""
-        # 同主机且配置里没有可重算的新 Cookie：保留原头（避免旧任务/手动任务因未落盘 Cookie 丢失登录态）
-        if not cross_host and not downgrade and not new_ck:
+        strip = False
+        try:
+            strip = safe_headers.redirect_requires_header_strip(req.full_url, newurl)
+        except Exception:
+            strip = True
+        containers = (new_req.headers, getattr(new_req, "unredirected_hdrs", {}))
+        if strip:
+            for container in containers:
+                safe_headers.strip_unsafe_headers_in_place(container)
+            if new_ck:
+                new_req.add_header("Cookie", new_ck)
             return new_req
-        # 跨主机、HTTPS→HTTP 降级，或已按新 URL 重算出 Cookie：替换/剥离旧 Cookie 头
-        if not cross_host and not downgrade and self.cookie_provider is None:
-            return new_req
-        for container in (new_req.headers, getattr(new_req, "unredirected_hdrs", {})):
-            for k in list(container):
-                if str(k).lower() == "cookie":
-                    del container[k]
+        # 同源：若已按当前 URL 重算出 Cookie，则替换旧 Cookie 值；否则原样保留全部头。
         if new_ck:
+            for container in containers:
+                for k in list(container):
+                    if str(k).lower() == "cookie":
+                        del container[k]
             new_req.add_header("Cookie", new_ck)
         return new_req
 

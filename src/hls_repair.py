@@ -30,6 +30,7 @@ import urllib.parse
 import urllib.request
 
 import format_policy as _fmt_policy
+import safe_headers
 
 
 class HlsRepairError(Exception):
@@ -139,25 +140,16 @@ def _header_request(headers, extra=None):
 
 
 class _SafeRepairRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """跨域名重定向时剥离 Cookie/Authorization/Origin，避免清单或分片跳到 CDN 时把观看页凭据带给第三方域。"""
+    """跨源/跨端口/降级重定向时仅保留安全头白名单，避免任意自定义认证头泄露给第三方 CDN。"""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is None:
             return new
         try:
-            old_host = (urllib.parse.urlparse(req.full_url).hostname or "").lower()
-            new_host = (urllib.parse.urlparse(new.full_url).hostname or "").lower()
-            if old_host != new_host:
-                for k in list(new.headers.keys()):
-                    if str(k).lower() in ("cookie", "authorization", "origin"):
-                        new.headers.pop(k, None)
-                try:
-                    for k in list(new.unredirected_hdrs.keys()):
-                        if str(k).lower() in ("cookie", "authorization", "origin"):
-                            new.unredirected_hdrs.pop(k, None)
-                except Exception:
-                    pass
+            if safe_headers.redirect_requires_header_strip(req.full_url, new.full_url or newurl):
+                for store in (new.headers, getattr(new, "unredirected_hdrs", {})):
+                    safe_headers.strip_unsafe_headers_in_place(store)
         except Exception:
             pass
         return new
