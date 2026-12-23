@@ -49,7 +49,7 @@ def card_of(w):
     return None
 
 
-# 1. 页签结构（v5.2.7：任务/记录/已保存/日志统一到「下载记录」）
+# 1. 页签结构（v5.2.8：任务/记录/已保存/日志统一到「下载记录」）
 labels = [win.tabs.tabText(i) for i in range(win.tabs.count())]
 assert labels == ["自动保存", "链接下载", "下载记录", "定时任务", "帮助", "设置"], labels
 assert win.tabs.widget(0) is win.page_home
@@ -304,7 +304,7 @@ app.processEvents()
 keys = [k for _row, k in win._help_rows]
 assert any("客户端自动保存开关" in k for k in keys)
 assert any("抖音客户端自动保存" in k for k in keys)
-assert "v5.2.7" in win.lbl_help_foot.text()
+assert "v5.2.8" in win.lbl_help_foot.text()
 win.edt_help_search.setText("抖音客户端自动保存")
 app.processEvents()
 assert any(row.isVisible() for row, key in win._help_rows if "抖音客户端自动保存" in key)

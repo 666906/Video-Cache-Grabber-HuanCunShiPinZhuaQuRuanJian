@@ -6,15 +6,15 @@
 
 **抖音、B站、网页视频、视频链接、直播，一个软件全包。想存哪个就开哪个，打开就能用，新手小白也能直接上手。**
 
-**当前版本：v5.2.7 正式版（2026-12-23）**
+**当前版本：v5.2.8 正式版（2026-12-23）**
 
-[![Version](https://img.shields.io/badge/version-v5.2.7-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.7)
-[![Release](https://img.shields.io/badge/release-%E6%AD%A3%E5%BC%8F%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.7)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.7)
-[![Tests](https://img.shields.io/badge/tests-858%20passed-success)](tests/)
+[![Version](https://img.shields.io/badge/version-v5.2.8-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.8)
+[![Release](https://img.shields.io/badge/release-%E6%AD%A3%E5%BC%8F%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.8)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.8)
+[![Tests](https://img.shields.io/badge/tests-895%20passed-success)](tests/)
 [![License](https://img.shields.io/badge/license-Non--Commercial-red)](LICENSE)
 
-**[⬇ 立即下载 v5.2.7 正式版 便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.7/Video-Cache-Grabber-v5.2.7-Portable.zip)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.7/video-cache-grabber-v5.2.7-source.zip) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
+**[⬇ 立即下载 v5.2.8 正式版 便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.8/Video-Cache-Grabber-v5.2.8-Portable.zip)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.8/video-cache-grabber-v5.2.8-source.zip) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
 
 > **你负责看视频，剩下的交给它。** 不用学，不用配，不用折腾。
 >
@@ -27,12 +27,12 @@
 - **小白打开就能用**：下载、解压、双击，三步开干；默认设置直接出成品。
 - **一个软件全包**：抖音、B站、Edge / Chrome 网页、视频链接、直播，全都能存。
 - **想开哪个开哪个**：抖音、B站、Edge、Chrome 各有独立开关，各存各的。
-- **下载记录一页看全**：任务、识别记录、已保存视频、保存日志合并成一个「下载记录」页；每条自动标明下载方式，客户端存的、网页存的、链接下的、直播录的，一眼分清。
+- **下载记录一页看全**：任务、下载历史、已保存视频、保存日志合并成一个「下载记录」页；每条自动标明下载方式，客户端存的、网页存的、链接下的、直播录的，一眼分清。
 - **下完自动处理**：合并声音、转 MP4、提字幕、带封面、压体积、整理文件名，自带 6 套现成方案，直接选。
 - **多账号顺手用**：多个账号的登录状态保存成档案，下载时自动带上。
 - **定时任务单独一页**：一次、每天、每周，设好时间自动下载，不用守着电脑。
 - **帮助能搜**：171 条全功能说明，哪里不会搜哪里，中英文都有。
-- **真测过再发**：858 项自动化测试全部通过，真实窗口和虚拟桌面都跑过。
+- **真测过再发**：895 项自动化测试全部通过，真实窗口和虚拟桌面都跑过。
 
 ## 三步上手
 
@@ -43,11 +43,25 @@
 ## 中文文档
 
 <details>
-<summary><b>更新日志（v5.2.7 正式版及历史版本）</b></summary>
+<summary><b>更新日志（v5.2.8 正式版及历史版本）</b></summary>
+
+### v5.2.8 正式版 更新摘要（任务错乱根治 + 单写者状态机 + 崩溃恢复）
+
+- **任务库换成 SQLite（WAL）+ 状态机 + run_id**：任务状态统一为 `queued / waiting / downloading / recording / paused / saved / failed / skipped / cancelled`；非法状态迁移、迟到的旧进度/旧完成/旧取消回调一律拒绝，旧任务不能覆盖重试/取消后的新任务。
+- **控制命令不丢不重**：取消/重试/开始/暂停/恢复命令带领取、确认、60 秒租约与最多 3 次重投；状态文件损坏时不再从 0 重放历史命令；写任务库失败会回滚并重投，不再静默假装成功。
+- **崩溃不断链**：重试任务先写持久化日志再入队，重启自动续跑；重试只对失败/取消/跳过生效且重复命令幂等，不会把已保存的任务重新下载；跨进程文件锁由操作系统在进程崩溃时自动释放。
+- **暂停/恢复/取消按 run 绑定**：新 run 接管自动清除旧暂停与旧取消事件；暂停落在派发窗口任务会原地等恢复；重复恢复不会把下载中退回排队；同 key 新 run 撞上旧直播探测/录制时暂存待派发而不丢失；同一路直播换 URL/key 也进入等待队列，不再变成永久排队。
+- **链接队列与记录页**：暂停/恢复/取消/清空/正常退出全部同步持久化队列，重启复用原任务 ID/run_id，清理僵尸下载与重复占位；旧线程迟到事件不能复活已移除记录；下载记录页改用任务库签名实时刷新，GUI 只发命令不再与后台双写状态，命令发送失败会明确提示重点一次。
+- **下载记录审查修复（v5.2.8 二轮）**：同一文件对应多条任务/历史/真实文件时按状态优先级合成一行，失败任务不再覆盖已保存记录；移除一次删掉该文件关联的所有历史键；有任务或历史即可移除，纯本地文件才禁止移除；重试先查队列防重复入队，未开自动保存不再误弹“没有可重试”；清空/移除后本地文件正确显示“本地已保存”，且新保存事件/被改动的文件仍正常分类；`b23.tv` 等短链归并「哔哩哔哩」；「导出 CSV」按钮放在下载记录筛选栏并导出当前筛选的全部行（含任务/历史/本地/自动保存）。
+- **大库自刷新与启动恢复**：下载记录改为增量更新树项与预览/缩略图缓存，1263 条任务实测首次 ~60ms、进度刷新 ~29ms、顶部插入重排 ~30ms，列表/详情滚动与多选在刷新和重排后保持；启动时纠正崩溃残留的下载中/排队中任务，链接队列复用原 task_id/run_id 并清理重复占位与僵尸行，暂挂链接重启后不会复活。
+- **文档同步**：README、CHANGELOG 与中英文使用说明移除已删除的旧独立页描述，统一为「下载记录 / 下载历史」。
+- **验证**：新增 `tests/test_v528_task_consistency.py` 40 项任务一致性回归、`tests/test_v528_review_fixes.py` 7 项审查修复回归与 `tests/v528_gui_review_check.py` 综合离屏 GUI 回归；全量 pytest **895 passed / 10 skipped**；7 个离屏 GUI 专项全部通过；`compileall`、`pyflakes src` 零告警。
+
+---
 
 ### v5.2.7 正式版 更新摘要（统一「下载记录」页 + 预览防重叠 + 全链路修复）
 
-- **四个重复模块合成一页**：原「任务」「识别记录」和自动保存页的「已保存视频」「保存记录」全部融合为独立一级页签「下载记录」；主界面精简为 6 页签：自动保存 / 链接下载 / 下载记录 / 定时任务 / 帮助 / 设置，旧入口和重复卡片彻底删除。
+- **四个重复模块合成一页**：原任务页、旧下载历史页和自动保存页的「已保存视频」「保存记录」全部融合为独立一级页签「下载记录」；主界面精简为 6 页签：自动保存 / 链接下载 / 下载记录 / 定时任务 / 帮助 / 设置，旧入口和重复卡片彻底删除。
 - **记录不再只剩 1 条**：统一数据层汇总任务库、下载历史、保存目录视频、`saved_aweme.json`、`auto_log.jsonl`，真实数据从旧记录页的 1 条恢复为 65 条；同一文件只显示一行，按时间倒序。
 - **每条都标明下载方式**：客户端自动保存 / 网页自动保存 / 链接下载 / 深度嗅探 / 直播录制 / 本地已保存，并附白话说明；支持关键词、状态、方式、站点、时间筛选，列表与右侧详情联动。
 - **操作更完整**：开始、暂挂、继续、取消、重试、移除、清空记录（不删视频文件）、复制路径/链接、导出 CSV、双击播放、打开目录/来源；底部可展开保存日志。
@@ -236,7 +250,7 @@
 - **统一任务中心（`task_center`，新增第 7 个页签）**：`src/task_store.py` 持久化 `task_events.jsonl`、`browser_commands.jsonl` 与 `browser_commands_state.json`，汇聚自动抓取、页面深度嗅探与链接队列任务；支持按状态/来源/关键词筛选，逐任务开始、暂停、继续、取消、重试、移除、清空已结束、打开文件/文件夹与复制链接；可在设置中选择“自动入队”或“手动入队（先进入等待，确认后再下载）”。
 - **逐任务控制闭环（worker 控制线程）**：`browser_worker.py` 启动独立任务控制线程消费命令；任务状态随保存/失败/取消/直播进度实时同步；暂停排队任务后不会在上一任务完成时偷偷启动，恢复后重新排队；取消活动任务会终止其下载进程并清理未完成 `.part`，不阻塞后续任务；重试沿用原任务 ID、生成新 job key 并重新走 HLS 缓存与直链下载。
 - **资源过滤（`resource_filter`）**：设置页支持扩展名白/黑名单、MIME 白/黑名单、最小/最大体积（MB）及 URL 包含/排除正则；非法正则或大小范围倒置在保存时拦截；过滤规则对自动抓取、深度嗅探与直链入队生效，被过滤项写 `browser-filtered` 事件便于诊断；规则写入 `resourceFilter.json`（根目录 `resource_filter.json`）并热加载。
-- **识别记录批量管理（`record_management`）**：识别记录页支持多选、复制所选链接、重试失败记录、移除所选记录（只删记录不删视频文件）；支持从任意网页手动触发一次深度嗅探。
+- **下载历史批量管理（`record_management`，v5.2.7 起并入「下载记录」页）**：下载历史支持多选、复制所选链接、重试失败记录、移除所选记录（只删记录不删视频文件）；支持从任意网页手动触发一次深度嗅探。
 - **深度嗅探与 m3u8 缓存增强（`deep_sniff_cache`）**：页面深度嗅探命中线索写入统一任务中心；新增一次性深度嗅探授权（`captureRoot/deep_sniff_once.json`，只允许目标域及其子域，默认短时有效）；m3u8 响应缓存到 `ROOT/m3u8_cache` 并提取 KEY 线索，worker 修复 HLS 时优先使用缓存清单，断网/防盗链刷新导致原链接失效时仍可离线解析。
 - **多链接下载队列**：链接页支持批量入队顺序下载、暂停等待任务（移入暂挂队列）、继续、取消当前/已暂停任务、清空等待，逐任务状态显示；队列运行期间切换语言会被拦截，避免界面重建导致队列状态丢失。
 - **配置与校验**：`APP_VERSION = "4.8.0"`；`DEFAULT_FEATURE_FLAGS` 新增 `task_center`、`resource_filter`、`deep_sniff_cache`、`record_management`（均默认开启）；`DEFAULT_CONFIG` 新增 `sniff_queue_mode` 与 `capture_ext_allow/block`、`capture_mime_allow/block`、`capture_size_min_mb/max_mb`、`capture_url_include/exclude`；`save_runtime_settings` 兼容旧键并热下发 `DY_SNIFF_QUEUE_MODE` 与 `DY_RESOURCE_FILTER`。
@@ -244,11 +258,11 @@
 
 ---
 
-### v4.7.0 更新摘要（对比 v4.6.0：识别记录/过滤/预览、直播回看与桌面通知、页面级深度嗅探 POC，并修复自测发现的问题）
+### v4.7.0 更新摘要（对比 v4.6.0：下载历史/过滤/预览、直播回看与桌面通知、页面级深度嗅探 POC，并修复自测发现的问题）
 
 > 功能方向继续参考猫抓（cat-catch，GPL-3.0，**仅功能启发、非代码出处，未复制代码**）与 res-downloader（Apache-2.0）；新增代码均为独立重写。新增 3 个默认开启、可热关闭的功能开关（开关总数 18 → 21），所有新功能默认开启、可在设置页逐项关闭。
 
-- **识别记录页与预览（`capture_history`）**：新增「识别记录」页签（位于「链接下载」之后）。支持关键词、站点、类型（网页/直播/链接）、状态（已保存/失败/已跳过）与最近 1/3/7/30 天过滤；表格显示时间、站点、标题、类型、状态、大小与路径；右侧预览面板显示缩略图（ffmpeg 后台抽帧并按文件路径+大小+修改时间缓存）、完整元数据与直播分段列表。点击「播放」或双击直播分段即可回看，另有「打开文件夹」「复制路径」「打开来源」「清空记录」；停留在本页时历史文件变化会自动刷新且不打断当前筛选。
+- **下载历史与预览（`capture_history`，v5.2.7 起已并入「下载记录」页）**：支持关键词、站点、类型（网页/直播/链接）、状态（已保存/失败/已跳过）与最近 1/3/7/30 天过滤；显示时间、站点、标题、类型、状态、大小与路径；右侧预览面板显示缩略图（ffmpeg 后台抽帧并按文件路径+大小+修改时间缓存）、完整元数据与直播分段列表。点击「播放」或双击直播分段即可回看，另有「打开文件夹」「复制路径」「打开来源」「清空记录」；停留在本页时历史文件变化会自动刷新且不打断当前筛选。
 - **保存/失败历史补齐**：`browser_worker` 与 `browser_addon` 在保存成功、失败终态及直播关闭跳过时写入下载历史（失败带错误原因，直播失败/跳过统一归类 `live`）；关闭 `capture_history` 后不再写入新记录，记录页提示已关闭并隐藏旧记录。`capture_records` 读取兼容旧记录并规整字段，最多展示最近 800 条。
 - **桌面通知（`desktop_notifications`）**：通过系统托盘 `QSystemTrayIcon` 弹出保存完成（含站点/大小）、直播开始录制、直播录制完成、保存失败（含失败原因）和链接下载完成/失败通知；轮询 `auto_log.jsonl` 增量事件，一轮最多弹 4 条，同一日志偏移不重复通知；关闭开关时自动跳过积压（重新开启不会补弹旧通知），关闭窗口时隐藏并清理托盘图标。托盘不可用时静默降级，不影响保存。
 - **页面级深度嗅探 POC（`page_deep_sniff`，新能力在 `browser_addon.py`）**：仅对白名单站点 HTML 响应注入只读脚本，采集 DOM `video/source`、Resource Timing 媒体地址、页面 `fetch`/XHR 媒体地址，并诊断 MSE / MediaRecorder / WebRTC 线索；MediaRecorder 停止时 ≤48 MB 的 Blob 可回传到保存目录。内置 10 个 POC 站点（ixigua.com、iqiyi.com、v.qq.com、youku.com、mgtv.com、yangshipin.cn、france24.com、news.qq.com、xiaohongshu.com、weibo.com）；高级设置新增「页面深度嗅探域名」追加名单（`example.com`、`*.domain`、`!host` 排除内置站点、可直接粘贴 URL），保存写入 `captureRoot/deep_sniff_hosts.txt` 并热加载，也支持环境变量 `DY_DEEP_SNIFF_HOSTS`。注入做字节级 UTF-8/GBK 兼容、复用 CSP nonce、遇 `strict-dynamic` 无 nonce/压缩响应/XHR 片段不注入；`/__dy_deep_sniff.js`、`/__dy_deep_report`、`/__dy_deep_upload` 三个合成接口只在本软件代理内响应，上报/上传会校验 `page` 归属当前域名并限制体积（上报 128 KB、上传 48 MB），媒体线索去重入队并写 `deep-sniff-hit` / `deep-sniff-diag` / `deep-sniff-saved` 日志与历史记录。
@@ -483,10 +497,10 @@
 - **中英文界面**：设置页可在简体中文与 English 之间即时切换。
 - **下载稳定性**：断点续传、429/5xx 退避重试、超时子进程树清理、视频完整性校验、YouTube 人机验证自动切换解析通道重试；普通模式分片并发 8 路、大文件多连接 Range 分片、直播备选流降档重试、VOD HLS 缺片严格报错、直播失败自动刷新源并退避重试、直链 HLS 失败后内置修复器重封装。
 - **无后缀媒体与安全透传**：无后缀 / text/plain / JSON / octet-stream 响应做有限正文嗅探（HLS/DASH/MP4/WebM/FLV 魔数与 JSON 媒体直链）；证书固定/系统更新/登录支付域默认走 TLS 透传隧道，避免个别站点或软件断网，可在高级选项追加规则或 `!host` 强制解密。
-- **统一下载记录与直播回看（v5.2.7）**：原「任务」「识别记录」「已保存视频」「保存记录」合并为「下载记录」页；按关键词 / 状态 / 下载方式 / 站点 / 最近天数筛选，右侧预览缩略图、完整信息、下载方式和直播分段列表，双击即可回看。
+- **统一下载记录与直播回看（v5.2.7）**：原任务页、下载历史页与自动保存页的「已保存视频」「保存记录」合并为「下载记录」页；按关键词 / 状态 / 下载方式 / 站点 / 最近天数筛选，右侧预览缩略图、完整信息、下载方式和直播分段列表，双击即可回看。
 - **桌面通知（v4.7.0）**：保存完成、失败、直播开始/录制完成及链接下载完成后弹出系统托盘通知，可在设置中关闭。
 - **页面级深度嗅探 POC（v4.7.0）**：仅对白名单站点注入只读脚本，补充 DOM / 资源计时 / fetch / XHR 媒体线索并诊断 MSE / MediaRecorder / WebRTC；内置 10 个 POC 站点并支持自定义域名，默认开启、可关闭。
-- **功能开关（默认全开）**：设置页提供 21 个独立开关（原有 18 个 + v4.7.0 的识别记录、桌面通知、页面级深度嗅探；分片并发、多连接 Range、直播备选流、元数据/封面、安全模式限速 / 任务延迟 / 请求头消毒 / 日志脱敏 / 临时 Cookie / 直播保守降档 / 不重复升级、HLS 广告分片过滤、HLS 缺片严格报错、HLS 手动密钥修复、选择性 TLS 解密、正文嗅探、直播分段失败自动重试、站点专用提取器），保存即热生效，不打断正在进行的任务；下载中改变开关只影响之后新建的任务，进行中的任务沿用开始时的开关快照。
+- **功能开关（默认全开）**：设置页提供 21 个独立开关（原有 18 个 + v4.7.0 的下载历史记录、桌面通知、页面级深度嗅探；分片并发、多连接 Range、直播备选流、元数据/封面、安全模式限速 / 任务延迟 / 请求头消毒 / 日志脱敏 / 临时 Cookie / 直播保守降档 / 不重复升级、HLS 广告分片过滤、HLS 缺片严格报错、HLS 手动密钥修复、选择性 TLS 解密、正文嗅探、直播分段失败自动重试、站点专用提取器），保存即热生效，不打断正在进行的任务；下载中改变开关只影响之后新建的任务，进行中的任务沿用开始时的开关快照。
 
 ### 支持来源
 
@@ -511,9 +525,9 @@
 - 支持浏览器嗅探到的 HLS / DASH / FLV 直播流，以及 YouTube、Twitch、Kick、斗鱼、虎牙等直播页面。
 - 录制中遇到签名过期、偶发 403/404、网络中断等可重试错误时，自动刷新直播源并退避重试（最多 3 次尝试），分段录制会保留此前已保存的分段；限时与不限时录制均带输出空闲看门狗，ffmpeg 挂死不会无限等待。
 
-### 识别记录、桌面通知与页面级深度嗅探（v4.7.0）
+### 下载历史、桌面通知与页面级深度嗅探（v4.7.0）
 
-- **识别记录页**：位于「链接下载」之后，可按关键词 / 站点 / 类型 / 状态 / 最近 1、3、7、30 天过滤；预览面板支持缩略图缓存（ffmpeg 抽帧）、失败原因、直播分段列表双击回看、播放 / 打开文件夹 / 复制路径 / 打开来源 / 清空记录。关闭「识别记录」开关后 worker / 插件不再写历史，页面隐藏记录。
+- **下载历史记录（v5.2.7 起已并入「下载记录」页）**：可按关键词 / 站点 / 类型 / 状态 / 最近 1、3、7、30 天过滤；预览面板支持缩略图缓存（ffmpeg 抽帧）、失败原因、直播分段列表双击回看、播放 / 打开文件夹 / 复制路径 / 打开来源 / 清空记录。关闭「下载历史」开关后 worker / 插件不再写历史，页面隐藏记录。
 - **桌面通知**：保存完成、保存失败、直播开始/完成、链接下载完成/失败时通过系统托盘弹出通知；关闭后不补弹积压通知，退出时隐藏托盘图标。
 - **页面级深度嗅探（POC）**：设置页高级选项可填「页面深度嗅探域名」（如 `example.com, *.foo.com, !v.qq.com` 或直接粘贴 URL）；留空使用内置 10 个 POC 站点（西瓜、爱奇艺、腾讯视频、优酷、芒果TV、央视频、France24、腾讯新闻、小红书、微博）。只向白名单站点 HTML 注入只读脚本，捕获 DOM video/source、Resource Timing、fetch/XHR 媒体地址并诊断 MSE / MediaRecorder / WebRTC；MediaRecorder 停止时 ≤48 MB 的 Blob 可自动上传保存。规则保存后写入 `captureRoot/deep_sniff_hosts.txt` 热加载，仅影响下一次页面加载；不抓取 XHR 片段、不破坏 CSP（无 nonce 的 strict-dynamic 页面自动跳过注入）。上报与上传接口校验页面域名归属并限制体积，媒体地址去重后交给下载 worker。
 
@@ -573,7 +587,7 @@
 | 项目 | 许可证 | 功能启发内容 |
 | --- | --- | --- |
 | putyy/res-downloader | Apache-2.0 | 多线程分片下载方向 → 直链多连接 Range 分片 `_download_direct_parallel`；v4.6.0 选择性 MITM/敏感域名透传与资源类型分类方向；v4.7.0 页面级深度嗅探与媒体线索分类方向 |
-| xifangczy/cat-catch | GPL-3.0 | **仅功能启发、非代码出处，未复制代码**：媒体流嗅探与多线程分片下载方向 → 分片并发、功能开关列表；v4.6.0 无后缀/文本响应嗅探与 HLS 手动密钥/IV 修复方向；v4.7.0 识别记录/过滤/预览、桌面通知与页面级深度嗅探（DOM/资源计时/fetch-XHR/MSE/MediaRecorder/WebRTC 线索）方向 |
+| xifangczy/cat-catch | GPL-3.0 | **仅功能启发、非代码出处，未复制代码**：媒体流嗅探与多线程分片下载方向 → 分片并发、功能开关列表；v4.6.0 无后缀/文本响应嗅探与 HLS 手动密钥/IV 修复方向；v4.7.0 下载历史/过滤/预览、桌面通知与页面级深度嗅探（DOM/资源计时/fetch-XHR/MSE/MediaRecorder/WebRTC 线索）方向 |
 | nilaoda/N_m3u8DL-RE | MIT | HLS/DASH 多线程分片方向 → `--concurrent-fragments`；v4.6.0 HLS 广告段过滤、KEY/MAP 状态保持与分片修复方向 |
 | BBDown | MIT | B站清晰度/通道切换方向、音轨/字幕语言选择方向 |
 
@@ -602,10 +616,22 @@ One app for Douyin, Bilibili, Edge/Chrome web videos, video links, and live stre
 
 **You watch. It saves.**
 
-**Current official release: v5.2.7 (2026-12-23)** — [Portable ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.7/Video-Cache-Grabber-v5.2.7-Portable.zip) · [Source ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.7/video-cache-grabber-v5.2.7-source.zip)
+**Current official release: v5.2.8 (2026-12-23)** — [Portable ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.8/Video-Cache-Grabber-v5.2.8-Portable.zip) · [Source ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.8/video-cache-grabber-v5.2.8-source.zip)
 
 <details>
-<summary><b>Changelog (v5.2.7 official and earlier)</b></summary>
+<summary><b>Changelog (v5.2.8 official and earlier)</b></summary>
+
+### What's New in v5.2.8 Official (task consistency overhaul, single-writer state machine and crash recovery)
+
+- **SQLite (WAL) task store with an explicit state machine and run IDs**: tasks move through `queued / waiting / downloading / recording / paused / saved / failed / skipped / cancelled`; illegal transitions and late progress/saved/cancel callbacks from an old run are rejected, so a stale worker can never overwrite a retried or cancelled task.
+- **Commands are neither lost nor replayed**: cancel/retry/start/pause/resume commands use claim, ack, a 60-second lease and up to 3 redeliveries; a corrupt state file no longer resets the offset and replays history; task-store write failures roll back and redeliver instead of being silently acked.
+- **Crash-safe retries and recovery**: retry jobs are persisted before being queued and recovered on restart; retry only applies to failed/cancelled/skipped tasks and repeated retries are idempotent, so a saved task is never downloaded again; OS-level file locks are released automatically when a process crashes.
+- **Pause, resume and cancel are run-scoped**: a new run clears stale pause and cancel events; a pause landing in the dispatch window makes the job wait for resume; duplicate resume never resets a downloading task; a new run colliding with an old live probe/recording (same key or the same live stream under another key) is deferred instead of dropped; removed records cannot be resurrected by late events.
+- **Link queue and Download History**: pause/resume/cancel/clear/clean exit persist the queue, restore reuses the original task ID/run_id, zombies and duplicate placeholders are cleaned, the Download History tab refreshes from the task-store signature, and the GUI only sends commands (showing a clear "send failed, click again" hint instead of faking state changes).
+- **Download History review fixes (v5.2.8 round 2)**: tasks, history records and real local files for the same file merge into one row by status priority, so a failed task no longer overwrites a saved record or playable local file; removing a row deletes every history key for that file; rows with a task or history record can be removed while pure local files stay protected; retry checks the live queue first and never queues a link twice, and auto-save-off no longer triggers a misleading "nothing to retry" dialog; after clear/remove, local files show as Local saved while later save events and changed files are classified normally; `b23.tv` and other short links fold into Bilibili; Export CSV now sits on the Download History filter bar and exports every row under the current filter (tasks/history/local/auto-save); the large-library refresh is incremental (1263 tasks: first paint ~60 ms, progress refresh ~29 ms, top insertion ~30 ms) and preserves list/detail scroll and multi-selection across reorders; startup reconciles crash-left stale tasks, link-queue restore reuses original task_id/run_id, and paused links do not revive after restart.
+- **Verification**: 40 new task-consistency regressions in `tests/test_v528_task_consistency.py`, 7 review-fix regressions in `tests/test_v528_review_fixes.py`, and the comprehensive offscreen GUI check `tests/v528_gui_review_check.py`; full pytest **895 passed / 10 skipped**; all 7 offscreen GUI checks passed; `compileall` and `pyflakes src` clean.
+
+---
 
 ### What's New in v5.2.7 Official (unified Downloads tab, preview fixes and full regression)
 
@@ -802,15 +828,15 @@ One app for Douyin, Bilibili, Edge/Chrome web videos, video links, and live stre
 - **Deep sniff and m3u8 cache (`deep_sniff_cache`)**: deep-sniff hits enter the unified task center; one-off authorization (`captureRoot/deep_sniff_once.json`) allows only the target host and its subdomains with a short TTL; m3u8 responses are cached under `ROOT/m3u8_cache` with KEY clues and the worker passes cached playlists into HLS repair so token expiry/network refresh does not lose the playlist.
 - **Multi-link download queue**: link tab supports numbered queued downloads, pausing waiting tasks (moved to a paused queue), resume, cancelling the active/paused task and clearing waiting items; changing UI language is blocked while the queue runs to avoid losing queue state during rebuild.
 - **Config and validation**: `APP_VERSION = "4.8.0"`; `DEFAULT_FEATURE_FLAGS` adds `task_center`, `resource_filter`, `deep_sniff_cache`, `record_management` (all default on); `DEFAULT_CONFIG` adds `sniff_queue_mode` and `capture_ext_allow/block`, `capture_mime_allow/block`, `capture_size_min_mb/max_mb`, `capture_url_include/exclude`; `save_runtime_settings` stays backward-compatible and hot-pushes `DY_SNIFF_QUEUE_MODE` / `DY_RESOURCE_FILTER`.
-- **Verification**: `tests/test_v48_features.py` adds 23 tests; full pytest **665 passed**; real `browser_worker` subprocess integration passed (direct save, queue pause/resume, active cancel without blocking next, manual wait→start, retry mapping); offscreen GUI smoke covered 7 tabs, multi-link queue, record batch actions, settings roundtrip and deep-sniff entry. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for functional-inspiration notices.
+- **Verification**: `tests/test_v48_features.py` adds 23 tests; full pytest **665 passed**; real `browser_worker` subprocess integration passed (direct save, queue pause/resume, active cancel without blocking next, manual wait→start, retry mapping); offscreen GUI smoke covered 7 tabs, multi-link queue, download-history batch actions, settings roundtrip and deep-sniff entry. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for functional-inspiration notices.
 
 ---
 
-### What's New in v4.7.0 (vs v4.6.0: capture records/filter/preview, live replay, desktop notifications, page-level deep-sniff POC, plus fixes found in self-testing)
+### What's New in v4.7.0 (vs v4.6.0: download history/filter/preview, live replay, desktop notifications, page-level deep-sniff POC, plus fixes found in self-testing)
 
 > Feature direction continues to draw functional inspiration only from cat-catch (GPL-3.0 — **functional inspiration only, not a code source; no code copied**) and res-downloader (Apache-2.0); all new code was written independently. Adds 3 default-ON hot-switchable feature flags (18 → 21 total); every new feature is on by default and can be turned off individually in Settings.
 
-- **Capture records page and preview (`capture_history`)**: new "Capture records" tab after Link download. Filters by keyword, site, kind (web/live/link), status (saved/failed/skipped) and recent 1/3/7/30 days; the table lists time, site, title, kind, status, size and path; the side preview shows a thumbnail (ffmpeg frame grab cached by path + size + mtime), full metadata and a live-segment list. Double-click a live segment or press Play to replay, plus Open folder / Copy path / Open source / Clear history. While the tab is open, history file changes auto-refresh without clearing the current filters.
+- **Download history and preview (`capture_history`, merged into the Download History tab since v5.2.7)**: filters by keyword, site, kind (web/live/link), status (saved/failed/skipped) and recent 1/3/7/30 days; the table lists time, site, title, kind, status, size and path; the side preview shows a thumbnail (ffmpeg frame grab cached by path + size + mtime), full metadata and a live-segment list. Double-click a live segment or press Play to replay, plus Open folder / Copy path / Open source / Clear history. While the view is open, history file changes auto-refresh without clearing the current filters.
 - **Saved/failed history coverage**: `browser_worker` and `browser_addon` now write history on success, failure (with error reason) and skipped live-disabled jobs; failed/skipped live entries are normalized to `kind = "live"`. Turning `capture_history` off stops new history writes in the worker/addons and hides records with a disabled notice in the UI. Loading normalizes legacy rows and displays up to the latest 800 entries.
 - **Desktop notifications (`desktop_notifications`)**: `QSystemTrayIcon` notifications for save complete (site/size), live recording start/finish, save failure (reason) and link download finish/failure. Polls incremental `auto_log.jsonl` events, at most 4 per round, never repeats an offset; disabling the switch skips the backlog (re-enabling never replays old events) and closing the window hides/cleans the tray icon. Notification failures degrade silently and never affect saving.
 - **Page-level deep-sniff POC (`page_deep_sniff`, implemented in `browser_addon.py`)**: injects a read-only script only into whitelisted-site HTML responses to collect DOM video/source, Resource Timing media URLs and page fetch/XHR media URLs, and diagnose MSE / MediaRecorder / WebRTC clues; MediaRecorder Blobs up to 48 MB are uploaded when recording stops. Ten built-in POC hosts (ixigua.com, iqiyi.com, v.qq.com, youku.com, mgtv.com, yangshipin.cn, france24.com, news.qq.com, xiaohongshu.com, weibo.com); Advanced Settings adds a "Page deep-sniff hosts" field (`example.com`, `*.domain`, `!host` to exclude a built-in site, or a pasted URL), saved to `captureRoot/deep_sniff_hosts.txt` and hot-reloaded; `DY_DEEP_SNIFF_HOSTS` env is also supported. Injection is byte-safe for UTF-8/GBK, reuses a CSP nonce, and skips compressed responses, XHR fragments and strict-dynamic pages without a nonce. Synthetic endpoints `/__dy_deep_sniff.js`, `/__dy_deep_report` and `/__dy_deep_upload` exist only inside this app's proxy; report/upload validate that `page` belongs to the request host and cap size (128 KB report, 48 MB upload); media clues are deduplicated into the worker queue and logged via `deep-sniff-hit` / `deep-sniff-diag` / `deep-sniff-saved` plus history records.
@@ -1009,10 +1035,10 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the full itemized list.
 - **Bilingual UI**: switch between Simplified Chinese and English without restarting.
 - **Reliability**: resumable downloads, 429/5xx backoff retries, timeout process-tree cleanup, video integrity validation, automatic YouTube anti-bot channel fallback; 8-way fragment concurrency, multi-connection range download for large files, lower-quality live stream retries, strict VOD HLS fragment errors, live source refresh with backoff retry, and built-in remux repair after direct HLS failure in Normal mode.
 - **Extensionless sniffing and safe passthrough**: limited body sniffing for extensionless / text/plain / JSON / octet-stream responses (HLS/DASH/MP4/WebM/FLV magic and JSON media URLs); TLS passthrough by default for certificate-pinned, OS-update, login and payment hosts to prevent connectivity breakage, with custom rules or `!host` forced decryption in Advanced Settings.
-- **Capture records and live replay (v4.7.0)**: a new "Capture records" tab filters saved/failed records by keyword, site, kind, status and recent days; the preview shows a thumbnail, metadata and live segments, and double-clicking a segment replays it.
+- **Download history and live replay (v4.7.0, merged into Download History since v5.2.7)**: filters saved/failed records by keyword, site, kind, status and recent days; the preview shows a thumbnail, metadata and live segments, and double-clicking a segment replays it.
 - **Desktop notifications (v4.7.0)**: system-tray notifications for save complete/failure, live recording start/finish and link download completion; can be disabled in Settings.
 - **Page-level deep-sniff POC (v4.7.0)**: read-only script injected only on whitelisted sites to collect DOM / Resource Timing / fetch / XHR media clues and diagnose MSE / MediaRecorder / WebRTC; 10 built-in POC hosts plus custom hosts, on by default and switchable.
-- **Feature switches (all on by default)**: 21 independent switches in Settings (original 18 plus v4.7.0 capture history, desktop notifications and page-level deep sniff; fragment concurrency, range parts, live backups, metadata/thumbnail, Safe mode rate limit / task delay / header sanitizing / log redaction / temporary cookies / strict live fallback / no re-download on upgrade, HLS ad-segment filtering, strict HLS fragment errors, manual HLS key repair, selective TLS decryption, body sniffing, live segment recovery, per-site extractors); applied live on save without interrupting running tasks. Switching during a download only affects tasks created afterwards; in-flight tasks keep their start-time snapshot.
+- **Feature switches (all on by default)**: 21 independent switches in Settings (original 18 plus v4.7.0 download history, desktop notifications and page-level deep sniff; fragment concurrency, range parts, live backups, metadata/thumbnail, Safe mode rate limit / task delay / header sanitizing / log redaction / temporary cookies / strict live fallback / no re-download on upgrade, HLS ad-segment filtering, strict HLS fragment errors, manual HLS key repair, selective TLS decryption, body sniffing, live segment recovery, per-site extractors); applied live on save without interrupting running tasks. Switching during a download only affects tasks created afterwards; in-flight tasks keep their start-time snapshot.
 
 ### Supported Sources
 
@@ -1037,9 +1063,9 @@ See [`docs/User Guide (EN).txt`](docs/User%20Guide%20%28EN%29.txt) for the compl
 - Supports sniffed HLS / DASH / FLV live streams and live pages such as YouTube, Twitch, Kick, Douyu, Huya, and others.
 - Retryable failures (expired signatures, transient 403/404, disconnects) refresh the live source and retry with backoff (up to 3 attempts); segmented recording keeps previously saved parts. Both timed and unlimited recording use an output-idle watchdog so a stuck ffmpeg cannot wait forever.
 
-### Capture Records, Desktop Notifications and Page-Level Deep Sniff (v4.7.0)
+### Download History, Desktop Notifications and Page-Level Deep Sniff (v4.7.0)
 
-- **Capture records tab**: sits after Link download and filters by keyword / site / kind / status / recent 1, 3, 7 or 30 days; the preview panel supports cached thumbnails (ffmpeg frame grab), failure reason, a live-segment list with double-click replay, and Play / Open folder / Copy path / Open source / Clear history. Turning the Capture records switch off stops worker/addon history writes and hides records in the page.
+- **Download history (merged into the Download History tab since v5.2.7)**: filters by keyword / site / kind / status / recent 1, 3, 7 or 30 days; the preview panel supports cached thumbnails (ffmpeg frame grab), failure reason, a live-segment list with double-click replay, and Play / Open folder / Copy path / Open source / Clear history. Turning the download-history switch off stops worker/addon history writes and hides records in the page.
 - **Desktop notifications**: system-tray notifications on save complete, save failure, live start/finish and link download finish/failure; after disabling, backlog events are not replayed, and the tray icon is hidden on exit.
 - **Page-level deep sniff (POC)**: Advanced Settings offers "Page deep-sniff hosts" (e.g. `example.com, *.foo.com, !v.qq.com` or a pasted URL); empty uses the 10 built-in POC hosts (Xigua, iQiyi, Tencent Video, Youku, Mango TV, Yangshipin, France24, Tencent News, Xiaohongshu, Weibo). A read-only script is injected only into whitelisted HTML to capture DOM video/source, Resource Timing, fetch/XHR media URLs and diagnose MSE / MediaRecorder / WebRTC; MediaRecorder Blobs up to 48 MB are uploaded automatically on stop. Rules are saved to `captureRoot/deep_sniff_hosts.txt` and hot-reloaded for the next page load; XHR fragments are not captured, CSP nonces are reused, and strict-dynamic pages without a nonce are skipped. Report/upload endpoints validate page host ownership and cap body size; media URLs are deduplicated into the download worker queue.
 
@@ -1099,7 +1125,7 @@ The primary engine is yt-dlp. The list is split into **code sources** and **func
 | Project | License | Functional inspiration |
 | --- | --- | --- |
 | putyy/res-downloader | Apache-2.0 | Multi-threaded chunked download direction → `_download_direct_parallel` range parts; v4.6.0 selective MITM / sensitive-host passthrough and resource-type classification direction; v4.7.0 page-level deep-sniff and media-clue classification direction |
-| xifangczy/cat-catch | GPL-3.0 | **Functional inspiration only, not a code source; no code copied**: media sniffing and multi-threaded chunk download direction → fragment concurrency, feature switch list; v4.6.0 extensionless/text response sniffing and manual HLS key/IV repair direction; v4.7.0 capture records/filter/preview, desktop notifications and page-level deep-sniff (DOM/Resource Timing/fetch-XHR/MSE/MediaRecorder/WebRTC clues) direction |
+| xifangczy/cat-catch | GPL-3.0 | **Functional inspiration only, not a code source; no code copied**: media sniffing and multi-threaded chunk download direction → fragment concurrency, feature switch list; v4.6.0 extensionless/text response sniffing and manual HLS key/IV repair direction; v4.7.0 download history/filter/preview, desktop notifications and page-level deep-sniff (DOM/Resource Timing/fetch-XHR/MSE/MediaRecorder/WebRTC clues) direction |
 | nilaoda/N_m3u8DL-RE | MIT | Multi-threaded HLS/DASH fragment direction → `--concurrent-fragments`; v4.6.0 HLS ad-segment filtering, KEY/MAP state preservation and segment repair direction |
 | BBDown | MIT | Bilibili quality/channel switching direction, audio/subtitle language selection direction |
 

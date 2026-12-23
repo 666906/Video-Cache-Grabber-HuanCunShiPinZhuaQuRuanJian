@@ -1,5 +1,5 @@
-缓存视频抓取软件 v5.2.7 正式版（便携版）使用说明
-Cache Video Capture v5.2.7 (Portable) — Bilingual User Guide
+缓存视频抓取软件 v5.2.8 正式版（便携版）使用说明
+Cache Video Capture v5.2.8 (Portable) — Bilingual User Guide
 ============================================================
 
 【作者水印 / Author Watermark】作者：Glum Ghost (666906) · GitHub：https://github.com/666906（欢迎关注 / Follow） · 邮箱：1909572420@qq.com
@@ -8,7 +8,11 @@ Cache Video Capture v5.2.7 (Portable) — Bilingual User Guide
 一、中文说明
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-【v5.2.7 下载记录统一页摘要】把原「任务」「识别记录」与自动保存页的「已保存视频」「保存记录」四个重复模块融合为一个独立一级页签「下载记录」：统一聚合任务库、下载历史、保存目录本地视频与自动保存日志，同一文件只显示一行；支持按关键词/状态/下载方式/站点/最近天数筛选，右侧详情显示缩略图、自动换行可滚动的文字说明（来源、路径、状态与对应下载方法）（客户端自动保存 / 网页自动保存 / 链接下载 / 深度嗅探 / 直播录制 / 本地已保存）；支持开始、暂挂、继续、取消、重试、移除、清空记录（不删文件）、复制路径/链接、导出 CSV、双击播放、打开目录/来源，并可展开查看完整保存日志（含客户端与网页事件）；主界面改为 6 个页签，自动保存页不再重复堆放已保存视频与保存记录卡片；帮助页更新为 16 组 171 条。新增 7 项后端/静态回归与 v5.2.7 离屏 GUI 全链路检查，全量 pytest 858 项通过。
+【v5.2.8 任务一致性修复摘要】任务库升级为 SQLite WAL + 状态机 + run_id：旧 run 的迟到事件不能覆盖新任务；取消/重试/开始/暂停/恢复命令带领取确认与重投，不丢不重；重试任务原子落盘、崩溃重启自动续跑，且重复重试不会重新下载已保存任务；取消事件按 run 绑定不误杀同 key 新任务；同一直播流/同 key 新任务碰撞暂存待派发不丢失；已移除记录不会被迟到事件复活；链接队列暂停/恢复/取消/清空/正常退出全部持久化，重启复用原任务 ID 并清理僵尸占位。新增 40 项任务一致性回归，全量 pytest 888 passed / 10 skipped，6 个离屏 GUI 专项通过。
+
+【v5.2.8 下载记录审查修复摘要】同一文件的多条任务/历史/本地文件按状态优先级合成一行，失败任务不覆盖已保存记录或可播放文件；多条历史一次移除干净；有任务或历史即可移除，纯本地文件才禁止移除；重试先查队列防重复入队，未开自动保存不再误弹“没有可重试”；清空/移除后本地文件正确显示“本地已保存”，新保存事件或被改动的文件仍正常分类；b23.tv 等短链归并哔哩哔哩；下载记录筛选栏新增「导出 CSV」导出当前筛选全部行；大库增量刷新（1263 条首刷约 60ms、进度刷新约 29ms、顶部插入约 30ms）并保持列表/详情滚动与多选；启动纠正崩溃残留僵尸任务、链接队列复用原 task_id/run_id、暂挂链接不复活。
+
+【v5.2.7 下载记录统一页摘要】把原「任务」页、旧版下载历史页与自动保存页的「已保存视频」「保存记录」四个重复模块融合为一个独立一级页签「下载记录」：统一聚合任务库、下载历史、保存目录本地视频与自动保存日志，同一文件只显示一行；支持按关键词/状态/下载方式/站点/最近天数筛选，右侧详情显示缩略图、自动换行可滚动的文字说明（来源、路径、状态与对应下载方法）（客户端自动保存 / 网页自动保存 / 链接下载 / 深度嗅探 / 直播录制 / 本地已保存）；支持开始、暂挂、继续、取消、重试、移除、清空记录（不删文件）、复制路径/链接、导出 CSV、双击播放、打开目录/来源，并可展开查看完整保存日志（含客户端与网页事件）；主界面改为 6 个页签，自动保存页不再重复堆放已保存视频与保存记录卡片；帮助页更新为 16 组 171 条。新增 7 项后端/静态回归与 v5.2.7 离屏 GUI 全链路检查，全量 pytest 858 项通过。
 
 【v5.2.6 自检修复摘要】①设置页运行中保存后若已无任何可用自动保存目标（如恢复默认设置、清空唯一客户端路径），直接安全停止自动保存并恢复正常联网，不再回滚旧服务造成界面/磁盘与后台不一致；②新设置启动失败并恢复旧服务时明确返回回滚结果，后台把旧配置写回磁盘、主线程恢复界面与内存配置，做到服务/内存/磁盘/界面一致；③「恢复默认设置」只重置设置页字段，不再跨栏修改首页客户端/网页视频两张独立卡片的开关与重启方式；④客户端自动识别默认只更新内存配置不再隐式写盘，仅显式保存时才落盘。新增 4 项后端/静态回归与 v5.2.6 自检离屏 GUI 验证，全量 pytest 851 项通过。
 
@@ -42,9 +46,9 @@ Cache Video Capture v5.2.7 (Portable) — Bilingual User Guide
 
 【v4.9.0 新增摘要】设置页「功能开关」置顶新增「高级功能总开关」：一键总控高级抓取选项卡片与下载器推荐参数，关闭后界面停用并变橙色提示，后台统一按推荐默认值执行且保留已保存配置，重新开启即恢复；新增下载器推荐参数（分片并发 6 路、重试 7 次、超时 30 秒、退避 500ms、直链并行连接 3 路、最小分片 1MB），可在高级抓取选项逐项调整或点「恢复推荐参数」，仅功能/参数启发自猫抓（m3u8Thread=6 等，非代码出处）/ res-downloader（DownNumber=3、MinPartSize=1MB）/ N_m3u8DL-RE（重试 7 次），安全模式保持更保守策略；资源过滤默认屏蔽 `ts,m4s,srt,vtt,ass`；功能开关 25 → 26 个，全部默认开启可热关闭；详见 THIRD_PARTY_NOTICES.md。
 
-【v4.8.0 新增摘要】新增第 7 个页签「任务中心」：统一管理自动抓取、深度嗅探与链接任务，支持筛选及开始/暂停/继续/取消/重试/移除/清空已结束/打开文件与复制链接；新增逐任务控制（worker 控制线程，取消活动任务会终止下载进程并清理未完成分片，不阻塞后续任务）；设置页新增「自动入队 / 手动入队」模式和资源过滤（扩展名/MIME 白黑名单、体积上下限、URL 包含/排除正则，非法规则保存时拦截）；识别记录支持多选、复制链接、重试失败、移除记录（不删视频文件）；支持任意网页一次性深度嗅探授权与 m3u8 响应缓存（离线解析清单并提取 KEY 线索）；链接下载改为多链接顺序队列（暂停等待/继续/取消/清空等待）；功能开关 21 → 25 个，全部默认开启可热关闭；功能启发自猫抓（cat-catch，仅功能启发、非代码出处、未复制代码）/ res-downloader / N_m3u8DL-RE，详见 THIRD_PARTY_NOTICES.md。
+【v4.8.0 新增摘要】新增第 7 个页签「任务中心」：统一管理自动抓取、深度嗅探与链接任务，支持筛选及开始/暂停/继续/取消/重试/移除/清空已结束/打开文件与复制链接；新增逐任务控制（worker 控制线程，取消活动任务会终止下载进程并清理未完成分片，不阻塞后续任务）；设置页新增「自动入队 / 手动入队」模式和资源过滤（扩展名/MIME 白黑名单、体积上下限、URL 包含/排除正则，非法规则保存时拦截）；下载历史（已于 v5.2.7 并入「下载记录」）支持多选、复制链接、重试失败、移除记录（不删视频文件）；支持任意网页一次性深度嗅探授权与 m3u8 响应缓存（离线解析清单并提取 KEY 线索）；链接下载改为多链接顺序队列（暂停等待/继续/取消/清空等待）；功能开关 21 → 25 个，全部默认开启可热关闭；功能启发自猫抓（cat-catch，仅功能启发、非代码出处、未复制代码）/ res-downloader / N_m3u8DL-RE，详见 THIRD_PARTY_NOTICES.md。
 
-【v4.7.0 新增摘要】新增「识别记录」页签：按关键词/站点/类型/状态/最近天数过滤已保存与失败记录，右侧预览缩略图、完整信息和直播分段列表（双击回看），支持播放/打开文件夹/复制路径/打开来源/清空记录，停留在本页时新记录自动刷新；新增桌面通知：保存完成/失败、直播开始/完成、链接下载完成/失败弹出系统托盘通知；新增页面级深度嗅探 POC（默认仅对内置 10 个 POC 站点，可在高级选项追加/排除域名）：只读脚本采集 DOM/Resource Timing/fetch/XHR 媒体线索，诊断 MSE/MediaRecorder/WebRTC，MediaRecorder 停止时 ≤48MB Blob 自动上传保存；功能开关 18 → 21 个，全部默认开启可热关闭；本轮修复通知轮询解包顺序、CAPTURE_ROOT 环境变量优先级、直播历史归类/回看分组、深度嗅探上传来源校验、缩略图并发临时文件与记录刷新签名竞态等问题。功能启发自猫抓（cat-catch，仅功能启发、非代码出处、未复制 GPL 代码）/ res-downloader，详见 THIRD_PARTY_NOTICES.md。
+【v4.7.0 新增摘要（历史）】引入下载历史（该独立页签已于 v5.2.7 并入「下载记录」）：按关键词/站点/类型/状态/最近天数过滤已保存与失败记录，右侧预览缩略图、完整信息和直播分段列表（双击回看），支持播放/打开文件夹/复制路径/打开来源/清空记录，停留在本页时新记录自动刷新；新增桌面通知：保存完成/失败、直播开始/完成、链接下载完成/失败弹出系统托盘通知；新增页面级深度嗅探 POC（默认仅对内置 10 个 POC 站点，可在高级选项追加/排除域名）：只读脚本采集 DOM/Resource Timing/fetch/XHR 媒体线索，诊断 MSE/MediaRecorder/WebRTC，MediaRecorder 停止时 ≤48MB Blob 自动上传保存；功能开关 18 → 21 个，全部默认开启可热关闭；本轮修复通知轮询解包顺序、CAPTURE_ROOT 环境变量优先级、直播历史归类/回看分组、深度嗅探上传来源校验、缩略图并发临时文件与记录刷新签名竞态等问题。功能启发自猫抓（cat-catch，仅功能启发、非代码出处、未复制 GPL 代码）/ res-downloader，详见 THIRD_PARTY_NOTICES.md。
 
 【v4.6.0 新增摘要】选择性 TLS 透传（证书固定/系统更新/登录支付域直连隧道，防断网，可在高级选项追加规则或 !host 强制解密）；无后缀/文本/JSON 响应有限正文嗅探（HLS/DASH/MP4/WebM/FLV 魔数与 JSON 媒体直链，8–16MiB 边界与 chunked 流式保护）；HLS 广告状态机（保留 KEY/MAP，支持 BOM）与 VOD 缺片严格报错；直播失败自动刷新源并退避重试（最多 3 次，限时/不限时空闲看门狗）；直链 HLS 失败后内置修复器（手动密钥/IV、AES-128、EXT-X-MAP、BYTERANGE、分片重试、ffmpeg 重封装 MP4 / 回退 TS）；功能开关 13 → 18 个，全部默认开启可热关闭；功能启发自猫抓（cat-catch，非代码出处、未复制 GPL 代码）/ res-downloader / N_m3u8DL-RE，详见 THIRD_PARTY_NOTICES.md。
 
@@ -62,7 +66,7 @@ Cache Video Capture v5.2.7 (Portable) — Bilingual User Guide
 【界面（共 6 个一级页签）】
 - 自动保存：开启/停止、队列暂停；两栏独立设置——「客户端自动保存」（抖音/B站各自开关、保存客户端选项、客户端重启方式与重新打开所选客户端）与「网页视频」（总开关、Edge/Chrome 各自复选框、保存网页选项、浏览器重启方式与重新打开所选浏览器、支持站点、页面深度嗅探）。
 - 链接下载：粘贴链接下载；默认自动识别剪贴板中的抖音链接。
-- 下载记录：任务、已保存视频、识别记录、保存日志四合一；按关键词/状态/下载方式/站点/时间筛选，右侧看详情与下载方法，可开始/暂挂/继续/取消/重试/移除/清空记录/播放/打开目录/复制路径/导出 CSV；底部可展开保存日志。
+- 下载记录：任务、下载历史、已保存视频、保存日志四合一；按关键词/状态/下载方式/站点/时间筛选，右侧看详情与下载方法，可开始/暂挂/继续/取消/重试/移除/清空记录/播放/打开目录/复制路径/导出 CSV；底部可展开保存日志。
 - 定时任务：总开关、新建一次/每天/每周计划、任务列表、启用停用、删除与刷新。
 - 帮助：可搜索的全功能说明书（16 组 171 条）。
 - 设置：界面语言、保存位置、程序路径、服务端口、画质、直播录制、抓取模式、清晰度替换等。
@@ -121,7 +125,7 @@ Cache Video Capture v5.2.7 (Portable) — Bilingual User Guide
 - 选择性 TLS 解密（v4.6.0，默认开）：内置透传证书固定/系统更新/登录支付类域名，避免个别站点或软件因证书校验失败断网；可在高级选项追加透传域名，!host 强制解密；关闭后恢复全部 TLS 解密。
 - 无后缀/文本/JSON 媒体正文嗅探（v4.6.0，默认开）：对无后缀、text/plain、application/json、octet-stream 响应做有限正文嗅探，识别 #EXTM3U、<MPD、MP4/WebM/FLV 魔数以及 JSON 里的媒体直链（TS 分片不按视频嗅探；已知媒体不读正文）。
 - 直播分段失败自动刷新与退避重试（v4.6.0，默认开）：直播录制遇到签名过期、偶发 403/404/超时或断流时，自动刷新直播源并退避重试（最多 3 次尝试）；限时/不限时录制均启用空闲看门狗，避免卡死。
-- 识别记录（v4.7.0，默认开）：保存成功、失败和直播关闭跳过时写入下载历史；关闭后 worker/插件不再写新历史，记录页隐藏旧记录并提示已关闭；可在「识别记录」页过滤、预览缩略图与直播分段回看。
+- 下载历史（v4.7.0，默认开；该独立页签已于 v5.2.7 并入「下载记录」）：保存成功、失败和直播关闭跳过时写入下载历史；关闭后 worker/插件不再写新历史，下载记录页隐藏旧记录并提示已关闭；可在下载记录页过滤、预览缩略图与直播分段回看。
 - 桌面通知（v4.7.0，默认开）：保存完成、保存失败、直播开始/录制完成、链接下载完成/失败时弹出系统托盘通知（一轮最多 4 条、不重复）；关闭后不补弹积压通知，退出时隐藏托盘图标。
 - 页面级深度嗅探（v4.7.0，默认开）：仅对白名单站点 HTML 注入只读脚本，采集 DOM video/source、Resource Timing、fetch/XHR 媒体地址并诊断 MSE/MediaRecorder/WebRTC；内置 10 个 POC 站点（西瓜、爱奇艺、腾讯视频、优酷、芒果TV、央视频、France24、腾讯新闻、小红书、微博），可在高级选项追加域名或用 !host 排除；上报/上传校验页面域名归属并限制体积，媒体地址去重入队，MediaRecorder ≤48MB Blob 自动保存；有 CSP nonce 会复用，无 nonce 的 strict-dynamic 页面自动跳过注入。
 - 站点专用提取器（v4.4.1，默认开）：按站点选择最强提取方案，只读取站点公开页面/接口本来就发送给普通播放器的媒体地址，不破解 DRM、不绕过付费墙/登录/验证码；未命中或原生直链下载失败会自动回退 yt-dlp 通用解析，原本能下的链接不会变差。
@@ -167,7 +171,7 @@ English Guide
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 [v4.7.0 Highlights]
-- Capture records tab: filter saved/failed records by keyword/site/kind/status/recent 1/3/7/30 days; preview thumbnails, metadata and live segments; double-click a segment to replay; Play / Open folder / Copy path / Open source / Clear history; auto-refreshes while open.
+- Download history (merged into the Download History tab since v5.2.7): filter saved/failed records by keyword/site/kind/status/recent 1/3/7/30 days; preview thumbnails, metadata and live segments; double-click a segment to replay; Play / Open folder / Copy path / Open source / Clear history; auto-refreshes while open.
 - Desktop notifications (on): save complete/failure, live start/finish and link download finish/failure via system tray; at most 4 per poll, no duplicates, disabled switch skips backlog, tray icon hidden on exit.
 - Page-level deep-sniff POC (on): read-only script only on 10 built-in POC hosts (Xigua, iQiyi, Tencent Video, Youku, Mango TV, Yangshipin, France24, Tencent News, Xiaohongshu, Weibo) plus advanced host rules (`example.com`, `*.example.com`, `!host`, or a pasted URL); collects DOM/Resource Timing/fetch-XHR media clues, diagnoses MSE/MediaRecorder/WebRTC, uploads MediaRecorder Blobs ≤48 MB; page host ownership validated; CSP nonce reused; strict-dynamic without nonce skipped.
 - Feature switches now total 21 (all default ON, hot-switchable; 3 new in v4.7.0); bug fixes include notification poll tuple order, `DY_CAPTURE_ROOT` priority, live history kind/replay grouping, deep-upload origin validation, concurrent thumbnail temp files and record refresh signature race.

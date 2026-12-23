@@ -11,6 +11,7 @@
 只做只读汇总，不修改任何文件。
 """
 
+import csv
 import json
 import os
 import re
@@ -254,7 +255,10 @@ def _canon_site(site):
         return ""
     if s == "抖音" or low in ("douyin", "aweme") or "douyin" in low:
         return "抖音"
-    if s in ("B站", "b站", "哔哩哔哩") or "bilibili" in low or "哔哩" in s:
+    if (s in ("B站", "b站", "哔哩哔哩") or "bilibili" in low or "哔哩" in s
+            or low == "b23.tv" or low.endswith(".b23.tv")
+            or low in ("bili2233.cn", "bili22.cn", "bili33.cn", "biliplus.com")
+            or "b23.tv" in low):
         return "哔哩哔哩"
     return s
 
@@ -412,7 +416,9 @@ def _new_row(key, primary_kind, **kw):
         "key": key,
         "kind": primary_kind,
         "task_id": "",
+        "task_ids": [],
         "history_key": "",
+        "history_keys": [],
         "has_task": False,
         "has_record": False,
         "has_file": False,
@@ -445,6 +451,17 @@ def _new_row(key, primary_kind, **kw):
     return row
 
 
+def _task_sort_ts(task, status, finished):
+    """任务在列表里的时间：完成后用完成时间，进行中/等待用创建或开始时间。
+
+    不能用 updated：进度事件每几百毫秒刷新一次 updated，会让活跃行在自动刷新时来回跳动/重排。
+    """
+    if status in TERMINAL_STATUSES and finished:
+        return finished
+    return (_safe_float(task.get("ts")) or _safe_float(task.get("started"))
+            or finished or _safe_float(task.get("updated")))
+
+
 def _row_from_task(task, client_files, browser_files, aweme_files):
     tid = str(task.get("id") or "")
     fp = str(task.get("file") or "").strip()
@@ -475,8 +492,8 @@ def _row_from_task(task, client_files, browser_files, aweme_files):
     if not site:
         site = _infer_site(title, fp, url, page_url)
     title = _display_title(title, fp, url, page_url)
-    ts = (_safe_float(task.get("updated")) or _safe_float(task.get("finished"))
-          or _safe_float(task.get("started")) or _safe_float(task.get("ts")))
+    finished = _safe_float(task.get("finished"))
+    ts = _task_sort_ts(task, status, finished)
     if not ts and fnorm and fnorm in client_files:
         ts = _safe_float(client_files[fnorm].get("ts"))
     if not ts and fnorm and os.path.isfile(fp):
@@ -488,6 +505,7 @@ def _row_from_task(task, client_files, browser_files, aweme_files):
     row = _new_row(
         "task:%s" % tid, "task",
         task_id=tid,
+        task_ids=[tid] if tid else [],
         has_task=True,
         source=source,
         kind_task=kind,
@@ -505,7 +523,7 @@ def _row_from_task(task, client_files, browser_files, aweme_files):
         ts=ts,
         updated=_safe_float(task.get("updated")),
         started=_safe_float(task.get("started")),
-        finished=_safe_float(task.get("finished")),
+        finished=finished,
         err=str(task.get("err") or ""),
         why=str(task.get("why") or ""),
         detail=detail,
@@ -518,43 +536,12 @@ def _row_from_task(task, client_files, browser_files, aweme_files):
     return row
 
 
-def _merge_record_into_row(row, rec, hkey, client_files, browser_files):
-    row["has_record"] = True
-    if not row.get("history_key"):
-        row["history_key"] = hkey
-    if row.get("record") is None:
-        row["record"] = rec
-    fp = str(rec.get("file") or "").strip()
-    if fp and not row.get("file"):
-        row["file"] = fp
-    if not row.get("url"):
-        row["url"] = str(rec.get("url") or "")
-    if not row.get("page_url"):
-        row["page_url"] = str(rec.get("page_url") or "")
-    rsite = str(rec.get("site") or "")
-    if rsite and (not row.get("site") or row.get("site") == "其他"):
-        row["site"] = rsite
-    rtitle = str(rec.get("title") or "")
-    if _is_generic_title(row.get("title")) and not _is_generic_title(rtitle):
-        row["title"] = rtitle
-    if not row.get("bytes") and rec.get("bytes"):
-        row["bytes"] = _safe_int(rec.get("bytes"))
-    if not row.get("ts") and rec.get("ts"):
-        row["ts"] = _safe_float(rec.get("ts"))
-    if not row.get("err") and rec.get("err"):
-        row["err"] = str(rec.get("err") or "")
-    if not row.get("why") and rec.get("why"):
-        row["why"] = str(rec.get("why") or "")
-    if not row.get("detail"):
-        row["detail"] = _clean_detail(rec.get("detail"), rec.get("err"), rec.get("why"))
-    rlive = bool(rec.get("live")) or str(rec.get("kind") or "").lower() in ("live", "live_replay")
-    if rlive:
-        row["live"] = True
-        if row.get("method") in (METHOD_OTHER, METHOD_AUTO):
-            row["method"] = METHOD_LIVE
-    if row.get("method") == METHOD_OTHER:
-        row["method"] = _record_method(rec, client_files, browser_files)
-    return row
+def _record_history_key(rec):
+    hkey = str(rec.get("key") or "").strip()
+    if not hkey:
+        # 与 app_core.capture_record_key / delete_capture_records 保持同一套键（ts 统一为 float 字符串）
+        hkey = "%s|%s|%s" % (rec.get("file") or "", _safe_float(rec.get("ts")), rec.get("title") or "")
+    return hkey
 
 
 def _row_from_record(rec, hkey, client_files, browser_files, aweme_files):
@@ -587,6 +574,7 @@ def _row_from_record(rec, hkey, client_files, browser_files, aweme_files):
     row = _new_row(
         "rec:%s" % hkey, "record",
         history_key=hkey,
+        history_keys=[hkey] if hkey else [],
         has_record=True,
         source=str(rec.get("source") or "").lower(),
         kind_task=str(rec.get("kind") or "").lower(),
@@ -632,8 +620,7 @@ def _row_from_file(item, dir_role, client_files, browser_files, aweme_files):
         site = str(b.get("site") or "")
         if not ts:
             ts = _safe_float(b.get("ts"))
-    elif dir_role == "link":
-        method = METHOD_LINK
+    # 没有任何任务/历史/自动保存索引的本地文件统一标为“本地已保存”（含链接保存目录里的孤儿文件）
     if not site:
         site = _infer_site(title, fp)
     row = _new_row(
@@ -647,15 +634,268 @@ def _row_from_file(item, dir_role, client_files, browser_files, aweme_files):
         file=fp,
         ts=ts,
         updated=ts,
-        exists=bool(fp and os.path.isfile(fp)),
+        exists=True,
         has_file=True,
     )
     return row
 
 
+# ---------------- 下载记录页的“清理/移除”抑制状态 ----------------
+# 清空记录或移除一条记录后，auto_log.jsonl / saved_aweme.json 仍保留旧索引（它们还负责防重复保存），
+# 不能直接删。用一个持久化的 hub_state.json 记住清理时间点和被移除文件的 (mtime_ns, size)：
+#   - clear_before：早于该时间保存的事件不再把纯本地文件标成客户端/网页自动保存；
+#   - suppressed[path]：被移除记录对应的文件在文件未变化前只显示为「本地已保存」。
+_HUB_STATE_LOCK = __import__("threading").RLock()
+
+
+def _default_hub_state():
+    return {"version": 1, "clear_before": 0.0, "suppressed": {}, "updated": 0.0}
+
+
+def load_hub_state(path):
+    st = _default_hub_state()
+    p = str(path or "").strip()
+    if not p:
+        return st
+    try:
+        if not os.path.isfile(p):
+            return st
+        with open(p, "r", encoding="utf-8", errors="replace") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return st
+        st["clear_before"] = max(0.0, _safe_float(data.get("clear_before")))
+        sup = data.get("suppressed")
+        if isinstance(sup, dict):
+            clean = {}
+            for k, v in sup.items():
+                nk = _norm_path(k)
+                if not nk or not isinstance(v, (list, tuple)) or len(v) < 2:
+                    continue
+                try:
+                    clean[nk] = [int(v[0]), int(v[1])]
+                except Exception:
+                    continue
+            st["suppressed"] = clean
+        st["updated"] = _safe_float(data.get("updated"))
+    except Exception:
+        return _default_hub_state()
+    return st
+
+
+def save_hub_state(path, state):
+    p = str(path or "").strip()
+    if not p:
+        return False
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(p)) or ".", exist_ok=True)
+        data = _default_hub_state()
+        data["clear_before"] = max(0.0, _safe_float((state or {}).get("clear_before")))
+        data["updated"] = _safe_float((state or {}).get("updated")) or time.time()
+        sup = (state or {}).get("suppressed")
+        data["suppressed"] = dict(sup) if isinstance(sup, dict) else {}
+        tmp = p + ".tmp.%d" % os.getpid()
+        with _HUB_STATE_LOCK:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, p)
+        return True
+    except Exception:
+        try:
+            if os.path.exists(p + ".tmp.%d" % os.getpid()):
+                os.remove(p + ".tmp.%d" % os.getpid())
+        except Exception:
+            pass
+        return False
+
+
+def _file_sig(fp):
+    try:
+        st = os.stat(str(fp))
+        return [int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1000000000))), int(st.st_size)]
+    except Exception:
+        return None
+
+
+def hub_mark_cleared(path, state=None, now=None, files=None):
+    """记录一次“清空记录”：之前保存的自动保存索引不再参与下载方式分类。
+
+    files: 清空时列表里现有的本地文件路径。按文件签名快照记录（mtime_ns, size），
+    避免仅靠秒级时间戳把“清空同一秒内新保存的文件”误判成旧文件。
+    """
+    st = state if isinstance(state, dict) else load_hub_state(path)
+    ts = time.time() if now is None else _safe_float(now, time.time())
+    st["clear_before"] = max(_safe_float(st.get("clear_before")), ts)
+    st["updated"] = ts
+    sup = st.setdefault("suppressed", {})
+    for fp in files or []:
+        nk = _norm_path(fp)
+        if not nk:
+            continue
+        sig = _file_sig(fp)
+        if sig is not None:
+            sup[nk] = sig
+    save_hub_state(path, st)
+    return st
+
+
+def hub_mark_files_suppressed(path, files, state=None, now=None):
+    """记录被移除记录对应的文件签名；文件未被改动前只显示为本地已保存。"""
+    st = state if isinstance(state, dict) else load_hub_state(path)
+    sup = st.setdefault("suppressed", {})
+    for fp in files or []:
+        nk = _norm_path(fp)
+        if not nk:
+            continue
+        sig = _file_sig(fp)
+        if sig is not None:
+            sup[nk] = sig
+    st["updated"] = time.time() if now is None else _safe_float(now, time.time())
+    save_hub_state(path, st)
+    return st
+
+
+def _row_file_suppressed(row, state, client_files, browser_files):
+    """返回 True 表示这条纯本地行不应再被 auto_log/saved_aweme 标成客户端/网页自动保存。"""
+    if not isinstance(state, dict):
+        return False
+    fp = str((row or {}).get("file") or "").strip()
+    if not fp:
+        return False
+    fnorm = _norm_path(fp)
+    sup = state.get("suppressed") or {}
+    saved_sig = sup.get(fnorm)
+    cur_sig = _file_sig(fp)
+    if saved_sig and cur_sig is not None and list(saved_sig) == list(cur_sig):
+        return True
+    cb = _safe_float(state.get("clear_before"))
+    if cb <= 0:
+        return False
+    item = client_files.get(fnorm) or browser_files.get(fnorm) or {}
+    ev_ts = _safe_float((item or {}).get("ts"))
+    if ev_ts > 0:
+        return ev_ts <= cb
+    # browser-saved 事件没有 ts：按文件修改时间判断是否早于清空时间
+    if cur_sig is not None and cur_sig[0] < int(cb) * 1000000000:
+        return True
+    return False
+
+
+def _candidate_rank(row):
+    st = normalize_status((row or {}).get("status"))
+    base = {
+        "downloading": 650, "recording": 650,
+        "paused": 550, "queued": 540, "waiting": 530,
+        "saved": 450,
+        "failed": 300,
+        "cancelled": 200, "skipped": 200,
+    }.get(st, 100)
+    kind_rank = {"task": 2, "record": 1, "file": 0}.get(str((row or {}).get("kind") or ""), 0)
+    ts = _safe_float((row or {}).get("ts")) or _safe_float((row or {}).get("updated"))
+    # 同一状态：任务 > 历史记录 > 本地文件；同类型取较新的记录。已完成任务/记录/本地文件都排在失败任务之前。
+    return (base + kind_rank * 0.1, ts)
+
+
+def _merge_bucket(cands):
+    """把同一文件的多条候选（任务/历史/本地文件）合成唯一一行。
+
+    关键规则：
+      - 文件真实存在且来自保存目录（有 saved 状态的本地候选）时，旧失败/取消任务不能把整行压成“失败”；
+      - 同一状态的任务/历史/本地文件按 任务 > 历史 > 本地 取主行；
+      - 所有 task_ids / history_keys 都累加，移除时一次清干净，不会删一条后同一文件又冒出来。
+    """
+    cands = [c for c in cands if isinstance(c, dict)]
+    if not cands:
+        return None
+    primary = max(cands, key=_candidate_rank)
+    out = dict(primary)
+    out["task_ids"] = []
+    out["history_keys"] = []
+    out["has_task"] = False
+    out["has_record"] = False
+    out["has_file"] = False
+    task_id = ""
+    history_key = ""
+    task_obj = None
+    rec_obj = None
+    for c in cands:
+        ids = c.get("task_ids") if isinstance(c.get("task_ids"), list) else []
+        if not ids and c.get("task_id"):
+            ids = [c.get("task_id")]
+        for tid in ids:
+            tid_s = str(tid or "").strip()
+            if tid_s and tid_s not in out["task_ids"]:
+                out["task_ids"].append(tid_s)
+        hks = c.get("history_keys") if isinstance(c.get("history_keys"), list) else []
+        if not hks and c.get("history_key"):
+            hks = [c.get("history_key")]
+        for hk in hks:
+            hk_s = str(hk or "").strip()
+            if hk_s and hk_s not in out["history_keys"]:
+                out["history_keys"].append(hk_s)
+        if c.get("has_task") or c.get("task_id"):
+            out["has_task"] = True
+        if c.get("has_record") or c.get("history_key"):
+            out["has_record"] = True
+        if c.get("has_file"):
+            out["has_file"] = True
+        if not task_obj and isinstance(c.get("task"), dict):
+            task_obj = c.get("task")
+        if not rec_obj and isinstance(c.get("record"), dict):
+            rec_obj = c.get("record")
+        if c.get("live"):
+            out["live"] = True
+    # 以主行的 task_id / history_key 为优先，其他来自次要候选
+    for c in [primary] + [x for x in cands if x is not primary]:
+        if not task_id and c.get("task_id"):
+            task_id = str(c.get("task_id"))
+        if not history_key and c.get("history_key"):
+            history_key = str(c.get("history_key"))
+    out["task_id"] = task_id
+    out["history_key"] = history_key
+    out["task"] = task_obj or primary.get("task")
+    out["record"] = rec_obj or primary.get("record")
+    # 主行是“只有本地文件”的候选、且没有自动保存索引分类时，优先沿用次要任务/记录里的真实下载方式与链接信息
+    if primary.get("kind") == "file" and str(primary.get("method") or "") in (METHOD_LOCAL, METHOD_OTHER, ""):
+        best = None
+        for c in cands:
+            if c is primary or c.get("kind") == "file":
+                continue
+            if str(c.get("method") or "") not in (METHOD_LOCAL, METHOD_OTHER, ""):
+                if best is None or _candidate_rank(c) > _candidate_rank(best):
+                    best = c
+        if best is not None:
+            out["method"] = best.get("method") or out.get("method")
+    # 补全缺失元数据（不改主行的状态/进度/错误信息）
+    for c in [primary] + [x for x in cands if x is not primary]:
+        for k in ("url", "page_url", "source", "kind_task"):
+            if not out.get(k) and c.get(k):
+                out[k] = c.get(k)
+        if not out.get("file") and c.get("file"):
+            out["file"] = c.get("file")
+        if not out.get("site") and c.get("site"):
+            out["site"] = c.get("site")
+        if _is_generic_title(out.get("title")) and not _is_generic_title(c.get("title")):
+            out["title"] = c.get("title")
+        if not _safe_int(out.get("bytes")) and _safe_int(c.get("bytes")):
+            out["bytes"] = _safe_int(c.get("bytes"))
+        if str(out.get("method") or "") in (METHOD_OTHER, "") and c.get("method"):
+            out["method"] = c.get("method")
+        if not out.get("ts") and c.get("ts"):
+            out["ts"] = c.get("ts")
+        if not out.get("detail") and normalize_status(out.get("status")) not in SAVED_STATUSES:
+            out["detail"] = c.get("detail") or ""
+    # 主行是已保存状态时，不把次要失败任务的错误/原因带到已保存行上
+    if normalize_status(out.get("status")) == "saved":
+        out["err"] = ""
+        out["why"] = ""
+        out["progress"] = 100
+    return out
+
+
 def build_hub_rows(tasks=None, records=None, saved_files=None, autolog_path="",
-                   saved_json_path="", use_cache=False):
-    """合并任务、历史记录、已保存视频与 auto_log 索引，去重后按时间倒序返回。"""
+                   saved_json_path="", use_cache=False, hub_state_path=""):
+    """合并任务、历史记录、已保存视频与 auto_log 索引，同一文件只生成一行，按时间倒序返回。"""
     tasks = [t for t in (tasks or []) if isinstance(t, dict)]
     records = [r for r in (records or []) if isinstance(r, dict)]
     saved_files = [s for s in (saved_files or []) if isinstance(s, dict)]
@@ -663,79 +903,62 @@ def build_hub_rows(tasks=None, records=None, saved_files=None, autolog_path="",
     client_files = idx["client_files"]
     browser_files = idx["browser_files"]
     aweme_files = read_saved_aweme_map(saved_json_path)
+    hub_state = load_hub_state(hub_state_path) if str(hub_state_path or "").strip() else None
 
-    rows = []
-    by_file = {}
-    by_history_key = {}
+    buckets = {}      # fnorm -> [候选行]
+    loose_rows = []   # 没有 file 的任务/历史各自独立成行
 
-    # 1) 任务
+    def _add_candidate(row):
+        fnorm = _norm_path(row.get("file"))
+        if fnorm:
+            buckets.setdefault(fnorm, []).append(row)
+        else:
+            loose_rows.append([row])
+
+    # 1) 任务：每条任务先作为候选，同一文件的多个任务稍后合并为一行
     for t in tasks:
-        row = _row_from_task(t, client_files, browser_files, aweme_files)
-        rows.append(row)
-        fnorm = _norm_path(row.get("file"))
-        if fnorm:
-            by_file.setdefault(fnorm, row)
+        _add_candidate(_row_from_task(t, client_files, browser_files, aweme_files))
 
-    # 2) 历史记录（有同文件任务则合并；否则独立成行）
+    # 2) 历史记录：同一个 history_key 只收一次；同文件的记录也进入同一个桶
+    seen_hk = set()
     for rec in records:
-        hkey = str(rec.get("key") or "").strip()
-        if not hkey:
-            # 与 app_core.capture_record_key / delete_capture_records 保持同一套键（ts 统一为 float 字符串）
-            hkey = "%s|%s|%s" % (rec.get("file") or "", _safe_float(rec.get("ts")), rec.get("title") or "")
-        if hkey in by_history_key:
+        hkey = _record_history_key(rec)
+        if hkey in seen_hk:
             continue
-        fnorm = _norm_path(rec.get("file"))
-        target = by_file.get(fnorm) if fnorm else None
-        if target is not None:
-            _merge_record_into_row(target, rec, hkey, client_files, browser_files)
-            by_history_key[hkey] = target
-            continue
-        row = _row_from_record(rec, hkey, client_files, browser_files, aweme_files)
-        rows.append(row)
-        by_history_key[hkey] = row
-        fnorm = _norm_path(row.get("file"))
-        if fnorm:
-            by_file.setdefault(fnorm, row)
+        seen_hk.add(hkey)
+        _add_candidate(_row_from_record(rec, hkey, client_files, browser_files, aweme_files))
 
-    # 3) 已保存视频（补充/合并已有行，其余独立成行）
+    # 3) 保存目录里的已保存视频：作为 saved 候选进入同文件桶；文件已存在时优先级高于失败/取消任务
+    seen_file = set()
     for item in saved_files:
         fp = str(item.get("path") or "").strip()
         if not fp:
             continue
         fnorm = _norm_path(fp)
-        row = by_file.get(fnorm)
-        if row is not None:
-            row["exists"] = bool(os.path.isfile(fp))
-            row["has_file"] = True
-            if not row.get("file"):
-                row["file"] = fp
-            if _is_generic_title(row.get("title")):
-                row["title"] = _display_title(item.get("title"), fp)
-            sz = max(0, _safe_int(item.get("size")))
-            if sz and (not row.get("bytes") or normalize_status(row.get("status")) == "saved"):
-                row["bytes"] = sz
-            if not row.get("ts"):
-                row["ts"] = _safe_float(item.get("mtime"))
-            if not row.get("site"):
-                row["site"] = _infer_site(row.get("title"), fp)
-            if row.get("method") in (METHOD_OTHER, METHOD_LOCAL, ""):
-                if fnorm in client_files or os.path.basename(fp.replace("\\", "/")).lower() in aweme_files:
-                    row["method"] = METHOD_CLIENT
-                    row["site"] = row.get("site") or "抖音"
-                elif fnorm in browser_files:
-                    bk = str((browser_files.get(fnorm) or {}).get("kind") or "").lower()
-                    row["method"] = METHOD_LIVE if bk == "live" else METHOD_AUTO
-                elif str(item.get("dir_role") or "") == "link":
-                    row["method"] = METHOD_LINK
-                else:
-                    row["method"] = METHOD_LOCAL
+        if fnorm in seen_file:
             continue
-        dir_role = str(item.get("dir_role") or "")
-        row = _row_from_file(item, dir_role, client_files, browser_files, aweme_files)
+        seen_file.add(fnorm)
+        _add_candidate(_row_from_file(item, str(item.get("dir_role") or ""), client_files, browser_files, aweme_files))
+
+    groups = list(buckets.values()) + loose_rows
+    rows = []
+    for group in groups:
+        row = _merge_bucket(group) if len(group) > 1 else dict(group[0])
+        if not row:
+            continue
+        # ensure list fields exist on single-candidate rows too
+        if not isinstance(row.get("task_ids"), list):
+            row["task_ids"] = [str(row.get("task_id"))] if row.get("task_id") else []
+        if not isinstance(row.get("history_keys"), list):
+            row["history_keys"] = [str(row.get("history_key"))] if row.get("history_key") else []
+        if row.get("task_id") and row["task_id"] not in row["task_ids"]:
+            row["task_ids"].insert(0, str(row.get("task_id")))
+        if row.get("history_key") and row["history_key"] not in row["history_keys"]:
+            row["history_keys"].insert(0, str(row.get("history_key")))
         rows.append(row)
-        by_file[fnorm] = row
 
     # 4) 统一整理排序与展示字段
+    exists_cache = {}
     for row in rows:
         st = normalize_status(row.get("status"))
         row["status"] = st
@@ -745,16 +968,73 @@ def build_hub_rows(tasks=None, records=None, saved_files=None, autolog_path="",
         row["site"] = (_canon_site(str(row.get("site") or "").strip())
                        or _canon_site(_infer_site(row.get("title"), row.get("file"))))
         row["detail"] = _clean_detail(row.get("detail"), row.get("err"), row.get("why"))
-        row["exists"] = bool(row.get("file") and os.path.isfile(str(row.get("file"))))
+        fp = str(row.get("file") or "")
+        fn = _norm_path(fp)
+        if fn:
+            if fn not in exists_cache:
+                exists_cache[fn] = bool(os.path.isfile(fp))
+            row["exists"] = exists_cache[fn]
+        else:
+            row["exists"] = False
+        # 清空记录/移除记录后，纯本地文件不再被旧 auto_log/saved_aweme 索引误标成客户端/网页自动保存
+        if (hub_state and not row.get("has_task") and not row.get("has_record") and fp
+                and _row_file_suppressed(row, hub_state, client_files, browser_files)):
+            row["method"] = METHOD_LOCAL
         row["ts"] = _safe_float(row.get("ts"))
 
     def _sort_key(r):
-        ts = _safe_float(r.get("ts")) or _safe_float(r.get("updated")) or _safe_float(r.get("finished"))
+        ts = _safe_float(r.get("ts"))
         active = 1 if normalize_status(r.get("status")) in (ACTIVE_STATUSES | PENDING_STATUSES) else 0
         return (ts, active)
 
     rows.sort(key=_sort_key, reverse=True)
     return rows
+
+
+# CSV: 下载记录页当前筛选结果的导出（带 UTF-8 BOM，Excel 直接打开中文不乱码）
+HUB_CSV_HEADERS_ZH = ["时间", "下载方式", "状态", "进度", "站点", "标题", "大小(字节)", "文件路径",
+                      "来源链接", "页面链接", "任务ID", "历史键", "错误/说明"]
+HUB_CSV_HEADERS_EN = ["Time", "Method", "Status", "Progress", "Site", "Title", "Size (bytes)", "File",
+                      "Source URL", "Page URL", "Task ID", "History Key", "Error / Detail"]
+
+
+def hub_rows_to_csv(path, rows, lang="zh"):
+    """把统一下载记录行导出为 CSV（UTF-8 BOM）。返回写入条数；失败抛异常。"""
+    p = str(path or "").strip()
+    if not p:
+        raise ValueError("empty csv path")
+    is_en = str(lang or "").lower().startswith("en")
+    headers = HUB_CSV_HEADERS_EN if is_en else HUB_CSV_HEADERS_ZH
+    os.makedirs(os.path.dirname(os.path.abspath(p)) or ".", exist_ok=True)
+    n = 0
+    with open(p, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(headers)
+        for r in rows or []:
+            if not isinstance(r, dict):
+                continue
+            ts = _safe_float(r.get("ts"))
+            when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else ""
+            st = normalize_status(r.get("status"))
+            method = str(r.get("method") or METHOD_OTHER)
+            err = r.get("detail") or "；".join(x for x in (str(r.get("err") or ""), str(r.get("why") or "")) if x) or ""
+            w.writerow([
+                when,
+                method_label(method, "en" if is_en else "zh"),
+                status_label(st, "en" if is_en else "zh"),
+                "%d%%" % max(0, min(100, _safe_int(r.get("progress")))) if st == "saved" or _safe_int(r.get("progress")) else "-",
+                str(r.get("site") or ""),
+                str(r.get("title") or ""),
+                max(0, _safe_int(r.get("bytes"))),
+                str(r.get("file") or ""),
+                str(r.get("url") or ""),
+                str(r.get("page_url") or ""),
+                " ".join(str(x) for x in (r.get("task_ids") or []) if x) or str(r.get("task_id") or ""),
+                " ".join(str(x) for x in (r.get("history_keys") or []) if x) or str(r.get("history_key") or ""),
+                str(err),
+            ])
+            n += 1
+    return n
 
 
 def filter_rows(rows, query="", status="", method="", site="", days=0, now=None):

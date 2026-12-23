@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (  # noqa: E402
 
 import douyin_helper as ui  # noqa: E402
 import app_core as core  # noqa: E402
-import postprocess as pp  # noqa: E402
 
 errors = []
 warnings = []

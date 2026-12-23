@@ -53,7 +53,7 @@ def _flow(url, *, method="GET", status=200, headers=None, body=b"", req_headers=
 # 1. 版本 / 配置 / 格式策略
 # ======================================================================
 def test_v50_version_defaults_and_validation():
-    assert core.APP_VERSION == "5.2.7"
+    assert core.APP_VERSION == "5.2.8"
     d = core.DEFAULT_CONFIG
     assert d["video_quality"] == "best" and d["video_codec"] == "auto" and d["custom_format"] == ""
     assert core.DEFAULT_FEATURE_FLAGS["dash_manual_repair"] is True
@@ -410,7 +410,7 @@ def test_v50_cli_parser_and_cfg(monkeypatch, tmp_path, capsys):
     rc = vc_cli.main(["version", "--json"])
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["version"] == "5.2.7" and "1080" in out["quality_choices"]
+    assert out["version"] == "5.2.8" and "1080" in out["quality_choices"]
     cfg = vc_cli._build_cfg(SimpleNamespace(
         out=str(tmp_path), quality="720p", codec="hevc", custom_format="",
         format="best", playlist=False, live_minutes=None))
@@ -459,7 +459,7 @@ def test_v50_cli_batch_priority_retries_report_and_retry_failed(monkeypatch, tmp
 def test_v50_mcp_protocol_and_tools(monkeypatch):
     r = vc_mcp.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                               "params": {"protocolVersion": "2024-11-05"}})
-    assert r["result"]["serverInfo"]["version"] == "5.2.7"
+    assert r["result"]["serverInfo"]["version"] == "5.2.8"
     assert vc_mcp.handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
     tl = vc_mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     names = {t["name"] for t in tl["result"]["tools"]}
@@ -467,7 +467,7 @@ def test_v50_mcp_protocol_and_tools(monkeypatch):
     call = vc_mcp.handle_message({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                                  "params": {"name": "vcg_version", "arguments": {}}})
     payload = json.loads(call["result"]["content"][0]["text"])
-    assert payload["version"] == "5.2.7"
+    assert payload["version"] == "5.2.8"
     monkeypatch.setattr(core, "run_link_download",
                         lambda url, cfg, **kw: (True, "下载完成", "/tmp/a.mp4"))
     call2 = vc_mcp.handle_message({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
@@ -490,7 +490,7 @@ def test_v50_http_api_health_auth_and_download(monkeypatch):
         assert ei.value.code == 401
         req = urllib.request.Request("http://127.0.0.1:%d/health" % port, headers={"X-VCG-Token": "tok123"})
         with urllib.request.urlopen(req, timeout=5) as r:
-            assert json.loads(r.read().decode())["version"] == "5.2.7"
+            assert json.loads(r.read().decode())["version"] == "5.2.8"
         monkeypatch.setattr(core, "run_link_download",
                             lambda url, cfg, **kw: (True, "下载完成", "/tmp/x.mp4"))
         body = json.dumps({"url": "https://example.com/v", "quality": "720"}).encode()

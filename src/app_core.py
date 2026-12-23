@@ -54,7 +54,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "5.2.7"
+APP_VERSION = "5.2.8"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -6559,6 +6559,7 @@ def sanitize_filename(s, n=60):
 # v4.0.0 运行期文件：下载历史档案 / 保存队列暂停 / 开播监控名单
 # ======================================================================
 HISTORY_FILE = os.path.join(CAPTURE_ROOT, "download_history.jsonl")
+HUB_STATE_FILE = os.path.join(CAPTURE_ROOT, "hub_state.json")
 QUEUE_PAUSE_FILE = os.path.join(CAPTURE_ROOT, "queue_pause.json")
 LIVE_WATCH_FILE = os.path.join(CAPTURE_ROOT, "live_watch.json")
 HISTORY_MAX_ENTRIES = 3000

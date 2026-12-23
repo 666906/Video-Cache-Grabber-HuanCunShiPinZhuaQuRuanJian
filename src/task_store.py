@@ -1,16 +1,18 @@
 # -*- coding: utf-8 -*-
-"""统一任务/资源状态存储（v4.8.0）。
+"""统一任务/资源状态存储（v5.2.8 加固版）。
 
 设计目标：
-  · 浏览器插件、browser_worker、桌面 GUI 分属不同进程，统一通过只追加 JSONL 事件日志交换任务状态；
-  · 所有写入使用短时文件锁 + 原子追加，避免 Windows 上跨进程并发写坏文件；
-  · 读端按事件顺序重放，损坏行跳过，缺失/损坏文件自动回退为空任务表；
-  · GUI 对 browser_worker 的控制（取消/重试/暂挂/恢复/开始手动任务）写 browser_commands.jsonl，
-    worker 用独立偏移文件消费，避免重启后重复执行旧命令。
+  · 浏览器插件、browser_worker、桌面 GUI 分属不同进程，任务状态统一落在 SQLite（WAL）里；
+  · 状态迁移带合法性校验、版本号与 run_id，迟到的旧任务回调不能覆盖取消/重试后的新状态；
+  · 控制命令采用 JSONL 追加 + 状态文件认领/确认（claim/ack）：处理中崩溃会重新投递，不再丢命令；
+  · 首次启动自动把旧的 task_events.jsonl 事件重放迁移进数据库，旧任务 ID 与字段保持兼容；
+  · 跨进程锁用操作系统文件锁（POSIX flock / Windows msvcrt），进程崩溃自动释放，不再靠超时抢锁。
 """
 import hashlib
 import json
 import os
+import sqlite3
+import threading
 import time
 
 
@@ -26,11 +28,14 @@ ROOT = _default_root()
 
 def set_root(root):
     """测试/嵌入使用：切换存储根目录并重置派生路径与缓存。"""
-    global ROOT, EVENTS_FILE, COMMANDS_FILE, CMD_STATE_FILE
+    global ROOT, EVENTS_FILE, COMMANDS_FILE, CMD_STATE_FILE, DB_FILE, _DB_READY_ROOT, _LAST_REJECT
     ROOT = os.path.abspath(str(root or ""))
     EVENTS_FILE = os.path.join(ROOT, "task_events.jsonl")
     COMMANDS_FILE = os.path.join(ROOT, "browser_commands.jsonl")
     CMD_STATE_FILE = os.path.join(ROOT, "browser_commands_state.json")
+    DB_FILE = os.path.join(ROOT, "task_store.db")
+    _DB_READY_ROOT = ""
+    _LAST_REJECT = [None]
     _CACHE["sig"] = None
     _CACHE["tasks"] = {}
     _CACHE["seq"] = 0
@@ -39,7 +44,10 @@ def set_root(root):
 EVENTS_FILE = os.path.join(ROOT, "task_events.jsonl")
 COMMANDS_FILE = os.path.join(ROOT, "browser_commands.jsonl")
 CMD_STATE_FILE = os.path.join(ROOT, "browser_commands_state.json")
+DB_FILE = os.path.join(ROOT, "task_store.db")
 _CACHE = {"sig": None, "tasks": {}, "seq": 0}
+_DB_READY_ROOT = ""
+_LAST_REJECT = [None]
 
 TASK_STATUSES = ("waiting", "queued", "paused", "downloading", "recording",
                  "saved", "failed", "skipped", "cancelled")
@@ -47,11 +55,24 @@ TERMINAL_STATUSES = ("saved", "failed", "skipped", "cancelled")
 ACTIVE_STATUSES = ("downloading", "recording")
 CMD_ACTIONS = ("start", "cancel", "retry", "pause_task", "resume_task", "remove")
 
+# 普通更新允许的状态迁移；终态 -> 非终态只能通过显式 retry/restart=True 触发。
+_TRANSITIONS = {
+    "waiting": {"waiting", "queued", "paused", "downloading", "recording", "cancelled", "failed", "skipped"},
+    "queued": {"queued", "waiting", "paused", "downloading", "recording", "saved", "cancelled", "failed", "skipped"},
+    "paused": {"paused", "waiting", "queued", "downloading", "recording", "saved", "cancelled", "failed", "skipped"},
+    "downloading": {"downloading", "recording", "paused", "saved", "failed", "skipped", "cancelled"},
+    "recording": {"recording", "downloading", "paused", "saved", "failed", "skipped", "cancelled"},
+    "saved": {"saved"},
+    "failed": {"failed", "cancelled"},
+    "skipped": {"skipped", "cancelled"},
+    "cancelled": {"cancelled"},
+}
+
 _ALLOWED_FIELDS = {
     "id", "source", "kind", "url", "page_url", "site", "title", "status", "progress",
     "bytes", "total", "speed", "file", "err", "why", "ts", "updated", "started",
     "finished", "live", "attempt", "parent", "via", "ext", "media_type", "key_clues",
-    "cached_m3u8", "detail", "duration", "target", "headers_hint",
+    "cached_m3u8", "detail", "duration", "target", "headers_hint", "run_id",
 }
 _INT_FIELDS = ("bytes", "total", "attempt", "duration")
 _FLOAT_FIELDS = ("progress", "speed")
@@ -59,9 +80,12 @@ _STR_LIMITS = {
     "id": 160, "source": 24, "kind": 24, "url": 4096, "page_url": 2048,
     "site": 64, "title": 240, "status": 24, "file": 1024, "err": 600, "why": 600,
     "via": 60, "ext": 16, "media_type": 24, "detail": 1200, "target": 40,
-    "parent": 160, "cached_m3u8": 1024,
+    "parent": 160, "cached_m3u8": 1024, "run_id": 80,
 }
 _TRUE_TEXTS = ("1", "true", "yes", "on", "是", "开启")
+
+CMD_LEASE_SECONDS = 60.0
+CMD_MAX_ATTEMPTS = 3
 
 
 def _now():
@@ -123,96 +147,106 @@ def clean_task_fields(fields):
     return out
 
 
+# ----------------------------------------------------------------------
+# 跨进程文件锁：操作系统锁随进程退出自动释放，避免“超时 20 秒抢锁”
+# ----------------------------------------------------------------------
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS = {}
+
+
+def _path_rlock(path):
+    with _PATH_LOCKS_GUARD:
+        lk = _PATH_LOCKS.get(path)
+        if lk is None:
+            lk = threading.RLock()
+            _PATH_LOCKS[path] = lk
+        return lk
+
 
 class _FileLock:
-    """跨进程互斥：O_EXCL 创建 lock 文件；锁文件超过 20 秒视为陈旧锁自动回收。"""
+    """跨进程互斥：持有期间用 OS 文件锁保护；进程崩溃由内核自动释放。"""
 
     def __init__(self, target, timeout=5.0, stale=20.0):
         self.path = str(target) + ".lock"
         self.timeout = float(timeout)
-        self.stale = float(stale)
-        self.fd = None
+        self.stale = float(stale)  # 保留参数兼容旧调用；不再按时间强删锁
+        self._fh = None
+        self._rlock = None
 
     def __enter__(self):
-        deadline = time.time() + max(0.2, self.timeout)
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        while True:
+        self._rlock = _path_rlock(self.path)
+        # 进程内多线程也要遵守同一个超时，避免一个长事务把其他线程永久挂死
+        if not self._rlock.acquire(timeout=max(0.2, self.timeout)):
+            self._rlock = None
+            raise TimeoutError("task store lock timeout: " + self.path)
+        deadline = time.time() + max(0.2, self.timeout)
+        try:
+            self._fh = open(self.path, "a+b")
+            while True:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        self._fh.seek(0, os.SEEK_END)
+                        if self._fh.tell() == 0:
+                            self._fh.write(b"0")
+                            self._fh.flush()
+                        self._fh.seek(0)
+                        msvcrt.locking(self._fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return self
+                except (OSError, IOError):
+                    if time.time() >= deadline:
+                        raise TimeoutError("task store lock timeout: " + self.path)
+                    time.sleep(0.02)
+        except Exception:
             try:
-                self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                try:
-                    os.write(self.fd, ("%d %s" % (os.getpid(), time.time())).encode("ascii", "ignore"))
-                except Exception:
-                    pass
-                return self
-            except FileExistsError:
-                try:
-                    if time.time() - os.path.getmtime(self.path) > self.stale:
-                        os.unlink(self.path)
-                        continue
-                except Exception:
-                    pass
-                if time.time() >= deadline:
-                    raise TimeoutError("task store lock timeout: " + self.path)
-                time.sleep(0.02)
+                if self._fh is not None:
+                    self._fh.close()
             except Exception:
-                raise
+                pass
+            self._fh = None
+            try:
+                self._rlock.release()
+            except Exception:
+                pass
+            raise
 
     def __exit__(self, exc_type, exc, tb):
+        fh, rl = self._fh, self._rlock
+        self._fh = None
+        self._rlock = None
         try:
-            if self.fd is not None:
-                os.close(self.fd)
-        except Exception:
-            pass
-        self.fd = None
-        try:
-            os.unlink(self.path)
-        except Exception:
-            pass
+            if fh is not None:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+        finally:
+            if rl is not None:
+                try:
+                    rl.release()
+                except Exception:
+                    pass
         return False
 
 
-def _repair_tail(path):
-    """若上次异常退出留下半截 JSON 行，先补换行避免新事件粘在坏行后面被一起丢弃。"""
-    try:
-        if os.path.isfile(path) and os.path.getsize(path) > 0:
-            with open(path, "rb") as rf:
-                rf.seek(-1, os.SEEK_END)
-                if rf.read(1) != b"\n":
-                    with open(path, "ab") as af:
-                        af.write(b"\n")
-    except Exception:
-        pass
-
-
-def _append_event(ev):
-    os.makedirs(ROOT, exist_ok=True)
-    with _FileLock(EVENTS_FILE):
-        _repair_tail(EVENTS_FILE)
-        with open(EVENTS_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n")
-        _maybe_compact_locked()
-
-
-def _maybe_compact_locked():
-    """事件日志过大时压缩为最近状态快照，防止无限增长拖慢重放。"""
-    try:
-        if os.path.getsize(EVENTS_FILE) < 4 * 1024 * 1024:
-            return
-        tasks = _replay_events_locked()
-        # 只保留最近 1500 条，压缩为单个快照事件
-        ordered = sorted(tasks.values(), key=lambda t: _as_float(t.get("updated"), 0.0), reverse=True)[:1500]
-        tmp = "%s.%d.%d.tmp" % (EVENTS_FILE, os.getpid(), time.time_ns())
-        with open(tmp, "w", encoding="utf-8") as f:
-            for t in ordered:
-                f.write(json.dumps({"op": "upsert", "id": t["id"], "fields": t,
-                                    "ts": t.get("updated") or _now()}, ensure_ascii=False, separators=(",", ":")) + "\n")
-        os.replace(tmp, EVENTS_FILE)
-        _CACHE["sig"] = None
-    except Exception:
-        pass
-
-
-def _apply_event(tasks, ev):
+# ----------------------------------------------------------------------
+# 旧 JSONL 事件日志（仅用于首次迁移和兼容读取）
+# ----------------------------------------------------------------------
+def _legacy_apply_event(tasks, ev):
     if not isinstance(ev, dict):
         return
     op = str(ev.get("op") or "").lower()
@@ -226,6 +260,8 @@ def _apply_event(tasks, ev):
         cur["id"] = tid
         cur.setdefault("ts", _as_float(ev.get("ts"), _now()))
         cur["updated"] = _as_float(ev.get("ts"), _as_float(cur.get("updated"), _now()))
+        cur["version"] = int(cur.get("version") or 0) + 1
+        cur.setdefault("run_id", "")
         tasks[tid] = cur
     elif op == "delete":
         ids = ev.get("ids") if isinstance(ev.get("ids"), list) else ([ev.get("id")] if ev.get("id") else [])
@@ -256,16 +292,227 @@ def _replay_events_locked(events_path=None):
                     ev = json.loads(ln)
                 except Exception:
                     continue
-                _apply_event(tasks, ev)
+                _legacy_apply_event(tasks, ev)
     except Exception:
         pass
+    return tasks
+
+
+# ----------------------------------------------------------------------
+# SQLite 状态库
+# ----------------------------------------------------------------------
+def _is_locked_error(e):
+    msg = str(e).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def _connect_raw():
+    os.makedirs(ROOT, exist_ok=True)
+    conn = sqlite3.connect(DB_FILE, timeout=15.0, isolation_level=None)
+    conn.execute("PRAGMA busy_timeout=15000")
+    return conn
+
+
+def _migrate_legacy_locked(conn):
+    row = conn.execute("SELECT value FROM meta WHERE key='legacy_jsonl_migrated'").fetchone()
+    if row:
+        return
+    tasks = _replay_events_locked() if os.path.isfile(EVENTS_FILE) else {}
+    if tasks:
+        count = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+        if not count:
+            for tid, t in tasks.items():
+                out = dict(t)
+                out["id"] = tid
+                st = str(out.get("status") or "queued").lower()
+                if st not in TASK_STATUSES:
+                    st = "queued"
+                out["status"] = st
+                out["version"] = max(1, _as_int(out.get("version"), 1))
+                out["run_id"] = str(out.get("run_id") or "")[:80]
+                out.setdefault("ts", _now())
+                out.setdefault("updated", _now())
+                _upsert_task_locked(conn, out)
+    conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('legacy_jsonl_migrated',?)",
+                 (str(_now()),))
+
+
+def _ensure_db():
+    global _DB_READY_ROOT
+    if _DB_READY_ROOT == ROOT and os.path.isfile(DB_FILE):
+        return
+    os.makedirs(ROOT, exist_ok=True)
+    last = None
+    for attempt in range(8):
+        conn = None
+        try:
+            conn = _connect_raw()
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.OperationalError:
+                pass
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS tasks ("
+                    "id TEXT PRIMARY KEY, data TEXT NOT NULL, status TEXT NOT NULL, "
+                    "updated REAL NOT NULL DEFAULT 0, ts REAL NOT NULL DEFAULT 0, "
+                    "version INTEGER NOT NULL DEFAULT 1, run_id TEXT NOT NULL DEFAULT '')")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_updated ON tasks(updated)")
+                conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+                _migrate_legacy_locked(conn)
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            _DB_READY_ROOT = ROOT
+            return
+        except sqlite3.OperationalError as e:
+            last = e
+            if not _is_locked_error(e):
+                raise
+            time.sleep(0.05 * (attempt + 1))
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    if last is not None:
+        raise last
+    raise RuntimeError("task store database init failed")
+
+
+def _with_read(fn):
+    last = None
+    for attempt in range(6):
+        conn = None
+        try:
+            _ensure_db()
+            conn = _connect_raw()
+            return fn(conn)
+        except sqlite3.OperationalError as e:
+            last = e
+            if not _is_locked_error(e):
+                raise
+            time.sleep(0.05 * (attempt + 1))
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    if last is not None:
+        raise last
+    return fn(None)
+
+
+def _with_write(fn):
+    last = None
+    for attempt in range(8):
+        conn = None
+        try:
+            _ensure_db()
+            conn = _connect_raw()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                res = fn(conn)
+                conn.execute("COMMIT")
+                return res
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+        except sqlite3.OperationalError as e:
+            last = e
+            if not _is_locked_error(e):
+                raise
+            time.sleep(0.05 * (attempt + 1))
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    if last is not None:
+        raise last
+    return False
+
+
+def _upsert_task_locked(conn, task):
+    tid = str(task.get("id") or "").strip()[:160]
+    if not tid:
+        return
+    out = dict(task)
+    out["id"] = tid
+    st = str(out.get("status") or "queued").lower()
+    if st not in TASK_STATUSES:
+        st = "queued"
+    out["status"] = st
+    out["version"] = max(1, _as_int(out.get("version"), 1))
+    out["run_id"] = str(out.get("run_id") or "")[:80]
+    upd = _as_float(out.get("updated"), 0.0)
+    ts = _as_float(out.get("ts"), upd)
+    conn.execute(
+        "INSERT OR REPLACE INTO tasks(id,data,status,updated,ts,version,run_id) VALUES(?,?,?,?,?,?,?)",
+        (tid, json.dumps(out, ensure_ascii=False, separators=(",", ":")), st, upd, ts,
+         int(out["version"]), out["run_id"]))
+
+
+def _row_to_task(row):
+    if not row:
+        return None
+    try:
+        t = json.loads(row[0])
+        if not isinstance(t, dict):
+            return None
+        t["id"] = str(row[1] if len(row) > 1 else t.get("id") or "")
+        return t
+    except Exception:
+        return None
+
+
+def _select_task(conn, tid):
+    row = conn.execute("SELECT data,id,version FROM tasks WHERE id=?", (str(tid),)).fetchone()
+    if not row:
+        return None, 0
+    data = _row_to_task((row[0], row[1]))
+    if not isinstance(data, dict):
+        return None, 0
+    ver = _as_int(row[2], 1)
+    data["version"] = ver
+    data.setdefault("run_id", "")
+    return data, ver
+
+
+def _load_all():
+    def _read(conn):
+        rows = conn.execute("SELECT data,id,version FROM tasks").fetchall()
+        tasks = {}
+        for row in rows:
+            t = _row_to_task((row[0], row[1]))
+            if not isinstance(t, dict):
+                continue
+            t["version"] = _as_int(row[2], 1)
+            t.setdefault("run_id", "")
+            tasks[str(t.get("id") or "")] = t
+        return tasks
+    tasks = _with_read(_read)
+    _CACHE["tasks"] = tasks
     return tasks
 
 
 def load_tasks(limit=600, status="", source="", query="", tasks=None):
     """读取任务表（最新在前），按状态/来源/关键词过滤。"""
     try:
-        all_tasks = _load_all_cached()
+        all_tasks = _load_all()
     except Exception:
         all_tasks = {}
     rows = list(all_tasks.values())
@@ -305,69 +552,179 @@ def load_tasks(limit=600, status="", source="", query="", tasks=None):
     return out
 
 
-def _load_all_cached():
-    try:
-        st = os.stat(EVENTS_FILE) if os.path.isfile(EVENTS_FILE) else None
-        sig = (st.st_mtime_ns, st.st_size) if st is not None else None
-    except Exception:
-        sig = None
-    if _CACHE.get("sig") == sig and isinstance(_CACHE.get("tasks"), dict):
-        return _CACHE["tasks"]
-    with _FileLock(EVENTS_FILE, timeout=2.0):
-        tasks = _replay_events_locked()
-    _CACHE["sig"] = sig
-    _CACHE["tasks"] = tasks
-    return tasks
-
-
 def get_task(task_id):
     if not task_id:
         return None
     try:
-        t = _load_all_cached().get(str(task_id))
-        return dict(t) if isinstance(t, dict) else None
+        def _read(conn):
+            t, _ = _select_task(conn, str(task_id))
+            return dict(t) if isinstance(t, dict) else None
+        return _with_read(_read)
     except Exception:
         return None
 
 
+def new_run_id(prefix="run"):
+    return "%s-%s-%s" % (str(prefix or "run")[:12], time.strftime("%Y%m%d%H%M%S"),
+                         hashlib.sha1(os.urandom(16)).hexdigest()[:12])
+
+
 def update_task(task_id, **fields):
-    """创建/更新任务（字段白名单清洗）；失败返回 False，不抛异常影响下载主流程。"""
+    """创建/更新任务（白名单清洗 + 状态机 + 版本号 + run_id 防串写）。
+
+    可选内部控制参数（不落盘）：
+      restart=True     从终态显式重试：只允许终态任务，自动换新 run_id；
+      takeover=True    新捕获任务接管旧的 waiting/queued/paused 占位任务（显式换新 run_id）；
+      bump_run=True    生成新 run_id（取消时用来作废旧回调）；
+      expected_run_id  仅当当前 run_id 匹配时才更新。
+    """
     tid = str(task_id or "").strip()[:160]
     if not tid:
         return False
+    restart = bool(fields.pop("restart", False) or fields.pop("new_run", False))
+    takeover = bool(fields.pop("takeover", False))
+    bump_run = bool(fields.pop("bump_run", False))
+    expected_run_id = fields.pop("expected_run_id", None)
     clean = clean_task_fields(fields)
     clean["id"] = tid
     now = _now()
     clean.setdefault("updated", now)
     if "status" in clean:
-        clean["status"] = str(clean["status"]).lower()
+        if clean["status"] not in TASK_STATUSES:
+            _LAST_REJECT[0] = {"id": tid, "reason": "bad_status", "ts": now}
+            return False
+    if "run_id" in clean and not clean["run_id"]:
+        clean.pop("run_id", None)
+
+    def _tx(conn):
+        cur, ver = _select_task(conn, tid)
+        if expected_run_id is not None and cur is not None:
+            if str(expected_run_id or "") != str(cur.get("run_id") or ""):
+                return (False, "expected_run_id")
+        new_status = clean.get("status")
+        cur_status = str((cur or {}).get("status") or "")
+        cur_rid = str((cur or {}).get("run_id") or "")
+        explicit_rid = str(clean.get("run_id") or "")
+
+        if cur is None:
+            final_status = (new_status or "queued") if (new_status or "queued") in TASK_STATUSES else "queued"
+            out = dict(clean)
+            out["id"] = tid
+            out["status"] = final_status
+            final_rid = explicit_rid or (new_run_id() if (restart or bump_run) else "")
+            if final_rid:
+                out["run_id"] = final_rid
+            else:
+                out.pop("run_id", None)
+            out.setdefault("ts", now)
+            out.setdefault("updated", now)
+            out["version"] = 1
+            _upsert_task_locked(conn, out)
+            return (True, "")
+
+        if explicit_rid and cur_rid and explicit_rid != cur_rid and not restart and not takeover:
+            return (False, "stale_run_id")
+
+        # 状态迁移合法性
+        if new_status and new_status != cur_status:
+            if takeover:
+                if cur_status not in ("waiting", "queued", "paused") or new_status not in ("queued", "waiting"):
+                    return (False, "takeover_illegal:%s->%s" % (cur_status, new_status))
+            elif restart:
+                if cur_status not in TERMINAL_STATUSES:
+                    return (False, "restart_non_terminal")
+                if new_status in TERMINAL_STATUSES:
+                    return (False, "restart_to_terminal")
+            else:
+                if new_status not in _TRANSITIONS.get(cur_status, set()):
+                    return (False, "illegal_transition:%s->%s" % (cur_status, new_status))
+
+        if takeover and cur_status not in ("waiting", "queued", "paused"):
+            return (False, "takeover_non_replaceable")
+        out = dict(cur)
+        final_rid = cur_rid
+        if restart:
+            if cur_status not in TERMINAL_STATUSES:
+                return (False, "restart_non_terminal")
+            if not new_status:
+                new_status = "queued"
+                clean["status"] = new_status
+            final_rid = explicit_rid if (explicit_rid and explicit_rid != cur_rid) else new_run_id()
+            clean["run_id"] = final_rid
+            if "attempt" not in clean:
+                clean["attempt"] = _as_int(cur.get("attempt"), 0) + 1
+        elif takeover:
+            final_rid = explicit_rid if (explicit_rid and explicit_rid != cur_rid) else new_run_id()
+            clean["run_id"] = final_rid
+            if "attempt" not in clean:
+                clean["attempt"] = _as_int(cur.get("attempt"), 0) + 1
+        elif bump_run:
+            final_rid = new_run_id()
+            clean["run_id"] = final_rid
+        elif explicit_rid:
+            final_rid = explicit_rid
+
+        out.update(clean)
+        out["id"] = tid
+        out["status"] = new_status or cur_status or out.get("status") or "queued"
+        if final_rid:
+            out["run_id"] = final_rid
+        else:
+            out.pop("run_id", None)
+        out["version"] = max(1, int(ver or out.get("version") or 0)) + 1
+        out.setdefault("ts", now)
+        out.setdefault("updated", now)
+        _upsert_task_locked(conn, out)
+        return (True, "")
+
     try:
-        _append_event({"op": "upsert", "id": tid, "fields": clean, "ts": now})
-        # 当前进程缓存立即失效，保证紧随其后的 load_tasks 看到更新
-        _CACHE["sig"] = None
-        return True
+        ok, reason = _with_write(_tx)
     except Exception:
+        _LAST_REJECT[0] = {"id": tid, "reason": "write_failed", "ts": now}
         return False
+    if not ok:
+        _LAST_REJECT[0] = {"id": tid, "reason": reason or "rejected", "ts": now}
+        return False
+    _CACHE["sig"] = None
+    _CACHE["tasks"] = {}
+    return True
+
+
+def get_last_reject():
+    """最近一次被状态机/run_id 拒绝的写入，用于诊断，不影响主流程。"""
+    return dict(_LAST_REJECT[0]) if isinstance(_LAST_REJECT[0], dict) else None
 
 
 def delete_tasks(task_ids):
     ids = [str(x).strip()[:160] for x in (task_ids or []) if str(x or "").strip()]
     if not ids:
         return False
-    try:
-        _append_event({"op": "delete", "ids": ids, "ts": _now()})
-        _CACHE["sig"] = None
+    def _tx(conn):
+        conn.executemany("DELETE FROM tasks WHERE id=?", [(tid,) for tid in ids])
         return True
+    try:
+        ok = _with_write(_tx)
+        _CACHE["sig"] = None
+        _CACHE["tasks"] = {}
+        return bool(ok)
     except Exception:
         return False
 
 
 def clear_tasks(statuses=None):
-    try:
-        clean = [str(s).lower() for s in (statuses or []) if str(s or "").strip()] or None
-        _append_event({"op": "clear", "statuses": clean, "ts": _now()})
-        _CACHE["sig"] = None
+    clean = [str(s).lower() for s in (statuses or []) if str(s or "").strip()] or None
+    def _tx(conn):
+        if clean:
+            marks = ",".join("?" for _ in clean)
+            conn.execute("DELETE FROM tasks WHERE status IN (%s)" % marks, tuple(clean))
+        else:
+            conn.execute("DELETE FROM tasks")
         return True
+    try:
+        ok = _with_write(_tx)
+        _CACHE["sig"] = None
+        _CACHE["tasks"] = {}
+        return bool(ok)
     except Exception:
         return False
 
@@ -382,11 +739,23 @@ def task_counts(tasks):
 
 def new_task_id(prefix="t"):
     return "%s-%s-%s" % (str(prefix or "t")[:12], time.strftime("%Y%m%d%H%M%S"),
-                         hashlib.sha1(str(os.urandom(12)).encode("ascii", "ignore")).hexdigest()[:6])
+                         hashlib.sha1(os.urandom(12)).hexdigest()[:6])
+
+
+def store_signature():
+    """GUI 轮询用签名：数据库、WAL 文件任一变化都会改变返回值。"""
+    parts = []
+    for p in (DB_FILE, DB_FILE + "-wal"):
+        try:
+            st = os.stat(p)
+            parts.append((p, st.st_mtime_ns, st.st_size))
+        except Exception:
+            parts.append((p, 0, 0))
+    return tuple(parts)
 
 
 # ----------------------------------------------------------------------
-# GUI -> browser_worker 控制命令
+# GUI -> browser_worker 控制命令：追加 JSONL + claim/ack 状态机
 # ----------------------------------------------------------------------
 def send_command(action, task_id="", **kw):
     """向 browser_worker 写控制命令；返回命令对象，写失败返回 None。"""
@@ -401,9 +770,13 @@ def send_command(action, task_id="", **kw):
     try:
         os.makedirs(ROOT, exist_ok=True)
         with _FileLock(COMMANDS_FILE):
-            _repair_tail(COMMANDS_FILE)
             with open(COMMANDS_FILE, "a", encoding="utf-8") as f:
                 f.write(json.dumps(cmd, ensure_ascii=False, separators=(",", ":")) + "\n")
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
         return cmd
     except Exception:
         return None
@@ -445,27 +818,221 @@ def read_commands(offset=0, path=None):
         return offset, cmds
 
 
-def read_worker_commands():
-    """worker 调用：读取自上次处理位置以来的新命令并推进状态文件。"""
-    offset = 0
+def _pid_alive(pid):
     try:
-        if os.path.isfile(CMD_STATE_FILE):
-            with open(CMD_STATE_FILE, "r", encoding="utf-8") as f:
-                j = json.load(f)
-            offset = int((j or {}).get("offset") or 0)
+        pid = int(pid)
     except Exception:
-        offset = 0
-    new_offset, cmds = read_commands(offset)
-    if new_offset != offset:
+        return False
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
         try:
-            os.makedirs(ROOT, exist_ok=True)
-            tmp = "%s.%d.tmp" % (CMD_STATE_FILE, os.getpid())
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"offset": new_offset, "updated": _now()}, f)
-            os.replace(tmp, CMD_STATE_FILE)
+            import ctypes
+            h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+            if not h:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+                return bool(ok and code.value == 259)  # STILL_ACTIVE
+            finally:
+                ctypes.windll.kernel32.CloseHandle(h)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _cmd_state_default():
+    return {"offset": 0, "inflight": {}, "failed": []}
+
+
+def _load_cmd_state_unlocked():
+    st = _cmd_state_default()
+    if not os.path.isfile(CMD_STATE_FILE):
+        return st  # 首次运行：从 0 读取命令日志
+    try:
+        with open(CMD_STATE_FILE, "r", encoding="utf-8") as f:
+            j = json.load(f)
+        if not isinstance(j, dict):
+            raise ValueError("bad command state")
+        st["offset"] = max(0, _as_int(j.get("offset"), 0))
+        infl = j.get("inflight")
+        if isinstance(infl, dict):
+            st["inflight"] = {str(k): v for k, v in infl.items() if isinstance(v, dict)}
+        failed = j.get("failed")
+        if isinstance(failed, list):
+            st["failed"] = failed[-50:]
+        return st
+    except Exception:
+        # 状态文件存在但损坏：绝不能退回 offset=0（会把历史上已完成的 retry/start 全部重放，
+        # 已保存/已失败的任务会被意外重新下载）。跳过旧日志，仅接收之后新追加的命令。
+        try:
+            size = os.path.getsize(COMMANDS_FILE) if os.path.isfile(COMMANDS_FILE) else 0
+        except Exception:
+            size = 0
+        st = _cmd_state_default()
+        st["offset"] = max(0, int(size))
+        st["failed"] = [{"id": "", "action": "state_recovered",
+                         "error": "command state corrupted; skipped historical log", "ts": _now()}]
+        try:
+            # 立即写回修复后的状态；否则下一次读取仍会判定损坏并把新追加的命令也跳过
+            _save_cmd_state_unlocked(st)
         except Exception:
             pass
-    return cmds
+        return st
+
+
+def _save_cmd_state_unlocked(state):
+    os.makedirs(ROOT, exist_ok=True)
+    try:
+        state["failed"] = list(state.get("failed") or [])[-50:]
+    except Exception:
+        pass
+    tmp = "%s.%d.%d.tmp" % (CMD_STATE_FILE, os.getpid(), time.time_ns())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except Exception:
+            pass
+    os.replace(tmp, CMD_STATE_FILE)
+
+
+def read_worker_commands(owner=None):
+    """worker 调用：认领未处理命令并返回。
+
+    · 先把命令从 offset 处认领进 inflight 并落盘（崩溃也不会丢）；
+    · 同一进程已认领未 ack 的命令不会重复返回；进程死亡/租约超时后自动重投；
+    · 调用方处理成功后必须 ack_worker_command(id)，失败调用 release_worker_command(id)。
+    """
+    owner = _as_int(owner, 0) or os.getpid()
+    os.makedirs(ROOT, exist_ok=True)
+    with _FileLock(CMD_STATE_FILE):
+        state = _load_cmd_state_unlocked()
+        now = _now()
+        inflight = state.setdefault("inflight", {})
+        out = []
+        seen = set()
+        changed = False
+        # 1) 重投崩溃/超时/主动释放的命令
+        for cid, item in list(inflight.items()):
+            if not isinstance(item, dict):
+                inflight.pop(cid, None)
+                changed = True
+                continue
+            cmd = item.get("cmd")
+            if not isinstance(cmd, dict):
+                inflight.pop(cid, None)
+                changed = True
+                continue
+            ts = _as_float(item.get("ts"), 0.0)
+            pid = _as_int(item.get("owner"), 0)
+            attempts = max(1, _as_int(item.get("attempt"), 1))
+            stale = (now - ts >= CMD_LEASE_SECONDS) or (pid <= 0) or (not _pid_alive(pid))
+            if not stale:
+                continue
+            if attempts >= CMD_MAX_ATTEMPTS:
+                inflight.pop(cid, None)
+                state.setdefault("failed", []).append({
+                    "id": cid, "task_id": str(cmd.get("task_id") or ""),
+                    "action": str(cmd.get("action") or ""),
+                    "error": str(item.get("error") or "command lease expired")[:300],
+                    "ts": now,
+                })
+                changed = True
+                continue
+            item["owner"] = owner
+            item["ts"] = now
+            item["attempt"] = attempts + 1
+            out.append(cmd)
+            seen.add(cid)
+            changed = True
+        # 2) 读取新命令并认领
+        offset = max(0, _as_int(state.get("offset"), 0))
+        new_offset, cmds = read_commands(offset)
+        if new_offset != offset:
+            state["offset"] = new_offset
+            changed = True
+            for cmd in cmds:
+                cid = str(cmd.get("id") or "").strip()
+                if not cid:
+                    cid = new_task_id("c")
+                    cmd["id"] = cid
+                if cid in seen:
+                    continue
+                if cid in inflight:
+                    continue
+                inflight[cid] = {"cmd": cmd, "owner": owner, "ts": now, "attempt": 1}
+                out.append(cmd)
+                seen.add(cid)
+        if changed:
+            try:
+                _save_cmd_state_unlocked(state)
+            except Exception:
+                pass
+        return out
+
+
+def ack_worker_command(cmd_id):
+    """命令处理成功：从 inflight 移除，后续不再重投。"""
+    cid = str(cmd_id or "").strip()
+    if not cid:
+        return False
+    try:
+        os.makedirs(ROOT, exist_ok=True)
+        with _FileLock(CMD_STATE_FILE):
+            state = _load_cmd_state_unlocked()
+            inflight = state.setdefault("inflight", {})
+            if cid in inflight:
+                inflight.pop(cid, None)
+                _save_cmd_state_unlocked(state)
+                return True
+            return False
+    except Exception:
+        return False
+
+
+def release_worker_command(cmd_id, error=""):
+    """命令处理失败：立即释放等待重投；连续失败达到上限后记入 failed 并丢弃。"""
+    cid = str(cmd_id or "").strip()
+    if not cid:
+        return False
+    try:
+        os.makedirs(ROOT, exist_ok=True)
+        with _FileLock(CMD_STATE_FILE):
+            state = _load_cmd_state_unlocked()
+            inflight = state.setdefault("inflight", {})
+            item = inflight.get(cid)
+            if not isinstance(item, dict):
+                return False
+            attempts = max(1, _as_int(item.get("attempt"), 1))
+            if attempts >= CMD_MAX_ATTEMPTS:
+                inflight.pop(cid, None)
+                cmd = item.get("cmd") if isinstance(item.get("cmd"), dict) else {}
+                state.setdefault("failed", []).append({
+                    "id": cid, "task_id": str(cmd.get("task_id") or ""),
+                    "action": str(cmd.get("action") or ""),
+                    "error": str(error or "command failed")[:300], "ts": _now(),
+                })
+            else:
+                item["owner"] = 0
+                item["ts"] = 0.0
+                item["error"] = str(error or "")[:300]
+            _save_cmd_state_unlocked(state)
+            return True
+    except Exception:
+        return False
 
 
 def reset_worker_command_offset(offset=None):
@@ -474,7 +1041,7 @@ def reset_worker_command_offset(offset=None):
         if offset is None:
             offset = os.path.getsize(COMMANDS_FILE) if os.path.isfile(COMMANDS_FILE) else 0
         os.makedirs(ROOT, exist_ok=True)
-        with open(CMD_STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump({"offset": int(offset), "updated": _now()}, f)
+        with _FileLock(CMD_STATE_FILE):
+            _save_cmd_state_unlocked({"offset": int(offset), "inflight": {}, "failed": []})
     except Exception:
         pass

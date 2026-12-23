@@ -8,8 +8,6 @@
 import os
 import zlib
 
-import pytest
-
 import app_core
 import postprocess as pp
 
@@ -145,7 +143,6 @@ def test_v511_runtime_dir_prefers_parent_of_engine(monkeypatch, tmp_path):
 
 
 def test_v511_restart_browser_reopens_harvested_tab_urls_without_stale_restore(monkeypatch, tmp_path):
-    import time
     exe = tmp_path / "msedge.exe"
     exe.write_bytes(b"")
     spawned = []

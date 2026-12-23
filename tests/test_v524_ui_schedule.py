@@ -6,8 +6,6 @@
 import os
 import time
 
-import pytest
-
 import automation as auto
 
 

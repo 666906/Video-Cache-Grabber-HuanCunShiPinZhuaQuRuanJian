@@ -2512,6 +2512,38 @@ def _enqueue_job(key, kind, url, site="", title="", headers=None, extra=None):
     }
     if extra:
         job.update(extra)
+    # v5.2.8：任务库与 job 行共用同一个 run_id，避免插件/worker 双写互相不认识。
+    # 新捕获任务遇到旧的 waiting/queued/paused 占位会显式 takeover 换新 run，
+    # 遇到终态旧任务则 restart，避免“重播同一视频时任务库仍是旧的 saved 导致被防重放跳过”。
+    task_op = ""
+    task_tid = str(key)
+    task_rid = ""
+    if _flag("task_center") and _task_store is not None:
+        try:
+            cur_t = _task_store.get_task(task_tid) or {}
+        except Exception:
+            cur_t = {}
+        try:
+            fresh_rid = _task_store.new_run_id()
+        except Exception:
+            fresh_rid = ""
+        cst = str(cur_t.get("status") or "").lower()
+        if not cur_t:
+            task_op, task_rid = "create", fresh_rid
+        elif cst in ("saved", "failed", "skipped", "cancelled"):
+            task_op, task_rid = "restart", fresh_rid
+        elif cst in ("waiting", "queued"):
+            task_op, task_rid = "takeover", fresh_rid
+        elif cst in ("downloading", "recording", "paused"):
+            # paused 不能 takeover：暂停中的活动任务线程仍在等待恢复，换新 run 会把旧线程挂在同 key 上，
+            # 主线程被占住、新任务也派发不了（任务错乱）。复用原 run 并把作业排入队列：
+            # 用户点继续后原线程完成；若恢复失败/取消，这条重复作业会被终态防重放跳过，不丢原任务。
+            task_op, task_rid = "reuse", str(cur_t.get("run_id") or fresh_rid)
+        else:
+            task_op, task_rid = "takeover", fresh_rid
+        if task_rid:
+            job["task_id"] = task_tid
+            job["run_id"] = task_rid
     try:
         # 入队前强制落盘：避免 _save_cookies 的 0.8 秒节流导致 worker 读不到刚 Set-Cookie 的新登录态
         try:
@@ -2535,23 +2567,37 @@ def _enqueue_job(key, kind, url, site="", title="", headers=None, extra=None):
                     f.write("\n")
                 f.write(line + "\n")
         # v4.8.0：统一任务中心入库（等待/排队 → worker 开始后更新为下载中/完成/失败）
-        if _flag("task_center"):
+        if _flag("task_center") and task_op:
             _via = str(job.get("via") or "")
             _src = "deep" if _via == "deep-sniff" else "auto"
             _kind = ("live" if job.get("live_hint") else
                      ("hls" if job.get("media_type") == "hls" else
                       ("dash" if job.get("media_type") == "dash" else kind)))
-            _task_upsert(
-                key, source=_src, kind=_kind, url=url,
-                page_url=str(job.get("page_url") or job.get("referer_url") or hdrs.get("referer") or ""),
-                site=job.get("site") or "", title=job.get("title") or url[:80],
-                status=("waiting" if manual_hold else "queued"), progress=0, bytes=0,
-                file="", err="", why="", live=bool(job.get("live_hint") or _kind == "live"),
-                ext=str(job.get("ext") or ""), media_type=str(job.get("media_type") or ""),
-                via=_via, key_clues=list(job.get("key_clues") or []),
-                cached_m3u8=str(job.get("cached_m3u8") or ""),
-                ts=job["ts"], updated=job["ts"], attempt=0, parent="",
-            )
+            if task_op == "reuse":
+                # 已有正在下载/录制的任务：只复用 run_id，不重置状态/进度
+                if task_rid and not str(cur_t.get("run_id") or ""):
+                    _task_upsert(task_tid, run_id=task_rid, updated=job["ts"])
+            else:
+                _fields = dict(
+                    source=_src, kind=_kind, url=url,
+                    page_url=str(job.get("page_url") or job.get("referer_url") or hdrs.get("referer") or ""),
+                    site=job.get("site") or "", title=job.get("title") or url[:80],
+                    status=("waiting" if manual_hold else "queued"), progress=0, bytes=0,
+                    file="", err="", why="", live=bool(job.get("live_hint") or _kind == "live"),
+                    ext=str(job.get("ext") or ""), media_type=str(job.get("media_type") or ""),
+                    via=_via, key_clues=list(job.get("key_clues") or []),
+                    cached_m3u8=str(job.get("cached_m3u8") or ""),
+                    ts=job["ts"], updated=job["ts"], parent="",
+                )
+                if task_op == "create":
+                    _fields["attempt"] = 0
+                if task_rid:
+                    _fields["run_id"] = task_rid
+                if task_op == "restart":
+                    _fields["restart"] = True
+                elif task_op == "takeover":
+                    _fields["takeover"] = True
+                _task_upsert(task_tid, **_fields)
         _log({"t": time.strftime("%H:%M:%S"), "event": "browser-queued",
               "key": key, "kind": kind, "site": job["site"], "title": job["title"] or url[:60]})
         return True

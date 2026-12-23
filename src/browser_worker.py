@@ -16,6 +16,7 @@
 全程走 DY_UPSTREAM_PROXY（Hiddify 等上游代理）或直连，不读写系统代理。
 """
 import atexit
+import hashlib
 import json
 import gzip
 import os
@@ -423,6 +424,169 @@ ROOT = os.environ.get("DY_CAPTURE_ROOT") or os.path.join(
     os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "DouyinVideoHelper", "capture")
 OUT = os.environ.get("DY_OUT_DIR") or os.path.join(os.path.expanduser("~"), "Desktop", "缓存视频导出", "自动保存")
 JOBS = os.path.join(ROOT, "browser_jobs.jsonl")
+RETRY_JOBS = os.path.join(ROOT, "browser_retry_jobs.json")
+_RETRY_LOCK = threading.RLock()
+
+
+def _load_retry_jobs_locked():
+    try:
+        with open(RETRY_JOBS, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            return {}
+        out = {}
+        for k, e in d.items():
+            if isinstance(e, dict) and isinstance(e.get("job"), dict) and str(e.get("task_id") or "").strip():
+                out[str(k)] = e
+        return out
+    except Exception:
+        return {}
+
+
+def _write_retry_jobs_locked(d):
+    tmp = RETRY_JOBS + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except Exception:
+            pass
+    os.replace(tmp, RETRY_JOBS)
+
+
+def _persist_retry_job(job):
+    key = str((job or {}).get("key") or "").strip()
+    if not key:
+        return False
+    job = dict(job)
+    tid = str(job.get("task_id") or "").strip()
+    rid = str(job.get("run_id") or "").strip()
+    if not tid or not rid:
+        return False
+    with _RETRY_LOCK:
+        d = _load_retry_jobs_locked()
+        if key not in d:
+            d[key] = {"job": job, "task_id": tid, "run_id": rid, "created": time.time(),
+                      "owner_pid": os.getpid()}
+            _write_retry_jobs_locked(d)
+    return True
+
+
+def _remove_retry_job(key):
+    key = str(key or "").strip()
+    if not key:
+        return
+    with _RETRY_LOCK:
+        d = _load_retry_jobs_locked()
+        if key in d:
+            d.pop(key, None)
+            try:
+                _write_retry_jobs_locked(d)
+            except Exception:
+                pass
+
+
+def _cleanup_retry_jobs_task(task_id, run_id=""):
+    tid = str(task_id or "").strip()
+    rid = str(run_id or "").strip()
+    if not tid:
+        return
+    with _RETRY_LOCK:
+        d = _load_retry_jobs_locked()
+        changed = False
+        for k in list(d):
+            e = d.get(k) or {}
+            if str(e.get("task_id") or "") == tid and (not rid or str(e.get("run_id") or "") == rid):
+                d.pop(k, None)
+                changed = True
+        if changed:
+            try:
+                _write_retry_jobs_locked(d)
+            except Exception:
+                pass
+
+
+def _recover_retry_jobs():
+    """启动恢复：把已落盘但尚未派发/中途崩溃的重试任务重新放入主队列。
+    重试命令采用“先写重试日志，再改任务库为 queued，再入队”的顺序，任何一步崩溃都能在这里续上。
+    """
+    recovered = []
+    if not os.path.isfile(RETRY_JOBS):
+        return recovered
+    with _RETRY_LOCK:
+        d = _load_retry_jobs_locked()
+        keep = {}
+        for key, e in d.items():
+            job = dict(e.get("job") or {})
+            tid = str(e.get("task_id") or job.get("task_id") or "").strip()
+            rid = str(e.get("run_id") or job.get("run_id") or "").strip()
+            if not key or not tid or not rid:
+                continue
+            job["key"] = key
+            job["task_id"] = tid
+            job["run_id"] = rid
+            t = {}
+            if _task_store is not None:
+                try:
+                    t = _task_store.get_task(tid) or {}
+                except Exception:
+                    t = {}
+            st = str(t.get("status") or "")
+            trid = str(t.get("run_id") or "")
+            if not t:
+                # 用户已删除任务：重试作废
+                continue
+            if st in ("saved", "failed", "skipped", "cancelled") and trid != rid:
+                # 崩溃窗口：重试日志已落盘但任务库还没切到新 run。
+                # 仅当任务在重试请求之后没有被用户再次操作时，才补做 restart；否则视为已过期。
+                try:
+                    tts = float(t.get("finished") or t.get("updated") or t.get("ts") or 0)
+                except Exception:
+                    tts = 0.0
+                try:
+                    cts = float(e.get("created") or 0)
+                except Exception:
+                    cts = 0.0
+                # 旧终态的完成时间必须早于本次重试请求（留极小容差）；若在重试日志写入之后
+                # 被另一个新 run 保存/失败（哪怕只快 0.2 秒），都视为已被取代，绝不重启已保存任务。
+                if tts > cts + 0.05:
+                    continue
+                ok = False
+                if _task_store is not None:
+                    ok = _task_store.update_task(
+                        tid, status="queued", progress=0, err="", why="", file="", bytes=0,
+                        updated=time.time(), detail="已重新加入队列", run_id=rid, restart=True)
+                if not ok:
+                    # 保留日志，下一轮启动继续尝试；避免永久丢任务
+                    keep[key] = e
+                    continue
+                keep[key] = e
+                recovered.append((job, key, tid))
+                continue
+            if trid and trid != rid:
+                # 已经被更新的 run 取代：丢弃陈旧重试
+                continue
+            if st in ("queued", "downloading", "recording", "paused"):
+                keep[key] = e
+                with _CTL_LOCK:
+                    already = key in _JOB_SPECS
+                if not already:
+                    # 同一进程内重复调用恢复不得重复入队；重启后 _JOB_SPECS 为空会重新入队
+                    recovered.append((job, key, tid))
+            # saved/failed/skipped/cancelled 且 run_id 一致：已完成，清理
+        try:
+            if keep != d:
+                _write_retry_jobs_locked(keep)
+        except Exception:
+            pass
+    for job, key, tid in recovered:
+        with _CTL_LOCK:
+            _JOB_SPECS[key] = dict(job)
+            _TASK_ID_BY_JOBKEY[key] = tid
+            _RUN_ID_BY_JOBKEY[key] = str(job.get("run_id") or "")
+        _MAIN_QUEUE.put((job, key, tid, False))
+    return recovered
 COOKIES = os.path.join(ROOT, "browser_cookies.json")
 COOKIE_JAR = os.path.join(ROOT, "browser_cookie_jar.txt")
 STATE = os.path.join(ROOT, "browser_worker_state.json")
@@ -944,6 +1108,11 @@ def _log(obj):
 
 def _event(ev, **kw):
     d = {"t": time.strftime("%H:%M:%S"), "ts": time.time(), "event": ev}
+    if not kw.get("run_id"):
+        _cur_rid = getattr(_CURRENT_JOB, "run_id", "") or ""
+        if _cur_rid:
+            kw = dict(kw)
+            kw["run_id"] = _cur_rid
     d.update(kw)
     _log(d)
     try:
@@ -971,16 +1140,20 @@ class _AnyEvent:
 _CTL_LOCK = threading.RLock()
 _PROCS_LOCK = threading.Lock()
 _JOB_CANCEL = {}             # jobkey -> threading.Event
+_JOB_CANCEL_RID = {}         # jobkey -> 取消事件针对的 run_id（防止旧取消事件误杀同 key 的新 run）
 _ACTIVE_PROCS = {}           # jobkey -> set(Popen)
 _CURRENT_JOB = threading.local()
 _ACTIVE_NORMAL = {"key": "", "task_id": ""}
 _MAIN_QUEUE = queue.Queue()  # (job, key, task_id, force_normal) 由控制线程投递，主循环统一派发
 _PAUSED_TASKS = set()        # 单任务暂挂（尚未开始/手动等待）
+_PAUSED_RUN_BY_KEY = {}      # key -> 被暂停时的 run_id，用于识别同 key 的新 run 接管，避免旧暂停误伤
 _APPROVED_KEYS = set()       # 控制命令已点“开始”但 worker 尚未读到任务行时的放行标记
 _DEFERRED_JOBS = {}          # key -> job（暂停中，等待恢复）
 _HELD_JOBS = {}              # key -> job（manual 模式等待手动开始）
 _JOB_SPECS = {}              # key -> 最近一次 job 定义（重试用）
 _TASK_ID_BY_JOBKEY = {}      # jobkey -> 任务中心 id（重试时新 jobkey 映射回原任务）
+_RUN_ID_BY_JOBKEY = {}       # jobkey -> 本次运行的 run_id（旧运行迟到事件会被任务库拒绝）
+_COLLIDED_JOBS = {}          # key -> 同 key 新 run job（等旧直播探测/录制释放后再派发，不能静默丢弃）
 
 
 def _job_cancel_event(key):
@@ -1001,13 +1174,53 @@ def _task_id_for(key):
         return _TASK_ID_BY_JOBKEY.get(k, k)
 
 
+def _new_run_id():
+    try:
+        return _task_store.new_run_id()
+    except Exception:
+        return "run-%s-%s" % (time.strftime("%Y%m%d%H%M%S"), os.urandom(6).hex())
+
+
+def _run_id_for_job(key, task_id="", create=True):
+    """返回 jobkey 对应的 run_id；重启后若任务仍在进行中则沿用任务库里的 run_id。"""
+    k = str(key or "")
+    if not k:
+        return ""
+    with _CTL_LOCK:
+        rid = _RUN_ID_BY_JOBKEY.get(k)
+    if rid:
+        return str(rid)
+    tid = str(task_id or _task_id_for(k) or "")
+    if _task_store is not None and tid:
+        try:
+            cur = _task_store.get_task(tid) or {}
+            cst = str(cur.get("status") or "")
+            crid = str(cur.get("run_id") or "")
+            if crid and cst not in ("saved", "failed", "skipped", "cancelled"):
+                with _CTL_LOCK:
+                    _RUN_ID_BY_JOBKEY[k] = crid
+                return crid
+        except Exception:
+            pass
+    if not create:
+        return ""
+    rid = _new_run_id()
+    with _CTL_LOCK:
+        _RUN_ID_BY_JOBKEY[k] = rid
+    return rid
+
+
 def _is_cancel_requested():
     key = getattr(_CURRENT_JOB, "key", "") or ""
     if not key:
         return False
+    rid = getattr(_CURRENT_JOB, "run_id", "") or ""
     with _CTL_LOCK:
         ev = _JOB_CANCEL.get(key)
-    return bool(ev is not None and ev.is_set())
+        cr = _JOB_CANCEL_RID.get(key, "")
+    # 旧的无 run_id 任务保持原语义；带 run_id 时只认针对本 run 的取消事件，
+    # 旧 run 的取消绝不能误杀同 key 后来启动的新 run。
+    return bool(ev is not None and ev.is_set() and (not rid or not cr or rid == cr))
 
 
 def _check_cancel():
@@ -1064,6 +1277,18 @@ def _task_flags_on():
         return True
 
 
+def _processed_job_run_current(tid, rid):
+    """只有当前线程的 run 仍是任务库里的当前 run，才允许写 processed；防止旧 run 完成结果覆盖新 run。"""
+    if not rid or _task_store is None or not tid:
+        return True
+    try:
+        t = _task_store.get_task(tid) or {}
+    except Exception:
+        return True
+    trid = str(t.get("run_id") or "").strip()
+    return (not trid) or trid == str(rid)
+
+
 def _task_sync_from_event(ev, d):
     if _task_store is None or not isinstance(d, dict):
         return
@@ -1073,18 +1298,47 @@ def _task_sync_from_event(ev, d):
     if not _task_flags_on():
         return
     task_id = _task_id_for(key)
+    rid = str(d.get("run_id") or "").strip() or _run_id_for_job(key, task_id)
     now = time.time()
     common = {}
+    if rid:
+        common["run_id"] = rid
     for k in ("site", "title"):
         if d.get(k):
             common[k] = str(d.get(k))
+    try:
+        cur = _task_store.get_task(task_id) or {}
+    except Exception:
+        cur = {}
+    cur_status = str(cur.get("status") or "")
     if ev == "browser-queued":
-        if _task_store.get_task(task_id) is None:
+        if not cur:
             _task_store.update_task(
                 task_id, source="auto", kind=str(d.get("kind") or "page"), url="",
                 status="queued", progress=0, bytes=0, ts=now, updated=now,
                 title=str(d.get("title") or ""), site=str(d.get("site") or ""),
-                live=(str(d.get("kind") or "") == "live"))
+                live=(str(d.get("kind") or "") == "live"), run_id=rid)
+        return
+    # 除“入队”外，过程/终态事件只允许更新已存在的任务：
+    # 用户已移除/清空的记录不能被旧线程迟到的 progress/cancelled 等事件复活成幽灵行。
+    if not cur:
+        return
+    # 终态保护：旧运行迟到的事件不能把已保存/失败/取消的任务改回去。
+    # 例外：失败/跳过/取消任务允许再收到“已取消”（兼容用户在失败后点取消）；
+    # browser-upgraded 只补文件/详情字段，不携带状态，可更新已保存任务。
+    if ev == "browser-upgraded":
+        fields = dict(common)
+        if d.get("file"):
+            fields["file"] = str(d.get("file"))
+        fields["detail"] = str(d.get("msg") or "已保存更高清晰度版本")[:500]
+        _task_store.update_task(task_id, **fields)
+        return
+    if cur_status in ("saved", "failed", "skipped", "cancelled"):
+        if not (ev == "browser-cancelled" and cur_status in ("failed", "skipped", "cancelled")):
+            return
+    if cur_status == "paused" and ev in ("browser-start", "browser-progress", "browser-live"):
+        # 暂停只屏蔽过程事件；若线程恰好已完成（saved/skip/failed），以真实结果为准，
+        # 否则任务会永远停在 paused，恢复后却没有可再派发的 job。
         return
     if ev == "browser-start":
         fields = dict(common)
@@ -1094,8 +1348,7 @@ def _task_sync_from_event(ev, d):
         _task_store.update_task(task_id, **fields)
     elif ev == "browser-progress":
         fields = dict(common)
-        cur = _task_store.get_task(task_id) or {}
-        is_live = bool(d.get("kind") == "live" or cur.get("status") == "recording" or cur.get("live"))
+        is_live = bool(d.get("kind") == "live" or cur_status == "recording" or cur.get("live"))
         fields["status"] = "recording" if is_live else "downloading"
         pct = d.get("percent")
         if pct is None:
@@ -1132,12 +1385,6 @@ def _task_sync_from_event(ev, d):
         fields.update(status="recording", live=True, started=now, updated=now, progress=0,
                       detail=detail, err="", why="")
         _task_store.update_task(task_id, **fields)
-    elif ev == "browser-upgraded":
-        fields = dict(common)
-        if d.get("file"):
-            fields["file"] = str(d.get("file"))
-        fields["detail"] = str(d.get("msg") or "已保存更高清晰度版本")[:500]
-        _task_store.update_task(task_id, **fields)
     elif ev == "browser-saved":
         fields = dict(common)
         fields.update(status="saved", progress=100, finished=now, updated=now, err="", why="")
@@ -1167,7 +1414,8 @@ def _task_sync_from_event(ev, d):
         fields.update(status="cancelled", finished=now, updated=now,
                       err=str(d.get("why") or "已取消下载")[:500], why=str(d.get("why") or "已取消下载")[:500])
         _task_store.update_task(task_id, **fields)
-
+    if ev in ("browser-saved", "browser-skip", "browser-failed", "browser-cancelled"):
+        _cleanup_retry_jobs_task(task_id, rid)
 
 def _mark_processed_safe(state, processed, key, result):
     try:
@@ -1186,10 +1434,22 @@ def _control_thread_main(state, processed):
                 time.sleep(0.5)
                 continue
             for cmd in _task_store.read_worker_commands():
+                cmd_id = str((cmd or {}).get("id") or "").strip()
                 try:
                     _handle_control_command(cmd, state, processed)
                 except Exception as e:
                     _event("worker-error", err="control cmd: " + repr(e)[:160])
+                    try:
+                        if cmd_id and hasattr(_task_store, "release_worker_command"):
+                            _task_store.release_worker_command(cmd_id, error=repr(e)[:200])
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        if cmd_id and hasattr(_task_store, "ack_worker_command"):
+                            _task_store.ack_worker_command(cmd_id)
+                    except Exception:
+                        pass
         except Exception as e:
             _event("worker-error", err="control loop: " + repr(e)[:160])
         time.sleep(0.25)
@@ -1216,6 +1476,14 @@ def _handle_control_command(cmd, state, processed):
     active_key = ""
     with _CTL_LOCK:
         active_key = _ACTIVE_NORMAL.get("key") or ""
+    cur_task = {}
+    if _task_store is not None:
+        try:
+            cur_task = _task_store.get_task(task_id) or {}
+        except Exception:
+            cur_task = {}
+    cur_status = str(cur_task.get("status") or "")
+    cur_rid = str(cur_task.get("run_id") or "")
     if action == "cancel":
         active_keys = set()
         with _CTL_LOCK:
@@ -1226,6 +1494,10 @@ def _handle_control_command(cmd, state, processed):
                 if ev is None:
                     ev = threading.Event()
                     _JOB_CANCEL[jk] = ev
+                if cur_rid:
+                    _JOB_CANCEL_RID[jk] = cur_rid
+                else:
+                    _JOB_CANCEL_RID.pop(jk, None)
                 ev.set()
             with _LIVE_LOCK:
                 for jk in keys:
@@ -1239,10 +1511,12 @@ def _handle_control_command(cmd, state, processed):
         pending = False
         with _CTL_LOCK:
             for jk in list(keys):
+                _APPROVED_KEYS.discard(jk)
                 job = _HELD_JOBS.pop(jk, None)
                 if job is None:
                     job = _DEFERRED_JOBS.pop(jk, None)
                 _PAUSED_TASKS.discard(jk)
+                _PAUSED_RUN_BY_KEY.pop(jk, None)
                 if job is not None:
                     pending = True
                     with _STATE_LOCK:
@@ -1263,10 +1537,27 @@ def _handle_control_command(cmd, state, processed):
                     _save_state(state)
             except Exception:
                 pass
-            if _task_store is not None:
-                _task_store.update_task(task_id, status="cancelled", err="已取消下载",
-                                        why="已取消下载", finished=now, updated=now)
+        # 无论任务是否还在运行，都立即落为 cancelled 并换新 run_id：
+        # 旧线程/旧子进程随后迟到的 progress/saved/failed 事件会因 run_id 不匹配被拒绝。
+        if _task_store is not None and cur_status != "cancelled":
+            _ok_cancel = _task_store.update_task(
+                task_id, status="cancelled", err="已取消下载",
+                why="已取消下载", finished=now, updated=now, bump_run=True)
+            if not _ok_cancel:
+                try:
+                    _latest = _task_store.get_task(task_id) or {}
+                except Exception:
+                    _latest = {}
+                _lst = str(_latest.get("status") or "")
+                # 任务已保存/已取消属于正常竞态；写库失败等其它原因必须让命令重投，不能静默丢取消
+                if _lst not in ("saved", "cancelled"):
+                    raise RuntimeError("cancel task update rejected: %s" % (_task_store.get_last_reject() or ""))
+        _cleanup_retry_jobs_task(task_id)
     elif action == "retry":
+        if cur_status not in ("failed", "cancelled", "skipped"):
+            # 只有失败/取消/跳过允许重试；queued/downloading/recording 的重复命令，
+            # 以及任务已 saved 后才重投的旧命令（ack 失败场景）都必须直接忽略，保证幂等
+            return
         src_key = None
         src_job = None
         with _CTL_LOCK:
@@ -1284,21 +1575,56 @@ def _handle_control_command(cmd, state, processed):
                     task_id, status="failed", updated=now,
                     err="原任务定义已丢失，无法自动重试（可重新播放该页面或粘贴链接下载）")
             return
-        new_key = "%s_r%d" % (src_key[:48], int(now * 1000) % 1000000)
-        src_job["key"] = new_key
-        src_job["ts"] = now
-        src_job.pop("manual_hold", None)
-        src_job.pop("_live_classified", None)
+        cmd_id = str(cmd.get("id") or "").strip()
+        cmd_suffix = re.sub(r"[^A-Za-z0-9]", "", cmd_id)[-32:] or hashlib.sha1(
+            ("%s|%s|%d" % (task_id, cmd_id, int(now * 1000))).encode("utf-8")).hexdigest()[:16]
+        new_key = "%s_r%s" % (src_key[:48], cmd_suffix)
+        new_rid = _new_run_id()
+        with _CTL_LOCK:
+            if new_key in _JOB_SPECS:
+                # 同一条命令被重投且任务已经准备好：不重复入队
+                return
+            src_job["key"] = new_key
+            src_job["ts"] = now
+            src_job["task_id"] = task_id
+            src_job["run_id"] = new_rid
+            src_job.pop("manual_hold", None)
+            src_job.pop("_live_classified", None)
+        # 崩溃恢复顺序：1) 先落盘重试 job（含新 run_id） 2) 任务库 restart 为 queued 3) 入内存队列。
+        # 任一步后进程退出，下次启动 _recover_retry_jobs 都能接着完成，不会卡死在 queued 或重复跑。
+        if not _persist_retry_job(src_job):
+            raise RuntimeError("retry job log persist failed")
         with _CTL_LOCK:
             _TASK_ID_BY_JOBKEY[new_key] = task_id
+            _RUN_ID_BY_JOBKEY[new_key] = new_rid
             _JOB_SPECS[new_key] = dict(src_job)
             _PAUSED_TASKS.discard(new_key)
+            _PAUSED_RUN_BY_KEY.pop(new_key, None)
             _JOB_CANCEL.pop(new_key, None)
+            _JOB_CANCEL_RID.pop(new_key, None)
+        ok = True
         if _task_store is not None:
-            _task_store.update_task(task_id, status="queued", progress=0, err="", why="",
-                                    file="", bytes=0, updated=now, detail="已重新加入队列")
+            ok = _task_store.update_task(
+                task_id, status="queued", progress=0, err="", why="",
+                file="", bytes=0, updated=now, detail="已重新加入队列",
+                run_id=new_rid, restart=True)
+        if not ok:
+            with _CTL_LOCK:
+                _JOB_SPECS.pop(new_key, None)
+                _TASK_ID_BY_JOBKEY.pop(new_key, None)
+                _RUN_ID_BY_JOBKEY.pop(new_key, None)
+            _remove_retry_job(new_key)
+            try:
+                _latest = _task_store.get_task(task_id) or {}
+            except Exception:
+                _latest = {}
+            if str(_latest.get("status") or "") in ("queued", "downloading", "recording", "saved"):
+                return  # 已被并发重试/新播放接管，本次重试视作完成
+            raise RuntimeError("retry task update rejected: %s" % (_task_store.get_last_reject() or ""))
         _MAIN_QUEUE.put((src_job, new_key, task_id, False))
     elif action == "start":
+        if cur_status in ("downloading", "recording", "queued", "saved", "failed", "skipped", "cancelled"):
+            return
         job = None
         use_key = task_id
         with _CTL_LOCK:
@@ -1321,24 +1647,43 @@ def _handle_control_command(cmd, state, processed):
                 job["ts"] = now
                 job.pop("_live_classified", None)
                 _PAUSED_TASKS.discard(use_key)
+                _PAUSED_RUN_BY_KEY.pop(use_key, None)
                 _JOB_SPECS[use_key] = dict(job)
                 _JOB_CANCEL.pop(use_key, None)
+                _JOB_CANCEL_RID.pop(use_key, None)
+        rid = cur_rid or _run_id_for_job(use_key, task_id)
+        if job is not None:
+            job["task_id"] = task_id
+            job["run_id"] = rid
         if job is None:
             # 任务尚未被 worker 读取（极短窗口）：放行 manual 标记，等主循环读到时直接排队
             with _CTL_LOCK:
                 _APPROVED_KEYS.add(task_id)
             if _task_store is not None:
-                _task_store.update_task(task_id, status="queued", updated=now, err="", why="")
+                _task_store.update_task(task_id, status="queued", updated=now, err="", why="", run_id=rid)
             return
+        ok = True
         if _task_store is not None:
-            _task_store.update_task(task_id, status="queued", updated=now, err="", why="")
+            ok = _task_store.update_task(task_id, status="queued", updated=now, err="", why="", run_id=rid)
+        if not ok:
+            try:
+                _latest = _task_store.get_task(task_id) or {}
+            except Exception:
+                _latest = {}
+            if str(_latest.get("status") or "") in ("queued", "downloading", "recording", "saved"):
+                return
+            raise RuntimeError("start task update rejected: %s" % (_task_store.get_last_reject() or ""))
         _MAIN_QUEUE.put((job, use_key, task_id, False))
     elif action == "pause_task":
+        if cur_status in ("saved", "failed", "skipped", "cancelled"):
+            # 任务已经结束：迟到的暂停命令不得再往 _PAUSED_TASKS 里塞标记污染下一次同 key 任务
+            return
         running_keys = []
         with _CTL_LOCK:
             for jk in keys:
                 if jk == active_key or jk in _LIVE_ACTIVE or jk in _LIVE_CLASSIFY_PENDING or _is_paused_key(jk):
                     running_keys.append(jk)
+        rid = cur_rid or _run_id_for_job(keys[0] if keys else task_id, task_id)
         if running_keys:
             # v5.1.0：运行中任务真正暂停 —— 协作式暂停事件 + 挂起 yt-dlp/ffmpeg 子进程；
             # 恢复时原线程/子进程继续，已写入的分片与 Range 断点保留，不会重新下载。
@@ -1347,66 +1692,182 @@ def _handle_control_command(cmd, state, processed):
                 _suspend_job_procs(jk, True)
             if _task_store is not None:
                 cur = _task_store.get_task(task_id) or {}
-                _task_store.update_task(task_id, status="paused", updated=now,
-                                        detail="已暂停，点继续恢复（分片/断点保留）",
-                                        live=bool(cur.get("live") or cur.get("status") == "recording"))
+                _ok_p = _task_store.update_task(task_id, status="paused", updated=now,
+                                                detail="已暂停，点继续恢复（分片/断点保留）",
+                                                live=bool(cur.get("live") or cur.get("status") == "recording"),
+                                                run_id=rid)
+                if not _ok_p:
+                    try:
+                        _latest = _task_store.get_task(task_id) or {}
+                    except Exception:
+                        _latest = {}
+                    _lst = str(_latest.get("status") or "")
+                    if _lst in ("saved", "failed", "skipped", "cancelled"):
+                        for _jk in running_keys:
+                            _set_pause_key(_jk, False)
+                            _suspend_job_procs(_jk, False)
+                        return
+                    raise RuntimeError("pause active task update rejected: %s" % (_task_store.get_last_reject() or ""))
             return
         for jk in list(keys):
             _PAUSED_TASKS.add(jk)
+            if rid:
+                _PAUSED_RUN_BY_KEY[jk] = rid
             # 手动等待任务保留 manual_hold 语义（恢复后仍是“等待开始”，不会偷偷自动下载）
             if jk in _HELD_JOBS:
                 continue
+            # 同时置协作暂停事件：若主线程恰好已从队列取走任务（派发竞态窗口），
+            # 任务启动前检查到这个事件会原地等待恢复，而不是把暂停命令当空气继续下载
+            _set_pause_key(jk, True)
             spec = _JOB_SPECS.get(jk)
             if spec is not None:
                 _DEFERRED_JOBS.setdefault(jk, dict(spec))
         if _task_store is not None:
-            _task_store.update_task(task_id, status="paused", updated=now, detail="已暂挂，点继续后排队")
+            _ok_p2 = _task_store.update_task(task_id, status="paused", updated=now,
+                                             detail="已暂挂，点继续后排队", run_id=rid)
+            if not _ok_p2:
+                try:
+                    _latest = _task_store.get_task(task_id) or {}
+                except Exception:
+                    _latest = {}
+                _lst = str(_latest.get("status") or "")
+                if _lst == "paused":
+                    return
+                if _lst in ("saved", "failed", "skipped", "cancelled"):
+                    # 暂停与完成/失败竞态：任务已经结束，清掉刚加的暂停标记和事件，绝不污染下一次同 key 任务
+                    for _jk in list(keys):
+                        _PAUSED_TASKS.discard(_jk)
+                        _PAUSED_RUN_BY_KEY.pop(_jk, None)
+                        _set_pause_key(_jk, False)
+                        _DEFERRED_JOBS.pop(_jk, None)
+                    return
+                raise RuntimeError("pause task update rejected: %s" % (_task_store.get_last_reject() or ""))
     elif action == "resume_task":
-        active_resumed = []
-        for jk in list(keys):
-            if _is_paused_key(jk):
+        if cur_status != "paused":
+            # 只恢复确实处于暂停态的任务；重复/迟到 resume 不能把已恢复运行的 downloading 改回 queued
+            return
+        rid = cur_rid or _run_id_for_job(keys[0] if keys else task_id, task_id)
+        # 判断是否有真正在跑的线程（普通任务主线程或直播线程）在等待恢复
+        active_thread = False
+        with _CTL_LOCK:
+            if active_key and (active_key in keys or _TASK_ID_BY_JOBKEY.get(active_key) == task_id):
+                active_thread = True
+        if not active_thread:
+            with _LIVE_LOCK:
+                if any(jk in _LIVE_ACTIVE or jk in _LIVE_CLASSIFY_PENDING for jk in keys):
+                    active_thread = True
+        if active_thread:
+            # 运行中/暂停等待中的线程：清除协作暂停事件与进程挂起即可，不重新入队
+            for jk in keys:
                 _set_pause_key(jk, False)
                 _suspend_job_procs(jk, False)
-                active_resumed.append(jk)
-        if active_resumed:
-            with _CTL_LOCK:
-                for jk in keys:
+                with _CTL_LOCK:
                     _PAUSED_TASKS.discard(jk)
+                    _PAUSED_RUN_BY_KEY.pop(jk, None)
+                    _DEFERRED_JOBS.pop(jk, None)
             if _task_store is not None:
                 cur = _task_store.get_task(task_id) or {}
-                _task_store.update_task(task_id, status=("recording" if (cur.get("live") or cur.get("status") == "recording") else "downloading"),
-                                        updated=now, detail="已恢复下载")
+                _ok_r = _task_store.update_task(task_id, status=("recording" if (cur.get("live") or cur.get("status") == "recording") else "downloading"),
+                                                updated=now, detail="已恢复下载", run_id=rid)
+                if not _ok_r:
+                    try:
+                        _latest = _task_store.get_task(task_id) or {}
+                    except Exception:
+                        _latest = {}
+                    if str(_latest.get("status") or "") not in ("saved", "failed", "skipped", "cancelled", "downloading", "recording"):
+                        raise RuntimeError("resume active task update rejected: %s" % (_task_store.get_last_reject() or ""))
             return
+        # 纯排队/等待中的任务：清掉暂停事件与标记，把延迟 job 重新排入主队列
         jobs_to_run = []
         still_held = False
+        for jk in keys:
+            _set_pause_key(jk, False)
+            _suspend_job_procs(jk, False)
         with _CTL_LOCK:
             for jk in keys:
                 _PAUSED_TASKS.discard(jk)
+                _PAUSED_RUN_BY_KEY.pop(jk, None)
                 job = _DEFERRED_JOBS.pop(jk, None)
                 if job is not None:
                     jobs_to_run.append((jk, dict(job)))
                 elif jk in _HELD_JOBS:
                     still_held = True
+        _resume_failed = False
         for jk, job in jobs_to_run:
+            job["task_id"] = task_id
+            job["run_id"] = rid
             if _task_store is not None:
-                _task_store.update_task(task_id, status="queued", updated=now, detail="")
+                ok = _task_store.update_task(task_id, status="queued", updated=now, detail="", run_id=rid)
+                if not ok:
+                    with _CTL_LOCK:
+                        _DEFERRED_JOBS.setdefault(jk, dict(job))
+                    _resume_failed = True
+                    continue
             _MAIN_QUEUE.put((job, jk, task_id, False))
+        if _resume_failed:
+            raise RuntimeError("resume task update rejected: %s" % (_task_store.get_last_reject() or ""))
         if not jobs_to_run and still_held and _task_store is not None:
-            _task_store.update_task(task_id, status="waiting", updated=now)
+            if not _task_store.update_task(task_id, status="waiting", updated=now, run_id=rid):
+                raise RuntimeError("resume waiting task update rejected: %s" % (_task_store.get_last_reject() or ""))
         elif not jobs_to_run and _task_store is not None:
-            _task_store.update_task(task_id, status="queued", updated=now, detail="")
+            if not _task_store.update_task(task_id, status="queued", updated=now, detail="", run_id=rid):
+                raise RuntimeError("resume queued task update rejected: %s" % (_task_store.get_last_reject() or ""))
 
+def _drain_collided_jobs(state, processed):
+    """把同 key 暂存的新 run 任务在旧直播探测/录制释放后重新派发（主循环每轮调用）。"""
+    with _CTL_LOCK:
+        keys = list(_COLLIDED_JOBS.keys())
+    for k in keys:
+        with _LIVE_LOCK:
+            if k in _LIVE_ACTIVE or k in _LIVE_CLASSIFY_PENDING:
+                continue
+        with _CTL_LOCK:
+            item = _COLLIDED_JOBS.pop(k, None)
+        if not item:
+            continue
+        cjob, ckey, ctid, cforce = item
+        try:
+            if not _should_skip(processed.get(ckey), cjob):
+                _task_main_dispatch(cjob, ckey, state, processed, task_id=ctid, force_normal=cforce)
+        except Exception as e:
+            _event("worker-error", err="collided dispatch: " + repr(e)[:160])
 
 
 def _task_main_dispatch(job, key, state, processed, task_id="", force_normal=False):
     """主线程统一派发：处理手动等待/暂挂/取消，再分流直播候选或普通任务。"""
     if not isinstance(job, dict) or not key:
         return
-    tid = task_id or _task_id_for(key)
+    j_tid = str(job.get("task_id") or "").strip()
+    tid = task_id or j_tid or _task_id_for(key)
+    # 旧 run 历史行（重启回放 / 直播探测旧队列）在任务库已换新 run 后必须最早跳过，
+    # 不能覆盖 _JOB_SPECS / _RUN_ID_BY_JOBKEY，否则会把新 run 的 job 定义和映射改回旧值。
+    _early_jrid = str(job.get("run_id") or "").strip()
+    if _early_jrid and tid and _task_store is not None and _task_flags_on():
+        try:
+            _early_cur = _task_store.get_task(tid) or {}
+        except Exception:
+            _early_cur = {}
+        _early_trid = str(_early_cur.get("run_id") or "").strip()
+        if _early_trid and _early_trid != _early_jrid:
+            return
+    prev_rid_for_key = ""
     with _CTL_LOCK:
         _JOB_SPECS[key] = dict(job)
-        if task_id:
-            _TASK_ID_BY_JOBKEY[key] = task_id
+        if tid:
+            _TASK_ID_BY_JOBKEY[key] = tid
+        jrid = str(job.get("run_id") or "").strip()
+        prev_rid_for_key = str(_RUN_ID_BY_JOBKEY.get(key) or "")
+        if jrid:
+            _RUN_ID_BY_JOBKEY[key] = jrid
+    had_rid = bool(str(job.get("run_id") or "").strip())
+    with _CTL_LOCK:
+        _dj = _DEFERRED_JOBS.get(key)
+        if _dj and str(_dj.get("run_id") or "") and had_rid and str(job.get("run_id") or "") != str(_dj.get("run_id") or ""):
+            _DEFERRED_JOBS.pop(key, None)
+    rid = _run_id_for_job(key, tid)
+    if rid:
+        job["run_id"] = rid
+    job["task_id"] = tid
     # 先判断该任务是否已有终态/失败处理结果：worker 启动时会从头重放历史任务，若先走
     # manual_hold / paused / cancel 分支，会把已保存或已取消的旧任务重新改成“等待开始/已取消”，
     # 甚至加入 _HELD_JOBS 让用户误以为它还没处理完。
@@ -1414,50 +1875,139 @@ def _task_main_dispatch(job, key, state, processed, task_id="", force_normal=Fal
         with _CTL_LOCK:
             _APPROVED_KEYS.discard(key)
         return
+    jrid_c = str(job.get("run_id") or "").strip()
     with _CTL_LOCK:
         ev = _JOB_CANCEL.get(key)
-        cancelled = bool(ev is not None and ev.is_set())
+        cr_c = str(_JOB_CANCEL_RID.get(key) or "")
+        if ev is not None and ev.is_set() and jrid_c and cr_c and jrid_c != cr_c:
+            # 旧 run 的取消事件残留：同 key 新 run 已接管，清掉旧事件，不能把新任务当已取消
+            _JOB_CANCEL.pop(key, None)
+            _JOB_CANCEL_RID.pop(key, None)
+            ev = None
+            cr_c = ""
+        cancelled = bool(ev is not None and ev.is_set()
+                         and (not jrid_c or not cr_c or jrid_c == cr_c))
         paused = key in _PAUSED_TASKS
         approved = key in _APPROVED_KEYS
         if approved:
             _APPROVED_KEYS.discard(key)
         hold = bool(job.get("manual_hold")) and not task_id and not approved
+    if paused and (not approved) and (not cancelled) and _task_store is not None and tid:
+        paused_rid = ""
+        with _CTL_LOCK:
+            paused_rid = _PAUSED_RUN_BY_KEY.get(key) or _RUN_ID_BY_JOBKEY.get(key) or ""
+        try:
+            _cur_p = _task_store.get_task(tid) or {}
+            _pcst = str(_cur_p.get("status") or "")
+            _pcrid = str(_cur_p.get("run_id") or "")
+            _jrid0 = str(job.get("run_id") or "")
+            if _pcst in ("queued", "waiting", "downloading", "recording") and paused_rid and _pcrid and paused_rid != _pcrid:
+                # 同 key 已被新 run 接管（重播/重试/新捕获）：旧暂停标记不再约束新 run
+                with _CTL_LOCK:
+                    _PAUSED_TASKS.discard(key)
+                    _PAUSED_RUN_BY_KEY.pop(key, None)
+                _set_pause_key(key, False)
+                paused = False
+            elif _pcst in ("saved", "cancelled") and _jrid0 and _pcrid and _jrid0 == _pcrid:
+                # 暂停与完成/取消竞态：任务已结束，清暂停标记后交给后续防重放跳过
+                with _CTL_LOCK:
+                    _PAUSED_TASKS.discard(key)
+                    _PAUSED_RUN_BY_KEY.pop(key, None)
+                _set_pause_key(key, False)
+                paused = False
+        except Exception:
+            pass
+    db_paused = False
+    if (not paused) and (not approved) and (not cancelled) and task_id == "" and _task_store is not None and tid:
+        # 重启恢复：任务库明确标记 paused 的排队任务必须继续保持暂停，不能因为内存 _PAUSED_TASKS 为空就偷跑
+        try:
+            _cur_db = _task_store.get_task(tid) or {}
+            db_paused = (str(_cur_db.get("status") or "") == "paused" and
+                         (not str(_cur_db.get("run_id") or "") or not job.get("run_id") or
+                          str(_cur_db.get("run_id") or "") == str(job.get("run_id") or "")))
+        except Exception:
+            db_paused = False
+    if db_paused:
+        with _CTL_LOCK:
+            _PAUSED_TASKS.add(key)
+            _PAUSED_RUN_BY_KEY[key] = str(job.get("run_id") or "")
+            _DEFERRED_JOBS[key] = dict(job)
+        return
+    if hold and _task_store is not None and tid:
+        # 用户在崩溃前已经点过“开始”（任务库已 queued），重启回放旧 job 行时不得再按 manual_hold 挂起
+        try:
+            _hc = _task_store.get_task(tid) or {}
+            if str(_hc.get("status") or "") in ("queued", "downloading", "recording"):
+                hold = False
+        except Exception:
+            pass
     if cancelled:
         _mark_processed_safe(state, processed, key, {"status": "cancelled", "err": "已取消下载",
                                                      "ts": time.time(), "job_ts": job.get("ts") or 0})
         if _task_store is not None and _task_flags_on():
+            # 只允许当前 run 自己落取消；用户点取消时已经 bump_run 换了新 run，旧 job 迟到会被拒绝
             _task_store.update_task(tid, status="cancelled", err="已取消下载", why="已取消下载",
-                                    finished=time.time(), updated=time.time())
+                                    finished=time.time(), updated=time.time(), run_id=rid)
+        return
+    if paused:
+        if _task_store is not None and _task_flags_on():
+            cur = _task_store.get_task(tid) or {}
+            cst = str(cur.get("status") or "")
+            if cst in ("failed", "skipped"):
+                # 暂停一个已终态旧任务：为其开启新 run，后续 resume 用同一个 run_id，避免 stale_run_id
+                rid = _new_run_id()
+                job["run_id"] = rid
+                with _CTL_LOCK:
+                    _RUN_ID_BY_JOBKEY[key] = rid
+                    _PAUSED_RUN_BY_KEY[key] = rid
+                _task_store.update_task(tid, status="paused", updated=time.time(),
+                                        detail="已暂挂，点继续后排队", run_id=rid, restart=True)
+            elif cst != "saved":
+                _task_store.update_task(tid, status="paused", updated=time.time(), run_id=rid)
+        with _CTL_LOCK:
+            _DEFERRED_JOBS[key] = dict(job)
+        return
+    # 任务库侧的防重放放在取消/暂停处理之后：用户明确取消/暂停的队列项不做历史重放跳过；
+    # processed 状态文件丢失或过期时，已保存/已失败的旧 job 仍不会重新下载。
+    if _should_skip_by_task(tid, job, legacy_no_rid=not had_rid):
+        with _CTL_LOCK:
+            _APPROVED_KEYS.discard(key)
         return
     if hold:
         with _CTL_LOCK:
             _HELD_JOBS[key] = dict(job)
         if _task_store is not None and _task_flags_on():
             _task_store.update_task(tid, status=("paused" if paused else "waiting"),
-                                    updated=time.time())
-        return
-    if paused:
-        with _CTL_LOCK:
-            _DEFERRED_JOBS[key] = dict(job)
-        if _task_store is not None and _task_flags_on():
-            _task_store.update_task(tid, status="paused", updated=time.time())
+                                    updated=time.time(), run_id=rid)
         return
     with _LIVE_LOCK:
         if key in _LIVE_ACTIVE or key in _LIVE_CLASSIFY_PENDING:
+            # 同一 run 的重复行直接忽略；新 run 不能丢，暂存到 _COLLIDED_JOBS，等旧直播探测/录制释放后再派发
+            if jrid and prev_rid_for_key and jrid == prev_rid_for_key:
+                return
+            with _CTL_LOCK:
+                _COLLIDED_JOBS[key] = (dict(job), key, tid, bool(force_normal))
             return
     if (not force_normal) and _is_live_candidate(job):
         live_fp = _live_stream_fp(job)
+        _live_conflict = False
         with _LIVE_LOCK:
             if key in _LIVE_ACTIVE or key in _LIVE_CLASSIFY_PENDING:
-                return
-            if live_fp:
+                _live_conflict = True
+            elif live_fp:
                 others = _LIVE_FP_KEYS.get(live_fp) or set()
                 if any(ok != key and (ok in _LIVE_ACTIVE or ok in _LIVE_CLASSIFY_PENDING)
                        for ok in others):
-                    return
-            _LIVE_CLASSIFY_PENDING.add(key)
-            if live_fp:
-                _LIVE_FP_KEYS.setdefault(live_fp, set()).add(key)
+                    _live_conflict = True
+            if not _live_conflict:
+                _LIVE_CLASSIFY_PENDING.add(key)
+                if live_fp:
+                    _LIVE_FP_KEYS.setdefault(live_fp, set()).add(key)
+        if _live_conflict:
+            # 同一路直播换了 key/URL 或同 key 旧探测还没结束：暂存待派发，绝不静默丢成永久 queued
+            with _CTL_LOCK:
+                _COLLIDED_JOBS[key] = (dict(job), key, tid, bool(force_normal))
+            return
         try:
             threading.Thread(target=_live_classify_thread, args=(job, key, state, processed),
                              daemon=True, name="live-cls-" + key[:24]).start()
@@ -5020,6 +5570,7 @@ def _live_thread_main(job, live_info, key, state, processed):
     tid = _task_id_for(key)
     _CURRENT_JOB.key = key
     _CURRENT_JOB.task_id = tid
+    _CURRENT_JOB.run_id = str(job.get("run_id") or "").strip() or _run_id_for_job(key, tid)
     _job_cancel_event(key)
     try:
         try:
@@ -5041,15 +5592,18 @@ def _live_thread_main(job, live_info, key, state, processed):
                    url=str(job.get("url") or "")[:200], err=err)
             result = {"status": "failed", "err": err, "ts": time.time()}
         result["job_ts"] = job.get("ts") or 0
-        with _STATE_LOCK:
-            processed[key] = result
-            _save_state(state)
+        if _processed_job_run_current(tid, getattr(_CURRENT_JOB, "run_id", "")):
+            with _STATE_LOCK:
+                processed[key] = result
+                _save_state(state)
     finally:
         _set_pause_key(key, False)
         _end_task_flags()
         _CURRENT_JOB.key = ""
+        _CURRENT_JOB.run_id = ""
         with _CTL_LOCK:
             _JOB_CANCEL.pop(key, None)
+            _JOB_CANCEL_RID.pop(key, None)
         with _PROCS_LOCK:
             _ACTIVE_PROCS.pop(key, None)
         with _LIVE_LOCK:
@@ -5084,11 +5638,34 @@ def _safe_cleanup_cookie_jar():
         pass
 
 
+def _task_pause_blocks_job(key, tid, job):
+    """任务启动前检查暂停：覆盖‘暂停命令恰好落在主线程派发后、线程登记前’的竞态窗口。"""
+    if _is_paused_key(key):
+        return True
+    with _CTL_LOCK:
+        if key not in _PAUSED_TASKS:
+            return False
+        prid = _PAUSED_RUN_BY_KEY.get(key) or ""
+    if _task_store is not None and tid:
+        try:
+            cur = _task_store.get_task(tid) or {}
+        except Exception:
+            cur = {}
+        cst = str(cur.get("status") or "")
+        crid = str(cur.get("run_id") or "")
+        if cst in ("saved", "cancelled"):
+            return False
+        if cst in ("queued", "waiting", "downloading", "recording") and prid and crid and prid != crid:
+            return False  # 新 run 已接管，旧暂停不约束
+    return True
+
+
 def _handle_normal_job(job, key, state, processed, task_id=""):
     _begin_task_flags()
     tid = task_id or _task_id_for(key)
     _CURRENT_JOB.key = key
     _CURRENT_JOB.task_id = tid
+    _CURRENT_JOB.run_id = str(job.get("run_id") or "").strip() or _run_id_for_job(key, tid)
     _job_cancel_event(key)
     with _CTL_LOCK:
         _ACTIVE_NORMAL["key"] = key
@@ -5098,6 +5675,11 @@ def _handle_normal_job(job, key, state, processed, task_id=""):
     result = None
     try:
         try:
+            _check_cancel()
+            while _task_pause_blocks_job(key, tid, job):
+                if _job_cancel_event(key).is_set():
+                    raise _JobCancelled()
+                time.sleep(0.12)
             _check_cancel()
             result = process_job(job)
         except _JobCancelled:
@@ -5119,9 +5701,10 @@ def _handle_normal_job(job, key, state, processed, task_id=""):
                    url=str(job.get("url") or "")[:200], err=err)
             result = {"status": "failed", "err": err, "ts": time.time()}
         result["job_ts"] = job.get("ts") or 0
-        with _STATE_LOCK:
-            processed[key] = result
-            _save_state(state)
+        if _processed_job_run_current(tid, getattr(_CURRENT_JOB, "run_id", "")):
+            with _STATE_LOCK:
+                processed[key] = result
+                _save_state(state)
         _safe_cleanup_cookie_jar()
         _safe_after_task_sleep()
     finally:
@@ -5129,11 +5712,13 @@ def _handle_normal_job(job, key, state, processed, task_id=""):
         _end_task_flags()
         _CURRENT_JOB.key = ""
         _CURRENT_JOB.task_id = ""
+        _CURRENT_JOB.run_id = ""
         with _CTL_LOCK:
             if _ACTIVE_NORMAL.get("key") == key:
                 _ACTIVE_NORMAL["key"] = ""
                 _ACTIVE_NORMAL["task_id"] = ""
             _JOB_CANCEL.pop(key, None)
+            _JOB_CANCEL_RID.pop(key, None)
         with _PROCS_LOCK:
             _ACTIVE_PROCS.pop(key, None)
 
@@ -5149,8 +5734,10 @@ def _live_classify_thread(job, key, state, processed):
 def _live_classify_thread_inner(job, key, state, processed):
     """后台探测直播候选：真正直播则转入直播录制；点播/探测失败则交回主循环按普通任务顺序下载。"""
     live_info = None
+    _cls_tid = _task_id_for(key)
     _CURRENT_JOB.key = key
-    _CURRENT_JOB.task_id = _task_id_for(key)
+    _CURRENT_JOB.task_id = _cls_tid
+    _CURRENT_JOB.run_id = str(job.get("run_id") or "").strip() or _run_id_for_job(key, _cls_tid)
     try:
         _check_cancel()
         with _LIVE_CLASSIFY_SEM:
@@ -5160,13 +5747,20 @@ def _live_classify_thread_inner(job, key, state, processed):
                 live_info = None
         _check_cancel()
         if live_info:
+            if _should_skip_by_task(_cls_tid, job):
+                # 探测期间任务已被新 run 接管：旧 run 不得再进入直播录制
+                with _LIVE_LOCK:
+                    _LIVE_CLASSIFY_PENDING.discard(key)
+                    _live_fp_release_locked(key, _live_stream_fp(job))
+                return
             with _LIVE_LOCK:
                 _LIVE_ACTIVE.add(key)
                 _LIVE_CLASSIFY_PENDING.discard(key)
-            with _STATE_LOCK:
-                processed[key] = {"status": "recording", "ts": time.time(),
-                                  "job_ts": job.get("ts") or 0}
-                _save_state(state)
+            if _processed_job_run_current(_cls_tid, getattr(_CURRENT_JOB, "run_id", "")):
+                with _STATE_LOCK:
+                    processed[key] = {"status": "recording", "ts": time.time(),
+                                      "job_ts": job.get("ts") or 0}
+                    _save_state(state)
             _live_thread_main(job, live_info, key, state, processed)
         else:
             with _LIVE_LOCK:
@@ -5182,10 +5776,11 @@ def _live_classify_thread_inner(job, key, state, processed):
         _event("browser-cancelled", key=key, kind=job.get("kind") or "",
                site=job.get("site") or "", title=(job.get("title") or job.get("url") or key)[:80],
                url=str(job.get("url") or "")[:200], why="已取消下载")
-        with _STATE_LOCK:
-            processed[key] = {"status": "cancelled", "err": "已取消下载",
-                              "ts": time.time(), "job_ts": job.get("ts") or 0}
-            _save_state(state)
+        if _processed_job_run_current(_cls_tid, getattr(_CURRENT_JOB, "run_id", "")):
+            with _STATE_LOCK:
+                processed[key] = {"status": "cancelled", "err": "已取消下载",
+                                  "ts": time.time(), "job_ts": job.get("ts") or 0}
+                _save_state(state)
     except Exception as e:
         with _LIVE_LOCK:
             _LIVE_CLASSIFY_PENDING.discard(key)
@@ -5195,13 +5790,15 @@ def _live_classify_thread_inner(job, key, state, processed):
         _event("browser-failed", key=key, kind=job.get("kind") or "",
                site=job.get("site") or "", title=(job.get("title") or job.get("url") or key)[:80],
                url=str(job.get("url") or "")[:200], err=err)
-        with _STATE_LOCK:
-            processed[key] = {"status": "failed", "err": err, "ts": time.time(),
-                              "job_ts": job.get("ts") or 0}
-            _save_state(state)
+        if _processed_job_run_current(_cls_tid, getattr(_CURRENT_JOB, "run_id", "")):
+            with _STATE_LOCK:
+                processed[key] = {"status": "failed", "err": err, "ts": time.time(),
+                                  "job_ts": job.get("ts") or 0}
+                _save_state(state)
     finally:
         _CURRENT_JOB.key = ""
         _CURRENT_JOB.task_id = ""
+        _CURRENT_JOB.run_id = ""
 
 
 def _cleanup_stale_live_temps():
@@ -6463,6 +7060,49 @@ def _save_state(state):
             pass
 
 
+def _should_skip_by_task(tid, job, legacy_no_rid=False):
+    """任务库侧的防重放：processed 丢失/重启时，已保存/已失败的旧 job 仍不会重新下载。"""
+    if _task_store is None or not tid or not _task_flags_on():
+        return False
+    try:
+        t = _task_store.get_task(tid) or {}
+    except Exception:
+        return False
+    if not t:
+        return False
+    st = str(t.get("status") or "")
+    try:
+        jts = float(job.get("ts") or 0)
+    except Exception:
+        jts = 0.0
+    jrid = str(job.get("run_id") or "").strip()
+    trid = str(t.get("run_id") or "").strip()
+    if jrid and trid and jrid != trid:
+        return True
+    try:
+        attempt = int(t.get("attempt") or 0)
+    except Exception:
+        attempt = 0
+    if (not jrid) and trid and attempt > 0 and st in ("queued", "downloading", "recording", "paused"):
+        # 重试后的新 run 已登记 run_id；历史旧 job 没有 run_id，不能再跑一遍
+        return True
+    if legacy_no_rid and trid and st in ("queued", "waiting", "paused"):
+        # 旧版本 job 行没有 run_id；若任务已被新捕获/新重试刷新到更新的 run，旧历史行不能再抢跑
+        try:
+            tts_u = float(t.get("updated") or t.get("ts") or 0)
+        except Exception:
+            tts_u = 0.0
+        if tts_u > jts + 0.5:
+            return True
+    if st == "saved":
+        tts = float(t.get("finished") or t.get("updated") or t.get("ts") or 0)
+        return jts <= tts + 1e-6
+    if st in ("failed", "skipped", "cancelled"):
+        tts = float(t.get("finished") or t.get("updated") or t.get("ts") or 0)
+        return jts <= tts + 1e-6
+    return False
+
+
 def _should_skip(rec, job):
     if not isinstance(rec, dict):
         return False
@@ -7065,6 +7705,10 @@ def main():
     processed = state.setdefault("processed", {})
     offset = 0
     try:
+        _recover_retry_jobs()
+    except Exception as e:
+        _event("worker-error", err="recover retry jobs: " + repr(e)[:160])
+    try:
         threading.Thread(target=_live_monitor_main, daemon=True, name="live-monitor").start()
     except Exception as e:
         _event("worker-error", err="live monitor start: " + repr(e)[:160])
@@ -7105,6 +7749,10 @@ def main():
                         _task_main_dispatch(mjob, mkey, state, processed, task_id=mtid, force_normal=mforce)
                 except Exception as e:
                     _event("worker-error", err="main queue dispatch: " + repr(e)[:160])
+            try:
+                _drain_collided_jobs(state, processed)
+            except Exception as e:
+                _event("worker-error", err="drain collided: " + repr(e)[:160])
             # 1) 先处理后台分类完成、确认是普通点播的任务（仍在主线程里顺序下载）
             while True:
                 try:

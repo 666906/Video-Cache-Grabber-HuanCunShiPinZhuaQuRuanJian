@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""v5.2.7 离屏 GUI 检查：统一下载记录页（任务/记录/已保存/日志）全链路交互。"""
+"""v5.2.8 离屏 GUI 检查：统一下载记录页（任务/记录/已保存/日志）全链路交互。"""
 import json
 import os
 import shutil
 import sys
 import tempfile
 import time
+import threading
 
 ROOT = tempfile.mkdtemp(prefix="vcg_v527_gui_")
 CAP = os.path.join(ROOT, "capture")
@@ -30,7 +31,7 @@ SRC = os.path.join(os.path.dirname(HERE), "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-from PySide6.QtCore import Qt, QItemSelectionModel  # noqa: E402
+from PySide6.QtCore import QItemSelectionModel  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 import app_core as core  # noqa: E402
@@ -103,7 +104,11 @@ core.make_video_thumbnail = lambda path: ""
 
 app = QApplication(sys.argv[:1])
 ui.set_language("zh")
+# 本脚本预置的“进行中/等待中”任务用于检查列表聚合；启动僵尸恢复由 v528 专项回归单独验证，这里不提前改写夹具
+_orig_recover_stale = ui.MainWindow._recover_stale_worker_tasks
+ui.MainWindow._recover_stale_worker_tasks = lambda self, worker_alive=False: 0
 win = ui.MainWindow(smoke=True)
+ui.MainWindow._recover_stale_worker_tasks = _orig_recover_stale
 win.resize(1280, 860)
 win.show()
 win.tabs.setCurrentWidget(win.page_downloads)
@@ -242,14 +247,20 @@ assert win.hub_log_panel.isHidden()
 win._auto_save_running = lambda: True
 _cmds = []
 _orig_send = task_store.send_command
-task_store.send_command = lambda action, task_id="", **kw: _cmds.append((action, task_id, kw))
+def _fake_send_command(action, task_id="", **kw):
+    _cmds.append((action, task_id, kw))
+    return "test-cmd-%d" % len(_cmds)
+task_store.send_command = _fake_send_command
 try:
     select_only(item_by_title("深度视频"))
     win.retry_selected_hub_rows()
     app.processEvents()
     assert any(c[0] == "retry" and c[1] == "t-deep" for c in _cmds), _cmds
-    deep_st = {t["id"]: t for t in task_store.load_tasks(limit=0)}["t-deep"]["status"]
-    assert deep_st == "queued", deep_st
+    deep = {t["id"]: t for t in task_store.load_tasks(limit=0)}["t-deep"]
+    # GUI 不再抢写 worker 状态：点击重试只发命令并标记“已请求重试”，
+    # 真正 failed -> queued 的状态迁移由 worker 在命令 ack 前完成（单写者，避免互写覆盖）。
+    assert deep["status"] == "failed", deep
+    assert "已请求重试" in (deep.get("detail") or ""), deep
 finally:
     task_store.send_command = _orig_send
 
@@ -305,9 +316,11 @@ assert "直播回放" in titles_after and "某网页视频" in titles_after and 
 assert "可清理取消任务" not in titles_after
 _hp = os.path.join(CAP, "download_history.jsonl")
 assert (not os.path.isfile(_hp)) or not [x for x in open(_hp, encoding="utf-8").read().splitlines() if x.strip()]
-# f_link 失去历史记录后仍以本地链接目录文件保留
+# f_link 失去历史记录后仍保留为本地文件，按清空文案显示「本地已保存」（不再被旧 auto_log/历史索引误标）
 link_row = [r for r in win._hub_all_rows if "Never Gonna Give You Up" in r["title"]][0]
-assert link_row["method"] == dc.METHOD_LINK and link_row["has_file"]
+assert link_row["method"] == dc.METHOD_LOCAL and link_row["has_file"]
+_client_after = [r for r in win._hub_all_rows if "德爷挑战极寒荒野" in r["title"]][0]
+assert _client_after["method"] == dc.METHOD_LOCAL, _client_after
 
 # ---- 6. 切换英文重建：所有页签/统计/筛选/日志仍正常，不残留旧页 ----
 ui.set_language("en")
@@ -334,6 +347,106 @@ win._rebuild_ui_for_language()
 app.processEvents()
 assert win.tabs.tabText(2) == "下载记录"
 
+# ---- 7. 重启恢复链接队列：复用原任务 ID/run_id，不产生重复 queued 行；僵尸 downloading 标失败 ----
+import automation as auto
+win._link_queue.clear()
+win._link_paused.clear()
+win._link_active = None
+win.dl_running = False
+auto.save_queue([{"url": "https://example.com/restore-a", "status": "queued", "priority": "high"}])
+rid_a = task_store.new_run_id()
+rid_b = task_store.new_run_id()
+_now_r = time.time()
+task_store.update_task("t-restore-a", source="link", kind="link", status="queued",
+                       url="https://example.com/restore-a", title="restore-a", run_id=rid_a,
+                       ts=_now_r, updated=_now_r)
+task_store.update_task("t-restore-b", source="link", kind="link", status="downloading",
+                       url="https://example.com/restore-b", title="restore-b", run_id=rid_b,
+                       ts=_now_r, updated=_now_r)
+win._restore_link_queue()
+_rest = [it for it in win._link_queue if it.get("url") == "https://example.com/restore-a"]
+assert len(_rest) == 1, _rest
+assert _rest[0]["task_id"] == "t-restore-a" and _rest[0]["run_id"] == rid_a, _rest[0]
+_row_a = task_store.get_task("t-restore-a")
+assert _row_a["status"] == "queued" and _row_a["run_id"] == rid_a, _row_a
+_row_b = task_store.get_task("t-restore-b")
+assert _row_b["status"] == "failed" and "中断" in (_row_b.get("err") or ""), _row_b
+_all_rest = [t for t in task_store.load_tasks(limit=0) if t.get("url") == "https://example.com/restore-a"]
+assert len(_all_rest) == 1, _all_rest
+
+# ---- 8. 链接队列暂停/恢复/取消/清空持久化，以及正常退出保留等待与暂挂 ----
+auto.save_queue([])
+win._link_queue.clear()
+win._link_paused.clear()
+win._link_active = None
+win.dl_running = False
+win._link_pump = lambda: None
+_now8 = time.time()
+
+def _mk_item(url, tid, rid, seqo):
+    return {"seq": seqo, "url": url, "task_id": tid, "run_id": rid,
+            "cancel": threading.Event(), "proc_holder": {}, "site": "example.com", "priority": "normal"}
+
+u_pause = "https://example.com/queue-pause-a"
+tid_pause = task_store.new_task_id("link")
+rid_pause = task_store.new_run_id()
+task_store.update_task(tid_pause, source="link", kind="link", url=u_pause, title="pause-a",
+                       site="example.com", status="queued", run_id=rid_pause, ts=_now8, updated=_now8)
+win._link_queue.append(_mk_item(u_pause, tid_pause, rid_pause, 9101))
+win._sync_persist_queue()
+assert u_pause in [it.get("url") for it in auto.load_queue()]
+assert win._pause_link_task(tid_pause) is True
+assert task_store.get_task(tid_pause)["status"] == "paused"
+assert u_pause not in [it.get("url") for it in auto.load_queue()], "暂停的链接不应留在持久化等待队列"
+# 模拟重启： paused 从任务库恢复到 _link_paused，不会被旧 link_queue.json 复活成 queued
+win._link_paused.clear()
+win._restore_link_queue()
+assert tid_pause in win._link_paused
+assert u_pause not in [it.get("url") for it in win._link_queue]
+assert u_pause not in [it.get("url") for it in auto.load_queue()]
+assert task_store.get_task(tid_pause)["status"] == "paused"
+assert win._resume_link_task(tid_pause) is True
+assert task_store.get_task(tid_pause)["status"] == "queued"
+assert u_pause in [it.get("url") for it in win._link_queue]
+assert u_pause in [it.get("url") for it in auto.load_queue()]
+assert win._cancel_link_task(tid_pause) is True
+assert task_store.get_task(tid_pause)["status"] == "cancelled"
+assert u_pause not in [it.get("url") for it in auto.load_queue()], "取消的链接不应留在持久化队列"
+# 取消暂停中的链接
+u_cp = "https://example.com/queue-cancel-paused"
+tid_cp = task_store.new_task_id("link")
+rid_cp = task_store.new_run_id()
+task_store.update_task(tid_cp, source="link", kind="link", url=u_cp, title="cancel-paused",
+                       site="example.com", status="paused", run_id=rid_cp, ts=_now8, updated=_now8)
+win._link_paused[tid_cp] = _mk_item(u_cp, tid_cp, rid_cp, 9102)
+assert win._cancel_link_task(tid_cp) is True
+assert task_store.get_task(tid_cp)["status"] == "cancelled" and tid_cp not in win._link_paused
+# 清空等待队列也要清掉持久化队列
+u_clear = "https://example.com/queue-clear-a"
+tid_clear = task_store.new_task_id("link")
+rid_clear = task_store.new_run_id()
+task_store.update_task(tid_clear, source="link", kind="link", url=u_clear, title="clear-a",
+                       site="example.com", status="queued", run_id=rid_clear, ts=_now8, updated=_now8)
+win._link_queue.append(_mk_item(u_clear, tid_clear, rid_clear, 9103))
+win._sync_persist_queue()
+assert u_clear in [it.get("url") for it in auto.load_queue()]
+win.clear_link_queue()
+assert auto.load_queue() == [], auto.load_queue()
+assert task_store.get_task(tid_clear)["status"] == "cancelled"
+# 正常退出：等待中与已暂挂都保留，下次启动恢复；只有下载中的任务被取消
+u_keep = "https://example.com/queue-keep-exit"
+tid_keep = task_store.new_task_id("link")
+rid_keep = task_store.new_run_id()
+task_store.update_task(tid_keep, source="link", kind="link", url=u_keep, title="keep-exit",
+                       site="example.com", status="queued", run_id=rid_keep, ts=_now8, updated=_now8)
+win._link_queue.append(_mk_item(u_keep, tid_keep, rid_keep, 9104))
+u_keep_p = "https://example.com/queue-keep-paused-exit"
+tid_keep_p = task_store.new_task_id("link")
+rid_keep_p = task_store.new_run_id()
+task_store.update_task(tid_keep_p, source="link", kind="link", url=u_keep_p, title="keep-paused-exit",
+                       site="example.com", status="paused", run_id=rid_keep_p, ts=_now8, updated=_now8)
+win._link_paused[tid_keep_p] = _mk_item(u_keep_p, tid_keep_p, rid_keep_p, 9105)
+
 for t in ("timer_status", "timer_clip", "timer_auto"):
     try:
         getattr(win, t).stop()
@@ -345,5 +458,10 @@ try:
 except Exception:
     pass
 app.processEvents()
+_persisted_after_close = [it.get("url") for it in auto.load_queue()]
+assert u_keep in _persisted_after_close, _persisted_after_close
+assert u_keep_p not in _persisted_after_close, _persisted_after_close
+assert task_store.get_task(tid_keep)["status"] == "queued"
+assert task_store.get_task(tid_keep_p)["status"] == "paused"
 shutil.rmtree(ROOT, ignore_errors=True)
-print("GUI_V527_DOWNLOAD_HUB_OK rows=12 filters=ok preview=ok multiselect=ok log=ok actions=ok clear_keeps_files=ok lang_rebuild=ok")
+print("GUI_V527_DOWNLOAD_HUB_OK rows=12 filters=ok preview=ok multiselect=ok log=ok actions=ok clear_keeps_files=ok lang_rebuild=ok restore_reuse=ok queue_persist=ok")

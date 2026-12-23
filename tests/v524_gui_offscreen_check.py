@@ -276,7 +276,7 @@ assert win.tabs.currentWidget() is win.page_schedules
 win.tabs.setCurrentWidget(win.page_info)
 app.processEvents()
 assert len(getattr(win, "_help_rows", [])) >= 100
-assert "v5.2.7" in win.lbl_help_foot.text()
+assert "v5.2.8" in win.lbl_help_foot.text()
 
 for t in ("timer_status", "timer_clip", "timer_auto"):
     try:
