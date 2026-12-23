@@ -96,8 +96,13 @@ def test_source_has_no_obsolete_browser_page_or_schedule_dialog():
     for attr in ("chk_browser_capture", "chk_browser_edge", "chk_browser_chrome",
                  "cmb_browser_reopen", "chk_bili_capture", "edt_deep_url",
                  "btn_restart_browsers", "lbl_browser_runtime", "txt_browser_log",
-                 "tree", "lbl_stats", "btn_toggle", "cmb_client_reopen"):
+                 "tree_hub", "lbl_hub_stats", "btn_toggle", "cmb_client_reopen"):
         assert attr in py, attr
+    # 旧的独立任务页/记录页/首页保存列表已全部移除，统一到「下载记录」一页
+    for old in ("def _build_tasks", "def _build_records", "page_tasks", "page_records",
+                "self.tree = QTreeWidget", "refresh_saved(", "refresh_tasks(", "refresh_records("):
+        assert old not in py, old
+    assert "下载记录" in py and "page_downloads" in py
     # 设置页不再创建定时任务开关/入口（只在新页面创建一次）
     assert py.count("self.chk_schedule_enabled = QCheckBox") == 1
     assert "open_schedules_dialog" not in py

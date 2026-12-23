@@ -41,13 +41,16 @@ win.resize(1240, 820)
 win.show()
 app.processEvents()
 
-# 1. 页签结构与顺序：7 个页签，网页视频已合并，定时任务为一级页签
+# 1. 页签结构与顺序：6 个页签，网页视频已合并，定时任务为一级页签，任务/记录融合为「下载记录」
 labels = [win.tabs.tabText(i) for i in range(win.tabs.count())]
-assert labels == ["自动保存", "链接下载", "任务", "定时任务", "记录", "帮助", "设置"], labels
+assert labels == ["自动保存", "链接下载", "下载记录", "定时任务", "帮助", "设置"], labels
 assert win.tabs.widget(0) is win.page_home
+assert win.tabs.widget(2) is win.page_downloads
 assert win.tabs.widget(3) is win.page_schedules
 assert not hasattr(win, "page_browser")
 assert not hasattr(win, "open_schedules_dialog")
+assert not hasattr(win, "page_tasks") and not hasattr(win, "page_records")
+assert not hasattr(win, "tree") and not hasattr(win, "tree_tasks") and not hasattr(win, "tree_rec")
 
 # 2. 合并页：两页原有控件全部存在且都属于 page_home（无游离/孤立控件）
 merged_attrs = ("btn_toggle", "btn_queue_pause", "lbl_big", "lbl_msg", "lbl_info",
@@ -55,11 +58,21 @@ merged_attrs = ("btn_toggle", "btn_queue_pause", "lbl_big", "lbl_msg", "lbl_info
                 "cmb_client_reopen", "btn_restart_clients", "lbl_client_runtime",
                 "site_scroll", "chk_browser_capture", "chk_browser_edge", "chk_browser_chrome",
                 "cmb_browser_reopen", "btn_save_browser_options", "edt_deep_url",
-                "lbl_browser_installed", "btn_restart_browsers", "lbl_browser_runtime",
-                "txt_browser_log", "lbl_stats", "tree")
+                "lbl_browser_installed", "btn_restart_browsers", "lbl_browser_runtime")
 for attr in merged_attrs:
     w = getattr(win, attr)
     assert win.page_home.isAncestorOf(w), attr
+# 首页不再残留旧的已保存列表/日志控件；统一页控件全部归属 page_downloads
+hub_attrs = ("tree_hub", "lbl_hub_stats", "edt_hub_query", "cmb_hub_status", "cmb_hub_method",
+             "cmb_hub_site", "cmb_hub_days", "chk_hub_show_log", "hub_log_panel", "txt_browser_log",
+             "lbl_hub_thumb", "txt_hub_detail",
+             "btn_hub_play", "btn_hub_folder", "btn_hub_copy_url", "btn_hub_retry", "btn_hub_cancel",
+             "btn_hub_pause", "btn_hub_resume", "btn_hub_start", "btn_hub_remove", "btn_hub_clear")
+for attr in hub_attrs:
+    w = getattr(win, attr)
+    assert win.page_downloads.isAncestorOf(w), attr
+    assert not win.page_home.isAncestorOf(w), attr
+assert "task" not in win.page_home.children() and "record" not in win.page_home.children()
 # 设置页不再残留定时任务控件/按钮
 assert not win.page_set.isAncestorOf(win.chk_schedule_enabled)
 assert win.page_schedules.isAncestorOf(win.chk_schedule_enabled)
@@ -74,7 +87,7 @@ app.processEvents()
 assert inner.minimumSizeHint().width() <= home_scroll.viewport().width() + 2, (
     inner.minimumSizeHint().width(), home_scroll.viewport().width())
 assert home_scroll.horizontalScrollBar().maximum() == 0
-assert win.tree.minimumHeight() >= 200
+assert win.tree_hub.minimumHeight() >= 200
 assert win.txt_browser_log.height() >= 120
 
 # 浏览器选项联动/保存仍正常（合并后信号与配置读写不能断）
@@ -245,7 +258,7 @@ ui.set_language("en")
 win._rebuild_ui_for_language()
 app.processEvents()
 assert [win.tabs.tabText(i) for i in range(win.tabs.count())] == [
-    "Auto-save", "Link download", "Tasks", "Schedules", "History", "Help", "Settings"]
+    "Auto-save", "Link download", "Downloads", "Schedules", "Help", "Settings"]
 assert win.tabs.currentWidget() is win.page_schedules
 for attr in merged_attrs:
     w = getattr(win, attr)
@@ -256,14 +269,14 @@ ui.set_language("zh")
 win._rebuild_ui_for_language()
 app.processEvents()
 assert [win.tabs.tabText(i) for i in range(win.tabs.count())] == [
-    "自动保存", "链接下载", "任务", "定时任务", "记录", "帮助", "设置"]
+    "自动保存", "链接下载", "下载记录", "定时任务", "帮助", "设置"]
 assert win.tabs.currentWidget() is win.page_schedules
 
 # 5. 帮助页仍完整且可搜索（合并/重排后不破坏帮助页）
 win.tabs.setCurrentWidget(win.page_info)
 app.processEvents()
 assert len(getattr(win, "_help_rows", [])) >= 100
-assert "v5.2.6" in win.lbl_help_foot.text()
+assert "v5.2.7" in win.lbl_help_foot.text()
 
 for t in ("timer_status", "timer_clip", "timer_auto"):
     try:
@@ -273,4 +286,4 @@ for t in ("timer_status", "timer_clip", "timer_auto"):
 win.hide()
 win.deleteLater()
 app.processEvents()
-print("GUI_V524_OFFSCREEN_OK tabs=7 merged=%d schedules_page=ok lang_rebuild=ok help=ok" % len(merged_attrs))
+print("GUI_V524_OFFSCREEN_OK tabs=6 merged=%d schedules_page=ok lang_rebuild=ok help=ok" % len(merged_attrs))

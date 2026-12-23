@@ -54,7 +54,7 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "5.2.6"
+APP_VERSION = "5.2.7"
 APP_AUTHOR = "Glum Ghost (666906)"
 APP_GITHUB = "https://github.com/666906"
 APP_AUTHOR_EMAIL = "1909572420@qq.com"
@@ -406,9 +406,9 @@ FEATURE_FLAG_HELP = [
     ("native_site_adapters", "专用站点提取器", "Site extractors",
      "国内/海外逐站提取器与海外 lux/DTDA/DLR 原生兜底，失败后回退通用解析。",
      "Dedicated domestic/overseas site extractors plus lux/DTDA/DLR fallbacks; failures fall back to generic parsing."),
-    ("capture_history", "识别记录", "History",
-     "保存、失败、跳过都写入识别记录，支持记录页过滤与预览。",
-     "Saved, failed and skipped captures are recorded for filtering and preview in the History tab."),
+    ("capture_history", "下载记录", "Downloads",
+     "保存、失败、跳过都写入下载历史，可在「下载记录」页筛选、预览和重试。",
+     "Saved, failed and skipped captures are recorded for filtering, preview and retry on the Downloads tab."),
     ("desktop_notifications", "桌面通知", "Notifications",
      "保存完成、直播开始/录制完成、保存失败时发送桌面通知。",
      "Desktop notifications for save completion, live start/end and save failures."),
@@ -418,18 +418,18 @@ FEATURE_FLAG_HELP = [
     ("deep_sniff_auto", "自动深度嗅探", "Auto deep sniff",
      "未列入白名单但 HTML 明显含 video/m3u8/mpd 线索的页面也自动启用只读深度嗅探。",
      "Automatically enables read-only deep sniffing on non-allowlisted pages whose HTML clearly contains video/m3u8/mpd clues."),
-    ("task_center", "任务管理", "Task center",
-     "统一任务中心与链接多任务队列：逐任务取消、重试、暂挂和候选资源手动开始。",
-     "Unified task center and link queue: per-task cancel, retry, pause and manual start for candidates."),
+    ("task_center", "任务管理", "Tasks",
+     "统一任务与链接多任务队列：逐任务取消、重试、暂挂、移除和候选资源手动开始。",
+     "Unified tasks and link queue: per-task cancel, retry, pause, remove and manual start for candidates."),
     ("resource_filter", "资源过滤", "Resource filter",
      "按后缀、MIME、大小、URL 正则过滤新嗅探的候选资源。",
      "Filters newly sniffed candidates by extension, MIME, size and URL regex."),
     ("deep_sniff_cache", "深度嗅探缓存", "Deep sniff cache",
      "深度嗅探增强：缓存 m3u8 正文、收集疑似 key、支持对任意页面手动触发。",
      "Deep-sniff enhancements: caches m3u8 bodies, collects suspected keys and allows manual triggering on any page."),
-    ("record_management", "记录批量管理", "History tools",
-     "识别记录管理：多选、失败重试、移除记录和复制链接。",
-     "History tools: multi-select, retry failed records, remove records and copy links."),
+    ("record_management", "记录管理", "Records",
+     "在「下载记录」多选、失败重试、移除记录和复制链接，不会删除视频文件。",
+     "On the Downloads tab: multi-select, retry failures, remove records and copy links without deleting video files."),
 ]
 FEATURE_FLAG_ORDER = list(DEFAULT_FEATURE_FLAGS.keys())
 
@@ -6674,10 +6674,14 @@ def clear_download_history(path=None):
 
 
 def capture_record_key(rec):
-    """记录唯一键（与 GUI 记录页保持一致：文件|时间戳|标题）。"""
+    """记录唯一键（文件|时间戳|标题）；ts 统一按 float 字符串比较，兼容 JSON 里 int/float 混写。"""
     if not isinstance(rec, dict):
         return ""
-    return "%s|%s|%s" % (rec.get("file") or "", rec.get("ts") or "", rec.get("title") or "")
+    try:
+        ts = float(rec.get("ts") or 0.0)
+    except Exception:
+        ts = 0.0
+    return "%s|%s|%s" % (rec.get("file") or "", ts, rec.get("title") or "")
 
 
 def delete_capture_records(keys, path=None):

@@ -49,9 +49,9 @@ def card_of(w):
     return None
 
 
-# 1. 页签结构（与 v5.2.4 保持一致）
+# 1. 页签结构（v5.2.7：任务/记录/已保存/日志统一到「下载记录」）
 labels = [win.tabs.tabText(i) for i in range(win.tabs.count())]
-assert labels == ["自动保存", "链接下载", "任务", "定时任务", "记录", "帮助", "设置"], labels
+assert labels == ["自动保存", "链接下载", "下载记录", "定时任务", "帮助", "设置"], labels
 assert win.tabs.widget(0) is win.page_home
 
 # 2. 两栏彻底分离：客户端控件在同一张卡，网页控件在另一张卡，不能串栏
@@ -72,7 +72,7 @@ for attr in web_attrs:
     w = getattr(win, attr)
     assert win.page_home.isAncestorOf(w), attr
     assert card_of(w) is web_card, attr
-assert card_of(win.tree) is not client_card and card_of(win.tree) is not web_card
+assert win.page_downloads.isAncestorOf(win.tree_hub)
 
 # 3. 滚动容器不横向溢出
 home_scroll = win.page_home.findChild(QScrollArea)
@@ -269,7 +269,7 @@ ui.set_language("en")
 win._rebuild_ui_for_language()
 app.processEvents()
 assert [win.tabs.tabText(i) for i in range(win.tabs.count())] == [
-    "Auto-save", "Link download", "Tasks", "Schedules", "History", "Help", "Settings"]
+    "Auto-save", "Link download", "Downloads", "Schedules", "Help", "Settings"]
 for attr in client_attrs + web_attrs:
     assert win.page_home.isAncestorOf(getattr(win, attr)), attr
 assert card_of(win.chk_douyin_capture) is not card_of(win.chk_browser_capture)
@@ -281,9 +281,9 @@ assert win.chk_douyin_capture.isChecked() is False and win.chk_bili_capture.isCh
 inner = home_scroll.widget()
 app.processEvents()
 assert inner.minimumSizeHint().width() <= home_scroll.viewport().width() + 2
-win.tabs.setCurrentIndex(6)
+win.tabs.setCurrentIndex(5)
 app.processEvents()
-_en_sc = win.tabs.widget(6).findChild(QScrollArea)
+_en_sc = win.tabs.widget(5).findChild(QScrollArea)
 assert _en_sc.widget().minimumSizeHint().width() <= _en_sc.viewport().width() + 2
 assert _en_sc.horizontalScrollBar().maximum() == 0
 win.tabs.setCurrentIndex(0)
@@ -304,14 +304,14 @@ app.processEvents()
 keys = [k for _row, k in win._help_rows]
 assert any("客户端自动保存开关" in k for k in keys)
 assert any("抖音客户端自动保存" in k for k in keys)
-assert "v5.2.6" in win.lbl_help_foot.text()
+assert "v5.2.7" in win.lbl_help_foot.text()
 win.edt_help_search.setText("抖音客户端自动保存")
 app.processEvents()
 assert any(row.isVisible() for row, key in win._help_rows if "抖音客户端自动保存" in key)
 win.edt_help_search.setText("")
 
 # 13. 帮助页与设置页都不横向溢出（设置页「下载参数」曾因单行过宽把右侧按钮挤出窗口）
-for _idx in (5, 6):
+for _idx in (4, 5):
     win.tabs.setCurrentIndex(_idx)
     app.processEvents()
     _sc = win.tabs.widget(_idx).findChild(QScrollArea)
@@ -328,4 +328,4 @@ for t in ("timer_status", "timer_clip", "timer_auto"):
 win.hide()
 win.deleteLater()
 app.processEvents()
-print("GUI_V525_OFFSCREEN_OK tabs=7 split_cards=ok independent_flags=ok runtime_branch=ok lang_rebuild=ok help_rows=%d" % len(win._help_rows))
+print("GUI_V525_OFFSCREEN_OK tabs=6 split_cards=ok independent_flags=ok runtime_branch=ok lang_rebuild=ok help_rows=%d" % len(win._help_rows))

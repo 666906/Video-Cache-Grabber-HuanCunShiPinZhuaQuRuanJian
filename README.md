@@ -6,12 +6,15 @@
 
 **抖音、B站、网页视频、视频链接、直播，一个软件全包。想存哪个就开哪个，打开就能用，新手小白也能直接上手。**
 
-[![Version](https://img.shields.io/badge/version-v5.2.6-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.6)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.6)
-[![Tests](https://img.shields.io/badge/tests-851%20passed-success)](tests/)
+**当前版本：v5.2.7 正式版（2026-12-23）**
+
+[![Version](https://img.shields.io/badge/version-v5.2.7-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.7)
+[![Release](https://img.shields.io/badge/release-%E6%AD%A3%E5%BC%8F%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.7)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.7)
+[![Tests](https://img.shields.io/badge/tests-858%20passed-success)](tests/)
 [![License](https://img.shields.io/badge/license-Non--Commercial-red)](LICENSE)
 
-**[⬇ 立即下载 v5.2.6 便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.6/Video-Cache-Grabber-v5.2.6-Portable.zip)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.6/video-cache-grabber-v5.2.6-source.zip) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
+**[⬇ 立即下载 v5.2.7 正式版 便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.7/Video-Cache-Grabber-v5.2.7-Portable.zip)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.7/video-cache-grabber-v5.2.7-source.zip) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
 
 > **你负责看视频，剩下的交给它。** 不用学，不用配，不用折腾。
 >
@@ -24,11 +27,12 @@
 - **小白打开就能用**：下载、解压、双击，三步开干；默认设置直接出成品。
 - **一个软件全包**：抖音、B站、Edge / Chrome 网页、视频链接、直播，全都能存。
 - **想开哪个开哪个**：抖音、B站、Edge、Chrome 各有独立开关，各存各的。
+- **下载记录一页看全**：任务、识别记录、已保存视频、保存日志合并成一个「下载记录」页；每条自动标明下载方式，客户端存的、网页存的、链接下的、直播录的，一眼分清。
 - **下完自动处理**：合并声音、转 MP4、提字幕、带封面、压体积、整理文件名，自带 6 套现成方案，直接选。
 - **多账号顺手用**：多个账号的登录状态保存成档案，下载时自动带上。
 - **定时任务单独一页**：一次、每天、每周，设好时间自动下载，不用守着电脑。
-- **帮助能搜**：169 条全功能说明，哪里不会搜哪里，中英文都有。
-- **真测过再发**：851 项自动化测试全部通过，真实窗口和虚拟桌面都跑过。
+- **帮助能搜**：171 条全功能说明，哪里不会搜哪里，中英文都有。
+- **真测过再发**：858 项自动化测试全部通过，真实窗口和虚拟桌面都跑过。
 
 ## 三步上手
 
@@ -39,7 +43,18 @@
 ## 中文文档
 
 <details>
-<summary><b>更新日志（v5.2.6 及历史版本）</b></summary>
+<summary><b>更新日志（v5.2.7 正式版及历史版本）</b></summary>
+
+### v5.2.7 正式版 更新摘要（统一「下载记录」页 + 预览防重叠 + 全链路修复）
+
+- **四个重复模块合成一页**：原「任务」「识别记录」和自动保存页的「已保存视频」「保存记录」全部融合为独立一级页签「下载记录」；主界面精简为 6 页签：自动保存 / 链接下载 / 下载记录 / 定时任务 / 帮助 / 设置，旧入口和重复卡片彻底删除。
+- **记录不再只剩 1 条**：统一数据层汇总任务库、下载历史、保存目录视频、`saved_aweme.json`、`auto_log.jsonl`，真实数据从旧记录页的 1 条恢复为 65 条；同一文件只显示一行，按时间倒序。
+- **每条都标明下载方式**：客户端自动保存 / 网页自动保存 / 链接下载 / 深度嗅探 / 直播录制 / 本地已保存，并附白话说明；支持关键词、状态、方式、站点、时间筛选，列表与右侧详情联动。
+- **操作更完整**：开始、暂挂、继续、取消、重试、移除、清空记录（不删视频文件）、复制路径/链接、导出 CSV、双击播放、打开目录/来源；底部可展开保存日志。
+- **界面与性能修复**：窄面板 / 高 DPI 下预览文字不再叠到缩略图上（改为可滚动富文本详情）；修复删除键时间戳类型不一致、重启后暂挂链接任务恢复、链接任务重试重复行、多选状态刷新丢失、站点筛选丢选项、自动刷新全量扫盘等问题。
+- **帮助与验证**：帮助页更新为 16 组 171 条；全量 pytest **858 passed**；v5.2.3-v5.2.7 离屏 GUI 全部通过；虚拟桌面真实窗口 6 页签截图、跨设备便携路径和正常退出验证通过。
+
+---
 
 ### v5.2.6 更新摘要（v5.2.5 自检逻辑修复）
 
@@ -468,7 +483,7 @@
 - **中英文界面**：设置页可在简体中文与 English 之间即时切换。
 - **下载稳定性**：断点续传、429/5xx 退避重试、超时子进程树清理、视频完整性校验、YouTube 人机验证自动切换解析通道重试；普通模式分片并发 8 路、大文件多连接 Range 分片、直播备选流降档重试、VOD HLS 缺片严格报错、直播失败自动刷新源并退避重试、直链 HLS 失败后内置修复器重封装。
 - **无后缀媒体与安全透传**：无后缀 / text/plain / JSON / octet-stream 响应做有限正文嗅探（HLS/DASH/MP4/WebM/FLV 魔数与 JSON 媒体直链）；证书固定/系统更新/登录支付域默认走 TLS 透传隧道，避免个别站点或软件断网，可在高级选项追加规则或 `!host` 强制解密。
-- **识别记录与直播回看（v4.7.0）**：新增「识别记录」页签，按关键词 / 站点 / 类型 / 状态 / 最近天数过滤已保存与失败记录；右侧预览缩略图、完整信息和直播分段列表，双击分段即可回看。
+- **统一下载记录与直播回看（v5.2.7）**：原「任务」「识别记录」「已保存视频」「保存记录」合并为「下载记录」页；按关键词 / 状态 / 下载方式 / 站点 / 最近天数筛选，右侧预览缩略图、完整信息、下载方式和直播分段列表，双击即可回看。
 - **桌面通知（v4.7.0）**：保存完成、失败、直播开始/录制完成及链接下载完成后弹出系统托盘通知，可在设置中关闭。
 - **页面级深度嗅探 POC（v4.7.0）**：仅对白名单站点注入只读脚本，补充 DOM / 资源计时 / fetch / XHR 媒体线索并诊断 MSE / MediaRecorder / WebRTC；内置 10 个 POC 站点并支持自定义域名，默认开启、可关闭。
 - **功能开关（默认全开）**：设置页提供 21 个独立开关（原有 18 个 + v4.7.0 的识别记录、桌面通知、页面级深度嗅探；分片并发、多连接 Range、直播备选流、元数据/封面、安全模式限速 / 任务延迟 / 请求头消毒 / 日志脱敏 / 临时 Cookie / 直播保守降档 / 不重复升级、HLS 广告分片过滤、HLS 缺片严格报错、HLS 手动密钥修复、选择性 TLS 解密、正文嗅探、直播分段失败自动重试、站点专用提取器），保存即热生效，不打断正在进行的任务；下载中改变开关只影响之后新建的任务，进行中的任务沿用开始时的开关快照。
@@ -587,8 +602,21 @@ One app for Douyin, Bilibili, Edge/Chrome web videos, video links, and live stre
 
 **You watch. It saves.**
 
+**Current official release: v5.2.7 (2026-12-23)** — [Portable ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.7/Video-Cache-Grabber-v5.2.7-Portable.zip) · [Source ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.7/video-cache-grabber-v5.2.7-source.zip)
+
 <details>
-<summary><b>Changelog (v5.2.6 and earlier)</b></summary>
+<summary><b>Changelog (v5.2.7 official and earlier)</b></summary>
+
+### What's New in v5.2.7 Official (unified Downloads tab, preview fixes and full regression)
+
+- **Four duplicate modules merged into one**: Tasks, History and the Auto-save page's Saved videos / Capture log are all merged into a first-class **Downloads** tab; the main UI is now six tabs — Auto-save / Link download / Downloads / Schedules / Help / Settings — with old entries and duplicate cards removed.
+- **Records no longer show only one row**: the unified data layer aggregates the task store, download history, local saved files, `saved_aweme.json` and `auto_log.jsonl`; real data recovered from 1 row on the old History tab to 65 rows, one row per file in reverse chronological order.
+- **Every row shows how it was downloaded**: Desktop app auto-save / Web auto-save / Link download / Deep sniff / Live recording / Local saved, with a plain-language note; keyword, status, method, site and time filters stay in sync with the detail pane.
+- **Complete actions**: start, pause, resume, cancel, retry, remove, clear records without deleting files, copy path/URL, export CSV, double-click to play, open folder/source, plus a collapsible capture log.
+- **UI and performance fixes**: preview text no longer overlaps the thumbnail on narrow panels or high DPI (now a scrollable rich-text detail pane); fixed deletion key timestamp type mismatch, restoring paused link tasks after restart, duplicate rows after link retries, lost selection after refresh, dropped dynamic site filter choice and full directory rescans on auto-refresh.
+- **Help and verification**: Help updated to 16 groups and 171 rows; full pytest **858 passed**; offscreen GUI checks v5.2.3-v5.2.7 all passed; virtual-desktop real-window six-tab screenshots, cross-device portable path and clean exit passed.
+
+---
 
 ### What's New in v5.2.6 (v5.2.5 self-review logic fixes)
 

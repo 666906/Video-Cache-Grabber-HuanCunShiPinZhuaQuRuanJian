@@ -9,12 +9,11 @@
 # ============================================================
 """缓存视频抓取软件 v3 · 图形界面（Qt / PySide6，便携精简版）
 
-七个页签：
-  · 自动保存：一键开启 / 停止、「客户端自动保存」与「网页视频」两栏独立开关、深度嗅探、已保存列表、保存记录
+六个页签：
+  · 自动保存：一键开启 / 停止、「客户端自动保存」与「网页视频」两栏独立开关、深度嗅探
   · 链接下载：粘贴链接 / 自动识别剪贴板抖音链接，无水印原片/单文件 MP4 直下
-  · 任务：下载队列与任务中心
+  · 下载记录：统一展示任务、下载记录、已保存视频与保存日志，并标明下载方式
   · 定时任务：总开关、新建 / 停用 / 删除定时下载计划
-  · 记录：已识别 / 已保存 / 失败记录
   · 帮助：全功能说明与 FAQ
   · 设置：视频保存位置、链接下载位置、客户端程序、服务端口、自动恢复、功能开关等
 检查与日志收进「检查与日志」弹窗。
@@ -25,6 +24,7 @@
   · 退出软件默认停止保存服务并把抖音与浏览器恢复为普通联网
 """
 import ctypes
+import html
 import json
 import os
 import re
@@ -38,13 +38,14 @@ from PySide6.QtCore import Qt, QTimer, QObject, Signal, QUrl, QRect, QPoint, QSi
 from PySide6.QtGui import QFont, QIcon, QDesktopServices, QPalette, QColor, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLayout, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
-    QPushButton, QFrame, QTabWidget, QTreeWidget, QTreeWidgetItem, QHeaderView, QTextEdit,
+    QPushButton, QFrame, QTabWidget, QTreeWidget, QTreeWidgetItem, QHeaderView, QTextEdit, QTextBrowser,
     QLineEdit, QProgressBar, QCheckBox, QComboBox, QSpinBox, QFileDialog, QMessageBox,
     QAbstractItemView, QScrollArea, QSizePolicy, QDialog, QListWidget, QListWidgetItem,
-    QSystemTrayIcon, QMenu, QPlainTextEdit, QDoubleSpinBox, QStyle,
+    QSystemTrayIcon, QMenu, QPlainTextEdit, QDoubleSpinBox, QStyle, QSplitter,
 )
 
 import app_core as core
+import download_center as _hub
 import download_confirm as _download_confirm
 import i18n as _i18n
 import site_registry as _sites
@@ -429,9 +430,14 @@ class MainWindow(QMainWindow):
         self.prev_state = None
         self.last_log_size = -1
         self._last_log_text = ""
-        self._last_browser_log_text = ""
-        self.saved_items = []
-        self._saved_sig = None
+        # v5.2.7 下载记录统一页（任务 + 历史 + 已保存视频 + 保存日志）
+        self._hub_all_rows = []
+        self._hub_rows = {}
+        self._hub_task_rows = {}
+        self._hub_records = []
+        self._hub_sig = None
+        self._hub_initialized = False
+        self._hub_loading = False
         self.dl_running = False
         self.dl_job = 0
         self.dl_cancel = None
@@ -442,25 +448,16 @@ class MainWindow(QMainWindow):
         self._link_active = None
         self._link_seq = 0
         self._closing = False
-        # v4.8.0 任务中心状态
-        self._task_rows = {}
-        self._task_selected_ids = []
-        self._task_file_sig = None
         self.clip_handled = set()
         self.clip_initialized = False
         self.last_clip = ""
         self._pending_cfg_rollback = None
         self.diag_dialog = None
-        # v4.7.0 识别记录 / 预览 / 通知状态
-        self._rec_records = []
-        self._rec_filtered = []
-        self._rec_by_key = {}
-        self._selected_record_key = ""
+        # 预览缩略图 / 通知状态
         self._thumb_token = 0
         self._thumb_request_path = ""
         self._notify_pos = core.autolog_size()
         self._notify_recent = {}
-        self._rec_file_sig = None
         self._tray = None
         self._tray_menu = None
         self.msg_default = T(
@@ -502,13 +499,8 @@ class MainWindow(QMainWindow):
             self.set_msg(T("还没有识别到抖音或哔哩哔哩客户端，也没有可用的 Edge/Chrome 浏览器：请到「设置」识别程序，或在「自动保存」页勾选浏览器。",
                        "Neither Douyin nor the Bilibili desktop app was detected, and no Edge/Chrome browser is available. Detect apps in Settings or select a browser on the Auto-save tab."), ok=False)
         self._apply_snapshot(core.snapshot(self.cfg), initial=True)
-        self.refresh_saved()
         try:
-            self.refresh_records()
-        except Exception:
-            pass
-        try:
-            self.refresh_tasks()
+            self.refresh_downloads(force=True)
         except Exception:
             pass
         self.refresh_log(force=True)
@@ -579,23 +571,20 @@ class MainWindow(QMainWindow):
 
         self.page_home = QWidget()
         self.page_link = QWidget()
-        self.page_tasks = QWidget()
+        self.page_downloads = QWidget()
         self.page_schedules = QWidget()
-        self.page_records = QWidget()
         self.page_info = QWidget()
         self.page_set = QWidget()
         self._build_home(self.page_home)
         self._build_link(self.page_link)
-        self._build_tasks(self.page_tasks)
+        self._build_downloads(self.page_downloads)
         self._build_schedules(self.page_schedules)
-        self._build_records(self.page_records)
         self._build_info(self.page_info)
         self._build_settings(self.page_set)
         self.tabs.addTab(self.page_home, T("自动保存", "Auto-save"))
         self.tabs.addTab(self.page_link, T("链接下载", "Link download"))
-        self.tabs.addTab(self.page_tasks, T("任务", "Tasks"))
+        self.tabs.addTab(self.page_downloads, T("下载记录", "Downloads"))
         self.tabs.addTab(self.page_schedules, T("定时任务", "Schedules"))
-        self.tabs.addTab(self.page_records, T("记录", "History"))
         self.tabs.addTab(self.page_info, T("帮助", "Help"))
         self.tabs.addTab(self.page_set, T("设置", "Settings"))
         self.tabs.currentChanged.connect(self._on_tab_changed)
@@ -889,65 +878,6 @@ class MainWindow(QMainWindow):
         self.lbl_browser_runtime.setWordWrap(True)
         bcl.addWidget(self.lbl_browser_runtime)
         lay.addWidget(bcard)
-
-        # ---- 已保存视频卡 ----
-        scard = QFrame()
-        scard.setObjectName("card")
-        scl = QVBoxLayout(scard)
-        scl.setContentsMargins(20, 12, 20, 14)
-        scl.setSpacing(8)
-        shead = QHBoxLayout()
-        shead.setSpacing(8)
-        stitle = QLabel(T("已保存视频", "Saved videos"))
-        stitle.setObjectName("secTitle")
-        shead.addWidget(stitle)
-        shead.addStretch(1)
-        shead.addWidget(self._btn(T("打开保存文件夹", "Open save folder"), self.open_save_folder))
-        shead.addWidget(self._btn(T("播放所选", "Play selected"), self.play_selected))
-        shead.addWidget(self._btn(T("刷新列表", "Refresh list"), lambda: self.refresh_saved()))
-        shead.addWidget(self._btn(T("检查与日志", "Checks & Log"), self.open_diag, kind="outline"))
-        scl.addLayout(shead)
-
-        self.lbl_stats = QLabel("")
-        self.lbl_stats.setObjectName("stats")
-        self.lbl_stats.setWordWrap(True)
-        scl.addWidget(self.lbl_stats)
-
-        self.tree = QTreeWidget()
-        self.tree.setColumnCount(3)
-        self.tree.setHeaderLabels([T("保存时间", "Saved"), T("标题", "Title"), T("大小", "Size")])
-        self.tree.setRootIsDecorated(False)
-        self.tree.setAlternatingRowColors(True)
-        self.tree.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.tree.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.tree.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        hdr = self.tree.header()
-        hdr.setSectionResizeMode(QHeaderView.Interactive)
-        hdr.setSectionResizeMode(1, QHeaderView.Stretch)
-        self.tree.setColumnWidth(0, 120)
-        self.tree.setColumnWidth(2, 100)
-        self.tree.setMinimumHeight(220)
-        self.tree.itemDoubleClicked.connect(lambda *a: self.play_selected())
-        scl.addWidget(self.tree)
-        lay.addWidget(scard)
-
-        # ---- 保存记录卡 ----
-        lcard = QFrame()
-        lcard.setObjectName("card")
-        lcl = QVBoxLayout(lcard)
-        lcl.setContentsMargins(20, 12, 20, 14)
-        lcl.setSpacing(8)
-        lt = QLabel(T("保存记录", "Capture log"))
-        lt.setObjectName("secTitle")
-        lcl.addWidget(lt)
-        self.txt_browser_log = QTextEdit()
-        self.txt_browser_log.setObjectName("console")
-        self.txt_browser_log.setReadOnly(True)
-        self.txt_browser_log.setPlaceholderText(T("保存记录会显示在这里", "Capture log appears here"))
-        self.txt_browser_log.setFixedHeight(140)
-        self._style_console_placeholder(self.txt_browser_log)
-        lcl.addWidget(self.txt_browser_log)
-        lay.addWidget(lcard)
 
         self._load_browser_options_to_ui()
         self._update_browser_labels()
@@ -1589,39 +1519,6 @@ class MainWindow(QMainWindow):
         self.diag_dialog.activateWindow()
         self.refresh_log(force=True)
 
-    def play_selected(self):
-        it = self.tree.currentItem()
-        if not it:
-            return
-        path = it.data(0, Qt.UserRole)
-        if path and os.path.isfile(path):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-
-    def refresh_saved(self, force=False):
-        items = core.list_saved_videos(self.cfg["save_dir"])
-        self.saved_items = items
-        today0 = time.mktime(time.strptime(time.strftime("%Y-%m-%d"), "%Y-%m-%d"))
-        today_n = sum(1 for it in items if it["mtime"] >= today0)
-        total_size = sum(it["size"] for it in items)
-        self.lbl_stats.setText(
-            TF("已保存 {n} 个视频（共 {size}，今天新增 {today} 个）    ·    保存位置：{dir}",
-               "{n} videos saved ({size} total, {today} added today)    ·    Save folder: {dir}",
-               n=len(items), size=fmt_size(total_size), today=today_n, dir=self.cfg["save_dir"]))
-        cur = self.tree.currentItem()
-        cur_path = cur.data(0, Qt.UserRole) if cur else None
-        self.tree.clear()
-        restore_item = None
-        for it in items[:150]:
-            node = QTreeWidgetItem([fmt_mtime(it["mtime"]), it["title"], fmt_size(it["size"])])
-            node.setData(0, Qt.UserRole, it["path"])
-            node.setToolTip(1, it["path"])
-            node.setToolTip(2, it["name"])
-            self.tree.addTopLevelItem(node)
-            if cur_path and it["path"] == cur_path:
-                restore_item = node
-        if restore_item is not None:
-            self.tree.setCurrentItem(restore_item)
-
     # ================================================================== 链接下载页
     def _build_link(self, page):
         lay = QVBoxLayout(page)
@@ -2112,299 +2009,907 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-    # ================================================================== 任务中心（v4.8.0）
-    def _build_tasks(self, page):
+# ================================================================== 下载记录统一页（任务 + 记录 + 已保存视频 + 保存日志）
+    def _build_downloads(self, page):
         lay = QVBoxLayout(page)
         lay.setContentsMargins(20, 16, 20, 14)
         lay.setSpacing(10)
 
         head = QHBoxLayout()
-        title = QLabel(T("任务", "Tasks"))
+        title = QLabel(T("下载记录", "Downloads"))
         title.setObjectName("secTitle")
         head.addWidget(title)
         head.addStretch(1)
-        self.lbl_task_stats = QLabel("")
-        self.lbl_task_stats.setObjectName("hint")
-        head.addWidget(self.lbl_task_stats)
+        self.lbl_hub_stats = QLabel("")
+        self.lbl_hub_stats.setObjectName("hint")
+        head.addWidget(self.lbl_hub_stats)
         lay.addLayout(head)
 
+        # ---- 筛选 + 下载方式说明 ----
         flt = QFrame()
         flt.setObjectName("infoBox")
         fl = QVBoxLayout(flt)
         fl.setContentsMargins(12, 8, 12, 8)
         fl.setSpacing(6)
+
+        note = QLabel(T(
+            "任务、下载记录、已保存视频和保存日志都汇总在这里，同一视频只显示一行；选中一条可在右侧查看它的下载方法。",
+            "Tasks, history, saved videos and logs in one list, one row per file; select a row to see how it was downloaded."))
+        note.setObjectName("hint")
+        note.setWordWrap(True)
+        fl.addWidget(note)
+
         row1 = QHBoxLayout()
         row1.setSpacing(8)
-        self.edt_task_query = QLineEdit()
-        self.edt_task_query.setPlaceholderText(T("搜索", "Search"))
-        self.edt_task_query.setClearButtonEnabled(True)
-        row1.addWidget(self.edt_task_query, 1)
-        self.cmb_task_status = QComboBox()
-        self.cmb_task_status.addItem(T("全部状态", "All status"), "")
-        self.cmb_task_status.addItem(T("进行中", "Active"), "active")
-        self.cmb_task_status.addItem(T("等待 / 已暂挂", "Waiting / paused"), "pending")
-        self.cmb_task_status.addItem(T("已保存", "Saved"), "saved")
-        self.cmb_task_status.addItem(T("失败", "Failed"), "failed")
-        self.cmb_task_status.addItem(T("已取消 / 跳过", "Cancelled / skipped"), "cancelled")
-        row1.addWidget(self.cmb_task_status)
-        self.cmb_task_source = QComboBox()
-        self.cmb_task_source.addItem(T("全部来源", "All sources"), "")
-        self.cmb_task_source.addItem(T("网页自动保存", "Web auto-save"), "auto")
-        self.cmb_task_source.addItem(T("深度嗅探", "Deep sniff"), "deep")
-        self.cmb_task_source.addItem(T("链接下载", "Link download"), "link")
-        row1.addWidget(self.cmb_task_source)
-        row1.addWidget(self._btn(T("刷新", "Refresh"), self.refresh_tasks, kind="outline"))
-        self.btn_task_clear_done = self._btn(T("清空已完成", "Clear finished"), self.clear_finished_tasks, kind="outline")
-        row1.addWidget(self.btn_task_clear_done)
+        self.edt_hub_query = QLineEdit()
+        self.edt_hub_query.setPlaceholderText(T("搜索标题、站点、文件路径或状态…", "Search title, site, path or status…"))
+        self.edt_hub_query.setClearButtonEnabled(True)
+        row1.addWidget(self.edt_hub_query, 1)
+        self.cmb_hub_status = QComboBox()
+        self.cmb_hub_status.addItem(T("全部状态", "All status"), "")
+        self.cmb_hub_status.addItem(T("进行中", "Active"), "active")
+        self.cmb_hub_status.addItem(T("等待 / 已暂挂", "Waiting / paused"), "pending")
+        self.cmb_hub_status.addItem(T("已保存", "Saved"), "saved")
+        self.cmb_hub_status.addItem(T("失败", "Failed"), "failed")
+        self.cmb_hub_status.addItem(T("已取消 / 跳过", "Cancelled / skipped"), "cancelled")
+        row1.addWidget(self.cmb_hub_status)
+        self.cmb_hub_method = QComboBox()
+        for code, zh, en in _hub.METHOD_CHOICES:
+            self.cmb_hub_method.addItem(T(zh, en), code)
+        row1.addWidget(self.cmb_hub_method)
         fl.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
+        self.cmb_hub_site = QComboBox()
+        self.cmb_hub_site.addItem(T("全部站点", "All sites"), "")
+        self.cmb_hub_site.addItem(T("抖音", "Douyin"), "抖音")
+        self.cmb_hub_site.addItem(T("哔哩哔哩", "Bilibili"), "哔哩哔哩")
+        row2.addWidget(self.cmb_hub_site)
+        self.cmb_hub_days = QComboBox()
+        self.cmb_hub_days.addItem(T("全部时间", "All time"), 0)
+        self.cmb_hub_days.addItem(T("最近 1 天", "Last 24h"), 1)
+        self.cmb_hub_days.addItem(T("最近 7 天", "Last 7 days"), 7)
+        self.cmb_hub_days.addItem(T("最近 30 天", "Last 30 days"), 30)
+        row2.addWidget(self.cmb_hub_days)
+        row2.addStretch(1)
+        self.chk_hub_show_log = QCheckBox(T("显示保存日志", "Show capture log"))
+        row2.addWidget(self.chk_hub_show_log)
+        row2.addWidget(self._btn(T("打开保存文件夹", "Open save folder"), self.open_save_folder, kind="outline"))
+        row2.addWidget(self._btn(T("检查与日志", "Checks & Log"), self.open_diag, kind="outline"))
+        row2.addWidget(self._btn(T("刷新", "Refresh"), lambda: self.refresh_downloads(force=True), kind="outline"))
+        fl.addLayout(row2)
         lay.addWidget(flt)
 
-        self.tree_tasks = QTreeWidget()
-        self.tree_tasks.setColumnCount(8)
-        self.tree_tasks.setHeaderLabels([T("时间", "Time"), T("来源", "Source"), T("状态", "Status"),
-                                         T("进度", "Progress"), T("站点/类型", "Site/Type"),
-                                         T("标题", "Title"), T("大小", "Size"), T("说明", "Details")])
-        self.tree_tasks.setRootIsDecorated(False)
-        self.tree_tasks.setAlternatingRowColors(True)
-        self.tree_tasks.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.tree_tasks.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.tree_tasks.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        hdr = self.tree_tasks.header()
+        # ---- 所选条目操作 ----
+        act = QHBoxLayout()
+        act.setSpacing(8)
+        self.btn_hub_play = self._btn(T("播放视频", "Play video"), self.open_selected_hub_file, kind="primary")
+        self.btn_hub_folder = self._btn(T("打开目录", "Open folder"), self.open_selected_hub_folder)
+        self.btn_hub_copy_url = self._btn(T("复制链接", "Copy link"), self.copy_selected_hub_urls, kind="outline")
+        act.addWidget(self.btn_hub_play)
+        act.addWidget(self.btn_hub_folder)
+        act.addWidget(self.btn_hub_copy_url)
+        act.addSpacing(6)
+        self.btn_hub_retry = self._btn(T("重试", "Retry"), self.retry_selected_hub_rows, kind="outline")
+        self.btn_hub_cancel = self._btn(T("取消", "Cancel"), self.cancel_selected_tasks, kind="outline")
+        self.btn_hub_pause = self._btn(T("暂挂", "Pause"), self.pause_selected_tasks, kind="outline")
+        self.btn_hub_resume = self._btn(T("继续", "Resume"), self.resume_selected_tasks, kind="outline")
+        self.btn_hub_start = self._btn(T("开始所选", "Start selected"), self.start_selected_tasks, kind="outline")
+        self.btn_hub_remove = self._btn(T("移除", "Remove"), self.remove_selected_hub_rows, kind="outline")
+        for b in (self.btn_hub_retry, self.btn_hub_cancel, self.btn_hub_pause,
+                  self.btn_hub_resume, self.btn_hub_start, self.btn_hub_remove):
+            act.addWidget(b)
+        act.addStretch(1)
+        self.btn_hub_clear = self._btn(T("清空记录", "Clear records"), self.clear_hub_records, kind="outline")
+        act.addWidget(self.btn_hub_clear)
+        lay.addLayout(act)
+
+        # ---- 统一列表 + 详情预览 ----
+        split = QSplitter(Qt.Horizontal)
+        split.setChildrenCollapsible(False)
+
+        self.tree_hub = QTreeWidget()
+        self.tree_hub.setColumnCount(7)
+        self.tree_hub.setHeaderLabels([T("时间", "Time"), T("下载方式", "Method"), T("状态", "Status"),
+                                       T("进度", "Progress"), T("站点", "Site"), T("标题", "Title"),
+                                       T("大小", "Size")])
+        self.tree_hub.setRootIsDecorated(False)
+        self.tree_hub.setAlternatingRowColors(True)
+        self.tree_hub.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tree_hub.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.tree_hub.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        hdr = self.tree_hub.header()
         hdr.setSectionResizeMode(QHeaderView.Interactive)
         hdr.setSectionResizeMode(5, QHeaderView.Stretch)
-        self.tree_tasks.setColumnWidth(0, 96)
-        self.tree_tasks.setColumnWidth(1, 92)
-        self.tree_tasks.setColumnWidth(2, 76)
-        self.tree_tasks.setColumnWidth(3, 62)
-        self.tree_tasks.setColumnWidth(4, 120)
-        self.tree_tasks.setColumnWidth(6, 76)
-        self.tree_tasks.setColumnWidth(7, 240)
-        self.tree_tasks.itemSelectionChanged.connect(self._on_task_selection_changed)
-        self.tree_tasks.itemDoubleClicked.connect(lambda *a: self.open_selected_task_file())
-        lay.addWidget(self.tree_tasks, 1)
+        self.tree_hub.setColumnWidth(0, 104)
+        self.tree_hub.setColumnWidth(1, 118)
+        self.tree_hub.setColumnWidth(2, 76)
+        self.tree_hub.setColumnWidth(3, 58)
+        self.tree_hub.setColumnWidth(4, 86)
+        self.tree_hub.setColumnWidth(6, 80)
+        self.tree_hub.setMinimumHeight(240)
+        self.tree_hub.itemSelectionChanged.connect(self._on_hub_selection_changed)
+        self.tree_hub.itemDoubleClicked.connect(lambda *a: self.open_selected_hub_file())
+        split.addWidget(self.tree_hub)
 
-        self.lbl_task_detail = QLabel("")
-        self.lbl_task_detail.setObjectName("hint")
-        self.lbl_task_detail.setWordWrap(True)
-        self.lbl_task_detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        lay.addWidget(self.lbl_task_detail)
+        panel = QFrame()
+        panel.setObjectName("card")
+        pl = QVBoxLayout(panel)
+        pl.setContentsMargins(14, 12, 14, 12)
+        pl.setSpacing(7)
 
-        bar1 = QHBoxLayout()
-        bar1.setSpacing(6)
-        self.btn_task_start = self._btn(T("开始所选", "Start selected"), self.start_selected_tasks, kind="green", bold=True)
-        self.btn_task_pause = self._btn(T("暂停", "Pause"), self.pause_selected_tasks, kind="outline")
-        self.btn_task_resume = self._btn(T("继续", "Resume"), self.resume_selected_tasks, kind="outline")
-        self.btn_task_cancel = self._btn(T("取消", "Cancel"), self.cancel_selected_tasks, kind="outline")
-        self.btn_task_retry = self._btn(T("重试", "Retry"), self.retry_selected_tasks, kind="outline")
-        self.btn_task_remove = self._btn(T("移除", "Remove"), self.remove_selected_tasks, kind="outline")
-        for b in (self.btn_task_start, self.btn_task_pause, self.btn_task_resume,
-                  self.btn_task_cancel, self.btn_task_retry, self.btn_task_remove):
-            bar1.addWidget(b)
-        bar1.addStretch(1)
-        lay.addLayout(bar1)
+        self.lbl_hub_thumb = QLabel(T("选择一条记录预览", "Select an item to preview"))
+        self.lbl_hub_thumb.setAlignment(Qt.AlignCenter)
+        self.lbl_hub_thumb.setFixedHeight(150)
+        self.lbl_hub_thumb.setStyleSheet(
+            "border:1px solid #e5e7eb; border-radius:8px; background:#f8fafc; color:#9ca3af; font-size:12px;")
+        self.lbl_hub_thumb.setWordWrap(True)
+        pl.addWidget(self.lbl_hub_thumb)
 
-        bar2 = QHBoxLayout()
-        bar2.setSpacing(6)
-        self.btn_task_open = self._btn(T("打开文件", "Open file"), self.open_selected_task_file, kind="outline")
-        self.btn_task_folder = self._btn(T("打开目录", "Open folder"), self.open_selected_task_folder, kind="outline")
-        self.btn_task_copy = self._btn(T("复制链接", "Copy link"), self.copy_selected_task_urls, kind="outline")
-        bar2.addWidget(self.btn_task_open)
-        bar2.addWidget(self.btn_task_folder)
-        bar2.addWidget(self.btn_task_copy)
-        bar2.addStretch(1)
-        lay.addLayout(bar2)
+        # 详情用只读富文本框：自动换行、自动滚动，任何 DPI/窄面板都不会挤压重叠
+        self.txt_hub_detail = QTextBrowser()
+        self.txt_hub_detail.setReadOnly(True)
+        self.txt_hub_detail.setOpenExternalLinks(False)
+        self.txt_hub_detail.setFrameShape(QFrame.NoFrame)
+        self.txt_hub_detail.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.txt_hub_detail.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.txt_hub_detail.setMinimumHeight(90)
+        self.txt_hub_detail.setStyleSheet(
+            "QTextBrowser{border:none; background:transparent; padding:0; color:#374151; font-size:12px;}")
+        self.txt_hub_detail.document().setDocumentMargin(0)
+        pl.addWidget(self.txt_hub_detail, 1)
 
-        self.edt_task_query.textChanged.connect(self.refresh_tasks)
-        self.cmb_task_status.currentIndexChanged.connect(self.refresh_tasks)
-        self.cmb_task_source.currentIndexChanged.connect(self.refresh_tasks)
-        self._on_task_selection_changed()
+        self.lbl_hub_parts = QLabel(T("直播回看分段（双击播放）", "Live replay parts (double-click to play)"))
+        self.lbl_hub_parts.setObjectName("hint")
+        self.lbl_hub_parts.setVisible(False)
+        pl.addWidget(self.lbl_hub_parts)
+        self.lst_hub_parts = QListWidget()
+        self.lst_hub_parts.setMaximumHeight(92)
+        self.lst_hub_parts.setVisible(False)
+        self.lst_hub_parts.itemDoubleClicked.connect(self._play_hub_live_part)
+        pl.addWidget(self.lst_hub_parts)
 
-    def _task_source_text(self, src):
-        s = str(src or "").lower()
-        if s == "link":
-            return T("链接下载", "Link")
-        if s == "deep":
-            return T("深度嗅探", "Deep sniff")
-        return T("网页自动", "Web auto")
+        dbtns = QGridLayout()
+        dbtns.setHorizontalSpacing(6)
+        dbtns.setVerticalSpacing(6)
+        self.btn_hub_open_file = self._btn(T("播放 / 打开文件", "Play / Open file"), self.open_selected_hub_file)
+        self.btn_hub_open_dir = self._btn(T("打开所在目录", "Open folder"), self.open_selected_hub_folder)
+        self.btn_hub_open_src = self._btn(T("打开来源页", "Open source"), self.open_selected_hub_source, kind="outline")
+        self.btn_hub_copy_path = self._btn(T("复制路径", "Copy path"), self.copy_hub_path, kind="outline")
+        dbtns.addWidget(self.btn_hub_open_file, 0, 0)
+        dbtns.addWidget(self.btn_hub_open_dir, 0, 1)
+        dbtns.addWidget(self.btn_hub_open_src, 1, 0)
+        dbtns.addWidget(self.btn_hub_copy_path, 1, 1)
+        pl.addLayout(dbtns)
+        split.addWidget(panel)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 1)
+        split.setSizes([840, 300])
+        lay.addWidget(split, 1)
 
-    def _task_kind_text(self, t):
-        k = str(t.get("kind") or "").lower()
-        if k in ("live",) or t.get("live"):
-            return T("直播", "Live")
-        if k in ("hls", "dash"):
-            return k.upper()
-        if k == "link":
-            return T("链接", "Link")
-        if k == "direct":
-            return T("直链媒体", "Direct media")
-        return T("页面", "Page")
+        # ---- 保存日志（默认折叠，开关在筛选栏；内容与「检查与日志」共用 auto_log）----
+        self.hub_log_panel = QFrame()
+        self.hub_log_panel.setObjectName("card")
+        hll = QVBoxLayout(self.hub_log_panel)
+        hll.setContentsMargins(14, 8, 14, 10)
+        hll.setSpacing(6)
+        self.txt_browser_log = QTextEdit()
+        self.txt_browser_log.setObjectName("console")
+        self.txt_browser_log.setReadOnly(True)
+        self.txt_browser_log.setPlaceholderText(T("保存日志会显示在这里", "Capture log appears here"))
+        self.txt_browser_log.setFixedHeight(132)
+        self._style_console_placeholder(self.txt_browser_log)
+        hll.addWidget(self.txt_browser_log)
+        self.hub_log_panel.setVisible(False)
+        lay.addWidget(self.hub_log_panel)
 
-    def _task_status_text(self, st):
-        s = str(st or "queued").lower()
-        return {
-            "waiting": T("等待开始", "Waiting"),
-            "queued": T("排队中", "Queued"),
-            "paused": T("已暂挂", "Paused"),
-            "downloading": T("下载中", "Downloading"),
-            "recording": T("录制中", "Recording"),
-            "saved": T("已保存", "Saved"),
-            "failed": T("失败", "Failed"),
-            "skipped": T("已跳过", "Skipped"),
-            "cancelled": T("已取消", "Cancelled"),
-        }.get(s, s)
+        self.edt_hub_query.textChanged.connect(self._on_hub_filter_changed)
+        self.cmb_hub_status.currentIndexChanged.connect(self._on_hub_filter_changed)
+        self.cmb_hub_method.currentIndexChanged.connect(self._on_hub_filter_changed)
+        self.cmb_hub_site.currentIndexChanged.connect(self._on_hub_filter_changed)
+        self.cmb_hub_days.currentIndexChanged.connect(self._on_hub_filter_changed)
+        self.chk_hub_show_log.toggled.connect(self._on_hub_log_toggled)
+        self._reset_hub_preview()
 
-    def _task_matches_status(self, t, filt):
-        if not filt:
-            return True
-        st = str(t.get("status") or "").lower()
-        if filt == "active":
-            return st in ("downloading", "recording")
-        if filt == "pending":
-            return st in ("waiting", "queued", "paused")
-        if filt == "saved":
-            return st == "saved"
-        if filt == "failed":
-            return st == "failed"
-        if filt == "cancelled":
-            return st in ("cancelled", "skipped")
-        return st == filt
+    def _hub_method_text(self, method):
+        return _hub.method_label(method, get_language())
 
-    def _task_progress_text(self, t):
-        st = str(t.get("status") or "").lower()
-        if st == "downloading":
-            p = float(t.get("progress") or 0)
-            return ("%.0f%%" % p) if p > 0 else "…"
-        if st == "recording":
-            return T("录制中", "REC")
-        if st == "saved":
-            return "100%"
-        return "-"
+    def _hub_status_text(self, status):
+        return _hub.status_label(status, get_language())
 
-    def _task_detail_text_for(self, t):
-        if not isinstance(t, dict):
-            return ""
-        parts = []
-        if t.get("url"):
-            parts.append(str(t.get("url"))[:200])
-        if t.get("detail"):
-            parts.append(str(t.get("detail"))[:240])
-        if t.get("err"):
-            parts.append(T("错误：", "Error: ") + str(t.get("err"))[:240])
-        if t.get("why") and t.get("why") != t.get("err"):
-            parts.append(str(t.get("why"))[:200])
-        if t.get("file"):
-            parts.append(str(t.get("file"))[:240])
-        return "\n".join(parts)
+    def _hub_filter_values(self):
+        def _txt(name):
+            w = getattr(self, name, None)
+            try:
+                return w.text().strip() if w is not None else ""
+            except Exception:
+                return ""
 
-    def _task_file_sig_now(self):
+        def _data(name, default=""):
+            w = getattr(self, name, None)
+            try:
+                v = w.currentData() if w is not None else default
+                return default if v is None else v
+            except Exception:
+                return default
+
         try:
-            if _task_store is None:
-                return (0, 0)
-            st = os.stat(_task_store.EVENTS_FILE)
-            return (st.st_mtime_ns, st.st_size)
+            days = int(_data("cmb_hub_days", 0) or 0)
         except Exception:
-            return (0, 0)
+            days = 0
+        return (_txt("edt_hub_query"), str(_data("cmb_hub_status", "") or ""),
+                str(_data("cmb_hub_method", "") or ""), str(_data("cmb_hub_site", "") or ""), days)
 
-    def refresh_tasks(self, *_args, force=False):
-        if not hasattr(self, "tree_tasks"):
+    def _on_hub_filter_changed(self, *_args):
+        if getattr(self, "_hub_loading", False):
             return
-        enabled = self._task_store_enabled()
-        if not enabled:
-            self.tree_tasks.clear()
-            self._task_rows = {}
-            self.lbl_task_stats.setText(T("任务中心已在「设置 → 功能开关」中关闭（链接下载队列仍可使用）",
-                                          "Task center is turned off in Settings → Feature switches (link queue still works)"))
-            self._on_task_selection_changed()
-            return
+        self._render_hub_rows()
+
+    def _on_hub_log_toggled(self, checked):
         try:
-            query = self.edt_task_query.text().strip()
-            src = self.cmb_task_source.currentData() or ""
-            filt = self.cmb_task_status.currentData() or ""
-            sig_now = self._task_file_sig_now()
-            all_tasks = _task_store.load_tasks(limit=800, query=query, source=src)
-            self._task_file_sig = sig_now
-            tasks = [t for t in all_tasks if self._task_matches_status(t, filt)]
-            selected = set(self._selected_task_ids())
-            self.tree_tasks.blockSignals(True)
-            self.tree_tasks.clear()
-            self._task_rows = {}
-            for t in tasks:
-                tid = str(t.get("id") or "")
-                self._task_rows[tid] = t
-                ts = t.get("updated") or t.get("ts") or 0
-                when = time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else "-"
-                site_kind = "%s · %s" % (t.get("site") or "-", self._task_kind_text(t))
-                title = t.get("title") or os.path.basename(str(t.get("file") or "")) or t.get("url") or "-"
-                size = fmt_size(t.get("bytes") or 0) if t.get("bytes") else "-"
-                detail = str(t.get("detail") or t.get("err") or t.get("why") or "")
-                item = QTreeWidgetItem([
-                    when, self._task_source_text(t.get("source")), self._task_status_text(t.get("status")),
-                    self._task_progress_text(t), site_kind, title, size, detail,
-                ])
-                item.setData(0, Qt.UserRole, tid)
-                st = str(t.get("status") or "").lower()
-                color = {"saved": "#00a870", "failed": "#d97706", "cancelled": "#6b7280",
-                         "skipped": "#6b7280", "waiting": "#2563eb", "paused": "#7c3aed"}.get(st, "#111827")
-                item.setForeground(2, QColor(color))
+            self.hub_log_panel.setVisible(bool(checked))
+            if checked:
+                self.refresh_log(force=True)
+        except Exception:
+            pass
+
+    def _refresh_hub_site_choices(self, rows):
+        """站点下拉跟着当前数据动态补齐（微博/小红书/YouTube 等都能筛），不打断已选站点。"""
+        try:
+            cur = str(self.cmb_hub_site.currentData() or "")
+            sites = {"抖音", "哔哩哔哩"}
+            for r in rows or []:
+                s = str((r or {}).get("site") or "").strip()
+                if s:
+                    sites.add(s)
+            if cur:
+                sites.add(cur)
+            first = [s for s in ("抖音", "哔哩哔哩") if s in sites]
+            rest = sorted((s for s in sites if s not in first), key=lambda x: x.casefold())
+            self.cmb_hub_site.blockSignals(True)
+            self.cmb_hub_site.clear()
+            self.cmb_hub_site.addItem(T("全部站点", "All sites"), "")
+            for s in first + rest:
+                if s == "抖音":
+                    label = T("抖音", "Douyin")
+                elif s == "哔哩哔哩":
+                    label = T("哔哩哔哩", "Bilibili")
+                else:
+                    label = s
+                self.cmb_hub_site.addItem(label, s)
+            idx = self.cmb_hub_site.findData(cur)
+            self.cmb_hub_site.setCurrentIndex(idx if idx >= 0 else 0)
+            self.cmb_hub_site.blockSignals(False)
+        except Exception:
+            try:
+                self.cmb_hub_site.blockSignals(False)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _hub_path_sig(path):
+        try:
+            st = os.stat(str(path or ""))
+            return (str(path or ""), st.st_mtime_ns, st.st_size)
+        except Exception:
+            return (str(path or ""), 0, 0)
+
+    def _hub_sig_now(self):
+        parts = [self._hub_path_sig(getattr(_task_store, "EVENTS_FILE", "") if _task_store else "") if _task_store else ("", 0, 0),
+                 self._hub_path_sig(getattr(core, "HISTORY_FILE", "")),
+                 self._hub_path_sig(getattr(core, "AUTOLOG", "")),
+                 self._hub_path_sig(getattr(core, "SAVED", ""))]
+        for key in ("save_dir", "link_dir"):
+            parts.append(self._hub_path_sig(self.cfg.get(key) or ""))
+        return tuple(parts)
+
+    def refresh_downloads(self, *_args, force=False):
+        if not hasattr(self, "tree_hub"):
+            return
+        sig = self._hub_sig_now()
+        if (not force and getattr(self, "_hub_initialized", False)
+                and sig == getattr(self, "_hub_sig", None)):
+            return
+        self._hub_loading = True
+        tasks = []
+        records = []
+        rows = []
+        try:
+            if _task_store is not None and self._task_store_enabled():
                 try:
-                    item.setToolTip(5, (title or "") + "\n" + (t.get("file") or t.get("url") or ""))
-                    item.setToolTip(7, detail[:500])
+                    tasks = _task_store.load_tasks(limit=0)
                 except Exception:
-                    pass
-                self.tree_tasks.addTopLevelItem(item)
-                if tid in selected:
-                    item.setSelected(True)
-            self.tree_tasks.blockSignals(False)
-            counts = _task_store.task_counts(all_tasks)
-            active_n = counts.get("downloading", 0) + counts.get("recording", 0)
-            pending_n = counts.get("queued", 0) + counts.get("waiting", 0) + counts.get("paused", 0)
-            self.lbl_task_stats.setText(TF(
-                "显示 {n}/{total} 个  ·  进行中 {a}  ·  等待/暂挂 {p}  ·  已保存 {s}  ·  失败 {f}",
-                "Showing {n}/{total}  ·  Active {a}  ·  Waiting/paused {p}  ·  Saved {s}  ·  Failed {f}",
-                n=len(tasks), total=len(all_tasks), a=active_n, p=pending_n,
-                s=counts.get("saved", 0), f=counts.get("failed", 0)))
-            self._on_task_selection_changed()
+                    tasks = []
+            if core.feature_on(self.cfg, "capture_history"):
+                try:
+                    records = core.load_capture_records(limit=3000)
+                except Exception:
+                    records = []
+            fsig = tuple(self._hub_path_sig(self.cfg.get(key) or "")
+                         for key in ("save_dir", "link_dir"))
+            cached_files = getattr(self, "_hub_files_cache", None)
+            if (not force and isinstance(cached_files, tuple)
+                    and cached_files[0] == fsig):
+                saved_files = cached_files[1]
+            else:
+                saved_files = []
+                scan_ok = True
+                for role, key in (("save", "save_dir"), ("link", "link_dir")):
+                    d = str(self.cfg.get(key) or "").strip()
+                    if not d:
+                        continue
+                    try:
+                        for it in core.list_saved_videos(d):
+                            x = dict(it)
+                            x["dir_role"] = role
+                            saved_files.append(x)
+                    except Exception:
+                        scan_ok = False
+                if scan_ok:
+                    self._hub_files_cache = (fsig, saved_files)
+            rows = _hub.build_hub_rows(
+                tasks=tasks, records=records, saved_files=saved_files,
+                autolog_path=getattr(core, "AUTOLOG", ""),
+                saved_json_path=getattr(core, "SAVED", ""), use_cache=True)
+            self._hub_all_rows = rows
+            self._hub_task_rows = {str(t.get("id")): t for t in tasks if t.get("id")}
+            self._hub_records = records
+            self._hub_sig = sig
+            self._hub_initialized = True
         except Exception:
-            self.tree_tasks.blockSignals(False)
+            rows = getattr(self, "_hub_all_rows", []) or []
+        finally:
+            self._hub_loading = False
+        self._refresh_hub_site_choices(rows)
+        self._render_hub_rows()
 
-    def _selected_task_ids(self):
-        if not hasattr(self, "tree_tasks"):
-            return []
-        return [it.data(0, Qt.UserRole) for it in self.tree_tasks.selectedItems() if it.data(0, Qt.UserRole)]
+    def _hub_restore_key(self):
+        cur = self._hub_current_row()
+        return str(cur.get("key") or "") if cur else ""
 
-    def _selected_task_objs(self):
-        rows = getattr(self, "_task_rows", {}) or {}
+    def _render_hub_rows(self):
+        if not hasattr(self, "tree_hub"):
+            return
+        cur_key = self._hub_restore_key()
+        try:
+            selected_keys = {str(r.get("key") or "") for r in self._hub_selected_rows()}
+        except Exception:
+            selected_keys = set()
+        query, status, method, site, days = self._hub_filter_values()
+        all_rows = list(getattr(self, "_hub_all_rows", []) or [])
+        try:
+            filtered = _hub.filter_rows(all_rows, query=query, status=status, method=method,
+                                        site=site, days=days, now=time.time())
+        except Exception:
+            filtered = all_rows
+        self._hub_rows = {str(r.get("key") or ""): r for r in filtered}
+
+        stats_all = _hub.summarize(all_rows)
+        self.lbl_hub_stats.setText(TF(
+            "显示 {n}/{total} 条  ·  进行中 {a}  ·  等待/暂挂 {p}  ·  已保存 {s}  ·  失败 {f}",
+            "Showing {n}/{total}  ·  Active {a}  ·  Waiting/paused {p}  ·  Saved {s}  ·  Failed {f}",
+            n=len(filtered), total=stats_all["total"], a=stats_all["active"], p=stats_all["pending"],
+            s=stats_all["saved"], f=stats_all["failed"]))
+
+        self.tree_hub.blockSignals(True)
+        self.tree_hub.clear()
+        restore_item = None
+        restore_selected = []
+        for r in filtered:
+            key = str(r.get("key") or "")
+            ts = float(r.get("ts") or 0.0)
+            when = time.strftime("%m-%d %H:%M", time.localtime(ts)) if ts else "-"
+            st = _hub.normalize_status(r.get("status"))
+            pg = int(r.get("progress") or 0)
+            pct = ("%d%%" % max(0, min(100, pg))) if (pg or st in ("saved", "downloading", "recording")) else "-"
+            sz = fmt_size(r.get("bytes") or 0) if r.get("bytes") else "-"
+            item = QTreeWidgetItem([when, self._hub_method_text(r.get("method")), self._hub_status_text(st),
+                                    pct, str(r.get("site") or "-"), str(r.get("title") or "-"), sz])
+            item.setData(0, Qt.UserRole, key)
+            tip = str(r.get("title") or "")
+            if r.get("detail"):
+                tip += ("\n" + str(r.get("detail")))
+            if r.get("file"):
+                tip += ("\n" + str(r.get("file")))
+            item.setToolTip(5, tip.strip())
+            color = {"active": QColor("#2563eb"), "failed": QColor("#dc2626"),
+                     "saved": QColor("#00a870"), "pending": QColor("#d97706"),
+                     "cancelled": QColor("#6b7280")}.get(_hub.status_group(st))
+            if color is not None:
+                item.setForeground(2, color)
+            self.tree_hub.addTopLevelItem(item)
+            if key and key == cur_key:
+                restore_item = item
+            elif key and key in selected_keys:
+                restore_selected.append(item)
+            if restore_item is None and key in selected_keys:
+                restore_item = item
+        if restore_item is None and filtered:
+            restore_item = self.tree_hub.topLevelItem(0)
+        if restore_item is not None:
+            self.tree_hub.setCurrentItem(restore_item)
+            if restore_selected:
+                self.tree_hub.clearSelection()
+                for it in restore_selected:
+                    it.setSelected(True)
+                restore_item.setSelected(True)
+                self.tree_hub.setCurrentItem(restore_item)
+        self.tree_hub.blockSignals(False)
+        self._on_hub_selection_changed()
+
+    def _hub_selected_rows(self):
         out = []
-        for tid in self._selected_task_ids():
-            t = rows.get(tid)
-            if t:
-                out.append(t)
+        try:
+            items = list(self.tree_hub.selectedItems())
+        except Exception:
+            items = []
+        rows = getattr(self, "_hub_rows", {}) or {}
+        seen = set()
+        for it in items:
+            key = str(it.data(0, Qt.UserRole) or "")
+            if key and key not in seen and key in rows:
+                seen.add(key)
+                out.append(rows[key])
+        if not out:
+            cur = self._hub_current_row()
+            if cur:
+                out.append(cur)
         return out
 
-    def _on_task_selection_changed(self):
-        if not hasattr(self, "btn_task_start"):
-            return
-        sel = self._selected_task_objs()
-        enable = bool(self._task_store_enabled())
-        statuses = {str(t.get("status") or "").lower() for t in sel}
-        any_sel = bool(sel)
-        self.btn_task_start.setEnabled(enable and any_sel and ("waiting" in statuses))
-        self.btn_task_pause.setEnabled(enable and any_sel and bool(statuses & {"queued", "waiting"}))
-        self.btn_task_resume.setEnabled(enable and any_sel and ("paused" in statuses))
-        self.btn_task_cancel.setEnabled(enable and any_sel and bool(statuses - {"saved", "failed", "skipped", "cancelled"}))
-        self.btn_task_retry.setEnabled(enable and any_sel and bool(statuses & {"failed", "cancelled"}))
-        self.btn_task_remove.setEnabled(enable and any_sel and statuses.issubset({"saved", "failed", "skipped", "cancelled"}))
-        has_file = any(str(t.get("file") or "") and os.path.isfile(str(t.get("file") or "")) for t in sel)
-        self.btn_task_open.setEnabled(has_file)
-        self.btn_task_folder.setEnabled(has_file)
-        self.btn_task_copy.setEnabled(any(str(t.get("url") or t.get("page_url") or "").startswith(("http://", "https://")) for t in sel))
-        if len(sel) == 1:
-            self.lbl_task_detail.setText(self._task_detail_text_for(sel[0]))
-        elif len(sel) > 1:
-            self.lbl_task_detail.setText(TF("已选择 {n} 个任务。", "{n} task(s) selected.", n=len(sel)))
-        else:
-            self.lbl_task_detail.setText("")
+    def _hub_current_row(self):
+        try:
+            it = self.tree_hub.currentItem()
+        except Exception:
+            it = None
+        if it is None:
+            try:
+                items = self.tree_hub.selectedItems()
+                it = items[0] if items else None
+            except Exception:
+                it = None
+        if it is None:
+            return None
+        key = str(it.data(0, Qt.UserRole) or "")
+        return (getattr(self, "_hub_rows", {}) or {}).get(key)
 
+    def _selected_task_objs(self):
+        rows = getattr(self, "_hub_task_rows", {}) or {}
+        out = []
+        seen = set()
+        for r in self._hub_selected_rows():
+            tid = str(r.get("task_id") or "")
+            if tid and tid not in seen and tid in rows:
+                seen.add(tid)
+                out.append(rows[tid])
+        return out
+
+    @staticmethod
+    def _hub_has_http_url(row):
+        for k in ("page_url", "url"):
+            if str((row or {}).get(k) or "").strip().lower().startswith(("http://", "https://")):
+                return True
+        return False
+
+    @staticmethod
+    def _hub_row_removable(row):
+        if not isinstance(row, dict):
+            return False
+        st = _hub.normalize_status(row.get("status"))
+        if st not in _hub.TERMINAL_STATUSES:
+            return False
+        # 已保存且文件仍在：保留为本地视频行；失败/取消等残留任务即使有临时文件也允许移除
+        if st == "saved" and row.get("exists"):
+            return False
+        return bool(row.get("has_task") or row.get("has_record"))
+
+    def _on_hub_selection_changed(self):
+        if not hasattr(self, "btn_hub_start"):
+            return
+        rows = self._hub_selected_rows()
+        task_rows = [r for r in rows if r.get("has_task") and r.get("task_id")]
+        statuses = {_hub.normalize_status(r.get("status")) for r in task_rows}
+        task_on = bool(_task_store is not None and self._task_store_enabled())
+        self.btn_hub_start.setEnabled(task_on and any(r.get("has_task") and _hub.normalize_status(r.get("status")) == "waiting" for r in rows))
+        self.btn_hub_pause.setEnabled(task_on and any(r.get("has_task") and _hub.normalize_status(r.get("status")) in ("queued", "waiting") for r in rows))
+        self.btn_hub_resume.setEnabled(task_on and any(r.get("has_task") and _hub.normalize_status(r.get("status")) == "paused" for r in rows))
+        self.btn_hub_cancel.setEnabled(task_on and bool(statuses - _hub.TERMINAL_STATUSES))
+        self.btn_hub_retry.setEnabled(any(
+            _hub.normalize_status(r.get("status")) in ("failed", "cancelled", "skipped")
+            and (r.get("has_task") or self._hub_has_http_url(r)) for r in rows))
+        self.btn_hub_remove.setEnabled(any(self._hub_row_removable(r) for r in rows))
+        self.btn_hub_play.setEnabled(any(bool(r.get("exists")) for r in rows))
+        self.btn_hub_folder.setEnabled(any(bool(r.get("exists")) for r in rows))
+        self.btn_hub_copy_url.setEnabled(any(self._hub_has_http_url(r) for r in rows))
+        self.btn_hub_clear.setEnabled(bool(getattr(self, "_hub_all_rows", None))
+                                       and (core.feature_on(self.cfg, "capture_history")
+                                            or (_task_store is not None and self._task_store_enabled())))
+        if len(rows) == 1:
+            self._show_hub_preview(rows[0])
+        elif len(rows) > 1:
+            self._thumb_token += 1
+            try:
+                self.lbl_hub_thumb.setPixmap(QPixmap())
+                self.lbl_hub_thumb.setText(TF("已选择 {n} 条记录", "{n} item(s) selected", n=len(rows)))
+                self.txt_hub_detail.setHtml(self._hub_detail_html(
+                    TF("已选择 {n} 条记录", "{n} item(s) selected", n=len(rows)),
+                    [T("使用上方按钮统一打开、复制、重试或移除；详细预览需单选一条。",
+                       "Use the buttons above to open, copy, retry or remove; select one item for full preview.")]))
+                self.lbl_hub_parts.setVisible(False)
+                self.lst_hub_parts.setVisible(False)
+                self.lst_hub_parts.clear()
+                self.btn_hub_open_file.setText(T("播放 / 打开文件", "Play / Open file"))
+            except Exception:
+                pass
+        else:
+            self._reset_hub_preview()
+
+    @staticmethod
+    def _hub_detail_html(title, meta_lines=None, note="", path="", err=""):
+        """把预览详情拼成安全转义的富文本（由 QTextBrowser 自动换行/滚动）。"""
+        esc = html.escape
+        out = ['<div style="font-weight:700;color:#111827;font-size:13px;">%s</div>'
+               % esc(str(title or "")).replace("\n", "<br>")]
+        lines = [esc(str(x)) for x in (meta_lines or []) if str(x or "").strip()]
+        if lines:
+            out.append('<div style="color:#4b5563;margin-top:5px;">%s</div>' % "<br>".join(lines))
+        if str(note or "").strip():
+            out.append('<div style="color:#6b7280;margin-top:5px;">%s</div>' % esc(str(note)))
+        if str(path or "").strip():
+            out.append('<div style="color:#6b7280;margin-top:5px;">%s</div>' % esc(str(path)))
+        if str(err or "").strip():
+            out.append('<div style="color:#d97706;margin-top:5px;">%s</div>' % esc(str(err)))
+        return "".join(out)
+
+    def _reset_hub_preview(self):
+        self._thumb_token += 1
+        if not hasattr(self, "lbl_hub_thumb"):
+            return
+        self.btn_hub_open_file.setText(T("播放 / 打开文件", "Play / Open file"))
+        self.lbl_hub_thumb.setPixmap(QPixmap())
+        self.lbl_hub_thumb.setText(T("选择一条记录查看预览", "Select an item to preview"))
+        self.txt_hub_detail.setHtml("")
+        self.lbl_hub_parts.setVisible(False)
+        self.lst_hub_parts.setVisible(False)
+        self.lst_hub_parts.clear()
+        for name in ("btn_hub_open_file", "btn_hub_open_dir", "btn_hub_open_src", "btn_hub_copy_path"):
+            b = getattr(self, name, None)
+            if b is not None:
+                b.setEnabled(False)
+
+    def _show_hub_preview(self, row):
+        if not isinstance(row, dict) or not hasattr(self, "lbl_hub_thumb"):
+            self._reset_hub_preview()
+            return
+        self._thumb_token += 1
+        token = self._thumb_token
+        fp = str(row.get("file") or "")
+        exists = bool(fp and os.path.isfile(fp))
+        ts = float(row.get("ts") or 0.0)
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else "-"
+        st = self._hub_status_text(row.get("status"))
+        method = self._hub_method_text(row.get("method"))
+        meta_lines = [
+            TF("时间：{t}", "Time: {t}", t=when),
+            TF("下载方式：{m}   状态：{s}", "Method: {m}   Status: {s}", m=method, s=st),
+            TF("站点：{site}   大小：{z}", "Site: {site}   Size: {z}",
+               site=str(row.get("site") or "-"), z=fmt_size(row.get("bytes") or 0) if row.get("bytes") else "-"),
+        ]
+        if str(row.get("task_id") or ""):
+            meta_lines.append(TF("任务：{tid}", "Task: {tid}", tid=str(row.get("task_id"))))
+        if str(row.get("url") or ""):
+            meta_lines.append(TF("来源：{u}", "Source: {u}", u=str(row.get("url"))[:180]))
+        err_text = str(row.get("detail") or row.get("err") or row.get("why") or "").strip()
+        self.txt_hub_detail.setHtml(self._hub_detail_html(
+            str(row.get("title") or T("（无标题）", "(Untitled)")),
+            meta_lines,
+            TF("下载方法：{m}", "How it downloads: {m}", m=_hub.method_note(row.get("method"), get_language())),
+            fp if fp else T("（无本地文件）", "(No local file)"),
+            TF("说明：{m}", "Details: {m}", m=err_text[:300]) if err_text else ""))
+        self.txt_hub_detail.verticalScrollBar().setValue(0)
+
+        # 直播回看：列出同场直播的所有分段（仅历史记录带完整信息时）
+        parts = []
+        rec = row.get("record")
+        if isinstance(rec, dict) and core.capture_kind_group(rec) == "live":
+            try:
+                parts = core.live_replay_parts(rec, getattr(self, "_hub_records", []) or [])
+            except Exception:
+                parts = []
+        self.lst_hub_parts.clear()
+        if parts:
+            cur_hk = str(row.get("history_key") or "")
+            for i, part in enumerate(parts, 1):
+                pfp = str(part.get("file") or "")
+                p_ok = bool(pfp and os.path.isfile(pfp))
+                txt = TF("第 {n} 段 · {z} · {name}", "Part {n} · {z} · {name}",
+                         n=i, z=fmt_size(part.get("bytes") or 0) if part.get("bytes") else "-",
+                         name=os.path.basename(pfp) or part.get("title") or "-")
+                if not p_ok:
+                    txt += T("（文件不存在）", " (missing)")
+                it = QListWidgetItem(txt)
+                it.setData(Qt.UserRole, part)
+                self.lst_hub_parts.addItem(it)
+                if core.capture_record_key(part) == cur_hk:
+                    self.lst_hub_parts.setCurrentItem(it)
+            self.lbl_hub_parts.setVisible(True)
+            self.lst_hub_parts.setVisible(True)
+        else:
+            self.lbl_hub_parts.setVisible(False)
+            self.lst_hub_parts.setVisible(False)
+
+        is_live = _hub.normalize_status(row.get("status")) == "recording" or bool(row.get("live"))
+        self.btn_hub_open_file.setText(T("回看直播片段", "Replay live part") if is_live else T("播放 / 打开文件", "Play / Open file"))
+        self.btn_hub_open_file.setEnabled(exists)
+        self.btn_hub_open_dir.setEnabled(exists)
+        self.btn_hub_copy_path.setEnabled(bool(fp or row.get("url") or row.get("page_url")))
+        self.btn_hub_open_src.setEnabled(self._hub_has_http_url(row))
+
+        self.lbl_hub_thumb.setPixmap(QPixmap())
+        if exists and fp.lower().endswith((".mp4", ".mov", ".mkv", ".flv", ".ts", ".webm", ".m4v", ".avi")):
+            self.lbl_hub_thumb.setText(T("正在生成预览图…", "Generating thumbnail…"))
+            self._thumb_request_path = fp
+
+            def worker(path=fp, tok=token):
+                out = ""
+                try:
+                    out = core.make_video_thumbnail(path)
+                except Exception:
+                    out = ""
+                try:
+                    self.bridge.sig.emit("record_thumb", {"token": tok, "path": out})
+                except Exception:
+                    pass
+
+            threading.Thread(target=worker, daemon=True, name="hub-thumb").start()
+        else:
+            self.lbl_hub_thumb.setText(T("该记录没有可预览的本地视频文件", "No local video file to preview"))
+
+    def _on_hub_thumb(self, data):
+        try:
+            if not isinstance(data, dict):
+                return
+            if int(data.get("token") or -1) != int(self._thumb_token):
+                return
+            path = str(data.get("path") or "")
+            if not path or not os.path.isfile(path):
+                self.lbl_hub_thumb.setPixmap(QPixmap())
+                self.lbl_hub_thumb.setText(T("暂无缩略图（缺少 ffmpeg 或视频无法解码）",
+                                             "No thumbnail (ffmpeg missing or video cannot be decoded)"))
+                return
+            pm = QPixmap(path)
+            if pm.isNull():
+                self.lbl_hub_thumb.setText(T("缩略图读取失败", "Could not read thumbnail"))
+                return
+            self.lbl_hub_thumb.setPixmap(pm.scaled(self.lbl_hub_thumb.width() - 8, self.lbl_hub_thumb.height() - 8,
+                                                   Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        except Exception:
+            pass
+
+    def _play_hub_live_part(self, item):
+        try:
+            if item is None:
+                return
+            part = item.data(Qt.UserRole)
+            pfp = str((part or {}).get("file") or "")
+            if pfp and os.path.isfile(pfp):
+                QDesktopServices.openUrl(QUrl.fromLocalFile(pfp))
+            else:
+                QMessageBox.information(self, T("文件不存在", "File not found"),
+                                        T("这个直播分段没有可播放的本地视频文件。", "This live part has no local video file to play."))
+        except Exception:
+            pass
+
+    def open_selected_hub_file(self):
+        rows = self._hub_selected_rows()
+        cur = self._hub_current_row()
+        ordered = ([cur] if cur else []) + [r for r in rows if r is not cur]
+        for r in ordered:
+            fp = str((r or {}).get("file") or "")
+            if fp and os.path.isfile(fp):
+                try:
+                    QDesktopServices.openUrl(QUrl.fromLocalFile(fp))
+                except Exception as e:
+                    QMessageBox.warning(self, T("无法播放", "Could not play"), str(e))
+                return
+        if rows:
+            QMessageBox.information(self, T("文件不存在", "File not found"),
+                                    T("所选记录没有可打开的本地视频文件（可能仍在下载、已移动或已删除）。",
+                                      "The selected item has no local video file to open (it may still be downloading, moved or deleted)."))
+
+    def open_selected_hub_folder(self):
+        cur = self._hub_current_row()
+        rows = self._hub_selected_rows()
+        ordered = ([cur] if cur else []) + [r for r in rows if r is not cur]
+        for r in ordered:
+            fp = str((r or {}).get("file") or "")
+            if not fp:
+                continue
+            folder = fp if os.path.isdir(fp) else os.path.dirname(fp)
+            if folder and os.path.isdir(folder):
+                try:
+                    QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+                except Exception as e:
+                    QMessageBox.warning(self, T("打不开文件夹", "Could not open folder"), str(e))
+                return
+        if rows:
+            QMessageBox.information(self, T("没有文件夹", "No folder"),
+                                    T("所选记录没有本地文件路径；未完成的下载可在保存目录查看。",
+                                      "The selected item has no local file path; unfinished downloads live in the save folder."))
+
+    def open_selected_hub_source(self):
+        r = self._hub_current_row()
+        if not r:
+            return
+        u = str(r.get("page_url") or r.get("url") or "").strip()
+        if not u.lower().startswith(("http://", "https://")):
+            return
+        try:
+            QDesktopServices.openUrl(QUrl(u))
+        except Exception as e:
+            QMessageBox.warning(self, T("打不开链接", "Could not open link"), str(e))
+
+    def copy_selected_hub_urls(self):
+        urls = []
+        for r in self._hub_selected_rows():
+            u = str(r.get("page_url") or r.get("url") or "").strip()
+            if u.lower().startswith(("http://", "https://")) and u not in urls:
+                urls.append(u)
+        if not urls:
+            self.set_msg(T("所选记录没有可复制的链接。", "The selected item(s) have no link to copy."), ok=False)
+            return
+        try:
+            QApplication.clipboard().setText("\n".join(urls))
+            self.set_msg(TF("已复制 {n} 条链接到剪贴板。", "Copied {n} link(s) to the clipboard.", n=len(urls)), ok=True)
+        except Exception:
+            pass
+
+    def copy_hub_path(self):
+        r = self._hub_current_row()
+        if not r:
+            return
+        text = str(r.get("file") or r.get("page_url") or r.get("url") or "")
+        if not text:
+            return
+        try:
+            QApplication.clipboard().setText(text)
+            self.set_msg(T("已复制路径到剪贴板。", "Path copied to the clipboard."), ok=True)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _hub_pick_url(row):
+        for k in ("url", "page_url"):
+            u = str((row or {}).get(k) or "").strip()
+            if u.lower().startswith(("http://", "https://")):
+                return u
+        return ""
+
+    def retry_selected_hub_rows(self):
+        sel = self._hub_selected_rows()
+        if not sel:
+            return
+        now = time.time()
+        link_urls = []
+        replace_tids = []
+        queued = 0
+        bad = 0
+        for r in sel:
+            st = _hub.normalize_status(r.get("status"))
+            if st not in ("failed", "cancelled", "skipped"):
+                continue
+            tid = str(r.get("task_id") or "")
+            if r.get("has_task") and tid and tid in (getattr(self, "_hub_task_rows", {}) or {}):
+                task = (self._hub_task_rows or {}).get(tid) or {}
+                if str(task.get("source") or "").lower() == "link":
+                    u = self._hub_pick_url(r) or str(task.get("url") or "").strip()
+                    if u.lower().startswith(("http://", "https://")):
+                        link_urls.append(u)
+                        replace_tids.append(tid)
+                    else:
+                        self._task_upsert_safe(tid, detail="缺少来源链接，无法重试", updated=now)
+                        bad += 1
+                else:
+                    if not self._auto_save_running():
+                        self.set_msg(T("请先在首页开启自动保存，再重试网页/深度嗅探任务。",
+                                       "Start auto-save on the home page before retrying web/deep-sniff tasks."), ok=False)
+                        continue
+                    if _task_store is not None:
+                        _task_store.send_command("retry", tid)
+                    self._task_upsert_safe(tid, status="queued", progress=0, err="", why="",
+                                           file="", bytes=0, detail="已重新加入队列", updated=now)
+                    queued += 1
+            else:
+                u = self._hub_pick_url(r)
+                if u:
+                    link_urls.append(u)
+        link_urls = list(dict.fromkeys(link_urls))
+        added = self._enqueue_link_urls(link_urls) if link_urls else 0
+        if added and replace_tids and _task_store is not None:
+            # 旧失败任务由新排队任务接替，避免同一链接留两行
+            try:
+                _task_store.delete_tasks(replace_tids)
+            except Exception:
+                pass
+        if queued or added:
+            self.refresh_downloads(force=True)
+            self.set_msg(TF("已重新加入 {n} 个下载任务。", "Re-queued {n} download task(s).", n=queued + added), ok=True)
+        elif bad:
+            self.refresh_downloads(force=True)
+            QMessageBox.information(self, T("无法重试", "Cannot retry"),
+                                    T("所选任务缺少来源链接，无法重新加入队列。",
+                                      "The selected task has no source link and cannot be re-queued."))
+        elif not link_urls:
+            QMessageBox.information(self, T("没有可重试的记录", "Nothing to retry"),
+                                    T("请先选择状态为失败、取消或跳过，且带来源链接/任务的记录。",
+                                      "Select a failed, cancelled or skipped item that has a task or source link."))
+
+    def remove_selected_hub_rows(self):
+        sel = [r for r in self._hub_selected_rows() if self._hub_row_removable(r)]
+        if not sel:
+            QMessageBox.information(self, T("不能移除", "Cannot remove"),
+                                    T("本地已保存的视频会一直保留在列表；请打开所在目录管理文件。进行中的任务请先取消。",
+                                      "Saved local videos stay in the list; manage files in their folder. Cancel active tasks first."))
+            return
+        ans = QMessageBox.question(
+            self, T("移除所选记录", "Remove selected items"),
+            TF("确定移除所选的 {n} 条任务/历史记录吗？只删除列表记录，不会删除已保存的视频文件。",
+               "Remove the {n} selected task/history item(s)? Saved video files will not be deleted.", n=len(sel)),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ans != QMessageBox.Yes:
+            return
+        ids = [str(r.get("task_id")) for r in sel if r.get("has_task") and r.get("task_id")]
+        keys = [str(r.get("history_key")) for r in sel if r.get("has_record") and r.get("history_key")]
+        if ids and _task_store is not None:
+            try:
+                _task_store.delete_tasks(ids)
+            except Exception:
+                pass
+        if keys:
+            removed = core.delete_capture_records(keys)
+            if removed < 0:
+                QMessageBox.warning(self, T("移除失败", "Remove failed"),
+                                    T("记录文件正被占用或无权限写入，请稍后再试。",
+                                      "The record file is busy or not writable; try again later."))
+                self.refresh_downloads(force=True)
+                return
+        self.refresh_downloads(force=True)
+
+    def clear_hub_records(self):
+        history_on = core.feature_on(self.cfg, "capture_history")
+        task_on = bool(_task_store is not None and self._task_store_enabled())
+        if not history_on and not task_on:
+            return
+        ans = QMessageBox.question(
+            self, T("清空下载记录", "Clear download records"),
+            T("确定清空下载历史与已完成任务列表吗？\n不会删除任何本地视频文件；已保存的视频仍会以「本地已保存」保留在列表中。",
+              "Clear download history and finished tasks?\nNo local video files are deleted; saved videos remain listed as Local files."),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ans != QMessageBox.Yes:
+            return
+        if task_on and _task_store is not None:
+            try:
+                _task_store.clear_tasks(statuses=list(_task_store.TERMINAL_STATUSES))
+            except Exception:
+                pass
+        if history_on:
+            try:
+                core.clear_download_history()
+            except Exception:
+                pass
+        self.refresh_downloads(force=True)
+
+    def _on_tab_changed(self, idx):
+        try:
+            page = self.tabs.currentWidget()
+            if page is getattr(self, "page_downloads", None):
+                self.refresh_downloads()
+            elif page is getattr(self, "page_schedules", None):
+                self._refresh_schedules_ui()
+        except Exception:
+            pass
+
+    # ---- 任务操作（复用统一下载列表的任务选择）----
     def _pause_link_task(self, task_id):
         for i, it in enumerate(list(getattr(self, "_link_queue", []) or [])):
             if it.get("task_id") == task_id:
@@ -2468,27 +2973,69 @@ class MainWindow(QMainWindow):
         except Exception:
             return False
 
+    def _hub_requeue_link_task(self, task, row=None):
+        """把链接任务重新送入内存队列（兼容重启后恢复的等待/暂挂任务，不会卡死在列表里）。"""
+        task = task or {}
+        tid = str(task.get("id") or "")
+        if not tid:
+            return False
+        now = time.time()
+        if self._resume_link_task(tid):
+            return True
+        act = getattr(self, "_link_active", None) or {}
+        in_queue = any(it.get("task_id") == tid for it in (getattr(self, "_link_queue", []) or []))
+        if act.get("task_id") == tid or in_queue:
+            self._task_upsert_safe(tid, status="queued", detail="", updated=now)
+            self._link_pump()
+            return True
+        u = self._hub_pick_url(row) or str(task.get("url") or "").strip()
+        if not u.lower().startswith(("http://", "https://")):
+            return False
+        if u in self._link_known_urls():
+            # 同一链接已经在队列/下载中，不再重复排队；删掉过期的占位任务
+            if _task_store is not None:
+                try:
+                    _task_store.delete_tasks([tid])
+                except Exception:
+                    pass
+            return True
+        added = self._enqueue_link_urls([u])
+        if added:
+            if _task_store is not None:
+                try:
+                    _task_store.delete_tasks([tid])
+                except Exception:
+                    self._task_upsert_safe(tid, status="cancelled", detail="已重新加入队列", updated=now)
+            return True
+        return False
+
     def start_selected_tasks(self):
         sel = self._selected_task_objs()
         if not sel:
             return
         now = time.time()
+        acted = False
         for t in sel:
             tid = t.get("id") or ""
-            st = str(t.get("status") or "").lower()
-            if st != "waiting":
+            if str(t.get("status") or "").lower() != "waiting":
                 continue
-            if t.get("source") == "link":
-                self._resume_link_task(tid)
-                self._task_upsert_safe(tid, status="queued", detail="已开始", updated=now)
+            if str(t.get("source") or "").lower() == "link":
+                if self._hub_requeue_link_task(t):
+                    acted = True
+                else:
+                    self._task_upsert_safe(tid, detail="缺少来源链接，无法开始", updated=now)
+                    acted = True
             elif not self._auto_save_running():
-                self.set_msg(T("请先在首页开启自动保存，网页/深度嗅探任务才会开始下载。", "Start auto-save on the home page before starting web/deep-sniff tasks."), ok=False)
+                self.set_msg(T("请先在首页开启自动保存，网页/深度嗅探任务才会开始下载。",
+                               "Start auto-save on the home page before starting web/deep-sniff tasks."), ok=False)
                 continue
             else:
                 if _task_store is not None:
                     _task_store.send_command("start", tid)
                 self._task_upsert_safe(tid, status="queued", detail="已开始", updated=now)
-        self.refresh_tasks()
+                acted = True
+        if acted:
+            self.refresh_downloads(force=True)
 
     def pause_selected_tasks(self):
         sel = self._selected_task_objs()
@@ -2497,8 +3044,7 @@ class MainWindow(QMainWindow):
         now = time.time()
         for t in sel:
             tid = t.get("id") or ""
-            st = str(t.get("status") or "").lower()
-            if st not in ("queued", "waiting"):
+            if str(t.get("status") or "").lower() not in ("queued", "waiting"):
                 continue
             if t.get("source") == "link":
                 if not self._pause_link_task(tid):
@@ -2506,7 +3052,7 @@ class MainWindow(QMainWindow):
             elif _task_store is not None:
                 _task_store.send_command("pause_task", tid)
                 self._task_upsert_safe(tid, status="paused", detail="已暂挂，点继续后排队", updated=now)
-        self.refresh_tasks()
+        self.refresh_downloads(force=True)
 
     def resume_selected_tasks(self):
         sel = self._selected_task_objs()
@@ -2517,12 +3063,13 @@ class MainWindow(QMainWindow):
             tid = t.get("id") or ""
             if str(t.get("status") or "").lower() != "paused":
                 continue
-            if t.get("source") == "link":
-                self._resume_link_task(tid)
+            if str(t.get("source") or "").lower() == "link":
+                if not self._hub_requeue_link_task(t):
+                    self._task_upsert_safe(tid, detail="缺少来源链接，无法恢复", updated=now)
             elif _task_store is not None:
                 _task_store.send_command("resume_task", tid)
                 self._task_upsert_safe(tid, status="queued", detail="", updated=now)
-        self.refresh_tasks()
+        self.refresh_downloads(force=True)
 
     def cancel_selected_tasks(self):
         sel = self._selected_task_objs()
@@ -2541,94 +3088,9 @@ class MainWindow(QMainWindow):
             elif _task_store is not None:
                 _task_store.send_command("cancel", tid)
                 if not self._auto_save_running():
-                    # 自动保存未运行则没有 worker 消费命令，直接收起等待/排队中的任务
                     self._task_upsert_safe(tid, status="cancelled", err="已取消下载", why="已取消下载",
                                            finished=now, updated=now)
-        self.refresh_tasks()
-
-    def retry_selected_tasks(self):
-        sel = self._selected_task_objs()
-        if not sel:
-            return
-        now = time.time()
-        link_urls = []
-        for t in sel:
-            tid = t.get("id") or ""
-            st = str(t.get("status") or "").lower()
-            if st not in ("failed", "cancelled", "skipped"):
-                continue
-            if t.get("source") == "link":
-                u = str(t.get("url") or "").strip()
-                if u.startswith(("http://", "https://")):
-                    link_urls.append(u)
-            else:
-                if not self._auto_save_running():
-                    self.set_msg(T("请先在首页开启自动保存，再重试网页/深度嗅探任务。", "Start auto-save on the home page before retrying web/deep-sniff tasks."), ok=False)
-                    continue
-                if _task_store is not None:
-                    _task_store.send_command("retry", tid)
-                self._task_upsert_safe(tid, status="queued", progress=0, err="", why="",
-                                       file="", bytes=0, detail="已重新加入队列", updated=now)
-        if link_urls:
-            self._enqueue_link_urls(link_urls)
-        self.refresh_tasks()
-
-    def remove_selected_tasks(self):
-        sel = self._selected_task_objs()
-        if not sel:
-            return
-        terminal = {"saved", "failed", "skipped", "cancelled"}
-        if any(str(t.get("status") or "").lower() not in terminal for t in sel):
-            QMessageBox.information(self, T("仍有进行中的任务", "Active tasks selected"),
-                                    T("进行中、等待中或已暂挂的任务请先取消，再移除记录。", "Cancel active, queued or paused tasks before removing them."))
-            return
-        ids = [t.get("id") for t in sel if t.get("id")]
-        if _task_store is not None:
-            _task_store.delete_tasks(ids)
-        self.refresh_tasks()
-
-    def clear_finished_tasks(self):
-        if not self._task_store_enabled():
-            return
-        if _task_store is not None:
-            _task_store.clear_tasks(statuses=list(_task_store.TERMINAL_STATUSES))
-        self.refresh_tasks()
-
-    def open_selected_task_file(self):
-        sel = self._selected_task_objs()
-        for t in sel:
-            fp = str(t.get("file") or "")
-            if fp and os.path.isfile(fp):
-                try:
-                    QDesktopServices.openUrl(QUrl.fromLocalFile(fp))
-                except Exception:
-                    pass
-                return
-
-    def open_selected_task_folder(self):
-        sel = self._selected_task_objs()
-        for t in sel:
-            fp = str(t.get("file") or "")
-            if fp and os.path.isfile(fp):
-                try:
-                    QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(fp)))
-                except Exception:
-                    pass
-                return
-
-    def copy_selected_task_urls(self):
-        urls = []
-        for t in self._selected_task_objs():
-            u = str(t.get("url") or t.get("page_url") or "").strip()
-            if u and u not in urls:
-                urls.append(u)
-        if not urls:
-            return
-        try:
-            QApplication.clipboard().setText("\n".join(urls))
-            self.set_msg(TF("已复制 {n} 条链接。", "Copied {n} link(s).", n=len(urls)), ok=True)
-        except Exception:
-            pass
+        self.refresh_downloads(force=True)
 
 # ================================================================== 定时任务页
     def _build_schedules(self, page):
@@ -2976,599 +3438,6 @@ class MainWindow(QMainWindow):
             else:
                 self.lbl_sched_msg.setText(T("该任务已不存在，列表已刷新。", "That task was already gone; the list was refreshed."))
 
-    # ================================================================== 识别记录页（v4.7.0）
-    def _build_records(self, page):
-        lay = QVBoxLayout(page)
-        lay.setContentsMargins(20, 16, 20, 14)
-        lay.setSpacing(10)
-
-        head = QHBoxLayout()
-        title = QLabel(T("记录", "History"))
-        title.setObjectName("secTitle")
-        head.addWidget(title)
-        head.addStretch(1)
-        self.lbl_rec_stats = QLabel("")
-        self.lbl_rec_stats.setObjectName("hint")
-        head.addWidget(self.lbl_rec_stats)
-        lay.addLayout(head)
-
-        flt = QFrame()
-        flt.setObjectName("infoBox")
-        fl = QVBoxLayout(flt)
-        fl.setContentsMargins(12, 9, 12, 9)
-        fl.setSpacing(6)
-        row1 = QHBoxLayout()
-        row1.setSpacing(8)
-        self.edt_rec_query = QLineEdit()
-        self.edt_rec_query.setPlaceholderText(T("搜索", "Search"))
-        self.edt_rec_query.setClearButtonEnabled(True)
-        row1.addWidget(self.edt_rec_query, 1)
-        self.cmb_rec_site = QComboBox()
-        self.cmb_rec_site.setMinimumWidth(120)
-        row1.addWidget(self.cmb_rec_site)
-        self.cmb_rec_kind = QComboBox()
-        self.cmb_rec_kind.addItem(T("全部类型", "All types"), "")
-        self.cmb_rec_kind.addItem(T("直播回看", "Live replay"), "live")
-        self.cmb_rec_kind.addItem(T("链接下载", "Link download"), "link")
-        self.cmb_rec_kind.addItem(T("网页 / 客户端", "Web / app"), "web")
-        row1.addWidget(self.cmb_rec_kind)
-        self.cmb_rec_status = QComboBox()
-        self.cmb_rec_status.addItem(T("全部状态", "All status"), "")
-        self.cmb_rec_status.addItem(T("已保存", "Saved"), "saved")
-        self.cmb_rec_status.addItem(T("失败", "Failed"), "failed")
-        self.cmb_rec_status.addItem(T("已跳过", "Skipped"), "skipped")
-        row1.addWidget(self.cmb_rec_status)
-        self.cmb_rec_days = QComboBox()
-        self.cmb_rec_days.addItem(T("全部时间", "All time"), 0)
-        self.cmb_rec_days.addItem(T("最近 1 天", "Last 24h"), 1)
-        self.cmb_rec_days.addItem(T("最近 7 天", "Last 7 days"), 7)
-        self.cmb_rec_days.addItem(T("最近 30 天", "Last 30 days"), 30)
-        row1.addWidget(self.cmb_rec_days)
-        row1.addWidget(self._btn(T("刷新", "Refresh"), self.refresh_records, kind="outline"))
-        self.btn_rec_clear = self._btn(T("清空记录", "Clear records"), self.clear_record_history, kind="outline")
-        row1.addWidget(self.btn_rec_clear)
-        fl.addLayout(row1)
-        row2 = QHBoxLayout()
-        row2.setSpacing(8)
-        row2.addStretch(1)
-        self.btn_rec_retry = self._btn(T("重试失败", "Retry failed"), self.retry_selected_records, kind="outline")
-        self.btn_rec_remove = self._btn(T("移除", "Remove"), self.remove_selected_records, kind="outline")
-        self.btn_rec_copy_url = self._btn(T("复制链接", "Copy links"), self.copy_selected_record_urls, kind="outline")
-        row2.addWidget(self.btn_rec_retry)
-        row2.addWidget(self.btn_rec_remove)
-        row2.addWidget(self.btn_rec_copy_url)
-        fl.addLayout(row2)
-        lay.addWidget(flt)
-
-        self._rec_controls = [self.edt_rec_query, self.cmb_rec_site, self.cmb_rec_kind,
-                              self.cmb_rec_status, self.cmb_rec_days, self.btn_rec_clear,
-                              self.btn_rec_retry, self.btn_rec_remove, self.btn_rec_copy_url]
-
-        split = QHBoxLayout()
-        split.setSpacing(10)
-        self.tree_rec = QTreeWidget()
-        self.tree_rec.setColumnCount(6)
-        self.tree_rec.setHeaderLabels([T("时间", "Time"), T("类型", "Type"), T("站点", "Site"),
-                                       T("标题", "Title"), T("大小", "Size"), T("状态", "Status")])
-        self.tree_rec.setRootIsDecorated(False)
-        self.tree_rec.setAlternatingRowColors(True)
-        self.tree_rec.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.tree_rec.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.tree_rec.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        hdr = self.tree_rec.header()
-        hdr.setSectionResizeMode(QHeaderView.Interactive)
-        hdr.setSectionResizeMode(3, QHeaderView.Stretch)
-        self.tree_rec.setColumnWidth(0, 105)
-        self.tree_rec.setColumnWidth(1, 82)
-        self.tree_rec.setColumnWidth(2, 82)
-        self.tree_rec.setColumnWidth(4, 72)
-        self.tree_rec.setColumnWidth(5, 58)
-        self.tree_rec.currentItemChanged.connect(lambda *a: self._on_record_selected())
-        self.tree_rec.itemDoubleClicked.connect(lambda *a: self.play_record_selected())
-        split.addWidget(self.tree_rec, 1)
-
-        pv = QFrame()
-        pv.setObjectName("infoBox")
-        pv.setMinimumWidth(300)
-        pv.setMaximumWidth(340)
-        pl = QVBoxLayout(pv)
-        pl.setContentsMargins(12, 10, 12, 10)
-        pl.setSpacing(6)
-        pt = QLabel(T("预览", "Preview"))
-        pt.setObjectName("secTitle")
-        pl.addWidget(pt)
-        self.lbl_rec_thumb = QLabel(T("选择记录预览", "Select a record"))
-        self.lbl_rec_thumb.setAlignment(Qt.AlignCenter)
-        self.lbl_rec_thumb.setFixedHeight(158)
-        self.lbl_rec_thumb.setStyleSheet(
-            "background:#eef1f5; border-radius:8px; color:#8b93a1; font-size:12px;")
-        self.lbl_rec_thumb.setWordWrap(True)
-        pl.addWidget(self.lbl_rec_thumb)
-        self.lbl_rec_title = QLabel("")
-        self.lbl_rec_title.setWordWrap(True)
-        self.lbl_rec_title.setStyleSheet("font-weight:700; color:#111827;")
-        pl.addWidget(self.lbl_rec_title)
-        self.lbl_rec_meta = QLabel("")
-        self.lbl_rec_meta.setObjectName("infoText")
-        self.lbl_rec_meta.setWordWrap(True)
-        self.lbl_rec_meta.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        pl.addWidget(self.lbl_rec_meta)
-        self.lbl_rec_path = QLabel("")
-        self.lbl_rec_path.setObjectName("hint")
-        self.lbl_rec_path.setWordWrap(True)
-        self.lbl_rec_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        pl.addWidget(self.lbl_rec_path)
-        self.lbl_rec_err = QLabel("")
-        self.lbl_rec_err.setWordWrap(True)
-        self.lbl_rec_err.setStyleSheet("color:#d97706; font-size:12px;")
-        self.lbl_rec_err.setVisible(False)
-        pl.addWidget(self.lbl_rec_err)
-        self.lbl_live_parts = QLabel(T("直播分段（双击播放）", "Live parts (double-click to play)"))
-        self.lbl_live_parts.setObjectName("hint")
-        self.lbl_live_parts.setVisible(False)
-        pl.addWidget(self.lbl_live_parts)
-        self.lst_live_parts = QListWidget()
-        self.lst_live_parts.setMaximumHeight(112)
-        self.lst_live_parts.setVisible(False)
-        self.lst_live_parts.itemDoubleClicked.connect(self._play_live_part_item)
-        pl.addWidget(self.lst_live_parts)
-        self.btn_rec_play = self._btn(T("播放视频", "Play video"), self.play_record_selected, kind="green", bold=True)
-        self.btn_rec_folder = self._btn(T("打开目录", "Open folder"), self.open_record_folder, kind="outline")
-        self.btn_rec_source = self._btn(T("打开来源页", "Open source"), self.open_record_source, kind="outline")
-        self.btn_rec_copy = self._btn(T("复制路径", "Copy path"), self.copy_record_path, kind="outline")
-        pl.addWidget(self.btn_rec_play)
-        br1 = QHBoxLayout()
-        br1.setSpacing(6)
-        br1.addWidget(self.btn_rec_folder)
-        br1.addWidget(self.btn_rec_source)
-        pl.addLayout(br1)
-        pl.addWidget(self.btn_rec_copy)
-        pl.addStretch(1)
-        split.addWidget(pv)
-        lay.addLayout(split, 1)
-
-        self.edt_rec_query.textChanged.connect(self._on_records_filter_changed)
-        self.cmb_rec_site.currentIndexChanged.connect(self._on_records_filter_changed)
-        self.cmb_rec_kind.currentIndexChanged.connect(self._on_records_filter_changed)
-        self.cmb_rec_status.currentIndexChanged.connect(self._on_records_filter_changed)
-        self.cmb_rec_days.currentIndexChanged.connect(self._on_records_filter_changed)
-        self._reset_record_preview()
-
-    def _on_tab_changed(self, idx):
-        try:
-            if self.tabs.currentWidget() is getattr(self, "page_records", None):
-                self.refresh_records()
-            elif self.tabs.currentWidget() is getattr(self, "page_tasks", None):
-                self.refresh_tasks()
-            elif self.tabs.currentWidget() is getattr(self, "page_schedules", None):
-                self._refresh_schedules_ui()
-        except Exception:
-            pass
-
-    def _record_key(self, rec):
-        if not isinstance(rec, dict):
-            return ""
-        return "%s|%s|%s" % (rec.get("file") or "", rec.get("ts") or "", rec.get("title") or "")
-
-    def _record_kind_text(self, rec):
-        grp = core.capture_kind_group(rec)
-        if grp == "live":
-            return T("直播回看", "Live")
-        if grp == "link":
-            return T("链接下载", "Link")
-        return T("网页/客户端", "Web/App")
-
-    def _record_status_text(self, rec):
-        st = str(rec.get("status") or "saved").lower()
-        if st in ("saved", "ok", "done", "success"):
-            return T("已保存", "Saved")
-        if st == "skipped":
-            return T("已跳过", "Skipped")
-        if st == "failed":
-            return T("失败", "Failed")
-        return st or T("已保存", "Saved")
-
-    def _on_records_filter_changed(self, *_a):
-        if getattr(self, "_rec_loading", False):
-            return
-        self.refresh_records()
-
-    def refresh_records(self):
-        if not hasattr(self, "tree_rec"):
-            return
-        enabled = core.feature_on(self.cfg, "capture_history")
-        self._rec_loading = True
-        try:
-            for w in getattr(self, "_rec_controls", []):
-                try:
-                    w.setEnabled(enabled)
-                except Exception:
-                    pass
-            if not enabled:
-                self._rec_records = []
-                self._rec_filtered = []
-                self._rec_all_by_key = {}
-                self.tree_rec.clear()
-                self.lbl_rec_stats.setText(T("识别记录已在「设置 → 功能开关」中关闭",
-                                             "Capture records are turned off in Settings → Feature switches"))
-                self._reset_record_preview()
-                return
-            sig_before = self._history_file_sig_now()
-            records = core.load_capture_records(limit=800)
-            self._rec_records = records
-            self._rec_all_by_key = {self._record_key(r): r for r in records}
-            # 站点下拉：保留当前选择，加入新出现的站点
-            cur_site = self.cmb_rec_site.currentData() or ""
-            sites = core.capture_record_sites(records)
-            self.cmb_rec_site.blockSignals(True)
-            try:
-                self.cmb_rec_site.clear()
-                self.cmb_rec_site.addItem(T("全部站点", "All sites"), "")
-                for s in sites:
-                    self.cmb_rec_site.addItem(s, s)
-                idx = self.cmb_rec_site.findData(cur_site)
-                self.cmb_rec_site.setCurrentIndex(idx if idx >= 0 else 0)
-            finally:
-                self.cmb_rec_site.blockSignals(False)
-            filtered = core.filter_capture_records(
-                records,
-                query=self.edt_rec_query.text(),
-                site=self.cmb_rec_site.currentData() or "",
-                kind=self.cmb_rec_kind.currentData() or "",
-                status=self.cmb_rec_status.currentData() or "",
-                days=int(self.cmb_rec_days.currentData() or 0),
-            )
-            self._rec_filtered = filtered
-            self.tree_rec.blockSignals(True)
-            self.tree_rec.clear()
-            restore_item = None
-            for rec in filtered:
-                key = self._record_key(rec)
-                item = QTreeWidgetItem([
-                    time.strftime("%m-%d %H:%M", time.localtime(rec.get("ts") or 0)) if rec.get("ts") else "-",
-                    self._record_kind_text(rec),
-                    rec.get("site") or "-",
-                    rec.get("title") or os.path.basename(rec.get("file") or "") or "-",
-                    fmt_size(rec.get("bytes") or 0) if rec.get("bytes") else "-",
-                    self._record_status_text(rec),
-                ])
-                item.setData(0, Qt.UserRole, key)
-                st = str(rec.get("status") or "saved").lower()
-                if st == "failed":
-                    item.setForeground(5, QColor("#d97706"))
-                elif st == "skipped":
-                    item.setForeground(5, QColor("#6b7280"))
-                else:
-                    item.setForeground(5, QColor("#00a870"))
-                try:
-                    item.setToolTip(3, (rec.get("title") or "") + "\n" + (rec.get("file") or rec.get("url") or ""))
-                except Exception:
-                    pass
-                self.tree_rec.addTopLevelItem(item)
-                if key == self._selected_record_key:
-                    restore_item = item
-            self.tree_rec.blockSignals(False)
-            n_all = len(filtered)
-            n_saved = sum(1 for r in filtered if str(r.get("status") or "saved") in ("saved", "ok", "done", "success"))
-            n_failed = sum(1 for r in filtered if str(r.get("status") or "") == "failed")
-            n_skip = sum(1 for r in filtered if str(r.get("status") or "") == "skipped")
-            self.lbl_rec_stats.setText(TF(
-                "显示 {n}/{total} 条  ·  已保存 {s}  ·  失败 {f}  ·  跳过 {k}",
-                "Showing {n}/{total}  ·  Saved {s}  ·  Failed {f}  ·  Skipped {k}",
-                n=n_all, total=len(records), s=n_saved, f=n_failed, k=n_skip))
-            self._rec_loading = False
-            if restore_item is not None or filtered:
-                pick = restore_item if restore_item is not None else self.tree_rec.topLevelItem(0)
-                self.tree_rec.blockSignals(True)
-                try:
-                    self.tree_rec.setCurrentItem(pick)
-                finally:
-                    self.tree_rec.blockSignals(False)
-                if restore_item is not None:
-                    self.tree_rec.scrollToItem(restore_item)
-                self._on_record_selected()
-            else:
-                self._selected_record_key = ""
-                self._reset_record_preview()
-            # 记录读取前快照；读取期间若有新写入，下一次轮询仍能发现并自动刷新
-            self._rec_file_sig = sig_before
-        finally:
-            self._rec_loading = False
-
-    def _reset_record_preview(self):
-        self._thumb_token = getattr(self, "_thumb_token", 0) + 1
-        self._thumb_request_path = ""
-        if not hasattr(self, "lbl_rec_thumb"):
-            return
-        self.lbl_rec_thumb.setPixmap(QPixmap())
-        self.lbl_rec_thumb.setText(T("选择一条记录查看预览", "Select a record to preview"))
-        self.lbl_rec_title.setText("")
-        self.lbl_rec_meta.setText("")
-        self.lbl_rec_path.setText("")
-        self.lbl_rec_err.setVisible(False)
-        self.lbl_rec_err.setText("")
-        self.lst_live_parts.clear()
-        self.lst_live_parts.setVisible(False)
-        self.lbl_live_parts.setVisible(False)
-        for b in (self.btn_rec_play, self.btn_rec_folder, self.btn_rec_source, self.btn_rec_copy):
-            try:
-                b.setEnabled(False)
-            except Exception:
-                pass
-
-    def _current_record(self):
-        try:
-            item = self.tree_rec.currentItem()
-        except Exception:
-            item = None
-        if item is None:
-            return None
-        key = item.data(0, Qt.UserRole)
-        return (getattr(self, "_rec_all_by_key", {}) or {}).get(key) or (getattr(self, "_rec_by_key", {}) or {}).get(key)
-
-    def _on_record_selected(self):
-        if getattr(self, "_rec_loading", False):
-            return
-        rec = self._current_record()
-        if rec is None:
-            self._selected_record_key = ""
-            self._reset_record_preview()
-            return
-        self._selected_record_key = self._record_key(rec)
-        self._show_record_preview(rec)
-
-    def _show_record_preview(self, rec):
-        if not rec:
-            self._reset_record_preview()
-            return
-        self._thumb_token += 1
-        token = self._thumb_token
-        fp = rec.get("file") or ""
-        exists = bool(fp and os.path.isfile(fp))
-        ts = rec.get("ts") or 0
-        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else "-"
-        st = self._record_status_text(rec)
-        meta_lines = [
-            TF("时间：{t}", "Time: {t}", t=when),
-            TF("类型：{k}   站点：{s}", "Type: {k}   Site: {s}",
-               k=self._record_kind_text(rec), s=rec.get("site") or "-"),
-            TF("大小：{z}   状态：{st}", "Size: {z}   Status: {st}",
-               z=fmt_size(rec.get("bytes") or 0) if rec.get("bytes") else "-", st=st),
-        ]
-        if rec.get("url"):
-            meta_lines.append(TF("来源：{u}", "Source: {u}", u=str(rec.get("url"))[:160]))
-        self.lbl_rec_title.setText(rec.get("title") or os.path.basename(fp) or rec.get("url") or T("（无标题）", "(Untitled)"))
-        self.lbl_rec_meta.setText("\n".join(meta_lines))
-        self.lbl_rec_path.setText(fp if fp else T("（无本地文件）", "(No local file)"))
-        err_text = str(rec.get("err") or rec.get("why") or "").strip()
-        if err_text:
-            self.lbl_rec_err.setText(TF("说明：{m}", "Details: {m}", m=err_text[:300]))
-            self.lbl_rec_err.setVisible(True)
-        else:
-            self.lbl_rec_err.setVisible(False)
-            self.lbl_rec_err.setText("")
-        # 直播回看：列出同场直播的所有分段
-        parts = core.live_replay_parts(rec, self._rec_records) if core.capture_kind_group(rec) == "live" else []
-        self.lst_live_parts.clear()
-        if parts:
-            for i, part in enumerate(parts, 1):
-                pfp = part.get("file") or ""
-                p_ok = bool(pfp and os.path.isfile(pfp))
-                txt = TF("第 {n} 段 · {z} · {name}", "Part {n} · {z} · {name}",
-                         n=i, z=fmt_size(part.get("bytes") or 0) if part.get("bytes") else "-",
-                         name=os.path.basename(pfp) or part.get("title") or "-")
-                if not p_ok:
-                    txt += T("（文件不存在）", " (missing)")
-                it = QListWidgetItem(txt)
-                it.setData(Qt.UserRole, part)
-                self.lst_live_parts.addItem(it)
-                if self._record_key(part) == self._record_key(rec):
-                    self.lst_live_parts.setCurrentItem(it)
-            self.lbl_live_parts.setVisible(True)
-            self.lst_live_parts.setVisible(True)
-        else:
-            self.lbl_live_parts.setVisible(False)
-            self.lst_live_parts.setVisible(False)
-        # 按钮状态
-        is_live = core.capture_kind_group(rec) == "live"
-        self.btn_rec_play.setText(T("回看直播片段", "Replay live part") if is_live else T("播放视频", "Play video"))
-        self.btn_rec_play.setEnabled(exists)
-        self.btn_rec_folder.setEnabled(exists)
-        self.btn_rec_copy.setEnabled(bool(fp or rec.get("url")))
-        self.btn_rec_source.setEnabled(str(rec.get("url") or "").lower().startswith(("http://", "https://")))
-        # 缩略图（后台抽取，避免卡界面）
-        self.lbl_rec_thumb.setPixmap(QPixmap())
-        if exists and fp.lower().endswith((".mp4", ".mov", ".mkv", ".flv", ".ts", ".webm", ".m4v", ".avi")):
-            self.lbl_rec_thumb.setText(T("正在生成预览图…", "Generating thumbnail…"))
-            self._thumb_request_path = fp
-
-            def worker(path=fp, tok=token):
-                out = ""
-                try:
-                    out = core.make_video_thumbnail(path)
-                except Exception:
-                    out = ""
-                try:
-                    self.bridge.sig.emit("record_thumb", {"token": tok, "path": out})
-                except Exception:
-                    pass
-
-            threading.Thread(target=worker, daemon=True, name="record-thumb").start()
-        else:
-            self.lbl_rec_thumb.setText(T("该记录没有可预览的本地视频文件", "No local video file to preview"))
-
-    def _on_record_thumb(self, data):
-        try:
-            if not isinstance(data, dict):
-                return
-            if int(data.get("token") or -1) != int(self._thumb_token):
-                return
-            path = str(data.get("path") or "")
-            if not path or not os.path.isfile(path):
-                self.lbl_rec_thumb.setPixmap(QPixmap())
-                self.lbl_rec_thumb.setText(T("暂无缩略图（缺少 ffmpeg 或视频无法解码）",
-                                             "No thumbnail (ffmpeg missing or video cannot be decoded)"))
-                return
-            pm = QPixmap(path)
-            if pm.isNull():
-                self.lbl_rec_thumb.setText(T("缩略图读取失败", "Could not read thumbnail"))
-                return
-            self.lbl_rec_thumb.setPixmap(pm.scaled(self.lbl_rec_thumb.width() - 8, self.lbl_rec_thumb.height() - 8,
-                                                   Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        except Exception:
-            pass
-
-    def play_record_selected(self, rec=None):
-        if rec is None:
-            rec = self._current_record()
-        if not rec:
-            return
-        fp = rec.get("file") or ""
-        if not fp or not os.path.isfile(fp):
-            QMessageBox.information(self, T("文件不存在", "File not found"),
-                                    T("这条记录没有可播放的本地视频文件（可能已被移动或删除）。",
-                                      "This record has no local video file to play (it may have been moved or deleted)."))
-            return
-        try:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(fp))
-        except Exception as e:
-            QMessageBox.warning(self, T("无法播放", "Could not play"), str(e))
-
-    def _play_live_part_item(self, item):
-        try:
-            if item is not None:
-                rec = item.data(Qt.UserRole)
-                if isinstance(rec, dict):
-                    self.play_record_selected(rec)
-        except Exception:
-            pass
-
-    def open_record_folder(self):
-        rec = self._current_record()
-        if not rec:
-            return
-        fp = rec.get("file") or ""
-        if not fp:
-            QMessageBox.information(self, T("没有文件", "No file"), T("这条记录没有本地文件路径。", "This record has no local file path."))
-            return
-        folder = fp if os.path.isdir(fp) else os.path.dirname(fp)
-        if not folder or not os.path.isdir(folder):
-            QMessageBox.information(self, T("文件夹不存在", "Folder not found"), T("保存该视频的文件夹不存在。", "The folder for this video does not exist."))
-            return
-        try:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
-        except Exception as e:
-            QMessageBox.warning(self, T("打不开文件夹", "Could not open folder"), str(e))
-
-    def copy_record_path(self):
-        rec = self._current_record()
-        if not rec:
-            return
-        text = rec.get("file") or rec.get("url") or ""
-        try:
-            QApplication.clipboard().setText(text)
-        except Exception:
-            pass
-
-    def open_record_source(self):
-        rec = self._current_record()
-        if not rec:
-            return
-        u = str(rec.get("url") or "").strip()
-        if not u.lower().startswith(("http://", "https://")):
-            return
-        try:
-            QDesktopServices.openUrl(QUrl(u))
-        except Exception as e:
-            QMessageBox.warning(self, T("打不开链接", "Could not open link"), str(e))
-
-    def clear_record_history(self):
-        if not core.feature_on(self.cfg, "capture_history"):
-            return
-        ans = QMessageBox.question(
-            self, T("清空识别记录", "Clear records"),
-            T("确定清空识别记录列表吗？只会删除记录列表，不会删除已保存的视频文件。",
-              "Clear the capture record list? Saved video files will not be deleted."),
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if ans != QMessageBox.Yes:
-            return
-        core.clear_download_history()
-        self._selected_record_key = ""
-        self.refresh_records()
-
-    def _selected_records(self):
-        out = []
-        try:
-            items = list(self.tree_rec.selectedItems())
-        except Exception:
-            items = []
-        seen = set()
-        for it in items:
-            key = it.data(0, Qt.UserRole)
-            if not key or key in seen:
-                continue
-            seen.add(key)
-            rec = (getattr(self, "_rec_all_by_key", {}) or {}).get(key)
-            if rec:
-                out.append(rec)
-        if not out:
-            cur = self._current_record()
-            if cur:
-                out.append(cur)
-        return out
-
-    def retry_selected_records(self):
-        recs = [r for r in self._selected_records() if str(r.get("status") or "").lower() == "failed"]
-        urls = []
-        for r in recs:
-            u = str(r.get("url") or "").strip()
-            if u.lower().startswith(("http://", "https://")) and u not in urls:
-                urls.append(u)
-        if not urls:
-            QMessageBox.information(self, T("没有可重试的记录", "Nothing to retry"),
-                                    T("请先选择状态为「失败」且带来源链接的记录。", "Select failed records that include a source URL first."))
-            return
-        added = self._enqueue_link_urls(urls)
-        if added:
-            self.tabs.setCurrentWidget(self.page_tasks)
-            self.set_msg(TF("已把 {n} 条失败记录重新加入下载队列。", "Re-queued {n} failed record(s).", n=added), ok=True)
-
-    def remove_selected_records(self):
-        recs = self._selected_records()
-        keys = [self._record_key(r) for r in recs if self._record_key(r)]
-        if not keys:
-            return
-        ans = QMessageBox.question(
-            self, T("移除所选记录", "Remove selected records"),
-            TF("确定从识别记录中移除所选的 {n} 条记录吗？只删除记录列表，不会删除已保存的视频文件。",
-               "Remove the {n} selected record(s) from the capture list? Saved video files will not be deleted.", n=len(keys)),
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if ans != QMessageBox.Yes:
-            return
-        removed = core.delete_capture_records(keys)
-        if removed < 0:
-            QMessageBox.warning(self, T("移除失败", "Remove failed"),
-                                T("记录文件正被占用或无权限写入，请稍后再试。", "The record file is busy or not writable; try again later."))
-            return
-        self._selected_record_key = ""
-        self.refresh_records()
-
-    def copy_selected_record_urls(self):
-        recs = self._selected_records()
-        urls = []
-        for r in recs:
-            u = str(r.get("url") or "").strip()
-            if u and u not in urls:
-                urls.append(u)
-        if not urls:
-            self.set_msg(T("所选记录没有可复制的链接。", "The selected record(s) have no URL to copy."), ok=False)
-            return
-        try:
-            QApplication.clipboard().setText("\n".join(urls))
-            self.set_msg(TF("已复制 {n} 条链接到剪贴板。", "Copied {n} link(s) to the clipboard.", n=len(urls)), ok=True)
-        except Exception:
-            pass
-
     # ================================================================== 功能介绍页
     def _build_info(self, page):
         outer = QVBoxLayout(page)
@@ -3625,8 +3494,8 @@ class MainWindow(QMainWindow):
                       T("回到首页点「开启自动保存」，然后正常播放视频即可；停止后软件恢复正常联网，不修改系统代理、不设置开机自启。",
                         "Click Start auto-save on the Home tab and play videos normally. Stopping restores normal networking; the system proxy and startup entries are never changed.")),
                      (T("查看结果", "View results"),
-                      T("首页列表显示已保存文件，双击可播放；「任务」查看下载/录制进度与控制；「记录」查看历史、失败原因和直播回看。",
-                        "The Home list shows saved files (double-click to play); Tasks shows progress and controls; History shows past records, errors and live replays.")),
+                      T("打开「下载记录」页：已保存视频、进行中任务、历史记录和失败原因都在一页，每条都标明下载方式（客户端自动保存/网页自动保存/链接下载/深度嗅探/直播录制/本地已保存），双击已保存文件即可播放。",
+                        "Open the Downloads tab: saved videos, active tasks, history and errors live on one page, each row labeled with how it was saved (app auto-save / web auto-save / link / deep sniff / live / local file); double-click a saved file to play.")),
                      (T("检查与日志", "Checks & log"),
                       T("首页点「检查与日志」查看运行环境、组件、证书、端口、网络、保存目录和实时日志；反馈问题时可复制日志内容。",
                         "Click Checks & Log on Home to inspect the runtime, components, certificate, port, network, save folders and live log; copy the log when reporting an issue.")),
@@ -3668,9 +3537,9 @@ class MainWindow(QMainWindow):
                      (T("桌面通知", "Desktop notifications"),
                       T("保存完成、直播开始/录制完成、保存失败时发送系统桌面通知；可在「功能开关 → 桌面通知」关闭。",
                         "Sends desktop notifications for save completion, live start/end and failures; controlled by the Notifications switch.")),
-                     (T("保存列表与双击播放", "Saved list & play"),
-                      T("首页统计已保存时长/数量和今天新增数量，显示保存位置；列表列出保存时间、标题和大小，双击文件用系统默认播放器打开。",
-                        "Home summarizes saved videos and today count, shows the save folder, and lists save time, title and size; double-click a row to open it in the default player.")),
+                     (T("统计与双击播放", "Stats & play"),
+                      T("「下载记录」顶部实时统计显示/总数、进行中、等待/暂挂、已保存和失败数量；列表列出时间、下载方式、状态、进度、站点、标题和大小，双击已保存文件用系统默认播放器打开。",
+                        "The Downloads header summarizes shown/total, active, waiting/paused, saved and failed counts; rows list time, method, status, progress, site, title and size; double-click a saved file to open it in the default player.")),
                  ]),
             _sec("网页视频与浏览器", "Web video & browsers",
                  "在「自动保存」页的「网页视频」栏管理：Edge/Chrome 网页视频抓取、站点适配与深度嗅探。",
@@ -3775,18 +3644,18 @@ class MainWindow(QMainWindow):
                         "HLS/DASH fragments download into a per-task temp folder, merge and verify, then atomically rename to one final video and clean temp fragments; the save folder is never cluttered.")),
                  ]),
             _sec("任务与队列", "Tasks & queue",
-                 "统一管理自动保存、深度嗅探和链接下载任务。",
-                 "Manage auto-save, deep-sniff and link download tasks in one place.",
+                 "在「下载记录」统一管理自动保存、深度嗅探、链接下载和直播任务。",
+                 "Manage auto-save, deep-sniff, link and live tasks together on the Downloads tab.",
                  [
                      (T("统一任务中心", "Unified task center"),
-                      T("「任务」页统一显示浏览器自动保存、页面深度嗅探和链接下载队列；可按关键词、站点、状态和来源筛选，查看进度与错误。",
-                        "The Tasks tab unifies browser auto-save, page deep-sniff and link queue tasks; filter by keyword, site, status and source and inspect progress/errors.")),
+                      T("「下载记录」页同时显示浏览器自动保存、页面深度嗅探、链接下载队列和直播录制任务；可按关键词、状态、下载方式、站点和最近天数筛选，查看进度与错误。",
+                        "The Downloads tab shows browser auto-save, page deep-sniff, link queue and live recording tasks together; filter by keyword, status, method, site and recent days, and inspect progress/errors.")),
                      (T("任务控制", "Task controls"),
-                      T("等待中的任务可暂停/继续；当前下载或录制任务只支持取消；失败任务可重试；可移除记录或用「打开目录」定位文件。",
-                        "Waiting tasks can be paused/resumed; the active download or recording can only be cancelled; failed tasks can be retried and records removed, with Open folder to locate files.")),
+                      T("等待中的任务可开始、暂挂、继续或取消；当前下载或录制任务可取消；失败、取消或跳过的任务可重试；可移除任务或历史记录，也可打开目录定位文件。",
+                        "Waiting tasks can be started, paused, resumed or cancelled; the active download or recording can be cancelled; failed, cancelled or skipped rows can be retried; remove tasks/records or open the folder to locate files.")),
                      (T("手动开始模式", "Manual start mode"),
-                      T("高级选项「识别后」设为「手动开始」时，新识别到的浏览器/深度嗅探资源先停在「等待开始」，不会自动占用带宽；点「开始所选」才下载。",
-                        "When After detection is Start manually, new browser/deep-sniff candidates wait as Waiting instead of using bandwidth; click Start selected to download.")),
+                      T("高级选项「识别后」设为「手动开始」时，新识别到的浏览器/深度嗅探资源在「下载记录」中先显示为「等待中」，不会自动占用带宽；选中后点「开始所选」才下载，链接下载队列不受影响。",
+                        "When After detection is Start manually, new browser/deep-sniff candidates wait as Waiting in Downloads instead of using bandwidth; select them and click Start selected to download, while the link queue is unaffected.")),
                      (T("全局限速", "Global rate limit"),
                       T("「后处理与自动化 → 限速 / 并发」设置全局下载限速（KB/s，0 为不限速），对所有新任务生效。",
                         "Rate / concurrency in Post-processing & automation sets a global download rate limit in KB/s (0 = unlimited) for new tasks.")),
@@ -3803,31 +3672,37 @@ class MainWindow(QMainWindow):
                       T("直链大文件在普通模式下可使用多连接 Range 分片下载；安全模式固定单连接，关闭「多连接下载」开关也会退回单连接。",
                         "Large direct files can use multi-connection HTTP Range downloads in Normal mode; Safe mode and switching Range download off fall back to single connection.")),
                  ]),
-            _sec("记录与直播回看", "History & live replay",
-                 "保存/失败/跳过记录、筛选预览、批量操作和直播分段回看。",
-                 "Saved/failed/skipped records, filtering, previews, batch actions and live replay.",
+            _sec("下载记录与直播回看", "Downloads & live replay",
+                 "任务、历史、已保存视频和保存日志都在「下载记录」一页；支持筛选、预览、批量操作和直播分段回看。",
+                 "Tasks, history, saved files and logs all live on the Downloads tab, with filters, previews, batch actions and live replay.",
                  [
-                     (T("识别记录", "Capture history"),
-                      T("保存成功、失败和跳过的视频都会写入「记录」页，显示时间、站点、标题、类型、状态、大小和路径；可在功能开关中关闭。",
-                        "Saved, failed and skipped videos are recorded on the History tab with time, site, title, type, status, size and path; can be disabled in switches.")),
+                     (T("统一下载记录", "Unified downloads"),
+                      T("「下载记录」把任务、下载历史、保存目录里的已保存视频和自动保存日志合并成一页，同一个文件只显示一行；客户端自动保存、网页自动保存、链接下载、深度嗅探、直播录制和本地已保存视频都会出现在这里。",
+                        "The Downloads tab merges tasks, download history, saved videos in save folders and auto-save logs into one list, one row per file; app auto-save, web auto-save, link downloads, deep sniff, live recordings and local files all appear here.")),
+                     (T("下载方式说明", "How it was saved"),
+                      T("每条记录标明下载方式：客户端自动保存、网页自动保存、链接下载、深度嗅探、直播录制、本地已保存；选中记录后右侧会显示该方式的获取方法。",
+                        "Every row shows how it was saved: app auto-save, web auto-save, link download, deep sniff, live recording or local file; selecting it shows how to obtain videos that way in the details pane.")),
                      (T("筛选与搜索", "Filter & search"),
-                      T("按关键词、站点、类型（网页/直播/链接）、状态（已保存/失败/已跳过）和最近 1/3/7/30 天过滤，状态栏显示数量和失败/跳过统计。",
-                        "Filter by keyword, site, type (web/live/link), status (saved/failed/skipped) and recent 1/3/7/30 days; the status line summarizes counts and failures/skips.")),
+                      T("按关键词、状态（进行中/等待/已保存/失败/已取消）、下载方式、站点和最近 1/3/7/30 天过滤；顶部统计实时显示当前结果与总数。",
+                        "Filter by keyword, status (active/waiting/saved/failed/cancelled), save method, site and recent 1/3/7/30 days; the header summarizes shown vs total in real time.")),
                      (T("预览与详情", "Preview & details"),
-                      T("选中一条记录查看缩略图、标题、来源链接、文件路径、大小和失败原因；直播记录按分段列出。",
-                        "Select a record to see its thumbnail, title, source URL, file path, size and failure reason; live records list segments.")),
+                      T("选中一条记录，右侧显示缩略图、下载方式说明、站点、标题、大小、文件路径、失败原因和直播分段；可播放、打开目录、打开来源或复制路径。",
+                        "Select a row to see its thumbnail, method note, site, title, size, file path, error reason and live segments on the right; play it, open its folder/source or copy the path.")),
                      (T("多选批量操作", "Multi-select actions"),
-                      T("按住 Ctrl/Shift 多选记录：一键重试失败记录、批量移除记录或复制链接；移除记录不会删除已保存的视频文件。",
-                        "Use Ctrl/Shift to multi-select: retry failed records, remove records or copy links. Removing records never deletes saved video files.")),
+                      T("按住 Ctrl/Shift 多选：开始、暂挂、继续、取消、重试、移除或复制链接；移除只删任务/历史记录，不删视频文件；纯本地文件不允许移除，请到目录中管理。",
+                        "Use Ctrl/Shift to multi-select: start, pause, resume, cancel, retry, remove or copy links; removing deletes tasks/history only, never video files; local-only files cannot be removed—manage them in the folder.")),
+                     (T("保存日志", "Save log"),
+                      T("在「下载记录」底部勾选「显示保存日志」即可查看自动保存、浏览器和任务实时日志；不勾选时折叠隐藏，不占用列表空间。",
+                        "Tick Show save log at the bottom of Downloads to view live auto-save, browser and task logs; hidden by default to save space.")),
                      (T("直播分段回看", "Live replay"),
-                      T("直播录制按分段列在记录中，双击分段即可回看；「后处理与自动化 → 直播 → 下播后回看」可切换回看兜底行为。",
-                        "Live recordings are listed by segment and double-click plays them; Post-processing & automation → Live → Replay after stream toggles replay fallback.")),
+                      T("直播录制按分段列在同一条直播记录下，点击分段即可回看；「后处理与自动化 → 直播 → 下播后回看」可切换回看兜底行为。",
+                        "Live recordings list their segments under the same Downloads row; click a segment to replay it; Post-processing & automation → Live → Replay after stream toggles replay fallback.")),
                      (T("直播合并", "Live merge"),
                       T("开启「分段自动合并」后，分段时间录制结束时会自动封装/合并为完整文件；关闭则保留每段文件。",
                         "With Auto-merge segments on, segmented recordings are muxed into one file after the stream; when off each part is kept.")),
                      (T("清空与导出", "Clear & export"),
-                      T("「导出 CSV…」把任务/记录导出为带 UTF-8 BOM 的表格；清空记录只删除历史档案，不删除视频文件。",
-                        "Export CSV writes tasks/records to a UTF-8 BOM spreadsheet; clearing history removes records only, not video files.")),
+                      T("「清空」删除已完成/失败/取消任务和下载历史，不删除视频文件，已保存的视频仍以「本地已保存」保留；「导出 CSV…」把当前筛选结果导出为带 UTF-8 BOM 的表格。",
+                        "Clear removes finished/failed/cancelled tasks and download history without deleting video files; saved videos stay as Local file rows. Export CSV writes the current filtered view to a UTF-8 BOM spreadsheet.")),
                  ]),
             _sec("画质、格式与命名", "Quality, format & naming",
                  "画质上限、编码、自定义格式、命名与保存位置。",
@@ -3933,11 +3808,11 @@ class MainWindow(QMainWindow):
                       T("「后处理与自动化 → 直播 → 记录弹幕/聊天」在录制直播时同步保存弹幕或聊天内容。",
                         "Post-processing & automation → Live → Record live chat saves danmaku/chat alongside the live recording.")),
                      (T("下播后回看", "Replay after stream"),
-                      T("直播结束后若主录制失败，可回看/普通下载兜底（受「下播后回看」开关控制）；直播分段也会列在记录页。",
-                        "If the main recording fails after the stream ends, replay/regular download fallback is used when enabled; segments are also listed in History.")),
+                      T("直播结束后若主录制失败，可回看/普通下载兜底（受「下播后回看」开关控制）；直播分段会列在「下载记录」页的直播记录下。",
+                        "If the main recording fails after the stream ends, replay/regular download fallback is used when enabled; segments are also listed under the live row on the Downloads tab.")),
                      (T("直播与自动保存/监控的关系", "Live & auto-save/monitor"),
-                      T("直播录制在后台线程运行，不影响其他视频保存；开播监控使用同一套录制时长与分段设置，录制结果进入任务、记录和桌面通知。",
-                        "Live recording runs in a background thread without blocking other saves; the monitor shares duration/segment settings and results go to Tasks, History and notifications.")),
+                      T("直播录制在后台线程运行，不影响其他视频保存；开播监控使用同一套录制时长与分段设置，录制结果进入「下载记录」任务和桌面通知。",
+                        "Live recording runs in a background thread without blocking other saves; the monitor shares duration/segment settings and results go to Downloads tasks and notifications.")),
                  ]),
             _sec("高级选项", "Advanced options",
                  "设置页「高级选项」中的每一项含义（受「高级功能」总开关控制）。",
@@ -3983,8 +3858,8 @@ class MainWindow(QMainWindow):
                       T("内置 POC 站点包括西瓜、爱奇艺、腾讯视频、优酷、芒果TV、央视频、France24、腾讯新闻、小红书、微博；追加域名使用 *.domain 子域匹配，!host 排除内置站点，保存后下次页面加载生效。",
                         "Built-in POC hosts include ixigua, iQiyi, Tencent Video, Youku, Mango TV, Yangshipin, France24, Tencent News, Xiaohongshu and Weibo; added hosts use *.domain subdomain matching and !host excludes a built-in site, applying on the next page load.")),
                      (T("识别后", "After detection"),
-                      T("自动下载：新识别资源直接入队；手动开始：先停在任务中心「等待开始」，链接下载队列不受影响；保存后对新识别立即生效。",
-                        "Auto downloads new candidates directly; Start manually parks new browser/deep-sniff candidates as Waiting (link queue unaffected); applies to new detections after saving.")),
+                      T("自动下载：新识别资源直接入队；手动开始：先在「下载记录」显示为「等待中」，链接下载队列不受影响；保存后对新识别立即生效。",
+                        "Auto downloads new candidates directly; Start manually parks new browser/deep-sniff candidates as Waiting in Downloads (link queue unaffected); applies to new detections after saving.")),
                      (T("资源过滤", "Resource filter"),
                       T("允许/屏蔽后缀、MIME 片段、最小/最大 MB、URL 包含/排除正则；只过滤浏览器自动保存/深度嗅探之后新发现的候选，大小未知时不按大小拦截。",
                         "Allowed/blocked extensions, MIME fragments, min/max MB and URL include/exclude regex; only filters new browser/deep-sniff candidates and unknown sizes are not blocked.")),
@@ -4057,8 +3932,8 @@ class MainWindow(QMainWindow):
                       T("「导入链接…」读取 .csv/.txt/.url 清单并导入链接队列，可容错无表头 CSV/BOM/坏行并导出标准 CSV。",
                         "Import links reads .csv/.txt/.url lists into the queue, tolerating headerless CSV/BOM/bad rows and exporting standard CSV.")),
                      (T("导出记录 CSV", "Export records CSV"),
-                      T("把任务/识别记录导出为 UTF-8 BOM 的 CSV，可用 Excel 直接打开；不包含 Cookie 等敏感信息。",
-                        "Exports task/history records as UTF-8 BOM CSV for Excel without cookies or other secrets.")),
+                      T("把任务和下载记录导出为 UTF-8 BOM 的 CSV，可用 Excel 直接打开；不包含 Cookie 等敏感信息。",
+                        "Exports tasks and download history as UTF-8 BOM CSV for Excel without cookies or other secrets.")),
                      (T("自动续跑失败任务", "Auto-resume failed tasks"),
                       T("启动时按设定次数重试上次失败任务（0-10 次，默认 3），可配合目录监控与定时任务做长期无人值守。",
                         "Retries previous failed tasks on startup up to a limit (0-10, default 3), useful with watched folders and schedules for unattended runs.")),
@@ -5261,7 +5136,10 @@ class MainWindow(QMainWindow):
         self._update_auto_label()
         self._update_bili_label()
         self._apply_snapshot(core.snapshot(self.cfg), initial=True)
-        self.refresh_saved()
+        try:
+            self.refresh_downloads(force=True)
+        except Exception:
+            pass
         self._last_log_size = -1
         self.refresh_log(force=True)
         try:
@@ -5894,7 +5772,7 @@ class MainWindow(QMainWindow):
         self.set_msg(TF("已从清单导入 {n} 条链接并加入队列", "{n} link(s) imported and queued", n=len(urls)), ok=True)
 
     def export_records_dialog(self):
-        """v5.1.0：导出任务中心历史记录为 CSV。"""
+        """v5.1.0：导出「下载记录」任务历史为 CSV。"""
         import automation as auto
         import task_store
         f, _ = QFileDialog.getSaveFileName(self, T("导出任务记录 CSV", "Export task records CSV"),
@@ -6135,9 +6013,8 @@ class MainWindow(QMainWindow):
             self.lbl_set_msg.setText(TF("✔ 设置已保存（{t}）", "✔ Settings saved ({t})", t=time.strftime("%H:%M:%S")))
         self._update_browser_labels()
         self.lbl_dl_dir.setText(TF("保存到：{p}", "Save to: {p}", p=self.cfg['link_dir']))
-        self.refresh_saved()
         try:
-            self.refresh_records()
+            self.refresh_downloads(force=True)
         except Exception:
             pass
 
@@ -6342,15 +6219,8 @@ class MainWindow(QMainWindow):
             lines = [T("（暂无记录）", "(No records yet)")]
         text = "\n".join(lines[-120:])
         self._last_log_text = text
-        b_lines = []
-        for ev in evs:
-            if str(ev.get("event") or "").startswith("browser-"):
-                s = core.translate_event(ev)
-                if s:
-                    b_lines.append(s)
-        b_text = ("\n".join(b_lines[-100:]) if b_lines else
+        b_text = ("\n".join(lines[-100:]) if lines and not (len(lines) == 1 and lines[0] == T("（暂无记录）", "(No records yet)")) else
                   T("（暂无记录）", "(No records yet)"))
-        self._last_browser_log_text = b_text
         if hasattr(self, "txt_browser_log") and self.txt_browser_log.toPlainText() != b_text:
             sb = self.txt_browser_log.verticalScrollBar()
             self.txt_browser_log.setPlainText(b_text)
@@ -6382,7 +6252,7 @@ class MainWindow(QMainWindow):
     def on_ui_event(self, kind, data):
         try:
             if kind == "record_thumb":
-                self._on_record_thumb(data)
+                self._on_hub_thumb(data)
                 return
             if kind == "busy_log":
                 if get_language() == "zh":
@@ -6426,9 +6296,8 @@ class MainWindow(QMainWindow):
                         self.spn_port.setValue(int(self.cfg.get("port", 8080)))
                 except Exception:
                     pass
-                self.refresh_saved()
                 try:
-                    self.refresh_records()
+                    self.refresh_downloads(force=True)
                 except Exception:
                     pass
                 if not ok and not quiet:
@@ -6630,13 +6499,6 @@ class MainWindow(QMainWindow):
         finally:
             self._large_confirm_busy = False
 
-    def _history_file_sig_now(self):
-        try:
-            st = os.stat(core.HISTORY_FILE)
-            return (st.st_mtime_ns, st.st_size)
-        except Exception:
-            return (0, 0)
-
     # ================================================================== 桌面通知（v4.7.0）
     def _ensure_tray(self):
         if self._tray is not None:
@@ -6765,24 +6627,10 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         try:
-            items = core.list_saved_videos(self.cfg["save_dir"], 1)
-            sig = (len(items), items[0]["mtime"] if items else 0, items[0]["name"] if items else "")
-            if sig != self._saved_sig:
-                self._saved_sig = sig
-                self.refresh_saved()
-        except Exception:
-            pass
-        try:
-            # 停留在「识别记录」页时，后台有新记录写入就自动刷新（不打断当前筛选）
-            if (hasattr(self, "tabs") and self.tabs.currentWidget() is getattr(self, "page_records", None)
-                    and core.feature_on(self.cfg, "capture_history")):
-                cur_sig = self._history_file_sig_now()
-                if cur_sig != getattr(self, "_rec_file_sig", None):
-                    self.refresh_records()
-            if (hasattr(self, "tabs") and self.tabs.currentWidget() is getattr(self, "page_tasks", None)
-                    and self._task_store_enabled()):
-                if self._task_file_sig_now() != getattr(self, "_task_file_sig", None):
-                    self.refresh_tasks()
+            # 停留在「下载记录」页时，任务/历史/保存目录/日志有变化就自动刷新（不打断当前筛选）
+            if (hasattr(self, "tabs") and self.tabs.currentWidget() is getattr(self, "page_downloads", None)):
+                if self._hub_sig_now() != getattr(self, "_hub_sig", None):
+                    self.refresh_downloads()
         except Exception:
             pass
 
@@ -6849,7 +6697,7 @@ class MainWindow(QMainWindow):
             core.begin_shutdown()
         except Exception:
             pass
-        # 先清空等待中的链接队列，避免当前任务取消后又自动开始下一条；并把这些任务在任务中心标记为已取消
+        # 先清空等待中的链接队列，避免当前任务取消后又自动开始下一条；并把这些任务在「下载记录」标记为已取消
         try:
             _now_close = time.time()
             for it in list(getattr(self, "_link_queue", []) or []):
@@ -6937,7 +6785,7 @@ def run_smoke(win):
             win.tabs.setCurrentIndex(i)
             QApplication.processEvents()
         win.tabs.setCurrentIndex(0)
-        win.refresh_saved()
+        win.refresh_downloads(force=True)
         win.refresh_log(force=True)
         win.open_diag()
         QApplication.processEvents()
