@@ -620,6 +620,11 @@
 | Douyin_TikTok_Download_API | Apache-2.0 | 直接移植 `douyin_sm3.py`、`douyin_abogus.py`、`douyin_websign.py`、`tiktok_sign.py`；基于其 `tokens.py`/`params.py`/`parser.py` 重写标准库版 `douyin_web.py`；抖音视频/直播接口与海外 TikTok 签名详情/直播接口 |
 | DouyinLiveRecorder | MIT | 虎牙直播 `profileRoom` multiLine 排序方案、抖音直播清晰度映射；v4.3.0 海外 11 个直播处理器；v4.4.0 剩余全部直播平台（含 Bigo/PandaTV/WinkTV/FlexTV/PopkonTV/LiveMe/FACEIT/YY/淘宝/京东/百度直播等）及 JS 签名的纯 Python 重写 |
 | lux | MIT | 快手、好看视频提取器；v4.3.0 海外 14 个视频解析器；v4.4.0 剩余全部提取器（Eporner/XVideos/StreamTape/PH/UDN/Zing MP3/pixivision/半次元/极客时间/虎扑/糖豆/秒拍/新片场/喜马拉雅/音悦台 + B站/AcFun/微博/小红书等二级兜底） |
+| media-parser | MIT | v5.3.0 移植 `src/media_parsers/` 全部 49 个中文平台解析器与支持模块（`src/media_parser_bridge.py` 为独立桥接层） |
+| N_m3u8DL-RE | MIT | 便携 runtime 内置官方 win-x64 `N_m3u8DL-RE.exe` v0.6.0-beta（未修改），HLS/DASH/直播第二下载引擎 |
+| quickjs-ng | MIT | 便携 runtime 内置官方 `qjs.exe` v0.18.0（未修改），yt-dlp 的 JS 挑战运行时 |
+| yt-dlp-ejs | Unlicense（内置 meriyah ISC / astring MIT） | PyPI 原包 `yt-dlp-ejs==0.9.0`，yt-dlp 的 YouTube JS 挑战脚本 |
+| mini-racer | ISC | PyPI 原包 `mini-racer==0.12.4`，为 media-parser 的 JS 签名脚本提供执行环境 |
 
 **功能启发（非代码出处，仅功能方向参考，未复制源代码）**
 
@@ -631,6 +636,16 @@
 | BBDown | MIT | B站清晰度/通道切换方向、音轨/字幕语言选择方向 |
 
 > 猫抓（xifangczy/cat-catch）仅作为本项目的功能启发项目列出，**不是本项目的代码出处或代码来源**；本项目未移植、复制或改写其源代码。
+
+### 运行时组件许可声明
+
+完整逐项清单见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)「运行时组件许可总览」与 `licenses/` 目录。
+
+- **PySide6-Essentials 6.12.1 / Shiboken6 / Qt 6**：**LGPL-3.0**（PySide6 为 LGPLv3 / GPLv3 双许可，本项目按 LGPLv3 使用），内嵌于主程序提供 GUI，未修改；许可全文见 `licenses/LGPL-3.0.txt`，Qt 源码：<https://download.qt.io/official_releases/qt/>。
+- **Python 3.13 运行时**（PSF-2.0）、**OpenSSL 3**（Apache-2.0）、**libffi**（MIT）、**SQLite**（Public Domain）、**Microsoft VC++ Runtime**、**PyInstaller 引导器**（GPL-2.0 附 PyInstaller 打包例外，不传染主程序）。
+- **mitmproxy 12.3.2**（MIT）及其依赖中的 LGPL 组件：**mitmproxy-windows**（LGPL-3.0-or-later，WinDivert 双许可）、**pydivert**（LGPL-3.0-or-later，按 LGPL 使用）、**urwid**（LGPL-2.1-only）、**ldap3**（LGPL-3.0），均以未修改的官方发行包独立分发。
+- 便携 runtime 共 **59 个 PyPI 包**（另含 certifi MPL-2.0、publicsuffix2 MIT+MPL-2.0、cryptography、Flask、Jinja2、tornado、psutil、yt-dlp、yt-dlp-ejs、mini-racer 等），逐个版本、许可与包内许可文本位置见 `THIRD_PARTY_NOTICES.md`。
+- **ffmpeg**：本项目**不随仓库或安装包分发 ffmpeg 二进制**，由用户自行获取（<https://ffmpeg.org/download.html>；Windows 构建可用 <https://www.gyan.dev/ffmpeg/builds/> 或 <https://github.com/BtbN/FFmpeg-Builds/releases>）并自行遵守所选构建的许可（GPL/LGPL 等）；本软件仅通过命令行调用用户自备的 ffmpeg，不构成再分发。
 
 ### 贡献与许可
 
@@ -1158,6 +1173,11 @@ The primary engine is yt-dlp. The list is split into **code sources** and **func
 | Douyin_TikTok_Download_API | Apache-2.0 | Direct ports: `douyin_sm3.py`, `douyin_abogus.py`, `douyin_websign.py`, `tiktok_sign.py`; stdlib rewrite of `douyin_web.py` based on its `tokens.py`/`params.py`/`parser.py`; Douyin video/live APIs and overseas TikTok signed detail/live APIs |
 | DouyinLiveRecorder | MIT | Huya `profileRoom` multiLine sorting, Douyin live quality mapping; v4.3.0 11 overseas live handlers; v4.4.0 all remaining live platforms (Bigo/PandaTV/WinkTV/FlexTV/PopkonTV/LiveMe/FACEIT/YY/Taobao/JD/Baidu Live etc.) with pure-Python JS signature rewrites |
 | lux | MIT | Kuaishou and Haokan extractors; v4.3.0 14 overseas video parsers; v4.4.0 all remaining extractors (Eporner/XVideos/StreamTape/PH/UDN/Zing MP3/pixivision/Bcy/Geekbang/Hupu/Tangdou/Miaopai/Xinpianchang/Ximalaya/YinYuetai + secondary fallbacks for Bilibili/AcFun/Weibo/Xiaohongshu etc.) |
+| media-parser | MIT | v5.3.0 port of all 49 Chinese-platform parsers and support modules in `src/media_parsers/` (with an independent bridge in `src/media_parser_bridge.py`) |
+| N_m3u8DL-RE | MIT | Official win-x64 `N_m3u8DL-RE.exe` v0.6.0-beta bundled unmodified in portable runtime; second download engine for HLS/DASH/live |
+| quickjs-ng | MIT | Official `qjs.exe` v0.18.0 bundled unmodified in portable runtime; JS runtime for yt-dlp challenges |
+| yt-dlp-ejs | Unlicense (bundled meriyah ISC / astring MIT) | Upstream PyPI `yt-dlp-ejs==0.9.0` for yt-dlp's YouTube JS challenge |
+| mini-racer | ISC | Upstream PyPI `mini-racer==0.12.4`; JS runtime for media-parser signing scripts |
 
 **Functional inspiration (not code sources; feature direction only, no source code copied)**
 
@@ -1169,6 +1189,16 @@ The primary engine is yt-dlp. The list is split into **code sources** and **func
 | BBDown | MIT | Bilibili quality/channel switching direction, audio/subtitle language selection direction |
 
 > cat-catch (xifangczy/cat-catch) is listed here only as functional inspiration. It is **not a code source or code attribution for this project**, and none of its source code was ported, copied or adapted.
+
+### Runtime Component License Notices
+
+Full item-by-item list: [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) ("运行时组件许可总览") and the `licenses/` directory.
+
+- **PySide6-Essentials 6.12.1 / Shiboken6 / Qt 6**: **LGPL-3.0** (PySide6 is dual-licensed LGPLv3 / GPLv3; this project uses it under LGPLv3), embedded in the main executable for the GUI, unmodified. License text: `licenses/LGPL-3.0.txt`; Qt sources: <https://download.qt.io/official_releases/qt/>.
+- **Python 3.13 runtime** (PSF-2.0), **OpenSSL 3** (Apache-2.0), **libffi** (MIT), **SQLite** (Public Domain), **Microsoft VC++ Runtime**, **PyInstaller bootloader** (GPL-2.0 with the PyInstaller exception; does not affect the main program).
+- **mitmproxy 12.3.2** (MIT) and its LGPL dependencies: **mitmproxy-windows** (LGPL-3.0-or-later, WinDivert dual license), **pydivert** (LGPL-3.0-or-later, used under LGPL), **urwid** (LGPL-2.1-only), **ldap3** (LGPL-3.0) — all distributed as unmodified upstream packages.
+- The portable runtime ships **59 PyPI packages** in total (also certifi MPL-2.0, publicsuffix2 MIT+MPL-2.0, cryptography, Flask, Jinja2, tornado, psutil, yt-dlp, yt-dlp-ejs, mini-racer, etc.); versions, licenses and in-package license paths are listed in `THIRD_PARTY_NOTICES.md`.
+- **ffmpeg**: this project **does not distribute ffmpeg binaries** in the repository or installers; users obtain ffmpeg themselves (<https://ffmpeg.org/download.html>; Windows builds: <https://www.gyan.dev/ffmpeg/builds/> or <https://github.com/BtbN/FFmpeg-Builds/releases>) and comply with the license of the build they choose (GPL/LGPL). This software only invokes the user-supplied ffmpeg via command line and does not redistribute it.
 
 ### Contributing and License
 
