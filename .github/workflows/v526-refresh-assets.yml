@@ -1,0 +1,42 @@
+name: v5.2.6 refresh release assets
+on:
+  push:
+    branches: [main]
+    paths:
+      - '_v526_assets_refresh_trigger'
+permissions:
+  contents: write
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Refresh release assets with new README
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REPO='666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian'
+          curl -fL --retry 5 --retry-delay 3 --connect-timeout 30 --max-time 600 -o /tmp/Video-Cache-Grabber-v5.2.6-Portable.zip 'https://aka.doubaocdn.com/s/Me3fyGq2ZU'
+          echo 'c48b10cc71cf81421191b91f5f7f84f1682a63a755bc159ec7a3e1000d46bf5f  /tmp/Video-Cache-Grabber-v5.2.6-Portable.zip' | sha256sum -c -
+          curl -fL --retry 5 --retry-delay 3 --connect-timeout 30 --max-time 300 -o /tmp/video-cache-grabber-v5.2.6-source.zip 'https://aka.doubaocdn.com/s/N18MqHGfL0'
+          echo '56ddbbb06a50df6e35b1b581209008a6d30cdb9044872a43a542b4949332cf0e  /tmp/video-cache-grabber-v5.2.6-source.zip' | sha256sum -c -
+          for name in "Video-Cache-Grabber-v5.2.6-Portable.zip" "video-cache-grabber-v5.2.6-source.zip"; do
+            ASSET_ID=$(gh api "repos/$REPO/releases/tags/v5.2.6" --jq ".assets[] | select(.name==\"$name\") | .id")
+            if [ -n "$ASSET_ID" ]; then
+              gh api -X DELETE "repos/$REPO/releases/assets/$ASSET_ID"
+            fi
+          done
+          gh release upload v5.2.6 /tmp/Video-Cache-Grabber-v5.2.6-Portable.zip /tmp/video-cache-grabber-v5.2.6-source.zip --repo "$REPO" --clobber
+          gh api "repos/$REPO/releases/tags/v5.2.6" --jq '{tag: .tag_name, assets: [.assets[] | {name, size}]}'
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          rm -f _v526_assets_refresh_trigger .github/workflows/v526-refresh-assets.yml
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m 'chore: clean v5.2.6 asset refresh trigger'
+            git push origin HEAD:main
+          fi
+          echo V526_ASSETS_REFRESH_OK
