@@ -1,0 +1,64 @@
+name: Apply queue feedback fixes
+
+on:
+  push:
+    paths:
+      - ".github/workflows/apply_queue_feedback_fix.yml"
+      - "scripts/queue_fix_trigger.txt"
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Download updated douyin_helper.py
+        run: |
+          python - <<'PY'
+          import urllib.request
+          url = "https://aka.doubaocdn.com/s/VFkHS5gSTB"
+          data = urllib.request.urlopen(url, timeout=180).read()
+          if len(data) < 400000:
+              raise SystemExit("download too small: %d" % len(data))
+          open("src/douyin_helper.py", "wb").write(data.replace(b"\r\n", b"\n"))
+          print("downloaded bytes:", len(data))
+          PY
+      - name: Validate updated source
+        run: |
+          python -m py_compile src/douyin_helper.py
+          python - <<'PY'
+          import ast
+          src = open("src/douyin_helper.py", encoding="utf-8").read()
+          tree = ast.parse(src)
+          cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MainWindow")
+          methods = {n.name: ast.get_source_segment(src, n) for n in cls.body if isinstance(n, ast.FunctionDef)}
+          assert "def _link_pump_if_ready(self):" in methods
+          assert "def _link_find_duplicate(self, key):" in methods
+          assert "_link_pump_if_ready()" in methods["on_toggle_queue_pause"]
+          assert 'fb_group == "cancelled"' in methods["_hub_row_view"]
+          assert "pump=False" in methods["_auto_tick"] and "watch_urls" in methods["_auto_tick"]
+          for node in cls.body:
+              if isinstance(node, ast.FunctionDef) and node.name == "_hub_task_is_live":
+                  assert any(isinstance(d, ast.Name) and d.id == "staticmethod" for d in node.decorator_list), "staticmethod missing"
+          print("static validation OK")
+          PY
+      - name: Commit changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src/douyin_helper.py
+          git commit -m "fix: queue pause/resume immediate execution, left-row feedback and paused duplicate recovery"
+          git push
+      - name: Clean temporary workflow
+        run: |
+          git pull --rebase
+          git rm -f .github/workflows/apply_queue_feedback_fix.yml scripts/queue_fix_trigger.txt
+          git commit -m "chore: remove temporary queue fix workflow"
+          git push
