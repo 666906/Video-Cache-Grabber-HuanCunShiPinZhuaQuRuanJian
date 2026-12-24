@@ -209,51 +209,70 @@ def _resolve_host(host, port):
     return out
 
 
-def url_error(url, allow_private=False, strict_dns=True):
-    """返回错误字符串；空串表示允许。strict_dns=True 时解析失败按失败关闭处理。"""
+def validate_target(url, allow_private=False, strict_dns=True):
+    """校验目标 URL 并返回 ``(error, info)``。
+
+    info 包含 ``scheme``、``host``、``port`` 以及本次校验解析出的 ``ips``（公网 IP 列表）。
+    严格出站代理（yt-dlp 等子进程）使用同一份解析结果直接连接固定 IP，避免
+    “校验后重新解析被 DNS 重绑定到内网”的 TOCTOU 窗口；解析结果仍会写入当前
+    上下文固定表供 urllib/urllib3 使用。空 error 表示允许。
+    """
+    info = {"scheme": "", "host": "", "port": 0, "ips": []}
     raw = str(url or "").strip()
     if not raw or any(ord(ch) < 0x20 for ch in raw):
-        return "invalid url"
+        return "invalid url", info
     try:
         p = urllib.parse.urlsplit(raw)
     except Exception:
-        return "invalid url"
-    if p.scheme.lower() not in ("http", "https") or not p.netloc:
-        return "invalid url"
+        return "invalid url", info
+    scheme = p.scheme.lower()
+    if scheme not in ("http", "https") or not p.netloc:
+        return "invalid url", info
     try:
         port = p.port
     except Exception:
-        return "invalid url"
+        return "invalid url", info
     host = _strip_host(p.hostname)
     if not host:
-        return "invalid url"
+        return "invalid url", info
+    if not port:
+        port = 443 if scheme == "https" else 80
+    info.update({"scheme": scheme, "host": host, "port": int(port)})
     if host in _LOCAL_NAMES or host.endswith(_BLOCKED_SUFFIXES):
         if not allow_private:
-            return "url target is not allowed (local/private host)"
-        return ""
+            return "url target is not allowed (local/private host)", info
+        return "", info
     if allow_private:
-        return ""
+        return "", info
     # IP 字面量（含 IPv6 / IPv4-mapped）
     try:
         ip = ipaddress.ip_address(host.split("%", 1)[0])
         if _ip_blocked(ip):
-            return "url target is not allowed (private/loopback address)"
-        return ""
+            return "url target is not allowed (private/loopback address)", info
+        info["ips"] = [str(ip)]
+        return "", info
     except ValueError:
         pass
     # 域名：必须成功解析且所有地址都是公网地址
-    addrs = _resolve_host(host, port or (443 if p.scheme.lower() == "https" else 80))
+    addrs = _resolve_host(host, port)
     if addrs is None:
         if strict_dns:
-            return "url target could not be resolved"
-        return ""
+            return "url target could not be resolved", info
+        return "", info
     if not addrs:
-        return "url target could not be resolved" if strict_dns else ""
+        return ("url target could not be resolved" if strict_dns else ""), info
     for ip in addrs:
         if _ip_blocked(ip):
-            return "url target is not allowed (resolves to private/loopback address)"
-    _remember_pins(host, port or (443 if p.scheme.lower() == "https" else 80), addrs)
-    return ""
+            return "url target is not allowed (resolves to private/loopback address)", info
+    _remember_pins(host, port, addrs)
+    info["ips"] = [str(ip) for ip in addrs]
+    return "", info
+
+
+def url_error(url, allow_private=False, strict_dns=True):
+    """返回错误字符串；空串表示允许。strict_dns=True 时解析失败按失败关闭处理。"""
+    err, _info = validate_target(url, allow_private=allow_private, strict_dns=strict_dns)
+    return err
 
 
 def assert_url_allowed(url, allow_private_override=None, strict_dns=None):

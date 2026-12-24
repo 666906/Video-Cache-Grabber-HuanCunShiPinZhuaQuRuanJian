@@ -32,6 +32,7 @@ import urllib.parse
 import ipaddress
 
 import proxy_policy
+import ssrf_guard
 
 
 def _redact_upstream(value):
@@ -184,11 +185,12 @@ def _relay(a, b, initial_a_to_b=b"", initial_b_to_a=b"", idle_timeout=_RELAY_IDL
            close_on_any_eof=False):
     """双向转发 TCP/TLS 字节；正确处理非阻塞 SSLSocket 的 WantRead/WantWrite。
 
-    F-08：TLS 记录不完整/重协商时非阻塞 SSLSocket.recv() 可能抛 SSLWantWriteError，
-    send() 可能抛 SSLWantReadError，两者都只是“暂时不能继续”而不是断流。本实现：
+    F-08 / P1-02 / P3-01：
       · 任一方向遇到 WantRead/WantWrite 时只登记重试意图，不关闭隧道；
-      · 发送遇到 SSLWantRead 时继续监听可读事件并在下次可读时重试发送；
-      · 接收遇到 SSLWantWrite 时监听可写事件并重试接收；
+      · 背压按“写入目标”方向检查：读源 socket s 前检查 pending[peers[s]] 剩余空间，
+        且单次 recv 不超过剩余空间，避免慢客户端时源端继续读取导致内存越过上限；
+      · 写路径遇到 SSLWantReadError 时把 socket 记入 want_read，并暂时移出写监听，
+        等可读事件（TLS 控制数据/重协商数据到达）再重试发送，避免可写事件空转；
       · 待写缓冲未清空前延迟对端 SHUT_WR，避免客户端提前收到 FIN 丢响应。
     """
     try:
@@ -205,6 +207,7 @@ def _relay(a, b, initial_a_to_b=b"", initial_b_to_a=b"", idle_timeout=_RELAY_IDL
     pending = {a: bytearray(), b: bytearray()}
     deferred_shutdown = set()
     force_write = set()   # recv 遇到 SSLWantWriteError：需要可写事件重试 recv
+    want_read = set()     # send 遇到 SSLWantReadError：需要可读事件重试 send
     _MAX_PENDING = 4 * 1024 * 1024
 
     def _shutdown_write(sock):
@@ -230,6 +233,7 @@ def _relay(a, b, initial_a_to_b=b"", initial_b_to_a=b"", idle_timeout=_RELAY_IDL
         if close_on_any_eof:
             return False
         force_write.discard(s)
+        want_read.discard(s)
         eof.add(s)
         if pending[peer]:
             deferred_shutdown.add(peer)
@@ -237,13 +241,22 @@ def _relay(a, b, initial_a_to_b=b"", initial_b_to_a=b"", idle_timeout=_RELAY_IDL
             _shutdown_write(peer)
         return True
 
+    def _room_for(s):
+        peer = peers.get(s)
+        if peer is None:
+            return 0
+        return _MAX_PENDING - len(pending[peer])
+
     def _do_read(s):
         """返回 True 表示可继续循环；False 表示应结束整个 relay。"""
         peer = peers.get(s)
         if peer is None or s in eof:
             return True
+        room = _room_for(s)
+        if room <= 0:
+            return True
         try:
-            data = s.recv(65536)
+            data = s.recv(min(65536, room))
         except (ssl.SSLWantReadError, BlockingIOError, InterruptedError):
             return True
         except ssl.SSLWantWriteError:
@@ -266,19 +279,24 @@ def _relay(a, b, initial_a_to_b=b"", initial_b_to_a=b"", idle_timeout=_RELAY_IDL
         """返回 True 表示可继续循环；False 表示应结束整个 relay。"""
         buf = pending.get(s)
         if not buf:
+            want_read.discard(s)
             _flush_shutdown(s)
             return True
         try:
             sent = s.send(bytes(buf))
-        except (ssl.SSLWantWriteError, BlockingIOError, InterruptedError):
-            return True
         except ssl.SSLWantReadError:
-            # 发送需要先读取 TLS 控制数据；s 会被放入 read_list，下次可读时重试
+            # P3-01：发送需要先读取 TLS 控制数据，登记 want_read 并在可读事件后重试；
+            # 写监听中临时移除该 socket，避免“可写但 SSL 需要读”造成空转。
+            want_read.add(s)
+            return True
+        except (ssl.SSLWantWriteError, BlockingIOError, InterruptedError):
+            want_read.discard(s)
             return True
         except OSError:
             return False
         if sent <= 0:
             return False
+        want_read.discard(s)
         del buf[:sent]
         if not buf:
             _flush_shutdown(s)
@@ -298,9 +316,16 @@ def _relay(a, b, initial_a_to_b=b"", initial_b_to_a=b"", idle_timeout=_RELAY_IDL
         if eof and not any(pending.values()):
             if all(s in eof for s in peers):
                 return
-        read_list = [s for s in peers
-                     if s not in eof and (not pending[s] or len(pending[s]) < _MAX_PENDING)]
-        write_list = [s for s in peers if pending[s] or s in force_write]
+        read_list = []
+        write_list = []
+        for s in peers:
+            can_read = (s not in eof and _room_for(s) > 0)
+            # 目标缓冲未满才读源端；want_read 的 socket 即使目标已满也要监听可读，
+            # 以便 TLS 控制数据到达后继续发送其待写缓冲。
+            if can_read or (s in want_read and s not in eof):
+                read_list.append(s)
+            if (pending[s] or s in force_write) and s not in want_read:
+                write_list.append(s)
         if not read_list and not write_list:
             return
         try:
@@ -313,7 +338,7 @@ def _relay(a, b, initial_a_to_b=b"", initial_b_to_a=b"", idle_timeout=_RELAY_IDL
             # 发送曾遇 SSLWantRead：可读事件同时用来重试待写缓冲
             if pending[s] and not _do_write(s):
                 return
-            if s not in eof:
+            if s not in eof and _room_for(s) > 0:
                 if not _attempt_read(s):
                     return
         for s in writable:
@@ -321,14 +346,13 @@ def _relay(a, b, initial_a_to_b=b"", initial_b_to_a=b"", idle_timeout=_RELAY_IDL
                 force_write.discard(s)
                 if s not in eof and not _attempt_read(s):
                     return
-            if pending[s] and not _do_write(s):
+            if pending[s] and s not in want_read and not _do_write(s):
                 return
         for s in list(peers):
             if s in eof:
                 _flush_shutdown(peers[s])
         if all(s in eof for s in peers) and not any(pending.values()):
             return
-
 
 class _RouterServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
@@ -352,10 +376,15 @@ class ProxyRouter:
     """
 
     def __init__(self, upstream_url, classifier, host="127.0.0.1", port=0,
-                 fallback_direct=False):
+                 fallback_direct=False, strict_ssrf=False, allow_private=False):
         self.upstream = _parse_upstream(upstream_url) if str(upstream_url or "").strip() else None
         self.classifier = classifier
         self.fallback_direct = bool(fallback_direct)
+        # P1-03：给 yt-dlp 等子进程使用的严格出口代理。开启后每个 CONNECT/HTTP 目标
+        # 都先做 SSRF 校验并固定解析出的公网 IP，直连与上游隧道都只连固定 IP，
+        # 子进程自己跟随的每次重定向/变体/分片请求也都会重新经过这里。
+        self.strict_ssrf = bool(strict_ssrf)
+        self.allow_private = bool(allow_private)
         self._direct_hosts = {}
         self._direct_lock = threading.Lock()
         self._route_lock = threading.Lock()
@@ -500,6 +529,27 @@ class ProxyRouter:
                 raise
         return sock
 
+    def strict_validate(self, target_url):
+        """严格模式下校验目标并返回 (err, info)；非严格模式返回 ("", {})。"""
+        if not self.strict_ssrf:
+            return "", {}
+        return ssrf_guard.validate_target(target_url, allow_private=self.allow_private,
+                                          strict_dns=True)
+
+    def _connect_pinned(self, ips, port, timeout=_IO_TIMEOUT):
+        """只连接校验阶段固定的 IP 列表，绝不重新做 DNS 解析（防 DNS 重绑定）。"""
+        last_err = None
+        for ip in ips or ():
+            try:
+                sock = socket.create_connection((str(ip), int(port)), timeout=timeout)
+                sock.settimeout(None)
+                return sock
+            except OSError as e:
+                last_err = e
+        if last_err is not None:
+            raise last_err
+        raise OSError("no pinned address available")
+
     def open_upstream_tunnel(self, target_host, target_port):
         """打开到目标的隧道：http/https 上游返回连到上游的 TCP/TLS；socks5 上游完成握手后返回。"""
         up = self.upstream
@@ -613,15 +663,31 @@ class _RouterHandler(socketserver.BaseRequestHandler):
             self._send_error(400, "Bad CONNECT target")
             return
         router = self.server.router
+        strict_ips = None
+        if router.strict_ssrf:
+            authority = ("[%s]:%d" % (host, int(port))
+                         if ":" in host and not host.startswith("[") else ("%s:%d" % (host, int(port))))
+            err, info = router.strict_validate("https://%s/" % authority)
+            if err:
+                router._note_route("upstream_error", "strict SSRF blocked: %s" % err)
+                self._send_error(403, "Forbidden: " + err)
+                return
+            strict_ips = list(info.get("ips") or [])
+            if not strict_ips:
+                self._send_error(403, "Forbidden: target has no resolved address")
+                return
         if router.should_use_upstream(host):
-            self._connect_via_upstream(client, host, int(port), rest)
+            self._connect_via_upstream(client, host, int(port), rest, strict_ips=strict_ips)
         else:
             router._note_route("direct")
-            self._connect_direct(client, host, int(port), rest)
+            self._connect_direct(client, host, int(port), rest, strict_ips=strict_ips)
 
-    def _connect_direct(self, client, host, port, rest, remember=False):
+    def _connect_direct(self, client, host, port, rest, remember=False, strict_ips=None):
         try:
-            out = self.server.router._connect(host, port)
+            if strict_ips is not None:
+                out = self.server.router._connect_pinned(strict_ips, port)
+            else:
+                out = self.server.router._connect(host, port)
         except Exception:
             self._send_error(502, "Bad Gateway")
             return False
@@ -639,16 +705,19 @@ class _RouterHandler(socketserver.BaseRequestHandler):
             except Exception:
                 pass
 
-    def _connect_via_upstream(self, client, host, port, rest):
+    def _connect_via_upstream(self, client, host, port, rest, strict_ips=None):
         router = self.server.router
         up = router.upstream
+        # P1-03：严格模式下把已校验的固定公网 IP 交给上游隧道，避免上游再次解析域名
+        # 时被 DNS 重绑定到本机/私网。
+        connect_host = str(strict_ips[0]) if strict_ips else host
         if up["scheme"] in ("socks5", "socks5h"):
             try:
-                out = router.open_upstream_tunnel(host, port)
+                out = router.open_upstream_tunnel(connect_host, port)
             except Exception:
                 if router.fallback_direct:
                     router._note_route("fallback_direct")
-                    self._connect_direct(client, host, port, rest, remember=True)
+                    self._connect_direct(client, host, port, rest, remember=True, strict_ips=strict_ips)
                     return
                 router._note_route("upstream_error", "SOCKS5 upstream unreachable")
                 self._send_error(502, "Upstream proxy unreachable")
@@ -665,7 +734,7 @@ class _RouterHandler(socketserver.BaseRequestHandler):
                 except Exception:
                     pass
             return
-        authority = ("[%s]:%d" % (host, port)) if ":" in host and not host.startswith("[") else ("%s:%d" % (host, port))
+        authority = ("[%s]:%d" % (connect_host, port)) if ":" in connect_host and not connect_host.startswith("[") else ("%s:%d" % (connect_host, port))
         lines = [
             "CONNECT %s HTTP/1.1" % authority,
             "Host: %s" % authority,
@@ -679,7 +748,7 @@ class _RouterHandler(socketserver.BaseRequestHandler):
         except Exception:
             if router.fallback_direct:
                 router._note_route("fallback_direct")
-                self._connect_direct(client, host, port, rest, remember=True)
+                self._connect_direct(client, host, port, rest, remember=True, strict_ips=strict_ips)
                 return
             router._note_route("upstream_error", "upstream proxy unreachable")
             self._send_error(502, "Upstream proxy unreachable")
@@ -695,7 +764,7 @@ class _RouterHandler(socketserver.BaseRequestHandler):
                         pass
                     out = None
                     router._note_route("fallback_direct")
-                    self._connect_direct(client, host, port, rest, remember=True)
+                    self._connect_direct(client, host, port, rest, remember=True, strict_ips=strict_ips)
                     return
                 router._note_route("upstream_error", "upstream proxy closed connection")
                 self._send_error(502, "Upstream proxy closed connection")
@@ -751,6 +820,21 @@ class _RouterHandler(socketserver.BaseRequestHandler):
             # 上游代理接收 absolute-form；HTTPS 目标必须先经 CONNECT 建立隧道（见 _handle_connect）
             self._send_error(400, "Use CONNECT for HTTPS targets")
             return
+        strict_ips = None
+        if router.strict_ssrf:
+            if url is not None:
+                _val_target = target
+            else:
+                _val_target = "http://%s:%d%s" % (host, int(port), path)
+            err, info = router.strict_validate(_val_target)
+            if err:
+                router._note_route("upstream_error", "strict SSRF blocked: %s" % err)
+                self._send_error(403, "Forbidden: " + err)
+                return
+            strict_ips = list(info.get("ips") or [])
+            if not strict_ips:
+                self._send_error(403, "Forbidden: target has no resolved address")
+                return
         use_up = router.should_use_upstream(host)
         up = router.upstream if use_up else None
         if use_up and not up:
@@ -764,15 +848,29 @@ class _RouterHandler(socketserver.BaseRequestHandler):
         out_head = None
         if use_up:
             is_socks = up["scheme"] in ("socks5", "socks5h")
+            _pin_host = str(strict_ips[0]) if strict_ips else host
             try:
                 if is_socks:
-                    out = router.open_upstream_tunnel(host, int(port))
+                    out = router.open_upstream_tunnel(_pin_host, int(port))
                     first = "%s %s %s" % (method, path, version)
-                    out_head = _rebuild_head(first, headers, extra_headers=conn_hdr,
+                    _extra = list(conn_hdr)
+                    if not _header_get(headers, "Host"):
+                        _extra.append(("Host", host if int(port) in (80, 443) else ("%s:%d" % (host, int(port)))))
+                    out_head = _rebuild_head(first, headers, extra_headers=_extra,
                                              drop=("Proxy-Connection", "Connection", "Proxy-Authorization"))
                 else:
-                    first = "%s %s %s" % (method, target if "://" in target else ("http://%s:%d%s" % (host, port, path)), version)
+                    if strict_ips:
+                        # 严格模式：absolute-form 目标使用固定 IP，原 Host 头保持不变
+                        _auth = ("[%s]:%d" % (_pin_host, int(port))
+                                 if ":" in _pin_host and not _pin_host.startswith("[")
+                                 else ("%s:%d" % (_pin_host, int(port))))
+                        _up_target = "%s://%s%s" % (scheme, _auth, path)
+                    else:
+                        _up_target = target if "://" in target else ("http://%s:%d%s" % (host, port, path))
+                    first = "%s %s %s" % (method, _up_target, version)
                     extra = [("Proxy-Connection", "close" if not is_upgrade else "keep-alive")] + conn_hdr
+                    if not _header_get(headers, "Host"):
+                        extra.append(("Host", host if int(port) in (80, 443) else ("%s:%d" % (host, int(port)))))
                     if up.get("auth"):
                         extra.append(("Proxy-Authorization", up["auth"]))
                     out_head = _rebuild_head(first, headers, extra_headers=extra,
@@ -799,7 +897,10 @@ class _RouterHandler(socketserver.BaseRequestHandler):
             out_head = _rebuild_head(first, headers, extra_headers=conn_hdr,
                                      drop=("Proxy-Connection", "Connection", "Proxy-Authorization"))
             try:
-                out = router._connect(host, int(port))
+                if strict_ips is not None:
+                    out = router._connect_pinned(strict_ips, int(port))
+                else:
+                    out = router._connect(host, int(port))
             except Exception as e:
                 router._note_route("upstream_error", "direct connect failed: %s" % (e,))
                 self._send_error(502, "Bad Gateway")
@@ -818,8 +919,9 @@ class _RouterHandler(socketserver.BaseRequestHandler):
 
 
 def start_proxy_router(upstream_url, classifier, host="127.0.0.1", port=0,
-                       fallback_direct=False):
+                       fallback_direct=False, strict_ssrf=False, allow_private=False):
     """启动本地分流代理并返回 ProxyRouter 实例（已开始监听）。"""
     router = ProxyRouter(upstream_url, classifier, host=host, port=port,
-                         fallback_direct=fallback_direct)
+                         fallback_direct=fallback_direct, strict_ssrf=strict_ssrf,
+                         allow_private=allow_private)
     return router.start()

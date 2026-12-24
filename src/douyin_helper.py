@@ -2238,6 +2238,8 @@ class MainWindow(QMainWindow):
                             "cancel": threading.Event(), "proc_holder": {},
                             "site": host, "priority": "normal",
                         }
+                        if t.get("ssrf_strict"):
+                            _pi["ssrf_strict"] = True
                         if mi:
                             _pi["media_item"] = mi
                         self._link_paused[tid_old] = _pi
@@ -2367,21 +2369,25 @@ class MainWindow(QMainWindow):
             due = []
             if self.cfg.get("schedule_enabled", True):
                 try:
-                    due = auto.collect_due_schedules() or []
                     import ssrf_guard as _ssrf
-                    kept_due = []
+
+                    def _schedule_validator(s):
+                        # P2-01/P1-03：按计划自身 ssrf_strict 选择严格/本机策略，
+                        # 并在 collect_due_schedules 消费计划（写 last_run/禁用）之前校验；
+                        # 被拒绝的严格计划不会被误消耗。
+                        _u = str((s or {}).get("url") or "")
+                        _strict = bool((s or {}).get("ssrf_strict"))
+                        return _ssrf.url_error(_u, allow_private=not _strict,
+                                               strict_dns=_strict) or ""
+
+                    due = auto.collect_due_schedules(validator=_schedule_validator) or []
                     for s in due:
-                        _u = s.get("url") or ""
-                        _strict = bool(s.get("ssrf_strict"))
-                        # M1：API/MCP 写入的计划（ssrf_strict）执行前仍按不可信 URL 严格校验；
-                        # 桌面用户手工添加的计划保留原有本地/内网流媒体设计，不拦 localhost。
-                        if _ssrf.url_error(_u, allow_private=not _strict, strict_dns=_strict):
+                        _u = str((s or {}).get("url") or "")
+                        if not _u:
                             continue
-                        kept_due.append(s)
                         new_urls.append(_u)
-                        if _strict:
+                        if s.get("ssrf_strict"):
                             strict_by_url[_u] = True
-                    due = kept_due
                 except Exception:
                     due = []
             if due and hasattr(self, "tree_schedules"):
@@ -2436,6 +2442,8 @@ class MainWindow(QMainWindow):
                 job = {"url": u, "task_hint": t}
                 if mi:
                     job["media_item"] = mi
+                if t.get("ssrf_strict"):
+                    job["ssrf_strict"] = True
                 jobs.append(job)
             if jobs:
                 try:
@@ -2513,6 +2521,7 @@ class MainWindow(QMainWindow):
             urls = []
             prio = {}
             hints = {}
+            strict_by_url = {}
             for j in jobs:
                 u = str(j.get("url") or "").strip()
                 if not u:
@@ -2527,10 +2536,13 @@ class MainWindow(QMainWindow):
                     hints[u] = j.get("task_hint")
                 elif hints_by_key.get(k):
                     hints[u] = hints_by_key.get(k)
-            if pump and not prio and not hints:
+                if j.get("ssrf_strict"):
+                    strict_by_url[u] = True
+            if pump and not prio and not hints and not strict_by_url:
                 # 与旧调用保持一致（仅传 URL），兼容既有的轻量测试桩/包装
                 return self._enqueue_link_urls(urls)
-            return self._enqueue_link_urls(urls, pump=pump, priority_by_url=prio, task_hints=hints)
+            return self._enqueue_link_urls(urls, pump=pump, priority_by_url=prio,
+                                           task_hints=hints, strict_by_url=strict_by_url)
         return self._enqueue_link_jobs(jobs, pump=pump, priority_by_key=priority_by_key,
                                        hints_by_key=hints_by_key)
 
@@ -2560,7 +2572,8 @@ class MainWindow(QMainWindow):
                     if _ssrf.url_error(_mi0.get("url"), allow_private=not _strict, strict_dns=_strict):
                         continue
             except Exception:
-                pass
+                # P1-03：校验异常一律按失败关闭，绝不继续排队未验证链接。
+                continue
             mi = self._link_item_media(raw)
             key = self._link_queue_key(u, mi)
             if not key or key in seen_in_call:
@@ -2620,6 +2633,8 @@ class MainWindow(QMainWindow):
                 fields["media_sel"] = json.dumps(mi, ensure_ascii=False, separators=(",", ":"))
             if rid:
                 fields["run_id"] = rid
+            if _strict:
+                fields["ssrf_strict"] = True
             self._task_upsert_safe(tid, **fields)
             added += 1
             try:
@@ -2657,8 +2672,10 @@ class MainWindow(QMainWindow):
             if not _reject and isinstance(_mi_chk, dict) and _mi_chk.get("url"):
                 _reject = _ssrf.url_error(_mi_chk.get("url"), allow_private=not _strict,
                                           strict_dns=_strict)
-        except Exception:
-            _reject = ""
+        except Exception as e:
+            # P1-03：校验过程异常必须按失败关闭，禁止继续执行未验证链接。
+            _strict = bool(item.get("ssrf_strict"))
+            _reject = "url validation error: " + type(e).__name__
         try:
             self._sync_persist_queue(remove_key=self._link_queue_key(item))
         except Exception:
@@ -2711,23 +2728,32 @@ class MainWindow(QMainWindow):
         _selection = dict(_mi) if _mi else None
 
         def worker():
-            try:
+            def _run_download():
                 if _selection:
-                    ok, msg, path = core.run_media_list_item(
+                    return core.run_media_list_item(
                         url, _selection, cfg_snapshot,
                         on_line=lambda s: self.bridge.sig.emit("dl_line", (job, s)),
                         on_progress=lambda p: self.bridge.sig.emit("dl_progress", (job, p)),
                         cancel_event=self.dl_cancel,
                         proc_holder=self.dl_proc_holder,
                     )
+                return core.run_link_download(
+                    url, cfg_snapshot,
+                    on_line=lambda s: self.bridge.sig.emit("dl_line", (job, s)),
+                    on_progress=lambda p: self.bridge.sig.emit("dl_progress", (job, p)),
+                    cancel_event=self.dl_cancel,
+                    proc_holder=self.dl_proc_holder,
+                )
+
+            try:
+                # P1-03：持久化严格计划/队列进入执行线程后重新建立严格 SSRF 作用域，
+                # 让 SafeStreamGateway 记录 strict 策略并启用 DNS pin；子进程代理也据此启用。
+                if _strict:
+                    import ssrf_guard as _ssrf
+                    with _ssrf.scope(allow_private=False):
+                        ok, msg, path = _run_download()
                 else:
-                    ok, msg, path = core.run_link_download(
-                        url, cfg_snapshot,
-                        on_line=lambda s: self.bridge.sig.emit("dl_line", (job, s)),
-                        on_progress=lambda p: self.bridge.sig.emit("dl_progress", (job, p)),
-                        cancel_event=self.dl_cancel,
-                        proc_holder=self.dl_proc_holder,
-                    )
+                    ok, msg, path = _run_download()
                 self.bridge.sig.emit("dl_done", (job, ok, msg, path))
             except Exception as e:
                 self.bridge.sig.emit("dl_done", (job, False, f"{type(e).__name__}: {e}", ""))

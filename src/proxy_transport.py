@@ -18,6 +18,8 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import contextlib
+import contextvars
 import http.client
 import threading
 import urllib.parse
@@ -29,14 +31,77 @@ import ssrf_guard
 SUPPORTED_PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
 _ALIAS_SCHEMES = {"socks": "socks5"}
 
-# R5：进程级桥缓存有界 LRU，避免长驻 GUI 反复切换代理/轮换密码不断累积线程与端口。
-_BRIDGES = OrderedDict()
+# R5 / P2-02：进程级桥缓存有界 LRU，避免长驻 GUI 反复切换代理/轮换密码不断累积线程与端口。
+# 关键约束：
+#   · 引用计数按“桥实例（id(router)）”统计，不按规范化代理 key 统计；同一 key 新建桥不会
+#     覆盖旧退休桥的释放逻辑；
+#   · LRU 淘汰只允许淘汰 引用=0 且 active_connections()=0 的桥；还有活跃连接时跳过本次
+#     淘汰（允许暂时超过上限），避免切换/并发布局把正在传输的隧道关闭；
+#   · 仍被引用但需要让位的桥按实例放入 _RETIRED_BRIDGES，等最后一个 release 且没有活跃
+#     连接后再关闭；close_idle_bridges 也会回收已无引用的退休桥。
+_BRIDGES = OrderedDict()          # canon -> (router, url)
 _BRIDGES_LOCK = threading.Lock()
 _BRIDGES_MAX = 8
-# R5：被淘汰出 LRU 但仍被活跃调用方（例如正在运行的网关/下载）持有的桥延迟到释放后关闭，
-# 避免轮换代理时把正在传输的隧道一脚踢断；引用计数为 0 的旧桥仍立即关闭。
-_BRIDGE_REFS = {}
-_RETIRED_BRIDGES = {}
+_BRIDGE_REFS = {}                 # id(router) -> refcount
+_RETIRED_BRIDGES = OrderedDict()  # id(router) -> (router, url)
+_STRICT_EGRESS_URL = contextvars.ContextVar("vcg_strict_egress_url", default="")
+
+
+def _router_refs(router):
+    return int(_BRIDGE_REFS.get(id(router)) or 0)
+
+
+def _inc_router_ref(router):
+    rid = id(router)
+    _BRIDGE_REFS[rid] = int(_BRIDGE_REFS.get(rid) or 0) + 1
+
+
+def _router_active(router):
+    try:
+        return int(router.active_connections() or 0) > 0
+    except Exception:
+        return False
+
+
+def _trim_bridges_locked(protect_key=None):
+    """在持有 _BRIDGES_LOCK 时裁剪 LRU；返回需要在锁外 close 的 entry 列表。
+
+    len 超过上限时：
+      · 引用计数 > 0 的桥可从活跃表移入退休表（不关闭，等最后一个 release）；
+      · 引用=0 且 active_connections=0 的桥可立即移出关闭；
+      · 引用=0 但仍有活跃连接的桥必须跳过，绝不淘汰；找不到可淘汰项时保留超额。
+    """
+    to_close = []
+    while len(_BRIDGES) > _BRIDGES_MAX:
+        chosen_key = None
+        chosen_kind = ""
+        for key, entry in list(_BRIDGES.items()):
+            if protect_key is not None and key == protect_key:
+                continue
+            router = entry[0]
+            if _router_refs(router) > 0:
+                chosen_key, chosen_kind = key, "retire"
+                break
+            if not _router_active(router):
+                chosen_key, chosen_kind = key, "close"
+                break
+        if chosen_key is None:
+            break
+        entry = _BRIDGES.pop(chosen_key)
+        if chosen_kind == "retire":
+            _RETIRED_BRIDGES[id(entry[0])] = entry
+        else:
+            to_close.append(entry)
+    # 顺手回收已无引用且无活跃连接的退休桥（按实例管理，避免 key 覆盖导致泄漏）
+    for rid, entry in list(_RETIRED_BRIDGES.items()):
+        router = entry[0]
+        if _router_refs(router) > 0:
+            continue
+        if _router_active(router):
+            continue
+        _RETIRED_BRIDGES.pop(rid, None)
+        to_close.append(entry)
+    return to_close
 
 
 def _redact_proxy(proxy):
@@ -98,50 +163,38 @@ def upstream_http_proxy_url(proxy):
 
 
 def _ensure_bridge(canon, acquire=False):
-    """获取或创建 canon 对应的本地桥；acquire=True 时同时增加引用计数。"""
+    """获取或创建 canon 对应的本地桥；acquire=True 时同时增加该桥实例的引用计数。"""
     with _BRIDGES_LOCK:
         entry = _BRIDGES.get(canon)
         if entry is not None:
             _BRIDGES.move_to_end(canon)
             if acquire:
-                _BRIDGE_REFS[canon] = int(_BRIDGE_REFS.get(canon) or 0) + 1
+                _inc_router_ref(entry[0])
             return entry
-        if acquire:
-            _BRIDGE_REFS[canon] = int(_BRIDGE_REFS.get(canon) or 0) + 1
     # 启动本地分流器（恒走上游、失败不直连）。启动期间不持锁，避免阻塞其它请求。
     try:
         from proxy_router import start_proxy_router
         router = start_proxy_router(canon, lambda _host: True, fallback_direct=False)
     except Exception:
-        if acquire:
-            with _BRIDGES_LOCK:
-                n = int(_BRIDGE_REFS.get(canon) or 0) - 1
-                if n > 0:
-                    _BRIDGE_REFS[canon] = n
-                else:
-                    _BRIDGE_REFS.pop(canon, None)
         raise
-    evicted = None
+    to_close = []
     with _BRIDGES_LOCK:
         entry = _BRIDGES.get(canon)
         if entry is not None:
+            # 并发创建竞态：保留先进入缓存的实例，关闭新建实例；若本次需要引用则加在赢家上。
             _BRIDGES.move_to_end(canon)
-            try:
-                router.close()
-            except Exception:
-                pass
-            return entry
-        entry = (router, router.url)
-        _BRIDGES[canon] = entry
-        while len(_BRIDGES) > _BRIDGES_MAX:
-            _old_key, evicted = _BRIDGES.popitem(last=False)
-            if int(_BRIDGE_REFS.get(_old_key) or 0) > 0:
-                # 仍被使用中：转入 retired，等最后一个引用释放后关闭
-                _RETIRED_BRIDGES[_old_key] = evicted
-                evicted = None
-    if evicted is not None:
+            if acquire:
+                _inc_router_ref(entry[0])
+            to_close.append((router, getattr(router, "url", "")))
+        else:
+            entry = (router, router.url)
+            _BRIDGES[canon] = entry
+            if acquire:
+                _inc_router_ref(router)
+            to_close.extend(_trim_bridges_locked(canon))
+    for _router, _url in to_close:
         try:
-            evicted[0].close()
+            _router.close()
         except Exception:
             pass
     return entry
@@ -151,37 +204,64 @@ def _bridge_for(canon):
     return _ensure_bridge(canon, acquire=False)
 
 
+def _release_bridge_router(router):
+    """释放一个桥实例的引用；被退休的桥在最后一个 ref 释放且无活跃连接时关闭。"""
+    close_now = None
+    with _BRIDGES_LOCK:
+        rid = id(router)
+        n = int(_BRIDGE_REFS.get(rid) or 0) - 1
+        if n > 0:
+            _BRIDGE_REFS[rid] = n
+            return
+        _BRIDGE_REFS.pop(rid, None)
+        retired = _RETIRED_BRIDGES.get(rid)
+        if retired is not None and not _router_active(router):
+            _RETIRED_BRIDGES.pop(rid, None)
+            close_now = retired
+    if close_now is not None:
+        try:
+            close_now[0].close()
+        except Exception:
+            pass
+
+
 def acquire_bridge(proxy):
     """获取一个带引用计数的本地桥，返回 ``(proxy_url, release_callable)``。
 
-    调用方在不再使用该桥（网关/下载结束）时调用 release；被 LRU 淘汰但仍被持有的桥
-    会等到 release 后才真正 close，避免活跃传输被代理轮换打断。
+    调用方在不再使用该桥（网关/下载/子进程结束）时调用 release；被 LRU 淘汰但仍被持有
+    的桥会等到 release 后才真正 close，避免活跃传输被代理轮换打断。
     """
     if not str(proxy or "").strip():
         return "", (lambda: None)
     canon = _canonical_proxy_url(proxy)
     entry = _ensure_bridge(canon, acquire=True)
+    router = entry[0]
     released = [False]
 
     def _release():
         if released[0]:
             return
         released[0] = True
-        retired = None
-        with _BRIDGES_LOCK:
-            n = int(_BRIDGE_REFS.get(canon) or 0) - 1
-            if n > 0:
-                _BRIDGE_REFS[canon] = n
-                return
-            _BRIDGE_REFS.pop(canon, None)
-            retired = _RETIRED_BRIDGES.pop(canon, None)
-        if retired is not None:
-            try:
-                retired[0].close()
-            except Exception:
-                pass
+        _release_bridge_router(router)
 
     return str(entry[1]), _release
+
+
+@contextlib.contextmanager
+def hold_proxy_bridge(proxy):
+    """在 with 块生命周期内持有代理桥引用（供下载/子进程调用方使用）。
+
+    对无认证 HTTP 上游是无操作；对带凭据/SOCKS/HTTPS 上游会创建并引用本地桥，
+    块期间 LRU 淘汰与 close_idle_bridges 都不会关闭该桥。
+    """
+    _url, release = acquire_subprocess_proxy_url(proxy)
+    try:
+        yield _url
+    finally:
+        try:
+            release()
+        except Exception:
+            pass
 
 
 def acquire_upstream_http_proxy_url(proxy):
@@ -193,6 +273,7 @@ def acquire_upstream_http_proxy_url(proxy):
     if scheme in ("http", "https"):
         return canon, (lambda: None)
     return acquire_bridge(canon)
+
 
 def child_proxy_url(proxy):
     """返回无凭据的本地 HTTP 桥地址（供需要强制隐藏凭据/统一协议的子进程使用）。"""
@@ -218,6 +299,50 @@ def subprocess_proxy_url(proxy):
     if scheme == "http" and "@" not in authority:
         return canon
     return child_proxy_url(canon)
+
+
+def acquire_subprocess_proxy_url(proxy):
+    """P2-02：获取子进程使用的代理地址并持有对应桥引用，返回 ``(url, release)``。
+
+    子进程（yt-dlp/ffmpeg/N_m3u8DL-RE 等）整个生命周期内调用方持有 release，LRU 淘汰
+    与 close_idle_bridges 都不会关闭它正在使用的本地桥。
+    """
+    if not str(proxy or "").strip():
+        return "", (lambda: None)
+    canon = _canonical_proxy_url(proxy)
+    scheme = canon.split("://", 1)[0].lower()
+    authority = canon.split("://", 1)[1]
+    if scheme == "http" and "@" not in authority:
+        return canon, (lambda: None)
+    return acquire_bridge(canon)
+
+
+@contextlib.contextmanager
+def strict_egress_proxy(proxy=""):
+    """启动临时严格 SSRF 出口代理，返回 ``http://127.0.0.1:<port>`` 给子进程 ``--proxy``。
+
+    每个 CONNECT/HTTP 请求都会重新做 SSRF 校验并固定解析 IP（防 DNS 重绑定与 302
+    跳转到内网）；上游代理配置经 acquire_subprocess_proxy_url 持有桥引用，退出时关闭
+    临时代理并释放引用。
+    """
+    upstream_url, release_upstream = acquire_subprocess_proxy_url(proxy)
+    router = None
+    try:
+        from proxy_router import start_proxy_router
+        router = start_proxy_router(
+            upstream_url, lambda _host: True, fallback_direct=False,
+            strict_ssrf=True, allow_private=False)
+        yield str(router.url)
+    finally:
+        if router is not None:
+            try:
+                router.close()
+            except Exception:
+                pass
+        try:
+            release_upstream()
+        except Exception:
+            pass
 
 
 class StrictProxyHandler(urllib.request.ProxyHandler):
@@ -313,28 +438,57 @@ def build_opener(proxy="", cookie_jar=None, handlers=None, strict=True, use_brid
 
 
 def close_idle_bridges():
-    """关闭当前没有引用计数的空闲共享桥（代理模式/代理配置切换时调用）。
+    """关闭当前没有引用计数且没有活跃连接的共享桥/退休桥（代理配置切换时调用）。
 
-    仍被网关等调用方持有（_BRIDGE_REFS > 0）的桥保持不变，等最后一个 release 或
-    close_all_bridges() 再关闭，避免切换设置时打断正在进行的下载。
+    仍被网关/子进程等调用方持有（引用>0）或 active_connections()>0 的桥保持不变，
+    等最后一个 release 或 close_all_bridges() 再关闭，避免切换设置时打断正在进行的下载。
     """
     idle = []
     with _BRIDGES_LOCK:
         for key in list(_BRIDGES.keys()):
-            if int(_BRIDGE_REFS.get(key) or 0) > 0:
+            entry = _BRIDGES.get(key)
+            router = entry[0]
+            if _router_refs(router) > 0:
                 continue
-            router = _BRIDGES.get(key)[0]
-            try:
-                if router.active_connections() > 0:
-                    continue  # 有正在转发的连接，保留到下次切换/退出再回收
-            except Exception:
-                pass
+            if _router_active(router):
+                continue  # 有正在转发的连接，保留到下次切换/退出再回收
             idle.append(_BRIDGES.pop(key))
+        for rid in list(_RETIRED_BRIDGES.keys()):
+            entry = _RETIRED_BRIDGES.get(rid)
+            if entry is None:
+                continue
+            router = entry[0]
+            if _router_refs(router) > 0:
+                continue
+            if _router_active(router):
+                continue
+            idle.append(_RETIRED_BRIDGES.pop(rid))
     for router, _url in idle:
         try:
             router.close()
         except Exception:
             pass
+
+@contextlib.contextmanager
+def strict_egress_context(proxy=""):
+    """在严格 SSRF 执行期间（如持久化计划/API/MCP 下载）提供线程级严格出口代理。
+
+    进入时启动一个临时本地严格代理并写入 ContextVar，下载主流程及其内部解析器/子进程
+    统一以它为 ``--proxy`` / 上游代理；退出时关闭并释放上游桥引用。
+    """
+    with strict_egress_proxy(proxy) as url:
+        tok = _STRICT_EGRESS_URL.set(str(url))
+        try:
+            yield str(url)
+        finally:
+            _STRICT_EGRESS_URL.reset(tok)
+
+
+def current_strict_egress_url():
+    try:
+        return str(_STRICT_EGRESS_URL.get() or "")
+    except Exception:
+        return ""
 
 
 def close_all_bridges():

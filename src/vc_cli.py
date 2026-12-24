@@ -197,8 +197,6 @@ def _probe_url(url, cfg, timeout=90):
     if not core.has_ytdlp():
         return None, "缺少 yt-dlp（便携 runtime 不完整）"
     import subprocess
-    cmd = [core.PYTHON, "-m", "yt_dlp", "--dump-single-json", "--skip-download",
-           "--no-playlist", "--no-warnings", "--encoding", "utf-8", "--socket-timeout", "20"]
     proxy = ""
     try:
         proxy, perr = core.resolve_link_proxy(url, cfg)
@@ -207,29 +205,54 @@ def _probe_url(url, cfg, timeout=90):
         return None, "解析代理配置失败：%r" % (e,)
     if perr:
         return None, perr
-    # 显式传入 --proxy（无上游时为空串），避免 yt-dlp 隐式读取系统/环境代理；
-    # A1：带凭据/SOCKS 代理经本地桥转成无凭据 127.0.0.1 地址，凭据不进 argv
-    try:
-        import proxy_transport
-        _proxy_arg = proxy_transport.subprocess_proxy_url(proxy)
-    except ValueError as e:
-        return None, "代理配置无效：%s" % (e,)
-    except Exception:
-        _proxy_arg = proxy
-    cmd += ["--proxy", _proxy_arg]
-    if _ytdlp_runtime is not None:
-        try:
-            cmd += _ytdlp_runtime.js_runtime_args(runtime_dir=core.RUNTIME)
-        except Exception:
-            pass
-    cmd.append(url)
     env = os.environ.copy()
     for _k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
                "NO_PROXY", "no_proxy"):
         env.pop(_k, None)
     try:
-        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
-                           text=True, encoding="utf-8", errors="replace", env=env)
+        import ssrf_guard as _ssrf
+        _strict = bool(_ssrf.is_active() and not _ssrf.allow_private())
+    except Exception:
+        _strict = False
+
+    def _run_with_proxy(proxy_arg):
+        cmd = [core.PYTHON, "-m", "yt_dlp", "--dump-single-json", "--skip-download",
+               "--no-playlist", "--no-warnings", "--encoding", "utf-8", "--socket-timeout", "20",
+               "--proxy", proxy_arg]
+        if _ytdlp_runtime is not None:
+            try:
+                cmd += _ytdlp_runtime.js_runtime_args(runtime_dir=core.RUNTIME)
+            except Exception:
+                pass
+        cmd.append(url)
+        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+                              text=True, encoding="utf-8", errors="replace", env=env)
+
+    try:
+        import proxy_transport
+        if _strict:
+            # P1-03：严格作用域下 yt-dlp 子进程必须经本地严格出口代理，不能自行解析 DNS/跟随重定向。
+            try:
+                with proxy_transport.strict_egress_proxy(proxy) as _strict_url:
+                    r = _run_with_proxy(_strict_url)
+            except ValueError as e:
+                return None, "代理配置无效：%s" % (e,)
+        else:
+            # 显式传入 --proxy（无上游时为空串），避免 yt-dlp 隐式读取系统/环境代理；
+            # A1：带凭据/SOCKS 代理经本地桥转成无凭据 127.0.0.1 地址，凭据不进 argv
+            try:
+                _proxy_arg, _release_proxy = proxy_transport.acquire_subprocess_proxy_url(proxy)
+            except ValueError as e:
+                return None, "代理配置无效：%s" % (e,)
+            except Exception:
+                _proxy_arg, _release_proxy = proxy, (lambda: None)
+            try:
+                r = _run_with_proxy(_proxy_arg)
+            finally:
+                try:
+                    _release_proxy()
+                except Exception:
+                    pass
     except Exception as e:
         return None, "解析超时或执行失败：%r" % (e,)
     if r.returncode != 0:
@@ -586,29 +609,47 @@ def cmd_schedules(args):
             print(json.dumps({"ok": bool(ok)}, ensure_ascii=False))
             return 0 if ok else 1
         if act == "run-due":
-            due = auto.collect_due_schedules()
             cfg = _build_cfg(args)
             os.makedirs(cfg["link_dir"], exist_ok=True)
             import ssrf_guard as _ssrf
             import async_tasks as _at
+
+            def _schedule_validator(s):
+                # P2-01：桌面用户手工创建的计划没有 ssrf_strict，按本地/局域网兼容策略
+                # 放行；API/MCP 创建的严格计划仍按 allow_private=False 严格校验。
+                _u = str((s or {}).get("url") or "")
+                _strict = bool((s or {}).get("ssrf_strict"))
+                return _ssrf.url_error(_u, allow_private=not _strict,
+                                       strict_dns=_strict) or ""
+
+            rejected = []
+            # 校验在 collect_due_schedules 消费计划（写 last_run/禁用一次性计划）之前完成；
+            # 被拒绝的计划原样保留，不误杀也不永久消耗。
+            due = auto.collect_due_schedules(validator=_schedule_validator, rejected=rejected)
             results = []
+            for rj in rejected:
+                s = (rj or {}).get("schedule") or {}
+                _u = str(s.get("url") or "")
+                results.append({"ok": False, "error": "url blocked: " + str((rj or {}).get("error") or "blocked"),
+                                "schedule_id": s.get("id", ""),
+                                "url": _at.redact_url(_u)})
+            total = len(due) + len(rejected)
             for i, s in enumerate(due):
                 _u = str(s.get("url") or "")
-                _ue = _ssrf.url_error(_u, allow_private=False, strict_dns=True)
-                if _ue:
-                    results.append({"ok": False, "error": "url blocked: " + _ue,
-                                    "schedule_id": s.get("id", ""),
-                                    "url": _at.redact_url(_u)})
-                    continue
                 cfg_s = cfg
                 if str(s.get("profile") or "").strip():
                     cfg_s = dict(cfg)
                     cfg_s["active_account_profile"] = str(s["profile"]).strip()
-                res = _download_one(_u, cfg_s, index=i, total=len(due), quiet=True)
+                # P1-03：严格计划实际执行时进入严格 SSRF 作用域，保证网关/子进程出口一致。
+                if s.get("ssrf_strict"):
+                    with _ssrf.scope(allow_private=False):
+                        res = _download_one(_u, cfg_s, index=i, total=len(due), quiet=True)
+                else:
+                    res = _download_one(_u, cfg_s, index=i, total=len(due), quiet=True)
                 res["schedule_id"] = s.get("id", "")
                 results.append(res)
-            all_ok = all(r.get("ok") for r in results)
-            out = {"ok": all_ok, "total": len(due), "results": results}
+            all_ok = all(r.get("ok") for r in results) if results else True
+            out = {"ok": all_ok, "total": total, "results": results}
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return 0 if all_ok else 1
     except Exception as e:

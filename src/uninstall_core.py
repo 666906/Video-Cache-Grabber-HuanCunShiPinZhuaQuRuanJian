@@ -1159,9 +1159,16 @@ def schedule_self_cleanup(temp_dir):
 # ======================================================================
 # 卸载主流程
 # ======================================================================
-def _configured_save_dirs(data_dir):
-    """读取 config.json 中位于数据目录内的保存/链接下载目录，防止删数据时误删视频。"""
-    cfg_path = os.path.join(data_dir, "config.json")
+def _configured_save_dirs(config_dir):
+    """读取 config_dir/config.json 中全部配置的保存/链接下载目录（不按位于数据目录内过滤）。
+
+    P1-01：保存目录可能在软件目录内、数据目录内或两者之外；必须先完整收集，才能在做
+    任何删除动作前判断是否存在包含关系，避免递归删除软件目录/数据目录时静默删除视频。
+    相对路径按所在配置目录解析。
+    """
+    if not config_dir:
+        return []
+    cfg_path = os.path.join(str(config_dir), "config.json")
     try:
         with open(cfg_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
@@ -1170,19 +1177,52 @@ def _configured_save_dirs(data_dir):
     if not isinstance(cfg, dict):
         return []
     out = []
+    seen = set()
     for key in ("save_dir", "link_dir"):
         raw = cfg.get(key)
         if not isinstance(raw, str) or not raw.strip():
             continue
         raw = os.path.expandvars(os.path.expanduser(raw.strip()))
         if not os.path.isabs(raw):
-            raw = os.path.join(data_dir, raw)
+            raw = os.path.join(str(config_dir), raw)
         try:
-            if is_path_under(os.path.abspath(raw), data_dir):
-                out.append((key, os.path.abspath(raw)))
+            p = os.path.abspath(raw)
+            marker = (key, os.path.normcase(p))
+            if marker in seen:
+                continue
+            seen.add(marker)
+            out.append((key, p))
         except Exception:
             continue
     return out
+
+
+def _collect_configured_save_dirs(*config_dirs):
+    """收集数据目录/软件目录 config.json 中配置的全部保存目录（去重）。"""
+    out = []
+    seen = set()
+    for cd in config_dirs:
+        if not cd:
+            continue
+        for key, p in _configured_save_dirs(cd):
+            marker = (key, os.path.normcase(os.path.abspath(p)))
+            if marker in seen:
+                continue
+            seen.add(marker)
+            out.append((key, p))
+    return out
+
+
+def _save_dir_conflict(save_dirs, app_dir="", data_dir=""):
+    """返回保存目录与软件目录/数据目录之间的包含关系说明；无冲突返回空串。"""
+    if data_dir and app_dir and is_path_under(data_dir, app_dir):
+        return "数据目录位于软件目录内（%s）" % data_dir
+    for key, p in save_dirs or ():
+        if app_dir and (is_path_under(p, app_dir) or is_path_under(app_dir, p)):
+            return "保存目录 %s=%s 与软件目录存在包含关系" % (key, p)
+        if data_dir and (is_path_under(p, data_dir) or is_path_under(data_dir, p)):
+            return "保存目录 %s=%s 与数据目录存在包含关系" % (key, p)
+    return ""
 
 
 def perform_uninstall(target_dir, data_dir=None, delete_data=False, cleanup_legacy=False,
@@ -1241,14 +1281,20 @@ def perform_uninstall(target_dir, data_dir=None, delete_data=False, cleanup_lega
         errors.append("目标目录不像本软件目录，已停止卸载")
         return result
 
-    # H1：删除数据目录前先做安全预检；不安全时整个卸载在动手前中止，不删证书/软件/数据。
-    save_inside = _configured_save_dirs(data_dir_input or data_dir) if delete_data else []
+    # H1 / P1-01：任何删除动作前收集全部配置的保存目录（不区分 delete_data），
+    # 只要保存目录与软件目录/数据目录存在包含关系，或数据目录位于软件目录内，
+    # 整个卸载立即中止，不删证书/软件/数据，并提示先迁移视频。
+    save_dirs = _collect_configured_save_dirs(data_dir_input, target)
+    conflict = _save_dir_conflict(save_dirs, app_dir=target,
+                                  data_dir=data_dir_input or data_dir)
+    if conflict:
+        errors.append("检测到配置的保存目录与软件/数据目录存在危险包含关系（%s），"
+                      "为避免误删已保存视频，已停止卸载并保留全部文件；请先迁移视频后再卸载" % conflict)
+        return result
+
     data_exists = bool(data_dir_input) and os.path.lexists(data_dir_input)
     if delete_data and data_exists:
-        if save_inside:
-            where = "、".join(f"{k}={v}" for k, v in save_inside[:2])
-            warnings.append(f"检测到已保存视频目录位于数据目录内（{where}），为避免误删视频，已保留整个数据目录")
-        elif not is_safe_data_dir(data_dir_input, allow_custom=allow_custom_data_dir):
+        if not is_safe_data_dir(data_dir_input, allow_custom=allow_custom_data_dir):
             errors.append("数据目录不在允许清理的范围，已停止卸载并保留全部文件：" + (data_dir_input or data_dir))
             return result
         elif os.path.normcase(data_dir) == os.path.normcase(target or "") or is_path_under(target or "", data_dir):
@@ -1333,17 +1379,24 @@ def perform_uninstall(target_dir, data_dir=None, delete_data=False, cleanup_lega
         result["ok"] = False
         return result
 
-    # 4) 删除软件目录
+    # 4) 删除软件目录前再次复核路径包含关系（防预检后配置/符号链接变化），
+    # 确认安全后才允许递归删除；出现冲突则保留软件目录与数据目录。
+    late_conflict = _save_dir_conflict(
+        _collect_configured_save_dirs(data_dir_input, target),
+        app_dir=target, data_dir=data_dir_input or data_dir)
+    if late_conflict:
+        errors.append("卸载前复核发现路径包含关系（%s），已停止删除软件目录与数据目录并保留全部文件；"
+                      "请先迁移视频后再卸载" % late_conflict)
+        result["ok"] = False
+        return result
     app_ok, app_err = remove_directory(target)
     result["app_dir_removed"] = bool(app_ok)
     if not app_ok:
         errors.append("软件目录删除失败：" + str(app_err))
 
-    # 5) 按用户选择清理配置/记录/缓存（绝不递归删除已保存视频目录）
+    # 5) 按用户选择清理配置/记录/缓存（保存目录与数据目录存在包含关系时已在预检中止）
     if delete_data:
-        if save_inside:
-            pass  # 预检已提示并保留整个数据目录
-        elif data_dir_input and os.path.exists(data_dir_input):
+        if data_dir_input and os.path.exists(data_dir_input):
             unknown = unknown_data_entries(data_dir_input)
             if unknown:
                 shown = "、".join(unknown[:5]) + ("…" if len(unknown) > 5 else "")

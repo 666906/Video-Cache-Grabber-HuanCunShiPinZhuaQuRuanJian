@@ -454,10 +454,12 @@ def test_perform_uninstall_remaining_process_is_error(tmp_path, monkeypatch):
 
 
 def test_perform_uninstall_keeps_data_dir_when_saved_videos_inside(tmp_path, monkeypatch):
+    """P1-01：保存目录与数据目录存在包含关系时，任何删除前就中止卸载并保留全部文件。"""
     app = _make_app_dir(tmp_path)
     data = _make_data_dir(tmp_path, raw=b"cur-videos-inside")
     cur = _thumb(b"cur-videos-inside")
-    _patch_uninstall_env(monkeypatch, _FakeCertStore({"user": [cur]}))
+    store = _FakeCertStore({"user": [cur]})
+    _patch_uninstall_env(monkeypatch, store)
     videos = data / "videos"
     videos.mkdir()
     keep = videos / "keep.mp4"
@@ -465,10 +467,13 @@ def test_perform_uninstall_keeps_data_dir_when_saved_videos_inside(tmp_path, mon
     (data / "config.json").write_text(
         json.dumps({"language": "zh", "save_dir": str(videos)}, ensure_ascii=False), encoding="utf-8")
     result = uc.perform_uninstall(str(app), str(data), delete_data=True)
-    assert result["ok"] is True, result["errors"]
+    assert result["ok"] is False
+    assert any("包含关系" in e for e in result["errors"])
+    assert result["app_dir_removed"] is False
     assert result["data_dir_removed"] is False
-    assert data.exists() and keep.read_bytes() == b"precious"
-    assert any("已保留整个数据目录" in w for w in result["warnings"])
+    assert app.exists() and data.exists() and keep.read_bytes() == b"precious"
+    assert (data / "mitmproxy" / "mitmproxy-ca-cert.cer").exists()
+    assert store.deleted == []
 
 
 def test_perform_uninstall_process_stop_and_network_restore_reported(tmp_path, monkeypatch):

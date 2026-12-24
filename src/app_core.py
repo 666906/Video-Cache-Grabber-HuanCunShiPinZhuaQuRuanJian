@@ -4581,6 +4581,15 @@ def _ensure_aux(cfg, log=None, start_ts=None):
     return bool(ok)
 
 
+def _strict_ssrf_execution():
+    """当前线程是否处于严格 SSRF 执行作用域（API/MCP/持久化计划）。"""
+    try:
+        import ssrf_guard as _ssrf
+        return bool(_ssrf.is_active() and not _ssrf.allow_private())
+    except Exception:
+        return False
+
+
 def _worker_env(out_dir, upstream="", cfg=None):
     env = os.environ.copy()
     # 去掉当前进程继承来的代理环境变量，避免 mitmproxy/yt-dlp 二次代理；上游由参数显式指定
@@ -4594,7 +4603,6 @@ def _worker_env(out_dir, upstream="", cfg=None):
     env["DY_CAPTURE_ROOT"] = CAPTURE_ROOT
     env["DY_TOOL_DIR"] = APP_DIR
     _pmode = _norm_proxy_mode((cfg or {}).get("proxy_mode", "smart"))
-    env["DY_PROXY_MODE"] = _pmode
     _up_for_worker = "" if _pmode == "direct" else (upstream or "").strip()
     # F-09：带凭据/HTTPS/SOCKS 上游不把包含密码的 URL 放进子进程环境变量；
     # 主程序先起本地无凭据桥，worker 只看到 http://127.0.0.1:<port>。无认证 http 保持原样兼容旧测试。
@@ -4610,6 +4618,17 @@ def _worker_env(out_dir, upstream="", cfg=None):
             pass
         except Exception:
             pass
+    # P1-03：严格 SSRF 执行作用域内，所有子进程（抖音 worker 等）统一强制走上游模式并
+    # 指向本地严格出口代理（DNS 固定 + 跳转/内嵌地址再校验），即使原模式是 smart/direct。
+    try:
+        import proxy_transport as _pt_strict
+        _strict_url = _pt_strict.current_strict_egress_url()
+    except Exception:
+        _strict_url = ""
+    if _strict_url:
+        _pmode = "upstream"
+        _up_for_worker = _strict_url
+    env["DY_PROXY_MODE"] = _pmode
     env["DY_UPSTREAM_PROXY"] = _up_for_worker
     if out_dir:
         env["DY_OUT_DIR"] = out_dir
@@ -8329,14 +8348,35 @@ def _link_auth_ytdlp_args(url, cfg=None):
     return out
 
 
-def _insert_before_urls(args, extra):
-    """把额外 yt-dlp 参数插到末尾 URL 列表之前（支持一个或多个 URL）。"""
+def _insert_before_urls(args, extra, targets=None):
+    """把额外 yt-dlp 参数插到末尾目标 URL 列表之前（支持一个或多个 URL）。
+
+    P1-03 实测补充：yt-dlp 参数里 `--proxy http://127.0.0.1:PORT`（以及 --referer
+    等）的值本身也是 http(s) URL，旧实现只按“末尾连续 http URL”回退会把代理地址误当
+    目标 URL，把额外参数插进 `--proxy` 与其值之间，导致代理失效。调用方传入 targets
+    时按精确后缀定位；未传 targets 的旧调用也会在遇到带值选项时停止回退。
+    """
     if not extra or not args:
         return list(args)
-    idx = len(args)
-    while idx > 0 and isinstance(args[idx - 1], str) and args[idx - 1].startswith(("http://", "https://")):
-        idx -= 1
-    return list(args[:idx]) + list(extra) + list(args[idx:])
+    items = list(args)
+    idx = len(items)
+    matched = False
+    if targets:
+        tlist = [targets] if isinstance(targets, str) else [str(t) for t in targets]
+        if tlist and len(items) >= len(tlist) and items[-len(tlist):] == tlist:
+            idx = len(items) - len(tlist)
+            matched = True
+    if not matched:
+        _url_value_opts = {
+            "--proxy", "--referer", "--add-header", "--cookies", "--cookies-from-browser",
+            "--js-runtimes", "--user-agent", "--http-headers", "--impersonate",
+            "--ffmpeg-location", "-o", "-f", "-P",
+        }
+        while idx > 0 and isinstance(items[idx - 1], str) and items[idx - 1].startswith(("http://", "https://")):
+            if idx >= 2 and isinstance(items[idx - 2], str) and items[idx - 2] in _url_value_opts:
+                break
+            idx -= 1
+    return items[:idx] + list(extra) + items[idx:]
 
 
 def _link_cookie_jar_for(url, cfg=None):
@@ -8689,6 +8729,13 @@ def _nmre_link_fallback(url, cfg, on_line=None, on_progress=None, cancel_event=N
             return "", "解析代理配置失败：%r" % (e,)
         if perr:
             return "", perr
+        try:
+            import proxy_transport as _pt_nm
+            _nm_strict_url = _pt_nm.current_strict_egress_url()
+        except Exception:
+            _nm_strict_url = ""
+        if _nm_strict_url:
+            proxy = _nm_strict_url
         hdr = {}
         try:
             hdr.update(_link_auth_headers(url, cfg))
@@ -8917,6 +8964,13 @@ def _media_parser_link_fallback(url, cfg, on_line=None, on_progress=None,
         return False, "解析代理配置失败：%r" % (e,), ""
     if perr:
         return False, perr, ""
+    try:
+        import proxy_transport as _pt_mpf
+        _mp_strict_url = _pt_mpf.current_strict_egress_url()
+    except Exception:
+        _mp_strict_url = ""
+    if _mp_strict_url:
+        proxy = _mp_strict_url
     hdr = {"Referer": url}
     try:
         hdr.update(_link_auth_headers(url, cfg))
@@ -9453,7 +9507,34 @@ def _select_media_list_entry(lists, selection):
 
 def run_media_list_item(page_url, selection, cfg, on_line=None, on_progress=None,
                         cancel_event=None, proc_holder=None):
-    """下载“视频 / 音频 / 背景音乐 / 图片”列表中的单个选中项（每次重新解析取新鲜直链）。"""
+    """下载“视频 / 音频 / 背景音乐 / 图片”列表中的单个选中项（每次重新解析取新鲜直链）。
+
+    P1-03：严格 SSRF 作用域下同样先启动本地严格出口代理，确保 media-parser 解析与
+    后续下载子进程不能绕过 SafeStreamGateway 自行解析/跳转。
+    """
+    def _body():
+        return _run_media_list_item_body(page_url, selection, cfg, on_line=on_line,
+                                         on_progress=on_progress, cancel_event=cancel_event,
+                                         proc_holder=proc_holder)
+
+    try:
+        _pre_up, _pre_err = resolve_link_proxy(page_url, cfg or {})
+    except Exception:
+        return _body()
+    if _pre_err:
+        return _body()
+    if not _strict_ssrf_execution():
+        return _call_with_proxy_bridge_lease(_pre_up, _body)
+    try:
+        import proxy_transport as _pt_ml
+        with _pt_ml.strict_egress_context(_pre_up):
+            return _body()
+    except ValueError as e:
+        return False, "代理配置无效：%s" % (e,), ""
+
+
+def _run_media_list_item_body(page_url, selection, cfg, on_line=None, on_progress=None,
+                              cancel_event=None, proc_holder=None):
     if not isinstance(selection, dict):
         return False, "无效的媒体条目", ""
     sel = {
@@ -9471,7 +9552,56 @@ def run_media_list_item(page_url, selection, cfg, on_line=None, on_progress=None
         cancel_event=cancel_event, proc_holder=proc_holder, selection=sel)
 
 
+def _call_with_proxy_bridge_lease(upstream, fn):
+    """非严格下载期间持有本地代理桥引用，覆盖整个函数调用的子进程/worker 生命周期。"""
+    if not str(upstream or "").strip():
+        return fn()
+    try:
+        import proxy_transport as _pt_lease
+        cm = _pt_lease.hold_proxy_bridge(upstream)
+        cm.__enter__()
+    except Exception:
+        # 代理配置无效时仍交给原流程产出既有错误（不静默改直连）
+        return fn()
+    try:
+        return fn()
+    finally:
+        try:
+            cm.__exit__(None, None, None)
+        except Exception:
+            pass
+
+
 def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=None, proc_holder=None):
+    """下载一个链接（阻塞，必须在后台线程调用）。返回 (ok, message, filepath)。
+
+    P1-03：严格 SSRF 作用域（API/MCP/持久化严格计划/队列）内，download 全流程经本地
+    严格出口代理执行（yt-dlp/ffmpeg/N_m3u8DL-RE/站点提取器/抖音 worker 统一经它出站），
+    由代理逐请求校验并固定 DNS，绝不自行解析或跟随不安全跳转。
+    """
+    def _body():
+        return _run_link_download_body(url, cfg, on_line=on_line, on_progress=on_progress,
+                                       cancel_event=cancel_event, proc_holder=proc_holder)
+
+    try:
+        _pre_up, _pre_err = resolve_link_proxy(url, cfg or {})
+    except Exception:
+        return _body()
+    if _pre_err:
+        return _body()
+    if not _strict_ssrf_execution():
+        # P2-02：非严格下载也在整个链接下载生命周期持有代理桥引用（yt-dlp/ffmpeg/抖音
+        # worker 等子进程及并发请求期间不会被 LRU 淘汰/设置切换提前关闭）。
+        return _call_with_proxy_bridge_lease(_pre_up, _body)
+    try:
+        import proxy_transport as _pt_link
+        with _pt_link.strict_egress_context(_pre_up):
+            return _body()
+    except ValueError as e:
+        return False, "代理配置无效：%s" % (e,), ""
+
+
+def _run_link_download_body(url, cfg, on_line=None, on_progress=None, cancel_event=None, proc_holder=None):
     """下载一个链接（阻塞，必须在后台线程调用）。返回 (ok, message, filepath)。
     v4.2.0：每次下载生成独立的临时 Cookie jar（只含该站关联域），结束后立即删除。"""
     cookie_jar = ""
@@ -9607,6 +9737,13 @@ def run_link_download(url, cfg, on_line=None, on_progress=None, cancel_event=Non
                     if _alt_perr:
                         msg = ((msg or "") + "\n" + _alt_perr).strip()[:600]
                     else:
+                        try:
+                            import proxy_transport as _pt_alt
+                            _alt_strict_url = _pt_alt.current_strict_egress_url()
+                        except Exception:
+                            _alt_strict_url = ""
+                        if _alt_strict_url:
+                            _alt_proxy = _alt_strict_url
                         _alt_res = _alt_media.fetch_and_extract(url, headers=_alt_hdr, proxy=_alt_proxy)
                         if _alt_res.get("ok"):
                             _alt_ff = FFMPEG if os.path.isfile(FFMPEG) else ""
@@ -10022,12 +10159,20 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
         on_line(_up_err)
         return False, _up_err, ""
     link_proxy = _up_proxy
+    try:
+        import proxy_transport as _pt_link_impl
+        _strict_egress_impl = _pt_link_impl.current_strict_egress_url()
+    except Exception:
+        _strict_egress_impl = ""
     if link_proxy and _link_should_use_upstream(url, cfg):
         _shown_proxy = _redact_proxy_url(link_proxy)
         if _norm_proxy_mode((cfg or {}).get("proxy_mode", "smart")) == "upstream":
             on_line(_i18n.pickf(lg, "当前为「全部走上游」模式，将通过上游代理下载：{p}", "\"All via upstream\" mode: downloading through the upstream proxy: {p}", p=_shown_proxy))
         else:
             on_line(_i18n.pickf(lg, "检测到可用网络代理，国外站点将通过它下载：{p}", "Network proxy detected; overseas sites will download through it: {p}", p=_shown_proxy))
+    if _strict_egress_impl:
+        # P1-03：所有本进程解析器/ffmpeg/NMRE 以及 yt-dlp 子进程统一走本地严格出口代理。
+        link_proxy = _strict_egress_impl
     # v4.5.0：直播链接优先走站点原生直播提取 + ffmpeg 录制（B站/斗鱼/虎牙等），
     # 失败或未命中再回退 yt-dlp，避免 B站 fmp4 被跳过、斗鱼房间号提取失败。
     try:
@@ -10079,7 +10224,7 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                                   "yt-dlp is missing (incomplete portable runtime): {p}", p=SITE_PACKAGES), ""
     base_args = _insert_before_urls(
         build_ytdlp_args(url, cfg, out_dir, proxy=link_proxy, cookie_jar=cookie_jar),
-        _auth_yt_args)
+        _auth_yt_args, targets=[url])
     _adv_on_link = feature_on(cfg, "advanced_features")
     _link_playlist_on = bool(cfg.get("link_playlist", False)) and _adv_on_link
     # v4.3.0：只有 yt-dlp 未覆盖/更弱的站点（抖音、快手、好看、Threads/OK/Kwai/Triller 等）
@@ -10087,6 +10232,7 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
     # 优先（多清晰度 DASH、字幕、分P/合集、站点签名参数由上游持续维护），失败后再走 v4.3.0 的
     # 海外站点原生兜底计划（__overseas_fallback__），绝不降级正常可下载的链接。
     native_args = None
+    _native_urls = []
     _sid_video = ""
     try:
         _sid_video = _site_extractors.detect_site(url) if _site_extractors is not None else ""
@@ -10108,6 +10254,7 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                 on_line(_i18n.pickf(lg, "站点原生适配：{s}", "Native site adapter: {s}",
                                     s=_site_extractors.summarize(_nx)))
                 _nx_urls = [s["url"] for s in _nx_streams]
+                _native_urls = list(_nx_urls)
                 _nx_multi = len(_nx_urls) > 1
                 _nargs = build_ytdlp_args(_nx_urls[0], cfg, out_dir, proxy=link_proxy,
                                           cookie_jar=cookie_jar, unique_names=_nx_multi)
@@ -10116,7 +10263,7 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                     _nargs = list(_nargs[:-1]) + list(_hdr_args) + (list(_nx_urls) if _nx_multi else [_nx_urls[0]])
                 elif _nx_multi:
                     _nargs = list(_nargs[:-1]) + list(_nx_urls)
-                _nargs = _insert_before_urls(_nargs, _auth_yt_args)
+                _nargs = _insert_before_urls(_nargs, _auth_yt_args, targets=_nx_urls)
                 native_args = _nargs
                 if _nx_multi:
                     on_line(_i18n.pickf(lg, "图集/合集共 {n} 项，将逐项全部下载…",
@@ -10182,7 +10329,7 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                     _fb_args = list(_fb_args[:-1]) + list(_fb_hdrs) + (list(_fb_urls) if _fb_multi else [_fb_urls[0]])
                 elif _fb_multi:
                     _fb_args = list(_fb_args[:-1]) + list(_fb_urls)
-                _fb_args = _insert_before_urls(_fb_args, _auth_yt_args)
+                _fb_args = _insert_before_urls(_fb_args, _auth_yt_args, targets=_fb_urls)
                 _plan_base = _fb_args
                 _plan_overseas_fallback = True
                 if _fb_multi:
@@ -10252,8 +10399,16 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
                 on_line(_i18n.pickf(lg, "yt-dlp 未成功，尝试读取 {b} 登录 Cookie 重试…",
                                     "yt-dlp failed; retrying with {b} browser cookies…",
                                     b=("Edge" if _bname == "edge" else "Chrome")))
-            # 重试参数必须插在 URL 之前（base_args 可能含多个 URL 的合集/图集）
-            args = _insert_before_urls(base_args, extra_args) if extra_args else list(base_args)
+            # 重试参数必须插在 URL 之前（base_args 可能含多个 URL 的合集/图集）；
+            # 明确传入本轮计划的目标 URL 列表，避免误插到 --proxy 的 URL 值之前。
+            if _plan_overseas_fallback:
+                _plan_targets = list(_fb_urls)
+            elif native_args is not None and _plan_i == 0:
+                _plan_targets = list(_native_urls)
+            else:
+                _plan_targets = [url]
+            args = (_insert_before_urls(base_args, extra_args, targets=_plan_targets)
+                    if extra_args else list(base_args))
             try:
                 proc = _spawn_process(args, track=proc_holder, kind="download", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                       stdin=subprocess.DEVNULL, text=True, encoding="utf-8",

@@ -340,8 +340,16 @@ def schedule_due(schedule, now=None):
         return False
 
 
-def collect_due_schedules(now=None, root=""):
-    """返回到期的计划并更新 last_run；一次性计划执行后自动禁用（全程跨进程加锁）。"""
+def collect_due_schedules(now=None, root="", validator=None, rejected=None):
+    """返回到期的计划并更新 last_run；一次性计划执行后自动禁用（全程跨进程加锁）。
+
+    P2-01：支持在执行/消费前校验。``validator(schedule)`` 返回空串/None/True 表示
+    允许执行，返回非空错误字符串/False 表示拒绝，抛异常按失败关闭处理。只有通过校验
+    的计划才会更新 last_run 并（一次性计划）禁用；被拒绝的计划原样保留，不消耗。
+
+    ``rejected`` 若传入列表，会追加 ``{"schedule": 副本, "error": 错误文本}`` 供调用方
+    输出错误结果（CLI run-due 使用）。
+    """
     now = time.time() if now is None else float(now)
     with FileLock(schedules_path(root)):
         items = load_schedules(root)
@@ -350,6 +358,23 @@ def collect_due_schedules(now=None, root=""):
         for s in items:
             if not schedule_due(s, now):
                 continue
+            if validator is not None:
+                try:
+                    verdict = validator(s)
+                except Exception as e:
+                    verdict = "validation error: " + repr(e)[:160]
+                if verdict is True:
+                    verdict = ""
+                elif verdict is False:
+                    verdict = "url blocked"
+                elif verdict is None:
+                    verdict = ""
+                else:
+                    verdict = str(verdict)
+                if verdict:
+                    if rejected is not None:
+                        rejected.append({"schedule": dict(s), "error": verdict})
+                    continue
             s["last_run"] = now
             if s.get("repeat") == "once":
                 s["enabled"] = False
