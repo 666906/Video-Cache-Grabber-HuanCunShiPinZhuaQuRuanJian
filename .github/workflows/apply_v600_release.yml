@@ -1,0 +1,78 @@
+name: Apply v6.0.0 official release patch
+
+on:
+  push:
+    paths:
+      - ".github/workflows/apply_v600_release.yml"
+      - "scripts/v600_trigger.txt"
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Download v6.0.0 patch payload
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://aka.doubaocdn.com/s/3d54cj3yAx" -OutFile "scripts/v600_payload.b64" -UseBasicParsing
+          $len = (Get-Item scripts/v600_payload.b64).Length
+          if ($len -lt 1000) { throw "payload download too small: $len" }
+          Write-Output "payload bytes: $len"
+      - name: Normalize text files to LF
+        shell: pwsh
+        run: python -c "from pathlib import Path; files=['src/douyin_helper.py','src/app_core.py','README.md','CHANGELOG.md','docs/使用说明.txt','docs/User Guide (EN).txt','tests/test_v523_help_cleanup.py','tests/v523_gui_offscreen_check.py','tests/v524_gui_offscreen_check.py','tests/v525_gui_offscreen_check.py','tests/test_v529_enhanced12_queue_button.py']; [p.write_bytes(p.read_bytes().replace(b'\r\n', b'\n')) for p in map(Path, files) if p.exists()]"
+      - name: Decode v6.0.0 patch
+        shell: pwsh
+        run: python -c "import base64,gzip; open('scripts/apply_v600.py','wb').write(gzip.decompress(base64.b64decode(open('scripts/v600_payload.b64','rb').read())))"
+      - name: Apply v6.0.0 changes
+        shell: pwsh
+        run: |
+          python scripts/apply_v600.py *> apply_error.log
+          if ($LASTEXITCODE -ne 0) { Get-Content apply_error.log; exit 1 }
+      - name: Install test dependencies
+        shell: pwsh
+        run: |
+          python -m pip install -r requirements.txt *>> ci.log
+          if ($LASTEXITCODE -ne 0) { Get-Content ci.log; exit 1 }
+          python -m pip install pyflakes pytest *>> ci.log
+          if ($LASTEXITCODE -ne 0) { Get-Content ci.log; exit 1 }
+      - name: Byte-compile, lint and test
+        shell: pwsh
+        run: |
+          python -m compileall -q src tests *>> ci.log
+          if ($LASTEXITCODE -ne 0) { Get-Content ci.log; exit 1 }
+          python -m pyflakes src tests *>> ci.log
+          if ($LASTEXITCODE -ne 0) { Get-Content ci.log; exit 1 }
+          python -m pytest -q *>> ci.log
+          if ($LASTEXITCODE -ne 0) { Get-Content ci.log; exit 1 }
+          python tests/v524_gui_offscreen_check.py *>> ci.log
+          if ($LASTEXITCODE -ne 0) { Get-Content ci.log; exit 1 }
+      - name: Commit v6.0.0 changes and clean temporary workflow
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src tests README.md CHANGELOG.md docs
+          git commit -m "release: v6.0.0 official - downloads action feedback and real task execution"
+          git push
+          git rm .github/workflows/apply_v600_release.yml scripts/v600_trigger.txt
+          git commit -m "chore: remove temporary v6.0.0 release workflow"
+          git push
+      - name: Record failure log for diagnosis
+        if: failure()
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          $logs = @()
+          foreach ($f in @("apply_error.log", "ci.log")) { if (Test-Path $f) { $logs += $f } }
+          if ($logs.Count -eq 0) { Set-Content -Path failure_note.log -Value "workflow failed before producing logs" -Encoding utf8; $logs += "failure_note.log" }
+          git add -f $logs
+          git commit -m "ci: record v6.0.0 release patch failure log"
+          git push
