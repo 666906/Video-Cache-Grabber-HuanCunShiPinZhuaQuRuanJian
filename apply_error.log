@@ -1,0 +1,44 @@
+block inserted before: _hub_row_view
+block inserted before: start_selected_tasks
+method replaced: _build_downloads
+method replaced: refresh_downloads
+method replaced: _hub_row_view
+method replaced: _apply_hub_item_view
+method replaced: _enqueue_link_jobs
+method replaced: retry_selected_hub_rows
+method replaced: _hub_requeue_link_task
+method replaced: start_selected_tasks
+method replaced: pause_selected_tasks
+method replaced: resume_selected_tasks
+method replaced: cancel_selected_tasks
+patched: src/douyin_helper.py
+patched: src/douyin_helper.py
+patched: src/app_core.py
+patched: tests/test_v523_help_cleanup.py
+patched: tests/v523_gui_offscreen_check.py
+patched: tests/v524_gui_offscreen_check.py
+patched: tests/v525_gui_offscreen_check.py
+patched: tests/test_v529_enhanced12_queue_button.py
+patched: tests/test_v529_enhanced12_queue_button.py
+changelog entry added
+readme version updated
+Traceback (most recent call last):
+  File "D:\a\Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian\Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian\scripts\apply_v600.py", line 205, in <module>
+    print("doc header updated:", rel)
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\encodings\cp1252.py", line 19, in encode
+    return codecs.charmap_encode(input,self.errors,encoding_table)[0]
+           ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+UnicodeEncodeError: 'charmap' codec can't encode characters in position 5-8: character maps to <undefined>
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "D:\a\Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian\Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian\scripts\apply_v600.py", line 207, in <module>
+    print("doc patch warning:", rel, e)
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\encodings\cp1252.py", line 19, in encode
+    return codecs.charmap_encode(input,self.errors,encoding_table)[0]
+           ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+UnicodeEncodeError: 'charmap' codec can't encode characters in position 5-8: character maps to <undefined>
+doc header updated: doc patch warning: 
