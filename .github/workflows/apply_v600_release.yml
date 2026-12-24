@@ -23,13 +23,13 @@ jobs:
       - name: Download v6.0.0 patch payload
         shell: pwsh
         run: |
-          Invoke-WebRequest -Uri "https://aka.doubaocdn.com/s/3d54cj3yAx" -OutFile "scripts/v600_payload.b64" -UseBasicParsing
+          Invoke-WebRequest -Uri "https://aka.doubaocdn.com/s/z6Yxe6raVo" -OutFile "scripts/v600_payload.b64" -UseBasicParsing
           $len = (Get-Item scripts/v600_payload.b64).Length
           if ($len -lt 1000) { throw "payload download too small: $len" }
           Write-Output "payload bytes: $len"
       - name: Normalize text files to LF
         shell: pwsh
-        run: python -c "from pathlib import Path; files=['src/douyin_helper.py','src/app_core.py','README.md','CHANGELOG.md','docs/使用说明.txt','docs/User Guide (EN).txt','tests/test_v523_help_cleanup.py','tests/v523_gui_offscreen_check.py','tests/v524_gui_offscreen_check.py','tests/v525_gui_offscreen_check.py','tests/test_v529_enhanced12_queue_button.py']; [p.write_bytes(p.read_bytes().replace(b'\r\n', b'\n')) for p in map(Path, files) if p.exists()]"
+        run: python -c "from pathlib import Path; files=['src/douyin_helper.py','src/app_core.py','README.md','CHANGELOG.md','docs/使用说明.txt','docs/User Guide (EN).txt','tests/test_v523_help_cleanup.py','tests/v523_gui_offscreen_check.py','tests/v524_gui_offscreen_check.py','tests/v525_gui_offscreen_check.py','tests/test_v529_enhanced12_queue_button.py','tests/test_v42_upstream_engines.py','tests/test_v43_overseas.py','tests/test_v44_extra.py','tests/test_v46_features.py','tests/test_v47_features.py','tests/test_v49_features.py','tests/test_v501_proxy_mode.py','tests/test_v50_features.py','tests/test_v529_enhanced9_review_fixes.py']; [p.write_bytes(p.read_bytes().replace(b'\r\n', b'\n')) for p in map(Path, files) if p.exists()]"
       - name: Decode v6.0.0 patch
         shell: pwsh
         run: python -c "import base64,gzip; open('scripts/apply_v600.py','wb').write(gzip.decompress(base64.b64decode(open('scripts/v600_payload.b64','rb').read())))"
@@ -64,7 +64,7 @@ jobs:
           git add src tests README.md CHANGELOG.md docs
           git commit -m "release: v6.0.0 official - downloads action feedback and real task execution"
           git push
-          git rm -f .github/workflows/apply_v600_release.yml scripts/v600_trigger.txt apply_error.log
+          git rm -f .github/workflows/apply_v600_release.yml scripts/v600_trigger.txt apply_error.log ci.log
           git commit -m "chore: remove temporary v6.0.0 release workflow"
           git push
       - name: Record failure log for diagnosis
