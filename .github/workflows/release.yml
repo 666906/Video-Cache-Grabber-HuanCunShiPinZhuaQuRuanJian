@@ -1,0 +1,42 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v5.2.9-enhanced12"
+        required: true
+      title:
+        description: "Release title"
+        required: true
+      notes_file:
+        description: "Path to release notes markdown in repository"
+        required: true
+      target:
+        description: "Target commit SHA or branch"
+        required: false
+        default: "main"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_TITLE: ${{ inputs.title }}
+          RELEASE_NOTES_FILE: ${{ inputs.notes_file }}
+          RELEASE_TARGET: ${{ inputs.target }}
+        run: |
+          test -f "$RELEASE_NOTES_FILE"
+          gh release create "$RELEASE_TAG" \
+            --target "$RELEASE_TARGET" \
+            --title "$RELEASE_TITLE" \
+            --notes-file "$RELEASE_NOTES_FILE"
