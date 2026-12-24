@@ -11,30 +11,43 @@ permissions:
 
 jobs:
   apply:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - name: Normalize text files to LF
+        shell: pwsh
+        run: python -c "from pathlib import Path; files=['src/douyin_helper.py','README.md','CHANGELOG.md','docs/使用说明.txt','docs/User Guide (EN).txt','tests/v524_gui_offscreen_check.py']; [p.write_bytes(p.read_bytes().replace(b'\r\n', b'\n')) for p in map(Path, files)]"
       - name: Decode migration script
+        shell: pwsh
         run: python -c "import base64,gzip; open('scripts/apply_queue_button_migration.py','wb').write(gzip.decompress(base64.b64decode(open('scripts/queue_button_payload.b64','rb').read())))"
       - name: Apply queue pause button migration
+        shell: pwsh
         run: |
-          python scripts/apply_queue_button_migration.py > apply_error.log 2>&1 || { cat apply_error.log; exit 1; }
+          python scripts/apply_queue_button_migration.py *> apply_error.log
+          if ($LASTEXITCODE -ne 0) { Get-Content apply_error.log; exit 1 }
       - name: Install test dependencies
+        shell: pwsh
         run: |
-          python -m pip install -r requirements.txt > ci.log 2>&1 || { cat ci.log; exit 1; }
-          python -m pip install pyflakes pytest >> ci.log 2>&1 || { cat ci.log; exit 1; }
-          sudo apt-get update -qq >> ci.log 2>&1
-          sudo apt-get install -y -qq libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 >> ci.log 2>&1 || { cat ci.log; exit 1; }
+          python -m pip install -r requirements.txt *>> ci.log
+          if ($LASTEXITCODE -ne 0) { Get-Content ci.log; exit 1 }
+          python -m pip install pyflakes pytest *>> ci.log
+          if ($LASTEXITCODE -ne 0) { Get-Content ci.log; exit 1 }
       - name: Byte-compile, lint and test
+        shell: pwsh
         run: |
-          python -m compileall -q src tests >> ci.log 2>&1 || { cat ci.log; exit 1; }
-          python -m pyflakes src tests >> ci.log 2>&1 || { cat ci.log; exit 1; }
-          python -m pytest -q >> ci.log 2>&1 || { cat ci.log; exit 1; }
-          QT_QPA_PLATFORM=offscreen python tests/v524_gui_offscreen_check.py >> ci.log 2>&1 || { cat ci.log; exit 1; }
+          python -m compileall -q src tests *>> ci.log
+          if ($LASTEXITCODE -ne 0) { Get-Content ci.log; exit 1 }
+          python -m pyflakes src tests *>> ci.log
+          if ($LASTEXITCODE -ne 0) { Get-Content ci.log; exit 1 }
+          python -m pytest -q *>> ci.log
+          if ($LASTEXITCODE -ne 0) { Get-Content ci.log; exit 1 }
+          python tests/v524_gui_offscreen_check.py *>> ci.log
+          if ($LASTEXITCODE -ne 0) { Get-Content ci.log; exit 1 }
       - name: Commit migration and clean temporary workflow
+        shell: pwsh
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -46,12 +59,13 @@ jobs:
           git push
       - name: Record failure log for diagnosis
         if: failure()
+        shell: pwsh
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          files=""
-          for f in apply_error.log ci.log; do [ -f "$f" ] && files="$files $f"; done
-          if [ -z "$files" ]; then echo "workflow failed before producing logs" > failure_note.log; files="failure_note.log"; fi
-          git add $files
+          $logs = @()
+          foreach ($f in @("apply_error.log", "ci.log")) { if (Test-Path $f) { $logs += $f } }
+          if ($logs.Count -eq 0) { Set-Content -Path failure_note.log -Value "workflow failed before producing logs" -Encoding utf8; $logs += "failure_note.log" }
+          git add -f $logs
           git commit -m "ci: record queue-button migration failure log"
           git push
