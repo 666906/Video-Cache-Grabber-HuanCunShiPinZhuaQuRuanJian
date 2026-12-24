@@ -1,0 +1,39 @@
+name: Diagnose v6.0.0 asset download
+
+on:
+  push:
+    paths:
+      - "scripts/diag_v600_trigger.txt"
+
+permissions:
+  contents: write
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe download URL
+        run: |
+          set +e
+          {
+            echo "=== curl headers ==="
+            curl -sS -I -L --max-time 30 "https://aka.doubaocdn.com/s/vsKDVqmDQj" | head -n 40
+            echo "=== curl download part01 ==="
+            curl -sS -fL --retry 2 --max-time 120 -o /tmp/part01 "https://aka.doubaocdn.com/s/vsKDVqmDQj"
+            echo "curl_exit=$?"
+            ls -l /tmp/part01
+            file /tmp/part01
+            head -c 300 /tmp/part01 | strings | head
+            echo "=== tools ==="
+            which unzip
+            unzip -v | head -n 4
+          } > upload_diag.txt 2>&1
+          cat upload_diag.txt
+      - name: Commit diagnostics
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add upload_diag.txt
+          git commit -m "chore: record v6.0.0 asset download diagnostics"
+          git push
