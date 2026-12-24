@@ -39,14 +39,13 @@ jobs:
           tree = ast.parse(src)
           cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MainWindow")
           methods = {n.name: ast.get_source_segment(src, n) for n in cls.body if isinstance(n, ast.FunctionDef)}
-          assert "def _link_pump_if_ready(self):" in methods
-          assert "def _link_find_duplicate(self, key):" in methods
-          assert "_link_pump_if_ready()" in methods["on_toggle_queue_pause"]
-          assert 'fb_group == "cancelled"' in methods["_hub_row_view"]
-          assert "pump=False" in methods["_auto_tick"] and "watch_urls" in methods["_auto_tick"]
-          for node in cls.body:
-              if isinstance(node, ast.FunctionDef) and node.name == "_hub_task_is_live":
-                  assert any(isinstance(d, ast.Name) and d.id == "staticmethod" for d in node.decorator_list), "staticmethod missing"
+          assert "_link_pump_if_ready" in methods, "missing _link_pump_if_ready"
+          assert "_link_find_duplicate" in methods, "missing _link_find_duplicate"
+          assert "_link_pump_if_ready()" in methods["on_toggle_queue_pause"], "resume pump missing"
+          assert 'fb_group == "cancelled"' in methods["_hub_row_view"], "cancelled feedback branch missing"
+          assert "pump=False" in methods["_auto_tick"] and "watch_urls" in methods["_auto_tick"], "watch pump gate missing"
+          live_node = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_hub_task_is_live")
+          assert any(isinstance(d, ast.Name) and d.id == "staticmethod" for d in live_node.decorator_list), "staticmethod missing"
           print("static validation OK")
           PY
       - name: Commit changes
