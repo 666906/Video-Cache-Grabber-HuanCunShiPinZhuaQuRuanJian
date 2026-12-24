@@ -1740,12 +1740,15 @@ class MainWindow(QMainWindow):
         return bool(_task_store is not None and core.feature_on(self.cfg, "task_center"))
 
     def _task_upsert_safe(self, task_id, **fields):
-        if not task_id or not self._task_store_enabled():
-            return
+        if not task_id:
+            return False
+        if not self._task_store_enabled():
+            # 任务中心关闭时不落盘，对入队而言不算失败。
+            return True
         try:
-            _task_store.update_task(task_id, **fields)
+            return bool(_task_store.update_task(task_id, **fields))
         except Exception:
-            pass
+            return False
 
     def _link_item_media(self, it):
         """取队列项里的媒体条目选择（视频/音频/背景音乐单条）；普通链接返回 None。"""
@@ -2406,15 +2409,55 @@ class MainWindow(QMainWindow):
             pass
 
     def _complete_due_schedules(self, payload):
-        """P3-03：在 GUI 线程完成已消费计划的入队；入队失败时精确回滚消费状态。"""
+        """在 GUI 线程完成计划确认、入队与消费事务。
+
+        P3-02（enhanced10）：后台线程只校验候选，不再提前消费计划；这里先在锁内
+        乐观复核候选仍存在、未被修改且仍到期，入队成功后才写 last_run/禁用一次性
+        计划。信号失联/窗口关闭/入队失败/入队返回 0 时计划保持可触发；兼容旧式
+        已预消费 payload（history 非空时失败仍按 history 精确回滚）。
+        """
         payload = payload if isinstance(payload, dict) else {}
         if not payload.get("ok"):
             MainWindow._auto_sched_show_error(self, TF("定时任务校验失败：{e}", "Schedule validation failed: {e}",
                                                        e=payload.get("error") or "unknown error"))
             return
-        due = list(payload.get("due") or [])
+        legacy_preconsumed = "candidates" not in payload
         rejected = list(payload.get("rejected") or [])
-        history = list(payload.get("history") or [])
+        legacy_history = list(payload.get("history") or [])
+        if getattr(self, "_closing", False):
+            # 窗口正在关闭：绝不消费新候选；旧式已预消费 payload 立即回滚。
+            if legacy_preconsumed and legacy_history:
+                try:
+                    import automation as auto
+                    auto.restore_consumed_schedules(legacy_history)
+                except Exception:
+                    pass
+            return
+        try:
+            now_val = float(payload.get("now")) if payload.get("now") is not None else time.time()
+        except Exception:
+            now_val = time.time()
+        history = []
+        if legacy_preconsumed:
+            due = [dict(x) for x in (payload.get("due") or []) if isinstance(x, dict)]
+            history = legacy_history
+        else:
+            cands = [dict(x) for x in (payload.get("candidates") or []) if isinstance(x, dict)]
+            due = []
+            if cands:
+                try:
+                    import automation as auto
+                    due = auto.confirm_due_schedules(cands, now=now_val) or []
+                except Exception as e:
+                    MainWindow._auto_sched_show_error(
+                        self, TF("定时任务状态复核失败：{e}", "Schedule state check failed: {e}",
+                                 e="%s: %s" % (type(e).__name__, e)))
+                    try:
+                        if hasattr(self, "tree_schedules"):
+                            self._refresh_schedules_ui()
+                    except Exception:
+                        pass
+                    return
         new_urls = []
         strict_by_url = {}
         for s in due:
@@ -2429,12 +2472,32 @@ class MainWindow(QMainWindow):
                 strict_by_url[u] = True
             elif u not in strict_by_url:
                 strict_by_url[u] = False
-        enqueue_error = ""
-        if new_urls:
+        # 已经在本机队列/暂存/下载中的 URL 视为计划已满足，不重复入队；
+        # 其余 URL 必须真正被队列接受，才允许消费计划。
+        try:
+            known_keys = self._link_known_keys() if hasattr(self, "_link_known_keys") else set()
+        except Exception:
+            known_keys = set()
+        pending_urls = []
+        for u in new_urls:
             try:
-                # P3-03：这里的 URL 已在后台校验通过，避免在 GUI 线程同步 DNS 二次校验。
-                self._enqueue_link_urls(new_urls, pump=True, strict_by_url=strict_by_url,
-                                        prevalidated=True)
+                key = self._link_queue_key(u, None) if hasattr(self, "_link_queue_key") else u
+            except Exception:
+                key = u
+            if key and key in known_keys:
+                continue
+            pending_urls.append(u)
+        enqueue_error = ""
+        added = None
+        if pending_urls:
+            try:
+                # 这里的 URL 已在后台校验通过；pump=False 等计划消费提交后再启动队列。
+                added = self._enqueue_link_urls(pending_urls, pump=False, strict_by_url=strict_by_url,
+                                                prevalidated=True)
+                if isinstance(added, int) and added < len(pending_urls):
+                    enqueue_error = TF("队列未接受全部计划任务（{a}/{n}）",
+                                       "Queue accepted only {a}/{n} scheduled task(s)",
+                                       a=added, n=len(pending_urls))
             except Exception as e:
                 enqueue_error = "%s: %s" % (type(e).__name__, e)
         if enqueue_error:
@@ -2452,35 +2515,67 @@ class MainWindow(QMainWindow):
             if rollback_err:
                 msg += TF("（回滚失败：{e}）", " (rollback failed: {e})", e=rollback_err)
             MainWindow._auto_sched_show_error(self, msg)
-        else:
-            msg = MainWindow._sched_status_text(self, len(due), rejected)
-            if msg:
+            try:
+                if hasattr(self, "tree_schedules"):
+                    self._refresh_schedules_ui()
+            except Exception:
+                pass
+            return
+        # 入队已被接受（或目标本来就在队列中）：此时才消费计划。
+        if not legacy_preconsumed and due:
+            try:
+                import automation as auto
+                auto.consume_due_schedules(due, now=now_val, history=history)
+            except Exception as e:
+                # 队列已持久接受任务；计划未写入消费标记时下一轮会识别已在队列并补记，
+                # 不会重复入队，也不会静默丢计划。
+                MainWindow._auto_sched_show_error(
+                    self, TF("计划已入队但状态写入失败，将在下一轮自动补记：{e}",
+                             "Task queued but schedule state could not be saved; it will be reconciled next tick: {e}",
+                             e="%s: %s" % (type(e).__name__, e)))
+        if pending_urls:
+            try:
+                if hasattr(self, "_link_pump"):
+                    self._link_pump()
+            except Exception:
+                pass
+        msg = MainWindow._sched_status_text(self, len(due), rejected)
+        if msg:
+            try:
+                if hasattr(self, "lbl_sched_msg"):
+                    self.lbl_sched_msg.setText(msg)
+            except Exception:
+                pass
+            if due or rejected:
                 try:
-                    if hasattr(self, "lbl_sched_msg"):
-                        self.lbl_sched_msg.setText(msg)
+                    if hasattr(self, "txt_dl"):
+                        self.txt_dl.append(msg)
                 except Exception:
                     pass
-                if due or rejected:
-                    try:
-                        if hasattr(self, "txt_dl"):
-                            self.txt_dl.append(msg)
-                    except Exception:
-                        pass
-                if rejected:
-                    try:
-                        self.set_msg(msg, ok=False)
-                    except Exception:
-                        pass
+            if rejected:
+                try:
+                    self.set_msg(msg, ok=False)
+                except Exception:
+                    pass
         try:
             if hasattr(self, "tree_schedules"):
                 self._refresh_schedules_ui()
         except Exception:
             pass
 
-    def _auto_sched_worker(self, now, history, rejected):
-        """后台线程：严格计划 DNS 校验 + 消费（不占用 GUI 线程）。"""
+    def _auto_sched_worker(self, now, history=None, rejected=None):
+        """后台线程：只做到期候选的 SSRF/DNS 校验，绝不提前消费或改写计划状态。
+
+        返回的 payload 同时保留 ``candidates`` 与兼容字段 ``due``（均仅表示已校验
+        通过的候选）；消费与入队事务全部由 GUI 线程在 ``_complete_due_schedules``
+        内完成，信号失联或窗口关闭时计划仍保持到期可触发。
+        """
         import automation as auto
         import ssrf_guard as _ssrf
+        if rejected is None:
+            rejected = []
+        if history is None:
+            history = []
 
         def _schedule_validator(s):
             _u = str((s or {}).get("url") or "")
@@ -2488,16 +2583,26 @@ class MainWindow(QMainWindow):
             return _ssrf.url_error(_u, allow_private=not _strict, strict_dns=_strict,
                                    dns_timeout=_ssrf.DNS_TIMEOUT) or ""
         try:
-            due = auto.collect_due_schedules(now=now, validator=_schedule_validator,
-                                             rejected=rejected, history=history) or []
-            payload = {"ok": True, "due": due, "rejected": rejected,
-                       "history": history, "now": now}
+            snapshots = auto.preview_due_schedules(now=now) or []
+            validated = []
+            for s in snapshots:
+                verdict = _schedule_validator(s)
+                if verdict:
+                    rejected.append({"schedule": dict(s), "error": verdict})
+                else:
+                    validated.append(dict(s))
+            payload = {"ok": True, "candidates": validated, "due": validated,
+                       "rejected": rejected, "history": [], "now": now}
         except Exception as e:
             payload = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
         try:
             self.bridge.sig.emit("auto_schedules_done", payload)
         except Exception:
-            pass
+            # 信号不可用（窗口关闭/已销毁）：候选未被消费，下次启动仍会触发。
+            try:
+                self._auto_sched_busy = False
+            except Exception:
+                pass
 
     def _launch_auto_sched_worker(self, now):
         if getattr(self, "_auto_sched_busy", False):
@@ -2520,6 +2625,9 @@ class MainWindow(QMainWindow):
 
     def _auto_schedules_done(self, payload):
         self._auto_sched_busy = False
+        if getattr(self, "_closing", False):
+            # 正在关闭：不消费任何候选，计划留待下次启动处理。
+            return
         if not isinstance(payload, dict):
             MainWindow._auto_sched_show_error(self, TF("定时任务校验失败：无效结果", "Schedule validation failed: invalid result"))
             return
@@ -2528,8 +2636,8 @@ class MainWindow(QMainWindow):
     def _auto_tick(self):
         """v5.1.0：每 15 秒执行到期定时任务、扫描目录监控，并继续队列。
 
-        P3-03：非严格到期计划保持同步处理（不触发 DNS）；含严格计划时把校验+消费
-        放到后台线程，GUI 线程只负责入队，避免 getaddrinfo 卡死界面。
+        P3-01/P3-02（enhanced10）：计划快照读取后立即释放文件锁，DNS/媒体校验在锁外
+        完成；含严格计划时整批交给后台线程校验，GUI 线程只做锁内乐观复核、入队与消费。
         """
         try:
             if getattr(self, "_closing", False):
@@ -2545,33 +2653,24 @@ class MainWindow(QMainWindow):
                     if strict_due:
                         MainWindow._launch_auto_sched_worker(self, now)
                     else:
-                        deferred_ids = []
-                        rejected = []
-                        history = []
-
-                        def _schedule_validator(s):
-                            if bool((s or {}).get("ssrf_strict")):
-                                deferred_ids.append(str((s or {}).get("id") or ""))
-                                return "strict validation deferred"
-                            _u = str((s or {}).get("url") or "")
-                            return _ssrf.url_error(_u, allow_private=True, strict_dns=False) or ""
-
-                        due = auto.collect_due_schedules(now=now, validator=_schedule_validator,
-                                                         rejected=rejected, history=history) or []
-                        if deferred_ids:
-                            # 预览后并发新增了严格计划：collect 已拒绝且未消费它们，转后台处理。
-                            ids = set(deferred_ids)
-                            rejected = [r for r in rejected
-                                        if str(((r or {}).get("schedule") or {}).get("id") or "") not in ids]
-                            if due or rejected:
+                        candidates = auto.preview_due_schedules(now=now) or []
+                        if any(bool((s or {}).get("ssrf_strict")) for s in candidates):
+                            # 预览后并发新增了严格计划：转后台统一校验，GUI 不做 DNS。
+                            MainWindow._launch_auto_sched_worker(self, now)
+                        else:
+                            validated = []
+                            rejected = []
+                            for s in candidates:
+                                _u = str((s or {}).get("url") or "")
+                                err = _ssrf.url_error(_u, allow_private=True, strict_dns=False) or ""
+                                if err:
+                                    rejected.append({"schedule": dict(s), "error": err})
+                                else:
+                                    validated.append(dict(s))
+                            if validated or rejected:
                                 MainWindow._complete_due_schedules(
-                                    self, {"ok": True, "due": due, "rejected": rejected,
-                                           "history": history})
-                            MainWindow._launch_auto_sched_worker(self, time.time())
-                        elif due or rejected:
-                            MainWindow._complete_due_schedules(
-                                self, {"ok": True, "due": due, "rejected": rejected,
-                                       "history": history})
+                                    self, {"ok": True, "candidates": validated,
+                                           "rejected": rejected, "now": now})
                 except Exception as e:
                     MainWindow._auto_sched_show_error(self, TF("定时任务处理失败：{e}", "Schedule processing failed: {e}",
                                                                e="%s: %s" % (type(e).__name__, e)))
@@ -2747,8 +2846,34 @@ class MainWindow(QMainWindow):
             u = str(raw.get("url") or "").strip()
             if not u.lower().startswith(("http://", "https://")):
                 continue
-            _strict = bool(raw.get("ssrf_strict"))
             mi = self._link_item_media(raw)
+            try:
+                key = self._link_queue_key(u, mi)
+            except Exception:
+                key = u
+            if not key or key in seen_in_call:
+                continue
+            hint = raw.get("task_hint") or hints_by_key.get(key) or {}
+            if not isinstance(hint, dict):
+                hint = {}
+            _strict = bool(raw.get("ssrf_strict"))
+            _tid_from_hint = str(hint.get("id") or "").strip() if hint else ""
+            _current_task = None
+            _retry_restart = False
+            if _tid_from_hint and _task_store is not None:
+                try:
+                    _current_task = _task_store.get_task(_tid_from_hint)
+                except Exception:
+                    _current_task = None
+                if isinstance(_current_task, dict):
+                    _cur_st = str(_current_task.get("status") or "").strip().lower()
+                    if _cur_st == "saved":
+                        # 已保存任务绝不能被过期 hint 复活重复下载
+                        continue
+                    if _current_task.get("ssrf_strict"):
+                        _strict = True
+                    if _cur_st in ("failed", "cancelled", "skipped"):
+                        _retry_restart = True
             _skip_strict_dns = bool(prevalidated and _strict and not mi)
             try:
                 import ssrf_guard as _ssrf
@@ -2772,21 +2897,17 @@ class MainWindow(QMainWindow):
             except Exception:
                 # P1-03：校验异常一律按失败关闭，绝不继续排队未验证链接。
                 continue
-            key = self._link_queue_key(u, mi)
-            if not key or key in seen_in_call:
+            if key in seen_in_call:
                 continue
             seen_in_call.add(key)
             if key in known_keys:
                 # 定时任务/目录监控/批量入口重复触发同一链接/条目时不重复排队
                 continue
-            hint = raw.get("task_hint") or hints_by_key.get(key) or {}
-            if not isinstance(hint, dict):
-                hint = {}
             self._link_seq += 1
             seq = self._link_seq
             tid = ("link-%d-%d" % (int(time.time() * 1000), seq))
-            if hint.get("id"):
-                tid = str(hint.get("id"))
+            if _tid_from_hint:
+                tid = _tid_from_hint
             elif _task_store is not None:
                 try:
                     tid = _task_store.new_task_id("link")
@@ -2798,7 +2919,18 @@ class MainWindow(QMainWindow):
                 host = "链接下载"
             now = time.time()
             rid = str(hint.get("run_id") or "") if hint else ""
-            if not rid and _task_store is not None:
+            if _retry_restart:
+                # P2-01：终态任务不能直接写 status=queued，必须走 task_store 的
+                # restart=True 状态机重开，并换发新 run_id 与队列项保持一致；
+                # 否则后续 downloading/saved 更新全被拒绝，任务永久停在 failed。
+                if _task_store is not None:
+                    try:
+                        rid = _task_store.new_run_id()
+                    except Exception:
+                        rid = ""
+                else:
+                    rid = ""
+            elif not rid and _task_store is not None:
                 try:
                     rid = _task_store.new_run_id()
                 except Exception:
@@ -2814,11 +2946,12 @@ class MainWindow(QMainWindow):
                     item["_ssrf_prevalidated"] = True
             if mi:
                 item["media_item"] = dict(mi)
-            self._link_queue.append(item)
             _lb = str(mi.get("label") or mi.get("list_key") or "").strip() if mi else ""
             _detail = ("等待下载（%s）" % _lb) if _lb else "等待下载"
             if hint:
                 fields = dict(status="queued", progress=0, bytes=0, updated=now, detail=_detail)
+                if _retry_restart:
+                    fields.update(err="", why="", restart=True)
             else:
                 _base_t = str(raw.get("title") or "").strip()
                 if mi:
@@ -2835,7 +2968,29 @@ class MainWindow(QMainWindow):
                 fields["run_id"] = rid
             if _strict:
                 fields["ssrf_strict"] = True
-            self._task_upsert_safe(tid, **fields)
+            _upsert_ok = self._task_upsert_safe(tid, **fields)
+            if _upsert_ok is False:
+                try:
+                    _rej = _task_store.get_last_reject() if _task_store is not None else None
+                    _reason = ((_rej or {}).get("reason") if isinstance(_rej, dict) else "") or "task_store rejected"
+                except Exception:
+                    _reason = "task_store rejected"
+                try:
+                    self.txt_dl.append(TF("入队失败：任务状态无法写入（{e}）",
+                                          "Queue failed: task state could not be saved ({e})",
+                                          e=_reason))
+                except Exception:
+                    pass
+                continue
+            if _retry_restart and not rid and _task_store is not None:
+                try:
+                    _fresh = _task_store.get_task(tid) or {}
+                    if _fresh.get("run_id"):
+                        rid = str(_fresh.get("run_id"))
+                        item["run_id"] = rid
+                except Exception:
+                    pass
+            self._link_queue.append(item)
             added += 1
             try:
                 self.txt_dl.append(TF("＋ 已加入队列：{u}", "＋ Queued: {u}",

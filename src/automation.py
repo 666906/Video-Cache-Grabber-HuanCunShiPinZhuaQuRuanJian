@@ -340,50 +340,81 @@ def schedule_due(schedule, now=None):
         return False
 
 
-def collect_due_schedules(now=None, root="", validator=None, rejected=None, history=None):
-    """返回到期的计划并更新 last_run；一次性计划执行后自动禁用（全程跨进程加锁）。
+def _due_schedule_copies(now=None, root=""):
+    """锁内快速读取到期计划快照（不执行任何网络/DNS 校验，不修改状态）。"""
+    now = time.time() if now is None else float(now)
+    with FileLock(schedules_path(root)):
+        items = load_schedules(root)
+    return [dict(s) for s in items if schedule_due(s, now)]
 
-    P2-01：支持在执行/消费前校验。``validator(schedule)`` 返回空串/None/True 表示
-    允许执行，返回非空错误字符串/False 表示拒绝，抛异常按失败关闭处理。只有通过校验
-    的计划才会更新 last_run 并（一次性计划）禁用；被拒绝的计划原样保留，不消耗。
 
-    ``rejected`` 若传入列表，会追加 ``{"schedule": 副本, "error": 错误文本}`` 供调用方
-    输出错误结果（CLI run-due 使用）。
+def preview_due_schedules(now=None, root=""):
+    """返回到期计划快照；只在极短的文件锁内读取列表，网络校验必须在锁外完成。"""
+    return _due_schedule_copies(now=now, root=root)
 
-    ``history`` 若传入列表，会为每个被消费的计划追加消费前状态与本次写入的 last_run，
-    供调用方在“已消费但入队失败”时通过 :func:`restore_consumed_schedules` 精确回滚。
+
+def _same_schedule_snapshot(current, snapshot):
+    """判断计划在预览后是否被用户/其他进程改动（删除/启停/改时间/改 URL 都不等）。"""
+    if not isinstance(current, dict) or not isinstance(snapshot, dict):
+        return False
+    return current == snapshot
+
+
+def _select_unchanged_due(items, candidates, now):
+    """在已持有文件锁的前提下，筛出仍与快照一致且到期的计划（按 id 去重）。"""
+    by_id = {}
+    for c in candidates or []:
+        if isinstance(c, dict):
+            sid = str(c.get("id") or "")
+            if sid and sid not in by_id:
+                by_id[sid] = dict(c)
+    out = []
+    if not by_id:
+        return out
+    for s in items or []:
+        sid = str(s.get("id") or "")
+        snap = by_id.get(sid)
+        if not snap:
+            continue
+        if not _same_schedule_snapshot(s, snap):
+            continue
+        if not schedule_due(s, now):
+            continue
+        out.append((s, snap))
+    return out
+
+
+def confirm_due_schedules(candidates, now=None, root=""):
+    """锁内复核候选计划仍存在、未被修改且仍到期；仅读取，不消费。
+
+    用于 GUI 在真正入队前确认后台校验结果没有过期（乐观并发检查）。
     """
     now = time.time() if now is None else float(now)
     with FileLock(schedules_path(root)):
         items = load_schedules(root)
-        due = []
+        matched = _select_unchanged_due(items, candidates, now)
+    return [dict(snap) for _cur, snap in matched]
+
+
+def consume_due_schedules(candidates, now=None, root="", history=None):
+    """锁内复核候选仍到期且快照未变后，原子写入 last_run 并禁用一次性计划。
+
+    返回实际消费的计划列表。快照不一致（被并发启用/修改/删除）或已不再到期的
+    计划会被跳过，绝不覆盖并发操作；``history`` 仅记录实际消费的计划，供回滚。
+    """
+    now = time.time() if now is None else float(now)
+    due = []
+    with FileLock(schedules_path(root)):
+        items = load_schedules(root)
+        matched = _select_unchanged_due(items, candidates, now)
         changed = False
-        for s in items:
-            if not schedule_due(s, now):
-                continue
-            prev_last = s.get("last_run", 0)
-            prev_enabled = bool(s.get("enabled", True))
-            if validator is not None:
-                try:
-                    verdict = validator(s)
-                except Exception as e:
-                    verdict = "validation error: " + repr(e)[:160]
-                if verdict is True:
-                    verdict = ""
-                elif verdict is False:
-                    verdict = "url blocked"
-                elif verdict is None:
-                    verdict = ""
-                else:
-                    verdict = str(verdict)
-                if verdict:
-                    if rejected is not None:
-                        rejected.append({"schedule": dict(s), "error": verdict})
-                    continue
+        for s, snap in matched:
+            prev_last = snap.get("last_run", 0)
+            prev_enabled = bool(snap.get("enabled", True))
             s["last_run"] = now
             if s.get("repeat") == "once":
                 s["enabled"] = False
-            due.append(s)
+            due.append(dict(s))
             if history is not None:
                 history.append({"id": str(s.get("id") or ""), "last_run": prev_last,
                                 "enabled": prev_enabled, "consumed_last_run": now})
@@ -391,6 +422,53 @@ def collect_due_schedules(now=None, root="", validator=None, rejected=None, hist
         if changed:
             _save_schedules_unlocked(items, root)
     return due
+
+
+def collect_due_schedules(now=None, root="", validator=None, rejected=None, history=None):
+    """返回到期的计划并更新 last_run；一次性计划执行后自动禁用。
+
+    P3-01（enhanced10）：网络/DNS 校验（``validator``）完全放在文件锁之外：
+    先在锁内取到期快照，释放锁后逐条校验；通过后再重新加锁复核计划仍存在、
+    未被并发修改且仍到期，才原子写入 last_run/禁用。这样慢 DNS 校验或校验
+    回调不会占用 schedules.json 文件锁，界面新增/启停/删除计划不再阻塞超时。
+
+    P3-02（enhanced10）：校验期不修改计划；若调用方只调用 :func:`preview_due_schedules`
+    并交给 GUI 入队，可再通过 :func:`confirm_due_schedules` / :func:`consume_due_schedules`
+    完成乐观并发确认与消费，后台线程不再提前消耗一次性计划。
+
+    ``validator(schedule)`` 返回空串/None/True 表示允许执行，返回非空错误字符串/False
+    表示拒绝，抛异常按失败关闭处理；被拒绝的计划原样保留，不消耗。
+
+    ``rejected`` 若传入列表，会追加 ``{"schedule": 副本, "error": 错误文本}``。
+    ``history`` 若传入列表，会为每个实际消费的计划追加消费前状态与本次写入的
+    last_run，供调用方在“已消费但入队失败”时通过 :func:`restore_consumed_schedules`
+    精确回滚。
+    """
+    now = time.time() if now is None else float(now)
+    candidates = preview_due_schedules(now=now, root=root)
+    validated = []
+    for s in candidates:
+        if validator is not None:
+            try:
+                verdict = validator(s)
+            except Exception as e:
+                verdict = "validation error: " + repr(e)[:160]
+            if verdict is True:
+                verdict = ""
+            elif verdict is False:
+                verdict = "url blocked"
+            elif verdict is None:
+                verdict = ""
+            else:
+                verdict = str(verdict)
+            if verdict:
+                if rejected is not None:
+                    rejected.append({"schedule": dict(s), "error": verdict})
+                continue
+        validated.append(dict(s))
+    if not validated:
+        return []
+    return consume_due_schedules(validated, now=now, root=root, history=history)
 
 
 def restore_consumed_schedules(history, root=""):

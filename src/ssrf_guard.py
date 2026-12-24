@@ -15,14 +15,18 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import ipaddress
+import queue
 import socket
 import threading
 import urllib.parse
 
-# 域名解析硬超时：Python 的 socket.getaddrinfo() 没有 timeout 参数，系统解析器
-# 在部分网络环境下可能阻塞数秒到数十秒。严格校验用守护线程等待结果，超时按失败
-# 关闭处理，避免 GUI 线程被同步 DNS 卡死。
+# 域名解析硬超时：Python 的 socket.getaddrinfo() 没有 timeout 参数且不可取消
+# （CPython issue #22889；asyncio 文档也明确提示默认线程池饱和会导致解析排队），
+# 系统解析器在部分网络环境下可能阻塞数秒到数十秒。严格校验使用固定上限的
+# 守护工作线程池等待结果，超时按失败关闭处理，避免 GUI 线程被同步 DNS 卡死。
 DNS_TIMEOUT = 5.0
+# 固定有界 DNS 工作线程上限；达到上限时严格校验直接失败关闭，绝不无限创建线程。
+DNS_MAX_WORKERS = 8
 
 _ACTIVE = contextvars.ContextVar("vcg_ssrf_active", default=False)
 _ALLOW_PRIVATE = contextvars.ContextVar("vcg_ssrf_allow_private", default=False)
@@ -215,11 +219,64 @@ def _resolve_host(host, port):
     return out
 
 
-def _resolve_host_timed(host, port, timeout=DNS_TIMEOUT):
-    """在守护线程里执行 _resolve_host，返回 ``(addrs, timed_out)``。
+# ----------------------------------------------------------------------
+# 有界 DNS 解析线程池（enhanced10 / P3-03）
+#   · 后台守护线程最多 DNS_MAX_WORKERS 个，懒创建、长期复用，不会每次超时都新建；
+#   · 同一 (host, port) 的在途解析自动合并，多个调用者等待同一个结果；
+#   · 在途数达到上限时不再创建线程/排队，严格校验立即按失败关闭处理；
+#   · 工作线程为 daemon，系统解析器卡死也不会阻塞进程正常退出。
+# ----------------------------------------------------------------------
+_DNS_LOCK = threading.Lock()
+_DNS_QUEUE = queue.Queue()
+_DNS_JOBS = {}       # (host, port) -> {"event", "addrs", "error", "done"}
+_DNS_WORKERS = []    # 已创建的守护线程列表（上限 DNS_MAX_WORKERS）
 
-    getaddrinfo 本身不可取消，但等待方可以在 timeout 后立即按失败关闭返回；
-    守护线程只会在系统解析器返回后自然退出，不会阻塞进程退出。
+
+def _dns_worker_loop():
+    while True:
+        try:
+            item = _DNS_QUEUE.get()
+        except Exception:
+            continue
+        if item is None:
+            return
+        key, host, port, job = item
+        addrs = None
+        error = None
+        try:
+            addrs = _resolve_host(host, port)
+        except Exception as e:
+            error = e
+        with _DNS_LOCK:
+            if _DNS_JOBS.get(key) is job:
+                _DNS_JOBS.pop(key, None)
+            job["addrs"] = addrs
+            job["error"] = error
+            job["done"] = True
+            job["event"].set()
+
+
+def _ensure_dns_workers_locked():
+    """在 _DNS_LOCK 内按当前在途任务数懒补足守护线程，但永不超过上限。"""
+    try:
+        alive = [w for w in _DNS_WORKERS if getattr(w, "is_alive", lambda: False)()]
+        if len(alive) != len(_DNS_WORKERS):
+            _DNS_WORKERS[:] = alive
+    except Exception:
+        pass
+    want = min(DNS_MAX_WORKERS, len(_DNS_JOBS))
+    while len(_DNS_WORKERS) < want:
+        t = threading.Thread(target=_dns_worker_loop, daemon=True, name="vcg-dns-resolve")
+        t.start()
+        _DNS_WORKERS.append(t)
+
+
+def _resolve_host_timed(host, port, timeout=DNS_TIMEOUT):
+    """在有界线程池中执行 _resolve_host，返回 ``(addrs, timed_out)``。
+
+    getaddrinfo 本身不可取消（CPython issue #22889 说明 libc 无每调用超时接口），
+    所以等待方在 timeout 后立即按失败关闭返回，底层工作线程最多只有固定上限个，
+    后续同 (host, port) 合并在途查询，池满时严格调用直接返回超时/失败关闭。
     """
     try:
         timeout = float(timeout)
@@ -227,27 +284,33 @@ def _resolve_host_timed(host, port, timeout=DNS_TIMEOUT):
         timeout = 0.0
     if timeout <= 0:
         return _resolve_host(host, port), False
-    box = {}
-    done = threading.Event()
-
-    def _work():
-        try:
-            box["addrs"] = _resolve_host(host, port)
-        except Exception as e:
-            box["error"] = e
-        finally:
-            done.set()
-
     try:
-        t = threading.Thread(target=_work, daemon=True, name="vcg-dns-resolve")
-        t.start()
+        key = (_strip_host(host), int(port))
     except Exception:
-        return None, False
-    if not done.wait(timeout):
+        try:
+            return _resolve_host(host, port), False
+        except Exception:
+            return None, False
+    with _DNS_LOCK:
+        job = _DNS_JOBS.get(key)
+        if job is None:
+            if len(_DNS_JOBS) >= DNS_MAX_WORKERS:
+                # 有界池饱和：不新建线程、不排队，由调用方按超时失败关闭处理。
+                return None, True
+            job = {"event": threading.Event(), "addrs": None, "error": None, "done": False}
+            _DNS_JOBS[key] = job
+            try:
+                _ensure_dns_workers_locked()
+            except Exception:
+                if _DNS_JOBS.get(key) is job:
+                    _DNS_JOBS.pop(key, None)
+                return None, False
+            _DNS_QUEUE.put((key, host, port, job))
+    if not job["event"].wait(timeout):
         return None, True
-    if "error" in box:
+    if job.get("error") is not None:
         return None, False
-    return box.get("addrs"), False
+    return job.get("addrs"), False
 
 
 def validate_target(url, allow_private=False, strict_dns=True, dns_timeout=DNS_TIMEOUT):

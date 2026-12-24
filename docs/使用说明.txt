@@ -1,5 +1,5 @@
-缓存视频抓取软件 v5.2.9 增强版 修订 9（下载引擎 5.3.0）（便携版）使用说明
-Cache Video Capture v5.2.9 Enhanced Revision 9 (download engine 5.3.0) (Portable) — Bilingual User Guide
+缓存视频抓取软件 v5.2.9 增强版 修订 10（下载引擎 5.3.0）（便携版）使用说明
+Cache Video Capture v5.2.9 Enhanced Revision 10 (download engine 5.3.0) (Portable) — Bilingual User Guide
 ============================================================
 
 【作者水印 / Author Watermark】作者：Glum Ghost (666906) · GitHub：https://github.com/666906（欢迎关注 / Follow） · 邮箱：1909572420@qq.com
@@ -12,6 +12,8 @@ Cache Video Capture v5.2.9 Enhanced Revision 9 (download engine 5.3.0) (Portable
 ⑪ 三轮审查修订 8（P1-01、P1-02/P3-01、P1-03、P2-01、P2-02，2026-12-24）：卸载器在任何删除前同时读取数据目录和软件目录配置的全部保存/下载目录，只要保存目录与软件目录或数据目录存在包含关系，或数据目录位于软件目录内，立即中止卸载并保留软件、证书、数据与已保存视频（不再只看是否勾选删配置）；代理中继按写入目标方向剩余缓冲限流，目标缓冲满 4MB 即停止读取源端，TLS 发送遇到 SSLWantReadError 时登记等待可读事件后再重试、不再空转；持久化严格计划/队列执行时全程进入严格 SSRF 作用域，yt-dlp、ffmpeg、站点原生提取、NMRE、alt_media 与下载 worker 均经本地严格出口代理并固定公网 IP，重定向/清单中的本机或私网地址返回 403，GUI 校验异常按失败关闭处理；CLI 调度按计划自身 ssrf_strict 校验并在消费计划前完成，桌面手工本地/局域网计划继续放行且被拒计划不写 last_run、不禁用；本地代理桥 LRU 只淘汰无引用且无活跃连接的桥，按实例管理退休桥，下载主流程与 CLI 探测在子进程生命周期内持有桥引用。Linux 全量 pytest 1372 passed, 12 skipped, 342 subtests passed，Windows 实机全量 1382 passed, 2 skipped, 342 subtests passed（均 0 failed）。
 
 ⑫ 四审问题修订 9（P1-01、P3-01、P3-02、P3-03，2026-12-24）：任务库白名单纳入 `ssrf_strict` 并做严格布尔归一（`"false"`/`"0"` 不再误判为真），已严格任务禁止降级；链接队列恢复、暂停/恢复、持久化同步、手动重试、失败自动恢复、定时入队与队列项恢复全链路保留严格标记；卸载器包含关系改为有向危险判断，只拦截会随本次删除被误删的情况（数据目录在软件目录内、保存目录在软件目录内、选择删数据且保存目录在数据目录内），保存目录为上级目录或未删数据时位于数据目录内不再误中止并在结果中明确提示实际删除范围；严格代理 IPv6 地址统一加方括号（代理 URL、CONNECT/上游 CONNECT、origin-form、absolute-form 与 Host 头）；GUI 线程不再同步做严格 DNS 校验（DNS 新增 5 秒超时，严格模式超时失败关闭），到期严格计划与严格链接队列均在后台校验/预检后入队，入队失败精确回滚已消费计划，被拒计划与失败原因在界面可见不再静默丢失；修正旧 Cookie 测试夹具避免外部功能开关导致偶发失败。Linux 全量 pytest 1391 passed, 12 skipped, 342 subtests passed，Windows 实机全量 1401 passed, 2 skipped, 342 subtests passed（均 0 failed）；新增 19 项四审回归，`pyflakes` 零告警。
+
+⑬ 五审问题修订 10（P2-01、P3-01、P3-02、P3-03，2026-12-24）：失败任务自动恢复复用原任务时改走任务库 restart 状态机并换发新 run_id，队列与任务库一致，后续 downloading/saved 真实写入，已保存任务不会在重启时重复入队，任务状态写入失败不再假报入队；定时计划读取快照后立即释放 schedules.json 文件锁，DNS/媒体校验全部在锁外完成并由锁内快照乐观复核后消费，慢校验期间界面新增/启停/删除计划不再卡住或超时；后台线程只校验候选不提前消费计划，信号失联/窗口关闭/入队失败/入队返回 0 时计划保持可触发，并发修改的计划不会被旧校验结果误触发；DNS 超时改为固定上限 8 个守护线程池复用并合并同主机在途解析，池满严格失败关闭，重复慢解析不再累积线程。Linux 全量 pytest 1401 passed, 12 skipped, 342 subtests passed，Windows 实机全量 1411 passed, 2 skipped, 342 subtests passed（均 0 failed）；新增 10 项五审回归，`pyflakes` 零告警。
 
 【v5.3.0 下载引擎增强摘要（在 v5.2.8 之上叠加，不改变界面、开关与操作方式，不回退 v5.2.8 任何修复）】① yt-dlp 运行时：便携包内置 QuickJS-ng、yt-dlp-ejs、curl-cffi、requests、urllib3、websockets，自动为 yt-dlp 注入 JS 运行时，诊断页显示组件状态；② N_m3u8DL-RE 第二引擎：HLS / DASH 直链与直播主路径失败后自动兜底，遵守取消、1 GB 大文件确认、代理策略、直播限时、产物校验与临时目录清理；③ media-parser 中文平台解析器：移植 50 个平台解析器接入链接下载最后兜底，支持视频多 P / 音频 / 图集、Cookie 注入、显式代理、大文件确认与磁盘预检。④ 稳定性硬化：yt-dlp 一律强制使用随包 qjs（先 --no-js-runtimes 再显式启用，避免用户机器上残缺的 deno/node 抢先导致偶发失败；如需原生行为可设环境变量 DY_JS_ALLOW_SYSTEM=1）；「清晰度上限」设为仅音频时解析兜底优先只下独立音轨；设了清晰度上限时解析兜底会明确提示「按平台最优档下载、不受上限限制」；诊断页把新增模块与 N_m3u8DL-RE/qjs 一并自检，缺失会提示可能被杀毒软件隔离。全量 pytest 1217 passed, 10 skipped, 342 subtests passed（v5.2.8 基线 895 + 新增 322）；许可证与修改说明见 THIRD_PARTY_NOTICES.md 与 licenses/。
 

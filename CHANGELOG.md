@@ -1,5 +1,15 @@
 # Changelog
 
+## v5.2.9 增强版 修订 10（五审问题闭环修复，2026-12-24）
+
+> 基于 `v5.2.9-enhanced9`（commit `678b17b`）逐项闭环 `缓存视频抓取软件_v5.2.9-enhanced9_全面审查报告.docx` 的 P2-01、P3-01、P3-02、P3-03；界面版本号仍为 `v5.2.9`（下载引擎 5.3.0），不改变操作方式；既有设计保持不变（桌面手工本地/局域网 IPTV 计划继续允许，保存目录为上级目录/未删除数据时的卸载行为与提示保留）。
+
+- **P2-01 失败自动恢复走通任务状态机**：`douyin_helper._enqueue_link_jobs()` 在收到 `task_hint` 时先查询 `task_store.get_task()` 当前状态；若为 `failed/cancelled/skipped` 终态任务，自动换发新 `run_id` 并传 `restart=True, status="queued"`，由 `task_store.update_task()` 正规重开（attempt 递增、终态信息清空），队列项与任务库使用同一新 `run_id`；后续 downloading/saved 更新不再被状态机拒绝，第二次启动读取 failed 列表为空不会重复入队。`saved` 任务拒绝被过期 hint 复活；`_task_upsert_safe()` 返回布尔结果，入队时任务库拒绝更新则不入队、日志显示“入队失败：任务状态无法写入（原因）”，不再静默假成功；`_restore_link_queue()` 恢复 queued 任务仍保持原 run_id 与严格标记。
+- **P3-01 定时计划网络校验移出文件锁**：`automation.py` 新增 `preview_due_schedules()`（仅在锁内快速读取到期快照）、`confirm_due_schedules()`（锁内快照比对与到期复核，不消费）、`consume_due_schedules()`（锁内复核仍到期且快照一致后原子写 `last_run` 并禁用一次性计划，返回实际消费计划与精确 history）；`collect_due_schedules()` 改为快照→锁外 validator→复核消费，校验回调/慢 DNS 不再占 `schedules.json` 文件锁，并发 `add_schedule/toggle_schedule/delete_schedule` 秒级完成不抛 `TimeoutError`；快照不一致（被并发编辑/启停/删除）的计划不会被旧校验结果覆盖或误消费。
+- **P3-02 后台只校验不预消费，GUI 入队后才消费**：`_auto_sched_worker()` 只调用 `preview_due_schedules()` 与 SSRF/DNS 校验并返回 `candidates`/`due`/`rejected`/`now`，不写计划状态；`emit` 抛异常时清 `_auto_sched_busy` 但不消费任何候选。`_auto_schedules_done()` 在 `_closing` 时直接返回不消费。`_complete_due_schedules()` 先在锁内 `confirm_due_schedules()` 乐观复核候选，再以 `pump=False` 入队（已在本机队列/暂停/活动的同 URL 视为已满足不重复入队，其余 URL 必须全部被队列接受），入队成功后才 `consume_due_schedules()` 消费，随后 `_link_pump()` 启动队列；入队异常/返回 0/部分未接受时计划保持可触发并显示错误；兼容旧式已预消费 payload 的 history 回滚。`_auto_tick()` 非严格计划同步走同一事务路径，预览后若发现并发新增严格计划则转后台线程统一校验，GUI 线程不做 DNS。
+- **P3-03 DNS 超时有界线程池**：`ssrf_guard.py` 新增固定上限 `DNS_MAX_WORKERS=8` 的懒创建守护工作线程池与 `_DNS_JOBS` 在途表；`_resolve_host_timed()` 将相同 `(host, port)` 查询合并到同一个在途 Future 等待，池满时不再建线程/排队而是返回超时由严格模式按 `"url target resolution timed out"` 失败关闭（非严格保持原放行）；重复慢解析线程数稳定不超过上限，守护线程不阻塞进程退出，超时返回后复用线程而非每次新建；`<2` 及异常路径保持安全失败关闭。
+- **测试与文档**：新增 `tests/test_v529_enhanced10_review_fixes.py` 10 项定向回归（真实 `_auto_resume_failed_once` + 真实 `_enqueue_link_jobs` + 隔离任务库验证 queued→downloading→saved 与二次启动不重复入队、已保存任务不复活与任务库拒绝不入队、慢 validator 与后台 worker 校验期间并发 add/toggle/delete 不阻塞、emit 异常/窗口 closing/入队返回 0/入队异常/并发改 URL/已在队列去重时计划保持正确、DNS 线程数有界/池满拒绝/同主机合并）；适配增强9计划 worker 不再预消费的新契约；README、CHANGELOG、中英文使用说明与 Release 文案同步修订（本次 Release 文案更正 engine 源码计数为实际 117 个 `.py`）。Linux 全量 pytest **1401 passed, 12 skipped, 342 subtests passed**（0 failed）；Windows 实机全量 **1411 passed, 2 skipped, 342 subtests passed**（0 failed）；`pyflakes src tests` 零告警。
+
 ## v5.2.9 增强版 修订 9（四审问题闭环修复，2026-12-24）
 
 > 基于 `v5.2.9-enhanced8`（commit `8e940af`）逐项闭环 `缓存视频抓取软件_v5.2.9-enhanced8_全面审查报告.docx` 的 P1-01、P3-01、P3-02、P3-03；界面版本号仍为 `v5.2.9`（下载引擎 5.3.0），不改变操作方式；既有设计保持不变（桌面手工本地/局域网 IPTV 计划继续允许，数据目录位于软件目录内仍中止卸载）。

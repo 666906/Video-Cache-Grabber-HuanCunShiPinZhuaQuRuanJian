@@ -525,7 +525,10 @@ def test_p3_03_auto_sched_worker_validates_once_and_enqueues_prevalidated(tmp_pa
     assert emitted and emitted[-1][0] == "auto_schedules_done"
     payload = emitted[-1][1]
     assert payload["ok"] is True and [x["id"] for x in payload["due"]] == [s["id"]]
-    assert len(history) == 1 and rejected == []
+    # enhanced10：后台线程只校验候选，绝不提前消费计划（信号丢失也不丢计划）
+    assert history == [] and rejected == []
+    row_before = auto.load_schedules(root)[0]
+    assert row_before["enabled"] is True and float(row_before.get("last_run") or 0) == 0
 
     win._enqueue_link_urls = lambda urls, **kw: win.enqueued.append((list(urls), kw))
     dh.MainWindow._auto_schedules_done(win, payload)
