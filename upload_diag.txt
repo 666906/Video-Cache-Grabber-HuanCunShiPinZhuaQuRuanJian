@@ -1,0 +1,33 @@
+=== curl headers ===
+HTTP/2 404 
+server: Tengine
+date: Thu, 24 Dec 2026 17:12:56 GMT
+x-tt-logid: 20261225011256F8B75F3A4B1AB519AF2A
+server-timing: inner; dur=5,tt_agw; dur=1
+strict-transport-security: max-age=31536000; includeSubDomains
+x-tt-trace-host: 018f49c6df73d31fa76299ea72422f1046262d520e9330734bc52adcddc6a1e66b9638ab7e24bc2c4bf7c80deea1148ec8a5c5d1d69d4e0c760153bf66804a90954988e6b728d3a05378e4801c7ce78cca
+x-tt-trace-tag: id=03;cdn-cache=miss;type=dyn
+x-tt-trace-id: 00-261225011256F8B75F3A4B1AB519AF2A-251502F3651EB230-00
+x-tt-timestamp: 1798132376.678
+x-alicdn-da-ups-status: endOs,0,404
+via: ens-cache17.l2eo166-18[82,0], ens-cache18.l2us3[303,0], ens-cache6.us37[305,0]
+server-timing: cdn-cache;desc=MISS,edge;dur=223,origin;dur=82
+timing-allow-origin: *
+eagleid: 9b66829a17981323764965766e
+
+=== curl download part01 ===
+curl: (28) Connection timed out after 120002 milliseconds
+curl: (28) Connection timed out after 119351 milliseconds
+curl_exit=0
+-rw-r--r-- 1 runner runner 20971520 Dec 24 17:17 /tmp/part01
+/tmp/part01: Zip archive data, at least v2.0 to extract, compression method=store
+O-k2
+-kPK
+/app_icon.icoux
+L-k2
+=== tools ===
+/usr/bin/unzip
+UnZip 6.00 of 20 April 2009, by Debian. Original by Info-ZIP.
+
+Latest sources and executables are at ftp://ftp.info-zip.org/pub/infozip/ ;
+see ftp://ftp.info-zip.org/pub/infozip/UnZip.html for other sites.
