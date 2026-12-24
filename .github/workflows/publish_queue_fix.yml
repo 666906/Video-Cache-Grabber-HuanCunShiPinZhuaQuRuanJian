@@ -1,0 +1,79 @@
+name: Publish v6.0.0 queue fix
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/publish_queue_fix.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download and verify updated source
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-delay 2 "https://aka.doubaocdn.com/s/qSeMtKTZ0K" -o /tmp/douyin_helper.py
+          echo "969e0499d1f8e7ab176272e43a017df735b78c43d7ef394b0e841a7444b65279  /tmp/douyin_helper.py" | sha256sum -c -
+          cp /tmp/douyin_helper.py src/douyin_helper.py
+      - name: Commit and push source fix
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src/douyin_helper.py
+          if git diff --cached --quiet; then echo "source unchanged"; else git commit -m "fix: queue pause guards for precheck/dl_done/enqueue and cancel feedback"; git push; fi
+      - name: Download, verify and assemble portable release zip
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/rel
+          curl -fsSL --retry 5 --retry-delay 2 "https://aka.doubaocdn.com/s/GwiGQSp4uh" -o /tmp/rel/p01
+          curl -fsSL --retry 5 --retry-delay 2 "https://aka.doubaocdn.com/s/PDUAcnj5Bj" -o /tmp/rel/p02
+          curl -fsSL --retry 5 --retry-delay 2 "https://aka.doubaocdn.com/s/IkBWUM3VpI" -o /tmp/rel/p03
+          curl -fsSL --retry 5 --retry-delay 2 "https://aka.doubaocdn.com/s/dZVF7FUziN" -o /tmp/rel/p04
+          curl -fsSL --retry 5 --retry-delay 2 "https://aka.doubaocdn.com/s/dnDhVSydzM" -o /tmp/rel/p05
+          curl -fsSL --retry 5 --retry-delay 2 "https://aka.doubaocdn.com/s/3F08b5loOB" -o /tmp/rel/p06
+          curl -fsSL --retry 5 --retry-delay 2 "https://aka.doubaocdn.com/s/0xQ26szhzB" -o /tmp/rel/p07
+          curl -fsSL --retry 5 --retry-delay 2 "https://aka.doubaocdn.com/s/Lnx4CxIGNq" -o /tmp/rel/p08
+          cat /tmp/rel/p01 /tmp/rel/p02 /tmp/rel/p03 /tmp/rel/p04 /tmp/rel/p05 /tmp/rel/p06 /tmp/rel/p07 /tmp/rel/p08 > /tmp/rel/CacheVideoGrabber-v6.0.0-Portable.zip
+          echo "d7f15653f04f020c4f0487ddedb9ce30477d2f84b371387349c9272a6282f2e4  /tmp/rel/CacheVideoGrabber-v6.0.0-Portable.zip" | sha256sum -c -
+      - name: Replace v6.0.0 release asset and append notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload v6.0.0 /tmp/rel/CacheVideoGrabber-v6.0.0-Portable.zip --clobber --repo "${{ github.repository }}"
+          gh release view v6.0.0 --repo "${{ github.repository }}" --json body -q .body > /tmp/rel/notes.md
+          cat >> /tmp/rel/notes.md <<'EOF'
+
+          ### 2026-12-25 更新：保存队列与状态反馈修复
+
+          - 修复暂停保存队列后，下载完成、后台链接预检、粘贴/剪贴板抓取、媒体列表下载和导入清单仍可能绕过暂停自动启动的问题。
+          - 修复取消正在下载的链接任务后，左侧状态列可能一直残留“取消中”的问题，提交取消后立即显示灰色 `✔ 已取消`。
+          - 修复对正在下载的任务再次点击开始/重试时状态被降级为排队中的问题。
+          - 同步更新 `CacheVideoGrabber-v6.0.0-Portable.zip` 附件（包含修复后的 exe 与引擎源码）。
+          EOF
+          gh release edit v6.0.0 --repo "${{ github.repository }}" --notes-file /tmp/rel/notes.md
+      - name: Remove temporary publish workflow
+        run: |
+          set -euo pipefail
+          git pull --rebase
+          git rm -f .github/workflows/publish_queue_fix.yml
+          git commit -m "chore: remove temporary publish workflow"
+          git push
+      - name: Record failure log
+        if: failure()
+        run: |
+          echo "publish workflow failed at $(date -u +%FT%TZ)" > publish_failure.log
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase || true
+          git add -f publish_failure.log
+          git commit -m "ci: record publish failure" || true
+          git push || true
