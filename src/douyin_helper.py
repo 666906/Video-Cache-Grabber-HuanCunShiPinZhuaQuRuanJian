@@ -2143,12 +2143,21 @@ class MainWindow(QMainWindow):
             mi["list_key"] = list_key
             jobs.append({"url": page_url, "media_item": mi,
                          "title": str(getattr(self, "_link_lists_title", "") or "")})
-        added = self._enqueue_link_jobs(jobs, pump=True)
-        if added:
-            self.set_msg(TF("已加入 {n} 个列表条目到下载队列。",
-                            "{n} list item(s) added to the download queue.", n=added), ok=True)
+        if core.queue_paused():
+            added = self._enqueue_link_jobs(jobs, pump=False)
+            if added:
+                self.set_msg(TF("保存队列已暂停：已加入 {n} 个列表条目，点「继续保存队列」后开始下载。",
+                                "Save queue is paused: added {n} list item(s). Click \"Resume queue\" to start.",
+                                n=added), ok=True)
+            else:
+                self.set_msg(T("所选条目已经在下载队列里了。", "The selected item(s) are already in the download queue."), ok=True)
         else:
-            self.set_msg(T("所选条目已经在下载队列里了。", "The selected item(s) are already in the download queue."), ok=True)
+            added = self._enqueue_link_jobs(jobs, pump=True)
+            if added:
+                self.set_msg(TF("已加入 {n} 个列表条目到下载队列。",
+                                "{n} list item(s) added to the download queue.", n=added), ok=True)
+            else:
+                self.set_msg(T("所选条目已经在下载队列里了。", "The selected item(s) are already in the download queue."), ok=True)
 
     def _update_link_queue_ui(self):
         try:
@@ -3141,11 +3150,13 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
             self._update_link_queue_ui()
-            if q and not getattr(self, "dl_running", False):
+            if (q and not getattr(self, "dl_running", False)
+                    and not core.queue_paused() and not getattr(self, "busy", False)):
                 MainWindow._link_pump(self)
             return
         item["_ssrf_prevalidated"] = True
-        MainWindow._link_pump(self)
+        if not core.queue_paused() and not getattr(self, "busy", False):
+            MainWindow._link_pump(self)
 
     def _link_pump_if_ready(self):
         """队列变化后立即推动下载；关闭、忙碌、已有下载或全局暂停时保持原状。"""
@@ -3328,7 +3339,13 @@ class MainWindow(QMainWindow):
         if not fresh:
             self.set_msg(T("这些链接已经在下载队列里了。", "Those links are already in the download queue."), ok=True)
             return
-        self._enqueue_link_urls(fresh)
+        if core.queue_paused():
+            added = self._enqueue_link_urls(fresh, pump=False)
+            if added:
+                self.set_msg(T("保存队列已暂停：已加入等待队列，点「继续保存队列」后开始下载。",
+                               "Save queue is paused: added to the waiting queue. Click \"Resume queue\" to start."), ok=True)
+        else:
+            self._enqueue_link_urls(fresh)
         try:
             if not (isinstance(url, str) and url):
                 self.edt_link.clear()
@@ -4850,6 +4867,10 @@ class MainWindow(QMainWindow):
         qitem = act if act.get("task_id") == tid else next(
             (it for it in (getattr(self, "_link_queue", []) or []) if it.get("task_id") == tid), {})
         if qitem:
+            if act.get("task_id") == tid and getattr(self, "dl_running", False):
+                # 已经是当前正在下载的任务：保持 downloading 状态，不能反写成 queued
+                self._link_pump()
+                return True
             _q_fields = dict(status="queued", detail="", updated=now,
                              run_id=qitem.get("run_id") or "")
             if qitem.get("ssrf_strict"):
@@ -7885,10 +7906,17 @@ class MainWindow(QMainWindow):
         prio = {it["url"]: it.get("priority") or "normal" for it in items}
         try:
             # 统一由 _enqueue_link_urls 入内存队列并同步持久化队列（带优先级），避免重复写入两条
-            self._enqueue_link_urls(urls, priority_by_url=prio)
+            if core.queue_paused():
+                added = self._enqueue_link_urls(urls, pump=False, priority_by_url=prio)
+                if added:
+                    self.set_msg(TF("保存队列已暂停：已导入 {n} 条链接到等待队列，点「继续保存队列」后开始下载",
+                                    "Save queue is paused: imported {n} link(s) into the waiting queue. Click \"Resume queue\" to start.",
+                                    n=added), ok=True)
+            else:
+                self._enqueue_link_urls(urls, priority_by_url=prio)
+                self.set_msg(TF("已从清单导入 {n} 条链接并加入队列", "{n} link(s) imported and queued", n=len(urls)), ok=True)
         except Exception:
             pass
-        self.set_msg(TF("已从清单导入 {n} 条链接并加入队列", "{n} link(s) imported and queued", n=len(urls)), ok=True)
 
     def export_records_dialog(self):
         """导出统一下载记录当前筛选结果（与「下载记录」页的导出 CSV 按钮一致）。"""
@@ -8471,6 +8499,13 @@ class MainWindow(QMainWindow):
                 elif _was_cancelled:
                     self._task_upsert_safe(tid, status="cancelled", err="已取消下载", why="已取消下载",
                                            finished=now, updated=now, run_id=arid)
+                    try:
+                        self._hub_set_action_feedback("✔ 已取消", "cancelled",
+                                                      task={"id": tid, "url": act.get("url") or ""},
+                                                      url=act.get("url") or "",
+                                                      detail="已取消下载")
+                    except Exception:
+                        pass
                 else:
                     self._task_upsert_safe(tid, status="failed", err=str(msg or "下载失败")[:500],
                                            finished=now, updated=now, run_id=arid)
@@ -8482,8 +8517,9 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
                 try:
-                    # 当前完成/失败后，自动开始队列里的下一条
-                    self._link_pump()
+                    # 当前完成/失败/取消后，在未暂停且不忙碌时自动开始下一条
+                    if not core.queue_paused() and not getattr(self, "busy", False):
+                        self._link_pump()
                 except Exception:
                     pass
                 try:
