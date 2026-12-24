@@ -114,6 +114,14 @@ def test_p1_01_pause_resume_and_retry_keep_ssrf_strict():
     win2._link_paused = {}
     win2._link_active = None
     win2._enqueue_mixed_jobs = lambda jobs, **kw: (captured.extend(jobs), len(jobs))[1]
+    def _fake_requeue_link(task, row=None):
+        job = {"url": task.get("url") or "", "task_hint": dict(task)}
+        if task.get("ssrf_strict"):
+            job["ssrf_strict"] = True
+        captured.append(job)
+        return True
+    win2._hub_requeue_link_task = _fake_requeue_link
+    win2._hub_set_action_feedback = lambda *a, **k: None
     # retry_selected_hub_rows 的 _old_failed_ids 会读取 _hub_task_rows / live ids
     task_store.set_root(str(__import__("pathlib").Path(__import__("tempfile").gettempdir()) /
                             ("vcg_test_retry_" + str(time.time_ns()))))

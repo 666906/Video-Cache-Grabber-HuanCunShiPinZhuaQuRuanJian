@@ -71,9 +71,9 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "5.2.9"
-# v5.3.0：在同一版本号（5.2.9，与上游正式版一致）上叠加下载引擎增强，界面/文档单独标注，
-# 避免用户以为“打开还是 5.2.9，说明没更新”。
+APP_VERSION = "6.0.0"
+# v6.0.0 正式版：在 v5.2.9 增强版基础上完整并入下载记录页交互修复与任务执行修复，
+# 版本号升级为 6.0.0 正式版；下载引擎 5.3.0 标注保持不变。
 APP_EDITION_ZH = "正式版（下载引擎 5.3.0）"
 APP_EDITION_EN = "Official (download engine 5.3.0)"
 APP_AUTHOR = "Glum Ghost (666906)"

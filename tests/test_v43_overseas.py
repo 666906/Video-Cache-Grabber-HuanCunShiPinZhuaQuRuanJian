@@ -128,7 +128,7 @@ def _stream_urls(res):
 # 1. 注册表 / 引擎选型 / 站点识别
 # ----------------------------------------------------------------------
 def test_v43_registry_sites_and_engine_fallback_map():
-    assert core.APP_VERSION == "5.2.9"
+    assert core.APP_VERSION == "6.0.0"
     sites = {s["id"]: s for s in sr.all_sites()}
     assert sr.count_sites() == 160
     for sid, host, path in (("threads", "www.threads.net", "/@user/post/ABC123"),

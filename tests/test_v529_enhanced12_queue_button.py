@@ -38,8 +38,8 @@ def test_queue_pause_handlers_semantics_unchanged_and_docs_updated():
     src, methods = _main_window_methods()
     assert "core.set_queue_paused(new_state)" in methods["on_toggle_queue_pause"]
     assert "paused = core.queue_paused()" in methods["_sync_queue_pause_btn"]
-    assert "位于「下载记录」页顶部工具行" in src
-    assert "Located in the top toolbar of the Downloads tab" in src
+    assert "位于「下载记录」页操作按钮行" in src
+    assert "Located in the action button row of the Downloads tab" in src
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     for rel in ("README.md", "CHANGELOG.md", os.path.join("docs", "使用说明.txt")):
