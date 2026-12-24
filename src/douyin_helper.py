@@ -1493,6 +1493,39 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _hub_mark_queue_toggle_feedback(self, paused):
+        """在左侧下载记录状态列短暂标出全局队列的暂停/继续反馈。"""
+        try:
+            seen = set()
+
+            def _add(tid, url):
+                tid = str(tid or "").strip()
+                if not tid or tid in seen:
+                    return
+                seen.add(tid)
+                self._hub_set_action_feedback(
+                    T("⏸ 队列已暂停", "⏸ Queue paused") if paused else T("✔ 队列已继续", "✔ Queue resumed"),
+                    "pending" if paused else "success",
+                    task={"id": tid, "url": str(url or "")},
+                    detail=(T("正在进行的任务会先完成", "The current task finishes first") if paused
+                            else T("已按顺序立即继续保存", "Resuming queued tasks in order now")),
+                )
+
+            act = getattr(self, "_link_active", None) or {}
+            if isinstance(act, dict):
+                _add(act.get("task_id"), act.get("url"))
+            for it in list(getattr(self, "_link_queue", []) or []):
+                if isinstance(it, dict):
+                    _add(it.get("task_id"), it.get("url"))
+            for tid, t in (getattr(self, "_hub_task_rows", {}) or {}).items():
+                if not isinstance(t, dict):
+                    continue
+                st = _hub.normalize_status(t.get("status"))
+                if st in ("waiting", "queued"):
+                    _add(tid, t.get("url") or t.get("page_url"))
+        except Exception:
+            pass
+
     def on_toggle_queue_pause(self):
         new_state = not core.queue_paused()
         ok = core.set_queue_paused(new_state)
@@ -1501,12 +1534,20 @@ class MainWindow(QMainWindow):
                            "Failed to toggle the save queue (check that the data folder is writable)"), ok=False)
             return
         self._sync_queue_pause_btn()
+        self._hub_mark_queue_toggle_feedback(new_state)
         if new_state:
             self.set_msg(T("⏸ 已暂停保存队列：正在进行的任务会先完成，之后的新任务会留在队列里，点「继续保存队列」后按顺序继续。",
                            "⏸ Save queue paused: the task in progress finishes first; new tasks stay queued until you click Resume."), ok=True)
         else:
             self.set_msg(T("▶ 已继续保存队列：排队中的任务会按原顺序继续保存。",
                            "▶ Save queue resumed: queued tasks continue in order."), ok=True)
+            # 点击“继续保存队列”后立即启动下一个排队任务，不再等 15 秒定时器
+            self._link_pump_if_ready()
+        try:
+            if hasattr(self, "tree_hub"):
+                self.refresh_downloads(force=True)
+        except Exception:
+            pass
 
     def on_toggle(self):
         if self.busy:
@@ -1836,6 +1877,25 @@ class MainWindow(QMainWindow):
             keys.add(self._link_queue_key(it))
         keys.discard("")
         return keys
+
+    def _link_find_duplicate(self, key):
+        """按队列键查找正在占用该链接/媒体条目的项，返回 (state, item)。"""
+        key = str(key or "").strip()
+        if not key:
+            return "", None
+        try:
+            act = getattr(self, "_link_active", None) or {}
+            if act and self._link_queue_key(act) == key:
+                return "active", act
+            for it in getattr(self, "_link_queue", []) or []:
+                if self._link_queue_key(it) == key:
+                    return "queued", it
+            for it in (getattr(self, "_link_paused", {}) or {}).values():
+                if self._link_queue_key(it) == key:
+                    return "paused", it
+        except Exception:
+            pass
+        return "", None
 
     def _update_link_lists_ui(self):
         if not hasattr(self, "lst_link_media"):
@@ -2529,8 +2589,8 @@ class MainWindow(QMainWindow):
                              e="%s: %s" % (type(e).__name__, e)))
         if pending_urls:
             try:
-                if hasattr(self, "_link_pump"):
-                    self._link_pump()
+                # 全局保存队列暂停时不绕过暂停开关，等用户点“继续保存队列”再启动
+                self._link_pump_if_ready()
             except Exception:
                 pass
         msg = MainWindow._sched_status_text(self, len(due), rejected)
@@ -2679,7 +2739,8 @@ class MainWindow(QMainWindow):
                     pass
             watch_urls = [u for u in dict.fromkeys(watch_urls) if u]
             if watch_urls:
-                self._enqueue_link_urls(watch_urls, pump=True, strict_by_url={})
+                # 先只入队；本 tick 末尾统一按全局暂停/忙碌状态决定是否立即启动
+                self._enqueue_link_urls(watch_urls, pump=False, strict_by_url={})
             # 队列空闲时自动继续（尊重全局保存队列暂停开关）
             if (not getattr(self, "dl_running", False) and getattr(self, "_link_queue", None)
                     and not core.queue_paused() and not self.busy):
@@ -3085,6 +3146,22 @@ class MainWindow(QMainWindow):
             return
         item["_ssrf_prevalidated"] = True
         MainWindow._link_pump(self)
+
+    def _link_pump_if_ready(self):
+        """队列变化后立即推动下载；关闭、忙碌、已有下载或全局暂停时保持原状。"""
+        try:
+            if getattr(self, "_closing", False) or getattr(self, "dl_running", False):
+                return False
+            if getattr(self, "busy", False):
+                return False
+            if core.queue_paused():
+                return False
+            if not (getattr(self, "_link_queue", None) or []):
+                return False
+            self._link_pump()
+            return True
+        except Exception:
+            return False
 
     def _link_pump(self):
         if getattr(self, "_closing", False) or getattr(self, "dl_running", False):
@@ -3828,6 +3905,9 @@ class MainWindow(QMainWindow):
                 elif fb_group == "success" and base_group in ("active", "pending"):
                     status_text = fb_text
                     group = "success"
+                elif fb_group == "cancelled" and base_group in ("active", "pending", "cancelled"):
+                    status_text = fb_text
+                    group = "cancelled"
                 elif fb_group == "pending" and base_group != "saved":
                     status_text = fb_text
                     group = "pending"
@@ -4495,9 +4575,27 @@ class MainWindow(QMainWindow):
                 try:
                     qkey = self._link_queue_key(u, None)
                     if qkey and qkey in self._link_known_keys():
-                        self._link_pump()
+                        _dkind, _ditem = self._link_find_duplicate(qkey)
+                        if _dkind == "paused":
+                            _ptid = str((_ditem or {}).get("task_id") or "").strip()
+                            if not (_ptid and self._resume_link_task(_ptid)):
+                                self._hub_set_action_feedback("✖ 重试失败", "failed", row=r, url=u,
+                                                              detail="恢复已暂挂任务失败")
+                                bad += 1
+                                continue
+                            _ddetail = "已恢复队列中的暂挂任务并开始下载"
+                        elif _dkind == "queued":
+                            self._link_pump()
+                            _ddetail = "该链接已在下载队列中，已继续推动队列"
+                        elif _dkind == "active":
+                            _ddetail = "该链接正在下载中"
+                        else:
+                            self._hub_set_action_feedback("✖ 重试失败", "failed", row=r, url=u,
+                                                          detail="队列状态异常，无法确认任务是否已启动")
+                            bad += 1
+                            continue
                         self._hub_set_action_feedback("✔ 已在队列", "success", row=r, url=u,
-                                                      detail="该链接已在下载队列中，已继续推动队列")
+                                                      detail=_ddetail)
                         handled_duplicate += 1
                         continue
                 except Exception:
@@ -4763,12 +4861,25 @@ class MainWindow(QMainWindow):
         if not u.lower().startswith(("http://", "https://")):
             return False
         _mi = self._link_task_media_item(task)
+        try:
+            _dup_key = self._link_queue_key(u, _mi)
+        except Exception:
+            _dup_key = u
         if _mi:
-            _dup = self._link_queue_key(u, _mi) in self._link_known_keys()
+            _dup = _dup_key in self._link_known_keys()
         else:
             _dup = u in self._link_known_urls()
         if _dup:
-            # 同一链接/同一条目已经在队列/下载中，不再重复排队；删掉过期的占位任务
+            # 同一链接/条目已存在：被暂挂则恢复；排队中则立刻推动；正在下载则无需重复入队
+            _dkind, _ditem = self._link_find_duplicate(_dup_key)
+            if _dkind == "paused":
+                _ptid = str((_ditem or {}).get("task_id") or "").strip()
+                if not (_ptid and self._resume_link_task(_ptid)):
+                    return False
+            elif _dkind == "queued":
+                self._link_pump()
+            elif _dkind != "active":
+                return False
             if _task_store is not None:
                 try:
                     _task_store.delete_tasks([tid])
@@ -4786,6 +4897,7 @@ class MainWindow(QMainWindow):
         added = self._enqueue_link_jobs([job], pump=True)
         return bool(added)
 
+    @staticmethod
     def _hub_task_is_live(task):
         task = task or {}
         kind = str(task.get("kind") or "").strip().lower()
@@ -4829,9 +4941,19 @@ class MainWindow(QMainWindow):
         try:
             qkey = self._link_queue_key(u, mi)
             if qkey and qkey in self._link_known_keys():
-                # 同一网址已有活跃/排队任务：推动其继续，避免重复入队
-                self._link_pump()
-                return True, "该链接已在下载队列中"
+                # 同一链接/条目已有任务：暂挂则恢复，排队则推动，下载中直接算成功
+                _dkind, _ditem = self._link_find_duplicate(qkey)
+                if _dkind == "paused":
+                    _ptid = str((_ditem or {}).get("task_id") or "").strip()
+                    if _ptid and self._resume_link_task(_ptid):
+                        return True, "已恢复队列中的暂挂任务并开始下载"
+                    return False, "恢复已暂挂任务失败"
+                if _dkind == "queued":
+                    self._link_pump()
+                    return True, "该链接已在下载队列中，已推动队列立即继续"
+                if _dkind == "active":
+                    return True, "该链接正在下载中"
+                return False, "队列状态异常，无法确认任务是否已启动"
         except Exception:
             pass
         job = {"url": u, "task_hint": dict(task)}
@@ -4990,6 +5112,8 @@ class MainWindow(QMainWindow):
             else:
                 self._hub_set_action_feedback("✖ 暂挂失败", "failed", task=t, row=r, detail="状态写入失败，无法暂挂")
                 failed += 1
+        # 多选暂挂全部处理完后再推动剩余队列，避免把“也选了暂挂”的下一条提前启动
+        self._link_pump_if_ready()
         self.refresh_downloads(force=True)
         if paused:
             self.set_msg(TF("已暂挂 {n} 个任务。", "Paused {n} task(s).", n=paused), ok=True)
@@ -5086,6 +5210,8 @@ class MainWindow(QMainWindow):
                 else:
                     self._hub_set_action_feedback("✖ 取消失败", "failed", task=t, row=r, detail="状态写入失败，无法取消")
                     failed += 1
+        # 多选取消全部处理完后再推动剩余队列，避免提前启动其它选中项
+        self._link_pump_if_ready()
         self.refresh_downloads(force=True)
         if cancelled:
             self.set_msg(TF("已取消 {n} 个任务。", "Cancelled {n} task(s).", n=cancelled), ok=True)
