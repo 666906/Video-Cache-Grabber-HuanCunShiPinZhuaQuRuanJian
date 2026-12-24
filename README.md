@@ -534,7 +534,7 @@
 - **合集 / 播放列表批量下载**：链接下载可下整个合集/播放列表，并可指定条目范围（如 `1-10` 或 `1,3,5-8`）；模板缺少 `{id}` 时自动补 `_id` 防止重名覆盖；部分条目失败时保留已成功文件并如实提示。
 - **HLS 广告分片过滤**（新增第 12 个功能开关，默认开）：录制/下载 HLS 时剔除 `#EXT-X-CUE-OUT … #EXT-X-CUE-IN` 广告段分片与命中广告关键词的分片，分片与密钥地址自动绝对化；过滤失败自动回退原始地址重试，不因过滤导致整段失败。
 - **直播分段录制**：设置每段时长（1–720 分钟，0=不分段），每段录满即封装保存为 `_part01`、`_part02`… 并写入下载历史，直到直播结束或达到总时长上限。
-- **保存队列暂停 / 继续**：首页「⏸ 暂停保存队列 / ▶ 继续保存队列」一键暂停/恢复自动保存任务派发与开播监控（正在进行的任务不受影响），状态存 `queue_pause.json`。
+- **保存队列暂停 / 继续**：「下载记录」页顶部工具行「⏸ 暂停保存队列 / ▶ 继续保存队列」按钮一键暂停/恢复自动保存任务派发与开播监控（正在进行的任务不受影响），状态存 `queue_pause.json`。
 - **开播监控**：在设置页添加直播间/直播页地址，后台定时（默认 60 秒）检测；开播后自动开始录制，结束后冷却 5 分钟再检测下一次开播，最多 50 个监控项。
 
 **同时修复（v4.0.0 自测中发现并修复）**
@@ -1087,7 +1087,7 @@ One app for Douyin, Bilibili, Edge/Chrome web videos, video links, and live stre
 - **Playlist / collection batch download**: download a whole playlist with an optional item range (`1-10` or `1,3,5-8`); `_id` is appended automatically when the template lacks `{id}`; successful items are kept and reported when some items fail.
 - **HLS ad-segment filtering** (new 12th feature switch, on by default): removes `#EXT-X-CUE-OUT … #EXT-X-CUE-IN` ad segments and keyword-matched ad fragments, absolutizes segment/key URIs, and falls back to the original URL if filtering fails.
 - **Segmented live recording**: set a segment length (1–720 min, 0 = off); every full segment is finalized as `_part01`, `_part02`… and recorded in history until the stream ends or the total limit is reached.
-- **Save queue pause / resume**: one button on the home page pauses/resumes job dispatch and the live monitor (running tasks are unaffected); state lives in `queue_pause.json`.
+- **Save queue pause / resume**: the button in the top toolbar of the Downloads tab pauses/resumes job dispatch and the live monitor (running tasks are unaffected); state lives in `queue_pause.json`.
 - **Streamer live monitor**: add live room/page URLs in Settings; checked periodically (60 s by default), recording starts automatically when live begins and cools down for 5 minutes after it ends; up to 50 entries.
 
 **Fixed (found during v4.0.0 self-testing)**

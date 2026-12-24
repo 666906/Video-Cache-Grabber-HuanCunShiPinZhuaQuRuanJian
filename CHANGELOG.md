@@ -1,5 +1,14 @@
 # Changelog
 
+## v5.2.9 增强版 修订 12（首页保存队列按钮迁移到下载记录页，2026-12-24）
+
+> 基线 `v5.2.9-enhanced11`（commit `88a19e7`）；仅调整「暂停保存队列 / 继续保存队列」按钮位置，不改队列暂停/继续核心逻辑、持久化格式、文案语义与既有功能。
+
+- **按钮迁移**：从 `douyin_helper._build_home()` 顶部状态卡移除 `btn_queue_pause`（不再保留隐藏/占位控件）；在 `_build_downloads()` 顶部工具行「刷新」按钮旁创建同一个 `self.btn_queue_pause`，绑定 `on_toggle_queue_pause`，保留原中文/英文文案、Tooltip、Cursor 与 `state` 样式刷新逻辑。
+- **状态初始化**：`_build_downloads()` 构建结束调用 `_sync_queue_pause_btn()`，首次进入下载记录页以及语言切换重建界面后文案和状态立即与 `core.queue_paused()` 一致；`_apply_snapshot()` 原有同步逻辑保持不变。
+- **行为不变**：按钮无需选中任务即可切换队列暂停/继续；暂停后当前任务先完成、新任务留在队列、继续后按原顺序处理；不改链接下载页的「取消当前」「清空等待」按钮。
+- **测试与文档**：`tests/v524_gui_offscreen_check.py` 将 `btn_queue_pause` 归属校验移入 `page_downloads` 并断言不再属于 `page_home`，新增点击切换状态/文案、跨页切换保持、语言切换重建后的离屏验证；新增 `tests/test_v529_enhanced12_queue_button.py` 静态归属检查；README、帮助页与中英文使用说明中的按钮位置描述同步更新。
+
 ## v5.2.9 增强版 修订 11（六审问题修复，2026-12-24）
 
 > 基于 `v5.2.9-enhanced10`（commit `10457b2`）逐项修复第六轮代码审查报告发现的问题；界面版本号仍为 `v5.2.9`（下载引擎 5.3.0），不改变原有操作方式与既有功能。B 站媒体/探测直连、MCP `out_dir` 任意目录、`--add-header` 经 argv 等既有设计按原设计保留。

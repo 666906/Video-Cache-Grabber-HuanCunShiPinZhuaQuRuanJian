@@ -53,7 +53,7 @@ assert not hasattr(win, "page_tasks") and not hasattr(win, "page_records")
 assert not hasattr(win, "tree") and not hasattr(win, "tree_tasks") and not hasattr(win, "tree_rec")
 
 # 2. 合并页：两页原有控件全部存在且都属于 page_home（无游离/孤立控件）
-merged_attrs = ("btn_toggle", "btn_queue_pause", "lbl_big", "lbl_msg", "lbl_info",
+merged_attrs = ("btn_toggle", "lbl_big", "lbl_msg", "lbl_info",
                 "chk_douyin_capture", "chk_bili_capture", "btn_save_client_options",
                 "cmb_client_reopen", "btn_restart_clients", "lbl_client_runtime",
                 "site_scroll", "chk_browser_capture", "chk_browser_edge", "chk_browser_chrome",
@@ -65,7 +65,7 @@ for attr in merged_attrs:
 # 首页不再残留旧的已保存列表/日志控件；统一页控件全部归属 page_downloads
 hub_attrs = ("tree_hub", "lbl_hub_stats", "edt_hub_query", "cmb_hub_status", "cmb_hub_method",
              "cmb_hub_site", "cmb_hub_days", "chk_hub_show_log", "hub_log_panel", "txt_browser_log",
-             "lbl_hub_thumb", "txt_hub_detail",
+             "lbl_hub_thumb", "txt_hub_detail", "btn_queue_pause",
              "btn_hub_play", "btn_hub_folder", "btn_hub_copy_url", "btn_hub_retry", "btn_hub_cancel",
              "btn_hub_pause", "btn_hub_resume", "btn_hub_start", "btn_hub_remove", "btn_hub_clear")
 for attr in hub_attrs:
@@ -73,6 +73,36 @@ for attr in hub_attrs:
     assert win.page_downloads.isAncestorOf(w), attr
     assert not win.page_home.isAncestorOf(w), attr
 assert "task" not in win.page_home.children() and "record" not in win.page_home.children()
+
+# 2.1 保存队列暂停/继续按钮：归属下载记录页、无需选中任务、跨页保持、点击效果正确
+assert not win.page_home.isAncestorOf(win.btn_queue_pause)
+assert win.page_downloads.isAncestorOf(win.btn_queue_pause)
+win.tree_hub.clearSelection()
+if core.queue_paused():
+    assert core.set_queue_paused(False) is True
+win._sync_queue_pause_btn()
+app.processEvents()
+assert win.btn_queue_pause.text() == "⏸ 暂停保存队列", win.btn_queue_pause.text()
+assert win.btn_queue_pause.toolTip() == "暂停新任务；当前任务会先完成", win.btn_queue_pause.toolTip()
+win.btn_queue_pause.click()
+app.processEvents()
+assert core.queue_paused() is True
+assert win.btn_queue_pause.text() == "▶ 继续保存队列", win.btn_queue_pause.text()
+assert win.btn_queue_pause.property("state") == "on"
+win.tabs.setCurrentWidget(win.page_home)
+app.processEvents()
+assert not win.page_home.isAncestorOf(win.btn_queue_pause)
+win.tabs.setCurrentWidget(win.page_downloads)
+app.processEvents()
+assert win.btn_queue_pause.text() == "▶ 继续保存队列", win.btn_queue_pause.text()
+win.btn_queue_pause.click()
+app.processEvents()
+assert core.queue_paused() is False
+assert win.btn_queue_pause.text() == "⏸ 暂停保存队列", win.btn_queue_pause.text()
+assert win.btn_queue_pause.property("state") == ""
+win.tabs.setCurrentWidget(win.page_home)
+app.processEvents()
+
 # 设置页不再残留定时任务控件/按钮
 assert not win.page_set.isAncestorOf(win.chk_schedule_enabled)
 assert win.page_schedules.isAncestorOf(win.chk_schedule_enabled)
@@ -254,6 +284,8 @@ finally:
 # 4. 切换语言重建界面：页签顺序、当前页、合并页控件和定时任务页全部保留
 win.tabs.setCurrentWidget(win.page_schedules)
 app.processEvents()
+assert core.set_queue_paused(True) is True
+win._sync_queue_pause_btn()
 ui.set_language("en")
 win._rebuild_ui_for_language()
 app.processEvents()
@@ -263,6 +295,13 @@ assert win.tabs.currentWidget() is win.page_schedules
 for attr in merged_attrs:
     w = getattr(win, attr)
     assert win.page_home.isAncestorOf(w), attr
+assert win.page_downloads.isAncestorOf(win.btn_queue_pause)
+assert not win.page_home.isAncestorOf(win.btn_queue_pause)
+assert win.btn_queue_pause.text() == "▶ Resume queue", win.btn_queue_pause.text()
+win.btn_queue_pause.click()
+app.processEvents()
+assert core.queue_paused() is False
+assert win.btn_queue_pause.text() == "⏸ Pause queue", win.btn_queue_pause.text()
 assert win.page_schedules.isAncestorOf(win.chk_schedule_enabled)
 assert win.tree_schedules.topLevelItemCount() >= 1
 ui.set_language("zh")
@@ -271,6 +310,9 @@ app.processEvents()
 assert [win.tabs.tabText(i) for i in range(win.tabs.count())] == [
     "自动保存", "链接下载", "下载记录", "定时任务", "帮助", "设置"]
 assert win.tabs.currentWidget() is win.page_schedules
+assert win.page_downloads.isAncestorOf(win.btn_queue_pause)
+assert not win.page_home.isAncestorOf(win.btn_queue_pause)
+assert win.btn_queue_pause.text() == "⏸ 暂停保存队列", win.btn_queue_pause.text()
 
 # 5. 帮助页仍完整且可搜索（合并/重排后不破坏帮助页）
 win.tabs.setCurrentWidget(win.page_info)

@@ -697,12 +697,6 @@ class MainWindow(QMainWindow):
         self.btn_toggle.setProperty("state", "off")
         self.btn_toggle.clicked.connect(self.on_toggle)
         top.addWidget(self.btn_toggle, 0, Qt.AlignVCenter)
-        # 保存队列暂停/继续（v4.0.0）：暂停后不再处理新任务，正在下载的任务先完成
-        self.btn_queue_pause = QPushButton(T("⏸ 暂停保存队列", "⏸ Pause queue"))
-        self.btn_queue_pause.setCursor(Qt.PointingHandCursor)
-        self.btn_queue_pause.clicked.connect(self.on_toggle_queue_pause)
-        self.btn_queue_pause.setToolTip(T("暂停新任务；当前任务会先完成", "Pause new tasks; the current task finishes first"))
-        top.addWidget(self.btn_queue_pause, 0, Qt.AlignVCenter)
         cl.addLayout(top)
 
         infobox = QFrame()
@@ -3379,6 +3373,12 @@ class MainWindow(QMainWindow):
         self.btn_hub_export = self._btn(T("导出 CSV", "Export CSV"), lambda: self.export_hub_csv(), kind="outline")
         row2.addWidget(self.btn_hub_export)
         row2.addWidget(self._btn(T("刷新", "Refresh"), lambda: self.refresh_downloads(force=True), kind="outline"))
+        # 保存队列暂停/继续（v4.0.0，修订 12 从首页迁至下载记录页顶部工具行）：暂停后不再处理新任务，正在下载的任务先完成
+        self.btn_queue_pause = QPushButton(T("⏸ 暂停保存队列", "⏸ Pause queue"))
+        self.btn_queue_pause.setCursor(Qt.PointingHandCursor)
+        self.btn_queue_pause.clicked.connect(self.on_toggle_queue_pause)
+        self.btn_queue_pause.setToolTip(T("暂停新任务；当前任务会先完成", "Pause new tasks; the current task finishes first"))
+        row2.addWidget(self.btn_queue_pause)
         fl.addLayout(row2)
         lay.addWidget(flt)
 
@@ -3512,6 +3512,7 @@ class MainWindow(QMainWindow):
         self.cmb_hub_days.currentIndexChanged.connect(self._on_hub_filter_changed)
         self.chk_hub_show_log.toggled.connect(self._on_hub_log_toggled)
         self._reset_hub_preview()
+        self._sync_queue_pause_btn()
 
     def _hub_method_text(self, method):
         return _hub.method_label(method, get_language())
@@ -5211,8 +5212,8 @@ class MainWindow(QMainWindow):
                       T("「自动重启（仅已打开）」只重开开启时已经有可见窗口的客户端，绝不主动拉起未打开的程序；「手动重启」需要点「重新打开所选客户端」才重开已打开的客户端。",
                         "Auto (running only) reopens only clients that already had a visible window and never launches closed apps; Manual waits for the Reopen selected clients button and still only restarts running clients.")),
                      (T("暂停保存队列", "Pause save queue"),
-                      T("暂停后不再开始新的保存任务，正在下载或录制的任务会先完成；新任务留在队列中不丢失，继续后按原顺序处理。",
-                        "Pausing stops starting new save tasks while the current task finishes; queued tasks remain and continue in order when resumed.")),
+                      T("位于「下载记录」页顶部工具行（「刷新」按钮旁），无需选中任务；暂停后不再开始新的保存任务，正在下载或录制的任务会先完成；新任务留在队列中不丢失，继续后按原顺序处理。",
+                        "Located in the top toolbar of the Downloads tab next to Refresh; no row selection is needed. Pausing stops starting new save tasks while the current task finishes; queued tasks remain and continue in order when resumed.")),
                      (T("清晰度升级替换", "Replace on quality upgrade"),
                       T("同一个视频从低清晰度切到更高清晰度时，用高清版本替换旧文件，避免留下两个重复视频；默认开启，可在设置关闭。",
                         "When the same video switches to a higher quality, the HD version replaces the old file instead of leaving duplicates. On by default; can be disabled in Settings.")),
