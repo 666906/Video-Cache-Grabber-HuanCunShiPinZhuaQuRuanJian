@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - "scripts/queue_button_payload.b64"
+      - "scripts/queue_trigger.txt"
 
 permissions:
   contents: write
@@ -40,7 +41,7 @@ jobs:
           git add src tests README.md CHANGELOG.md docs
           git commit -m "feat(ui): move save queue pause/resume button to Downloads tab (v5.2.9 enhanced12)"
           git push
-          git rm .github/workflows/apply_queue_button_migration.yml scripts/queue_button_payload.b64
+          git rm .github/workflows/apply_queue_button_migration.yml scripts/queue_button_payload.b64 scripts/queue_trigger.txt
           git commit -m "chore: remove temporary queue-button migration workflow"
           git push
       - name: Record failure log for diagnosis
