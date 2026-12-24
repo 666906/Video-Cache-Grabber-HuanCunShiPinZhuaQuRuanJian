@@ -1,5 +1,16 @@
 # Changelog
 
+## v5.2.9 增强版 修订 5（独立卸载程序，2026-12-24）
+
+> 基于 `v5.2.9` 增强版修订 4（commit `842d746`），新增独立卸载程序与证书清理能力；界面版本号仍为 `v5.2.9`（下载引擎 5.3.0），不改变原有操作方式。
+
+- **新增独立 `卸载软件.exe`（`src/uninstaller.py` + `src/uninstall_core.py`）**：单文件 PyInstaller 打包，置于便携包根目录。双击后弹出三次确认：主卸载确认（默认否）→ 是否同时删除配置/记录/登录态/缓存（默认否，绝不删除已保存视频）→ 如检测到历史遗留 mitmproxy 根证书，单独询问是否一并移除。确认后先复制自身到 `%TEMP%\vcg_uninstall_*`，由临时副本结束软件目录内全部进程（主程序、worker、ffmpeg、N_m3u8DL-RE 等，4 轮重试）、调用随包 runtime 的 `app_core.stop_capture()` 恢复正常联网、精确清理证书、删除软件目录，退出后自动清理临时副本；结果写入 `%TEMP%\vcg_uninstaller_last.json`。
+- **证书安全清理**：`cert_der_bytes`/`cert_thumbprint` 兼容 DER/PEM，损坏 `.cer` 自动回退 `.pem`；Windows 通过 Crypt32 `CertOpenStore` + `CertFindCertificateInStore(CERT_FIND_HASH)` + `CertDeleteCertificateFromStore` 按精确 SHA1 指纹删除当前用户/本地计算机根存储中的本软件证书，失败回退 `certutil [-user] -delstore Root`，最终以注册表键是否残留校验；删除时的 Windows「根证书存储」确认框由后台线程自动点「是」（绝不点「否」），并修复 `CertDeleteCertificateFromStore` 失败后重复释放证书上下文的隐患；历史遗留 mitmproxy 证书仅在用户确认后清理，4 个现有 mitmproxy 证书零误删。无证书文件的坏数据目录只给警告，不误删其他证书。
+- **防误删与数据保护**：`is_app_dir` 只接受含 `缓存视频抓取软件.exe`、`Video-Cache-Grabber.exe` 或 `runtime\engine\app_core.py` 标记的目录；`_safe_abs_dir` 拒绝空路径、根目录和过短路径；`remove_directory` 拒绝 `.git` 目录和当前工作目录所在目录；数据目录默认只允许 `DouyinVideoHelper` 或 `DY_DATA_DIR`（显式 `--data-dir` 允许覆盖），删除前读取 `config.json`，发现 `save_dir`/`link_dir` 位于数据目录内则保留整个数据目录并给出提示，避免误删已保存视频。
+- **界面与自动化**：`uninstaller.py` 提供中英文 Win32 `MessageBoxW` 确认与结果提示（跟随软件 `language` 配置）；支持 `--silent --apply --target --data-dir --delete-data --cleanup-legacy-certs --result-file --temp-dir --wait-pid`；无 `--silent` 时完整弹出确认和结果提示，失败/警告/提示均在结果框和 JSON 中可见。
+- **文档同步**：README、CHANGELOG、中英文使用说明与 `src/douyin_helper.py` 帮助页新增「卸载软件与证书清理」说明，帮助页由 172 条更新为 173 条。
+- **验证**：Linux 全量 pytest **1318 passed, 12 skipped, 342 subtests passed**（147.22s，0 failed）；Windows 系统 Python 3.13.16 全量 **1329 passed, 1 skipped, 342 subtests passed**（157.90s，0 failed）；新增 `tests/test_uninstaller.py` 37 项（Windows 37 passed；Linux 35 passed, 2 skipped）；Windows 真机专项实测：`remove_certificates` Crypt32 路径、`certutil` 回退路径、`_delete_cert_in_store` 回退路径均自动点掉确认框并删净测试证书（注册表键消失），现有 4 个 mitmproxy 证书保持原样；交互式确认框自动点选实测通过（主确认「是」、删配置「否」、4 个历史 mitmproxy 证书提示「否」、结果框「确定」），测试证书删净且 4 个现有 mitmproxy 证书仍全部保留，数据目录完整保留；真实便携包副本运行独立 `卸载软件.exe` 静默卸载，9.5 秒完成，删除软件目录并保留数据目录，停止目录内进程，`network_restore.ok=true`，临时副本自行清理；`tests/test_v510_features.py::test_v510_schedules_due_once_daily_weekly` 的时间脆弱断言补充显式 `created`，不再依赖运行当天时刻（不改产品逻辑）；独立进程退出码、JSON 结果和 `pyflakes` 改动源码零告警均核对通过。
+
 ## v5.2.9 增强版 修订 4（五审修复，2026-12-24）
 
 > 基于 `v5.2.9` 增强版修订 3（commit `d069056`）逐项闭环五次审查报告：E8 成品真实性校验彻底重做、E1 网关 CookieJar 回归、E5 慢速 chunked 清单、E4 一次性签名 URL 单请求/响应复用及低优先级边界；界面版本号仍为 `v5.2.9`（下载引擎 5.3.0），不改变操作方式。

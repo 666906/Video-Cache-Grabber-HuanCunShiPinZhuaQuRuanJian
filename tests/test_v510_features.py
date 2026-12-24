@@ -165,7 +165,8 @@ def test_v510_schedules_due_once_daily_weekly(tmp_path):
     assert auto.collect_due_schedules(now=now + 10, root=root) == []
 
     # 每天 HH:MM：到点后只执行一次
-    daily = auto.add_schedule({"url": "https://example.com/2", "at": "09:30", "repeat": "daily"}, root=root)
+    daily = auto.add_schedule({"url": "https://example.com/2", "at": "09:30", "repeat": "daily",
+                                "created": time.mktime(time.strptime("2026-12-23 08:00:00", "%Y-%m-%d %H:%M:%S"))}, root=root)
     t_due = time.mktime(time.strptime("2026-12-24 09:31:00", "%Y-%m-%d %H:%M:%S"))
     assert auto.schedule_due(daily, now=t_due) is True
     auto.collect_due_schedules(now=t_due, root=root)

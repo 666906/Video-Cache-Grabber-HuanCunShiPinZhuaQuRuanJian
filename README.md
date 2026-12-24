@@ -6,15 +6,15 @@
 
 **抖音、B 站、网页视频、复制出来的链接、直播一个软件全包。面对同类工具，最大优势就一句：抓国外网站的视频更稳——别家漏抓、断流、卡证书，我们照样把完整视频带回来。想存哪个开哪个，新手小白打开就能用。**
 
-**当前版本：v5.2.9 增强版 修订 4（五审修复，2026-12-24）**
+**当前版本：v5.2.9 增强版 修订 5（独立卸载程序，2026-12-24）**
 
-[![Version](https://img.shields.io/badge/version-v5.2.9-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced4)
-[![Release](https://img.shields.io/badge/release-%E5%A2%9E%E5%BC%BA%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced4)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced4)
-[![Tests](https://img.shields.io/badge/tests-Windows%201292%20passed%20%2F%20Linux%201283%20passed-success)](tests/)
+[![Version](https://img.shields.io/badge/version-v5.2.9-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced5)
+[![Release](https://img.shields.io/badge/release-%E5%A2%9E%E5%BC%BA%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced5)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced5)
+[![Tests](https://img.shields.io/badge/tests-Windows%201329%20passed%20%2F%20Linux%201318%20passed-success)](tests/)
 [![License](https://img.shields.io/badge/license-Non--Commercial-red)](LICENSE)
 
-**[⬇ 立即下载 v5.2.9 增强版 修订 4 便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9-enhanced4/Video-Cache-Grabber-v5.2.9-Portable-Enhanced.zip)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9-enhanced4/video-cache-grabber-v5.2.9-enhanced-source.zip) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
+**[⬇ 立即下载 v5.2.9 增强版 修订 5 便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9-enhanced5/Video-Cache-Grabber-v5.2.9-Portable-Enhanced.zip)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9-enhanced5/video-cache-grabber-v5.2.9-enhanced-source.zip) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
 
 > **你负责看视频，剩下的交给它。** 不用学，不用配，不用折腾。
 >
@@ -31,14 +31,15 @@
 - **下完自动处理**：合并声音、转 MP4、提字幕、带封面、压体积、整理文件名，自带 6 套现成方案，直接选。
 - **多账号顺手用**：多个账号的登录状态保存成档案，下载时自动带上。
 - **定时任务单独一页**：一次、每天、每周，设好时间自动下载，不用守着电脑。
-- **帮助能搜**：172 条全功能说明，哪里不会搜哪里，中英文都有。
+- **帮助能搜**：173 条全功能说明，哪里不会搜哪里，中英文都有。
+- **卸载不留尾巴**：软件目录自带独立「卸载软件.exe」，双击确认即停后台服务、恢复普通联网、按指纹移除本软件的 Windows 受信任根证书，还能选删配置记录或历史证书；已保存的视频永远不动。
 - **下载失败自动兜底**：HLS / DASH / 直播链接主引擎失败时，自动调用内置 N_m3u8DL-RE 第二引擎重试，不改变任何操作方式。
 - **中文平台链接更全**：内置移植自开源 media-parser 的 50 个平台解析器，常见短视频、音频、图集链接多一层兜底。
 - **登录态不乱给**：内置 N_m3u8DL-RE、HLS/DASH 修复器和平台解析器全部接入本地安全网关与逐目标裁剪：跨 CDN、302 跳转、跨端口、HTTPS→HTTP 只保留 UA、Referer 等必要头，Cookie、Authorization、自定义认证头一律不出站。
 - **中文、空格路径真能跑**：签名器依赖在中文便携目录下自动切到纯英文临时缓存加载，不再 V8 崩溃；短小但合法的 MP4 / TS / FLV 成品也不再被体积门槛误拒。
 - **视频 / 音频 / 背景音乐 / 图片分开下**：粘贴链接点「解析媒体列表」，视频、音频、背景音乐、图片各自成列，想下哪个下哪个；短视频没有独立音轨时，「视频原声」自动从视频里抽出完整人声，绝不用背景音乐冒充；图文帖默认下载全部图片，不再只下配乐；同页条目可分别排队、暂停、取消，重启不丢。
 - **YouTube 等站点更稳**：便携包自带 QuickJS-ng、yt-dlp-ejs 与 curl-cffi，自动处理 JS 挑战与浏览器 TLS 指纹。
-- **真测过再发**：Windows 实机系统 Python 与随包便携 Python 全量均 **1292 项通过、1 项跳过、342 项子测试通过**（0 失败），Linux **1283 项通过、10 项按平台跳过**；真实 Windows 便携包端到端实测覆盖真实 ffmpeg 资产的有效 MP4、全零/中段损坏 mdat、伪 HLS/DASH 拒绝、Set-Cookie HLS、跨端口 Cookie 隔离、慢速 chunked 清单、一次性签名直链与清单、中文路径签名器；便携 exe `--smoke`、真实窗口启动/正常退出也重新实测通过。
+- **真测过再发**：Windows 实机系统 Python 全量 **1329 项通过、1 项跳过、342 项子测试通过**（0 失败），Linux **1318 项通过、12 项按平台跳过、342 项子测试通过**；独立「卸载软件.exe」交互确认框与静默端到端实测通过（自动点掉根证书确认框、按指纹精确删净测试证书且 4 个现有 mitmproxy 证书零误删、停止目录内进程、恢复联网、删除软件目录、保留数据目录、临时副本自清理）；真实 Windows 便携包端到端实测覆盖真实 ffmpeg 资产的有效 MP4、全零/中段损坏 mdat、伪 HLS/DASH 拒绝、Set-Cookie HLS、跨端口 Cookie 隔离、慢速 chunked 清单、一次性签名直链与清单、中文路径签名器；便携 exe `--smoke`、真实窗口启动/正常退出也重新实测通过。
 
 ## 三步上手
 
@@ -46,10 +47,21 @@
 2. 双击 **缓存视频抓取软件.exe**（不需要装 Python，也不需要配环境；部分功能需用户自行安装 FFmpeg，见[运行时组件许可声明](#运行时组件许可声明)）。
 3. 点一下「开启自动保存」，然后照常刷抖音、看 B 站、逛网页；视频自动进文件夹。
 
+> 不想要了？双击软件目录中的 **卸载软件.exe**，确认后会停服务、清掉本软件的 mitmproxy 证书并删除软件目录；配置和记录默认保留，已保存视频不删。
+
 ## 中文文档
 
 <details>
 <summary><b>更新日志（v5.2.9 增强版及历史版本）</b></summary>
+
+### v5.2.9 增强版 修订 5（独立卸载程序，2026-12-24）
+
+- **新增独立卸载程序 `卸载软件.exe`**：便携包根目录直接附带，双击勾选确认后自动停止本软件目录下的主程序、worker、ffmpeg、N_m3u8DL-RE 等进程，调用随包 runtime 停止自动保存并恢复抖音/浏览器普通联网，然后移除本软件的 Windows 受信任根证书并删除软件目录；会先复制自身到 `%TEMP%` 执行，退出后自动清理临时副本。
+- **证书按指纹精确卸载**：从数据目录的 `mitmproxy-ca-cert.cer`（兼容 `.pem`）计算 SHA1 指纹，用 Windows Crypt32 在根证书存储中按哈希定位并删除（失败自动回退 `certutil`，删后查注册表确认）；发现历史遗留 mitmproxy 根证书会单独询问是否一并移除，绝不按主题误删其他证书。
+- **配置可选删，视频绝不删**：默认保留配置、下载记录、登录态和缓存，用户可自行选择一并删除；如果配置的保存目录位于数据目录内，程序会自动保留整个数据目录，避免误删已保存的视频。只允许卸载带软件标记的目录和默认 `DouyinVideoHelper`（或 `DY_DATA_DIR` / 显式指定）数据目录，拒绝根目录、`.git` 仓库和当前工作目录。
+- **中英文界面 + 静默参数**：确认框和结果提示跟随软件语言；支持 `--silent --apply --target --data-dir --delete-data --cleanup-legacy-certs --result-file` 供自动化验证；结果同时写入 `%TEMP%\vcg_uninstaller_last.json`。
+- **帮助与文档同步**：中英文使用说明、帮助页新增「卸载软件与证书清理」，不再要求用户手工进 `certmgr.msc` 删证书（保留手工清理兜底说明）。
+- **验证**：Linux 全量 pytest **1318 passed, 12 skipped, 342 subtests passed**（147.22s，0 failed）；Windows 系统 Python 3.13.16 全量 **1329 passed, 1 skipped, 342 subtests passed**（157.90s，0 failed）；新增 `tests/test_uninstaller.py` 37 项回归（Windows 37 passed；Linux 35 passed, 2 skipped）；交互式确认框自动点选实测通过（主确认「是」、删配置「否」、4 个历史 mitmproxy 证书提示「否」、结果框「确定」），测试证书删净且 4 个现有 mitmproxy 证书全部保留；真实 Windows 便携包副本运行独立 `卸载软件.exe` 端到端验收（双路径自动点掉根证书确认框、精确删除测试证书且 4 个现有 mitmproxy 证书零误删、停止目录内进程、恢复普通联网、删除软件目录、保留数据目录、临时副本自清理）全部通过；`pyflakes` 改动源码零告警。
 
 ### v5.2.9 增强版 修订 4（五审修复，2026-12-24）
 
