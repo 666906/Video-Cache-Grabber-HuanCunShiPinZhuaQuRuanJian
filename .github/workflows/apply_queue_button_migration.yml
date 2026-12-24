@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
+
 jobs:
   apply:
     runs-on: windows-latest
@@ -54,7 +58,7 @@ jobs:
           git add src tests README.md CHANGELOG.md docs
           git commit -m "feat(ui): move save queue pause/resume button to Downloads tab (v5.2.9 enhanced12)"
           git push
-          git rm .github/workflows/apply_queue_button_migration.yml scripts/queue_button_payload.b64 scripts/queue_trigger.txt
+          git rm .github/workflows/apply_queue_button_migration.yml scripts/queue_button_payload.b64 scripts/queue_trigger.txt apply_error.log
           git commit -m "chore: remove temporary queue-button migration workflow"
           git push
       - name: Record failure log for diagnosis
@@ -67,5 +71,6 @@ jobs:
           foreach ($f in @("apply_error.log", "ci.log")) { if (Test-Path $f) { $logs += $f } }
           if ($logs.Count -eq 0) { Set-Content -Path failure_note.log -Value "workflow failed before producing logs" -Encoding utf8; $logs += "failure_note.log" }
           git add -f $logs
+          git diff --cached --quiet; if ($LASTEXITCODE -eq 0) { exit 0 }
           git commit -m "ci: record queue-button migration failure log"
           git push
