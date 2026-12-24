@@ -60,7 +60,11 @@ def _reset_site_cookie_state():
             os.remove(p)
         except FileNotFoundError:
             pass
+    prev_snap = getattr(bw._FLAGS_TLS, "snap", None)
+    # 本文件聚焦 Cookie/请求头适配，假录制器只跑单次；显式关闭直播断流重试，避免外部 feature_flags.json 影响结果
+    bw._FLAGS_TLS.snap = {"live_segment_recover": False}
     yield
+    bw._FLAGS_TLS.snap = prev_snap
     with ba._LOCK:
         for name in ("_QUEUED", "_QUEUED_AT", "_PAGE_SEEN", "_FAILED_KEYS", "_COOKIES", "_LAST_SITE_PAGE"):
             obj = getattr(ba, name, None)

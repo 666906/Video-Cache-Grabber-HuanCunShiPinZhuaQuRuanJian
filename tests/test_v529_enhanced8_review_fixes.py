@@ -76,6 +76,8 @@ def test_p1_01_saved_videos_inside_app_dir_aborts_before_any_delete(tmp_path, mo
 
 
 def test_p1_01_data_dir_inside_app_dir_aborts_even_without_delete_data(tmp_path, monkeypatch):
+    # 审查报告 P3-01 修复建议明确保留：数据目录位于软件目录内时删除软件目录会连带删除
+    # 数据目录，即使 delete_data=False 也必须中止。
     app = _uninstall_app(tmp_path)
     data = _uninstall_data(app / "runtime_data")
     keep = data / "videos" / "keep.mp4"
@@ -390,14 +392,18 @@ def test_p1_03_insert_before_urls_keeps_proxy_value_intact():
 
 def test_p1_03_gui_link_pump_validation_exception_fails_closed(monkeypatch):
     task_calls = []
+    lbl_calls = []
+    item_template = {"seq": 1, "url": "https://example.com/a.mp4", "task_id": "t1",
+                     "run_id": "r1", "ssrf_strict": True,
+                     "cancel": threading.Event(), "proc_holder": {}}
 
     class _Win:
         _closing = False
         dl_running = False
         cfg = {"language": "zh"}
-        _link_queue = [{"seq": 1, "url": "https://example.com/a.mp4", "task_id": "t1",
-                        "run_id": "r1", "ssrf_strict": True,
-                        "cancel": threading.Event(), "proc_holder": {}}]
+
+        def __init__(self):
+            self._link_queue = [dict(item_template)]
 
         def _update_link_queue_ui(self):
             pass
@@ -417,7 +423,8 @@ def test_p1_03_gui_link_pump_validation_exception_fails_closed(monkeypatch):
         def _link_pump(self):
             raise AssertionError("empty queue recursion should not run")
 
-        lbl_dl = types.SimpleNamespace(setText=lambda *a: None)
+        lbl_dl = types.SimpleNamespace(setText=lambda *a: lbl_calls.append(a))
+        txt_dl = types.SimpleNamespace(append=lambda *a: None)
 
     win = _Win()
 
@@ -425,12 +432,35 @@ def test_p1_03_gui_link_pump_validation_exception_fails_closed(monkeypatch):
         raise RuntimeError("validator unavailable")
 
     monkeypatch.setattr(ssrf_guard, "url_error", boom)
-    dh.MainWindow._link_pump(win)
+    emitted = []
+    win.bridge = types.SimpleNamespace(sig=types.SimpleNamespace(
+        emit=lambda kind, payload: emitted.append((kind, payload))))
+    item = win._link_queue[0]
+    # P3-03：严格项校验在工作线程执行；异常必须转成 fail-closed 错误并经 UI 事件回收。
+    dh.MainWindow._link_precheck_worker(win, item)
+    assert emitted and emitted[-1][0] == "link_precheck_done"
+    _it, err = emitted[-1][1]
+    assert _it is item and "validation error" in err
+    dh.MainWindow._apply_link_precheck_result(win, item, err)
     assert win.dl_running is False
     assert win._link_queue == []
     assert task_calls and task_calls[-1][1]["status"] == "failed"
     assert "security" not in task_calls[-1][1]["err"].lower() or "拒绝" in task_calls[-1][1]["err"]
     assert "validation error" in task_calls[-1][1]["err"]
+    assert lbl_calls
+
+    # 预检线程启动失败同样 fail-closed，不能把未验证的严格链接放进下载流程。
+    win2 = _Win()
+    task_calls.clear()
+
+    class _BoomThread:
+        def __init__(self, *a, **k):
+            raise RuntimeError("no thread")
+
+    monkeypatch.setattr(dh.threading, "Thread", _BoomThread)
+    dh.MainWindow._link_pump(win2)
+    assert win2._link_queue == []
+    assert task_calls and "validation error" in task_calls[-1][1]["err"]
 
 
 def test_p1_03_gui_link_pump_worker_enters_strict_scope(monkeypatch):
@@ -452,7 +482,7 @@ def test_p1_03_gui_link_pump_worker_enters_strict_scope(monkeypatch):
         dl_running = False
         cfg = {"language": "zh", "link_dir": "/tmp/unused"}
         _link_queue = [{"seq": 1, "url": "https://example.com/a.mp4", "task_id": "t1",
-                        "run_id": "r1", "ssrf_strict": True,
+                        "run_id": "r1", "ssrf_strict": True, "_ssrf_prevalidated": True,
                         "cancel": threading.Event(), "proc_holder": {}}]
 
         def __init__(self):

@@ -6,15 +6,15 @@
 
 **抖音、B 站、网页视频、复制出来的链接、直播一个软件全包。面对同类工具，最大优势就一句：抓国外网站的视频更稳——别家漏抓、断流、卡证书，我们照样把完整视频带回来。想存哪个开哪个，新手小白打开就能用。**
 
-**当前版本：v5.2.9 增强版 修订 8（三轮全面审查修复，2026-12-24）**
+**当前版本：v5.2.9 增强版 修订 9（四审问题闭环修复，2026-12-24）**
 
-[![Version](https://img.shields.io/badge/version-v5.2.9-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced8)
-[![Release](https://img.shields.io/badge/release-%E5%A2%9E%E5%BC%BA%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced8)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced8)
-[![Tests](https://img.shields.io/badge/tests-Windows%201382%20passed%20%2F%20Linux%201372%20passed-success)](tests/)
+[![Version](https://img.shields.io/badge/version-v5.2.9-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced9)
+[![Release](https://img.shields.io/badge/release-%E5%A2%9E%E5%BC%BA%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced9)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced9)
+[![Tests](https://img.shields.io/badge/tests-Windows%201401%20passed%20%2F%20Linux%201391%20passed-success)](tests/)
 [![License](https://img.shields.io/badge/license-Non--Commercial-red)](LICENSE)
 
-**[⬇ 立即下载 v5.2.9 增强版 修订 8 便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9-enhanced8/Video-Cache-Grabber-v5.2.9-Portable-Enhanced.zip)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9-enhanced8/video-cache-grabber-v5.2.9-enhanced-source.zip) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
+**[⬇ 立即下载 v5.2.9 增强版 修订 9 便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9-enhanced9/Video-Cache-Grabber-v5.2.9-Portable-Enhanced.zip)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9-enhanced9/video-cache-grabber-v5.2.9-enhanced-source.zip) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
 
 > **你负责看视频，剩下的交给它。** 不用学，不用配，不用折腾。
 >
@@ -42,7 +42,7 @@
 - **中文、空格路径真能跑**：签名器依赖在中文便携目录下自动切到纯英文临时缓存加载，不再 V8 崩溃；短小但合法的 MP4 / TS / FLV 成品也不再被体积门槛误拒。
 - **视频 / 音频 / 背景音乐 / 图片分开下**：粘贴链接点「解析媒体列表」，视频、音频、背景音乐、图片各自成列，想下哪个下哪个；短视频没有独立音轨时，「视频原声」自动从视频里抽出完整人声，绝不用背景音乐冒充；图文帖默认下载全部图片，不再只下配乐；同页条目可分别排队、暂停、取消，重启不丢。
 - **YouTube 等站点更稳**：便携包自带 QuickJS-ng、yt-dlp-ejs 与 curl-cffi，自动处理 JS 挑战与浏览器 TLS 指纹。
-- **真测过再发**：Windows 实机全量 **1382 项通过、2 项按环境跳过、342 项子测试通过**（0 失败），Linux **1372 项通过、12 项按平台跳过、342 项子测试通过**；9 套离屏 GUI 虚拟桌面检查在 Linux 与 Windows 均全量通过；独立「卸载软件.exe」交互确认框与静默端到端实测通过（自动点掉根证书确认框、按指纹精确删净测试证书且 4 个现有 mitmproxy 证书零误删、停止目录内进程、恢复联网、删除软件目录、保留数据目录、临时副本自清理）；真实 Windows 便携包端到端实测覆盖真实 ffmpeg 资产的有效 MP4、全零/中段损坏 mdat、伪 HLS/DASH 拒绝、Set-Cookie HLS、跨端口 Cookie 隔离、慢速 chunked 清单、一次性签名直链与清单、中文路径签名器；便携 exe `--smoke`、真实窗口启动/正常退出也重新实测通过。
+- **真测过再发**：Windows 实机全量 **1401 项通过、2 项按环境跳过、342 项子测试通过**（0 失败），Linux **1391 项通过、12 项按平台跳过、342 项子测试通过**；9 套离屏 GUI 虚拟桌面检查在 Linux 与 Windows 均全量通过；独立「卸载软件.exe」交互确认框与静默端到端实测通过（自动点掉根证书确认框、按指纹精确删净测试证书且 4 个现有 mitmproxy 证书零误删、停止目录内进程、恢复联网、删除软件目录、保留数据目录、临时副本自清理）；真实 Windows 便携包端到端实测覆盖真实 ffmpeg 资产的有效 MP4、全零/中段损坏 mdat、伪 HLS/DASH 拒绝、Set-Cookie HLS、跨端口 Cookie 隔离、慢速 chunked 清单、一次性签名直链与清单、中文路径签名器；便携 exe `--smoke`、真实窗口启动/正常退出也重新实测通过。
 
 ## 三步上手
 
@@ -56,6 +56,16 @@
 
 <details>
 <summary><b>更新日志（v5.2.9 增强版及历史版本）</b></summary>
+
+### v5.2.9 增强版 修订 9（四审问题闭环修复，2026-12-24）
+
+> 针对 `缓存视频抓取软件_v5.2.9-enhanced8_全面审查报告.docx` 的 P1-01、P3-01、P3-02、P3-03 逐项真修到底；不改操作方式，既有设计保持不变（桌面手工本地/局域网 IPTV 计划继续允许，数据目录位于软件目录内仍中止卸载）。
+
+- **严格任务标记重启、恢复、重试都不丢**：`ssrf_strict` 纳入任务库白名单并做严格布尔归一（`"false"`、`"0"` 不再被当成真），已为严格的任务禁止显式降级；链接队列恢复、暂停/恢复、持久化同步、手动重试、失败自动恢复、定时任务入队和队列项恢复全部带回严格标记。
+- **卸载器不再误拦正常保存目录**：包含关系改为有向危险判断，只在“本次删除确实会连带删掉视频/数据”时中止（数据目录在软件目录内、保存目录在软件目录内、勾选删数据且保存目录在数据目录内）；保存目录是软件/数据目录的上级目录，或未勾选删数据时位于数据目录内，正常继续卸载并在结果中明确说明只删子目录、不会删除保存目录。
+- **IPv6 地址在严格代理里正确加方括号**：代理 URL、CONNECT 与上游 CONNECT、严格校验、HTTP origin-form 目标、上游 absolute-form 请求行和 Host 头统一使用 `[IPv6]:端口` 形式，符合 RFC 3986 / RFC 2732。
+- **界面不再卡在 DNS 校验，到期计划不再静默丢失**：严格到期的定时计划改为后台校验后预检入队，严格链接队列同样后台预检再进下载 worker；DNS 查询新增 5 秒超时（严格模式超时直接拒绝），GUI 线程不再同步解析；入队失败精确回滚已消费计划并在界面和日志显示错误，被拒计划显示“已跳过 N 个未通过校验的到期计划”，不再静默消失。
+- **回归与实机验证**：新增 19 项定向回归，并修正旧 Cookie 测试夹具受外部功能开关影响的问题；Linux 全量 **1391 passed, 12 skipped, 342 subtests passed**，Windows 实机全量 **1401 passed, 2 skipped, 342 subtests passed**（均 0 failed）；`pyflakes` 零告警。
 
 ### v5.2.9 增强版 修订 8（三轮全面审查修复，2026-12-24）
 

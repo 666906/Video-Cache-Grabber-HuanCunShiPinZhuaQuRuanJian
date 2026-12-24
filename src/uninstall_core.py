@@ -1213,16 +1213,52 @@ def _collect_configured_save_dirs(*config_dirs):
     return out
 
 
-def _save_dir_conflict(save_dirs, app_dir="", data_dir=""):
-    """返回保存目录与软件目录/数据目录之间的包含关系说明；无冲突返回空串。"""
+def _save_dir_conflict(save_dirs, app_dir="", data_dir="", delete_data=False):
+    """返回会因本次卸载被误删的目录冲突说明；无危险返回空串。
+
+    P3-01：仅拦截删除目标确实包含保存数据/数据目录的情况：
+      - 数据目录位于软件目录内：删除软件目录会连带删除数据目录，必须中止；
+      - 保存目录位于软件目录内（含相等）：软件目录总会递归删除，必须中止；
+      - 仅在 delete_data=True 时拦截保存目录位于数据目录内；
+      - 保存目录是软件/数据目录的上级目录（如桌面包含便携版目录）不会因删除
+        子目录被误删，不再误中止，由提示信息明确说明实际删除范围。
+    """
     if data_dir and app_dir and is_path_under(data_dir, app_dir):
-        return "数据目录位于软件目录内（%s）" % data_dir
+        return "数据目录 %s 与软件目录存在包含关系（数据目录位于软件目录内）" % data_dir
     for key, p in save_dirs or ():
-        if app_dir and (is_path_under(p, app_dir) or is_path_under(app_dir, p)):
-            return "保存目录 %s=%s 与软件目录存在包含关系" % (key, p)
-        if data_dir and (is_path_under(p, data_dir) or is_path_under(data_dir, p)):
-            return "保存目录 %s=%s 与数据目录存在包含关系" % (key, p)
+        if app_dir and is_path_under(p, app_dir):
+            return "保存目录 %s=%s 与软件目录存在包含关系（保存目录位于将被删除的软件目录内）" % (key, p)
+        if delete_data and data_dir and is_path_under(p, data_dir):
+            return "保存目录 %s=%s 与数据目录存在包含关系（保存目录位于将被删除的数据目录内）" % (key, p)
     return ""
+
+
+def _save_dir_notices(save_dirs, app_dir="", data_dir="", delete_data=False):
+    """返回不阻断卸载、但需明确告知用户的目录范围说明（P3-01）。"""
+    out = []
+    for key, p in save_dirs or ():
+        if app_dir and is_path_under(app_dir, p):
+            out.append("保存目录 %s=%s 是软件目录的上级目录；卸载只删除软件目录本身，不会删除保存目录"
+                       % (key, p))
+        if data_dir and is_path_under(data_dir, p):
+            same = os.path.normcase(os.path.abspath(data_dir)) == os.path.normcase(os.path.abspath(p))
+            if same:
+                out.append("保存目录 %s=%s 与数据目录相同；本次未选择删除数据，卸载不会删除该目录" % (key, p))
+            else:
+                scope = "数据目录" if delete_data else "数据目录（本次未选择删除数据，大小不变）"
+                out.append("保存目录 %s=%s 是%s的上级目录；卸载只删除%s本身，不会删除保存目录"
+                           % (key, p, scope, "数据目录" if delete_data else "软件目录"))
+        if not delete_data and data_dir and is_path_under(p, data_dir):
+            out.append("保存目录 %s=%s 位于数据目录内；本次未选择删除数据，卸载不会删除数据目录和保存目录"
+                       % (key, p))
+    # 去重保序
+    seen = set()
+    uniq = []
+    for msg in out:
+        if msg not in seen:
+            seen.add(msg)
+            uniq.append(msg)
+    return uniq
 
 
 def perform_uninstall(target_dir, data_dir=None, delete_data=False, cleanup_legacy=False,
@@ -1281,16 +1317,20 @@ def perform_uninstall(target_dir, data_dir=None, delete_data=False, cleanup_lega
         errors.append("目标目录不像本软件目录，已停止卸载")
         return result
 
-    # H1 / P1-01：任何删除动作前收集全部配置的保存目录（不区分 delete_data），
-    # 只要保存目录与软件目录/数据目录存在包含关系，或数据目录位于软件目录内，
-    # 整个卸载立即中止，不删证书/软件/数据，并提示先迁移视频。
+    # H1 / P1-01 / P3-01：任何删除动作前收集全部配置的保存目录（不区分 delete_data），
+    # 仅当保存目录位于“本次确实会递归删除的目录”内部时中止，防止误删已保存视频；
+    # 保存目录是上级目录等安全场景允许继续，但写入明确提示。
     save_dirs = _collect_configured_save_dirs(data_dir_input, target)
     conflict = _save_dir_conflict(save_dirs, app_dir=target,
-                                  data_dir=data_dir_input or data_dir)
+                                  data_dir=data_dir_input or data_dir,
+                                  delete_data=bool(delete_data))
     if conflict:
-        errors.append("检测到配置的保存目录与软件/数据目录存在危险包含关系（%s），"
+        errors.append("检测到配置的保存目录与将被删除的目录存在危险包含关系（%s），"
                       "为避免误删已保存视频，已停止卸载并保留全部文件；请先迁移视频后再卸载" % conflict)
         return result
+    warnings.extend(_save_dir_notices(save_dirs, app_dir=target,
+                                      data_dir=data_dir_input or data_dir,
+                                      delete_data=bool(delete_data)))
 
     data_exists = bool(data_dir_input) and os.path.lexists(data_dir_input)
     if delete_data and data_exists:
@@ -1380,15 +1420,21 @@ def perform_uninstall(target_dir, data_dir=None, delete_data=False, cleanup_lega
         return result
 
     # 4) 删除软件目录前再次复核路径包含关系（防预检后配置/符号链接变化），
-    # 确认安全后才允许递归删除；出现冲突则保留软件目录与数据目录。
+    # 仅复核本次确实会删除的目录；出现危险包含关系则保留软件目录与数据目录。
+    late_save_dirs = _collect_configured_save_dirs(data_dir_input, target)
     late_conflict = _save_dir_conflict(
-        _collect_configured_save_dirs(data_dir_input, target),
-        app_dir=target, data_dir=data_dir_input or data_dir)
+        late_save_dirs, app_dir=target, data_dir=data_dir_input or data_dir,
+        delete_data=bool(delete_data))
     if late_conflict:
         errors.append("卸载前复核发现路径包含关系（%s），已停止删除软件目录与数据目录并保留全部文件；"
                       "请先迁移视频后再卸载" % late_conflict)
         result["ok"] = False
         return result
+    for msg in _save_dir_notices(late_save_dirs, app_dir=target,
+                                 data_dir=data_dir_input or data_dir,
+                                 delete_data=bool(delete_data)):
+        if msg not in warnings:
+            warnings.append(msg)
     app_ok, app_err = remove_directory(target)
     result["app_dir_removed"] = bool(app_ok)
     if not app_ok:

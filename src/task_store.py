@@ -73,7 +73,7 @@ _ALLOWED_FIELDS = {
     "bytes", "total", "speed", "file", "err", "why", "ts", "updated", "started",
     "finished", "live", "attempt", "parent", "via", "ext", "media_type", "key_clues",
     "cached_m3u8", "detail", "duration", "target", "headers_hint", "run_id",
-    "media_sel",
+    "media_sel", "ssrf_strict",
 }
 _INT_FIELDS = ("bytes", "total", "attempt", "duration")
 _FLOAT_FIELDS = ("progress", "speed")
@@ -110,6 +110,17 @@ def _as_int(v, default=0):
         return default
 
 
+def _as_bool(v):
+    """宽松布尔归一化：兼容 SQLite/旧 JSON 里的 0/1、true/false 字符串。"""
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return v != 0
+    if isinstance(v, str):
+        return v.strip().lower() in _TRUE_TEXTS
+    return bool(v)
+
+
 def clean_task_fields(fields):
     """白名单裁剪字段，防止 Cookie/大对象/坏类型落盘拖慢界面。"""
     out = {}
@@ -126,6 +137,8 @@ def clean_task_fields(fields):
             out[k] = max(0.0, _as_float(v, 0.0))
         elif k == "live":
             out[k] = bool(v)
+        elif k == "ssrf_strict":
+            out[k] = _as_bool(v)
         elif k == "key_clues":
             arr = []
             if isinstance(v, (list, tuple)):
@@ -606,6 +619,10 @@ def update_task(task_id, **fields):
         cur_status = str((cur or {}).get("status") or "")
         cur_rid = str((cur or {}).get("run_id") or "")
         explicit_rid = str(clean.get("run_id") or "")
+        # 严格标记是单调安全属性：持久化过的严格任务不能被迟到/通用更新降级为普通任务。
+        if cur is not None and bool(cur.get("ssrf_strict")) and not clean.get("ssrf_strict"):
+            if "ssrf_strict" in clean:
+                clean["ssrf_strict"] = True
 
         if cur is None:
             final_status = (new_status or "queued") if (new_status or "queued") in TASK_STATUSES else "queued"

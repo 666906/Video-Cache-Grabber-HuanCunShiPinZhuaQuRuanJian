@@ -16,7 +16,13 @@ import contextlib
 import contextvars
 import ipaddress
 import socket
+import threading
 import urllib.parse
+
+# 域名解析硬超时：Python 的 socket.getaddrinfo() 没有 timeout 参数，系统解析器
+# 在部分网络环境下可能阻塞数秒到数十秒。严格校验用守护线程等待结果，超时按失败
+# 关闭处理，避免 GUI 线程被同步 DNS 卡死。
+DNS_TIMEOUT = 5.0
 
 _ACTIVE = contextvars.ContextVar("vcg_ssrf_active", default=False)
 _ALLOW_PRIVATE = contextvars.ContextVar("vcg_ssrf_allow_private", default=False)
@@ -209,7 +215,42 @@ def _resolve_host(host, port):
     return out
 
 
-def validate_target(url, allow_private=False, strict_dns=True):
+def _resolve_host_timed(host, port, timeout=DNS_TIMEOUT):
+    """在守护线程里执行 _resolve_host，返回 ``(addrs, timed_out)``。
+
+    getaddrinfo 本身不可取消，但等待方可以在 timeout 后立即按失败关闭返回；
+    守护线程只会在系统解析器返回后自然退出，不会阻塞进程退出。
+    """
+    try:
+        timeout = float(timeout)
+    except Exception:
+        timeout = 0.0
+    if timeout <= 0:
+        return _resolve_host(host, port), False
+    box = {}
+    done = threading.Event()
+
+    def _work():
+        try:
+            box["addrs"] = _resolve_host(host, port)
+        except Exception as e:
+            box["error"] = e
+        finally:
+            done.set()
+
+    try:
+        t = threading.Thread(target=_work, daemon=True, name="vcg-dns-resolve")
+        t.start()
+    except Exception:
+        return None, False
+    if not done.wait(timeout):
+        return None, True
+    if "error" in box:
+        return None, False
+    return box.get("addrs"), False
+
+
+def validate_target(url, allow_private=False, strict_dns=True, dns_timeout=DNS_TIMEOUT):
     """校验目标 URL 并返回 ``(error, info)``。
 
     info 包含 ``scheme``、``host``、``port`` 以及本次校验解析出的 ``ips``（公网 IP 列表）。
@@ -253,8 +294,12 @@ def validate_target(url, allow_private=False, strict_dns=True):
         return "", info
     except ValueError:
         pass
-    # 域名：必须成功解析且所有地址都是公网地址
-    addrs = _resolve_host(host, port)
+    # 域名：必须成功解析且所有地址都是公网地址；解析带硬超时，超时按失败关闭。
+    addrs, timed_out = _resolve_host_timed(host, port, timeout=dns_timeout)
+    if timed_out:
+        if strict_dns:
+            return "url target resolution timed out", info
+        return "", info
     if addrs is None:
         if strict_dns:
             return "url target could not be resolved", info
@@ -269,9 +314,10 @@ def validate_target(url, allow_private=False, strict_dns=True):
     return "", info
 
 
-def url_error(url, allow_private=False, strict_dns=True):
-    """返回错误字符串；空串表示允许。strict_dns=True 时解析失败按失败关闭处理。"""
-    err, _info = validate_target(url, allow_private=allow_private, strict_dns=strict_dns)
+def url_error(url, allow_private=False, strict_dns=True, dns_timeout=DNS_TIMEOUT):
+    """返回错误字符串；空串表示允许。strict_dns=True 时解析失败/超时按失败关闭处理。"""
+    err, _info = validate_target(url, allow_private=allow_private, strict_dns=strict_dns,
+                                 dns_timeout=dns_timeout)
     return err
 
 

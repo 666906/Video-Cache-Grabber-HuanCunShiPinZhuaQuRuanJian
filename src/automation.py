@@ -340,7 +340,7 @@ def schedule_due(schedule, now=None):
         return False
 
 
-def collect_due_schedules(now=None, root="", validator=None, rejected=None):
+def collect_due_schedules(now=None, root="", validator=None, rejected=None, history=None):
     """返回到期的计划并更新 last_run；一次性计划执行后自动禁用（全程跨进程加锁）。
 
     P2-01：支持在执行/消费前校验。``validator(schedule)`` 返回空串/None/True 表示
@@ -349,6 +349,9 @@ def collect_due_schedules(now=None, root="", validator=None, rejected=None):
 
     ``rejected`` 若传入列表，会追加 ``{"schedule": 副本, "error": 错误文本}`` 供调用方
     输出错误结果（CLI run-due 使用）。
+
+    ``history`` 若传入列表，会为每个被消费的计划追加消费前状态与本次写入的 last_run，
+    供调用方在“已消费但入队失败”时通过 :func:`restore_consumed_schedules` 精确回滚。
     """
     now = time.time() if now is None else float(now)
     with FileLock(schedules_path(root)):
@@ -358,6 +361,8 @@ def collect_due_schedules(now=None, root="", validator=None, rejected=None):
         for s in items:
             if not schedule_due(s, now):
                 continue
+            prev_last = s.get("last_run", 0)
+            prev_enabled = bool(s.get("enabled", True))
             if validator is not None:
                 try:
                     verdict = validator(s)
@@ -379,10 +384,53 @@ def collect_due_schedules(now=None, root="", validator=None, rejected=None):
             if s.get("repeat") == "once":
                 s["enabled"] = False
             due.append(s)
+            if history is not None:
+                history.append({"id": str(s.get("id") or ""), "last_run": prev_last,
+                                "enabled": prev_enabled, "consumed_last_run": now})
             changed = True
         if changed:
             _save_schedules_unlocked(items, root)
     return due
+
+
+def restore_consumed_schedules(history, root=""):
+    """回滚本轮由 ``collect_due_schedules(history=...)`` 消费、但未能入队的计划。
+
+    只有当前 last_run 仍等于该轮写入值时才恢复消费前状态，避免覆盖并发运行结果。
+    返回实际恢复的计划数。
+    """
+    targets = {}
+    for h in history or []:
+        if not isinstance(h, dict):
+            continue
+        sid = str(h.get("id") or "")
+        if sid:
+            targets[sid] = h
+    if not targets:
+        return 0
+    restored = 0
+    with FileLock(schedules_path(root)):
+        items = load_schedules(root)
+        changed = False
+        for s in items:
+            sid = str(s.get("id") or "")
+            h = targets.get(sid)
+            if not h:
+                continue
+            try:
+                cur_last = float(s.get("last_run") or 0)
+                expected = float(h.get("consumed_last_run") or 0)
+            except Exception:
+                continue
+            if abs(cur_last - expected) > 1e-6:
+                continue
+            s["last_run"] = h.get("last_run", 0)
+            s["enabled"] = bool(h.get("enabled", True))
+            changed = True
+            restored += 1
+        if changed:
+            _save_schedules_unlocked(items, root)
+    return restored
 
 
 # ---------------- 链接导入导出 ----------------

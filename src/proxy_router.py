@@ -41,6 +41,28 @@ def _redact_upstream(value):
     except Exception:
         return "<proxy>"
 
+
+def _format_host_literal(host):
+    """按 RFC 3986 §3.2.2 格式化主机：IPv6 字面量必须用 [] 包住，IPv4/域名原样返回。"""
+    h = str(host or "").strip()
+    if h.startswith("[") and h.endswith("]"):
+        return h
+    if ":" in h:
+        return "[%s]" % h
+    return h
+
+
+def _format_authority(host, port=None, omit_default_port=False):
+    """把 host/port 拼成合法 authority（IPv6 自动加括号；可选省略 80/443 默认端口）。"""
+    h = _format_host_literal(host)
+    try:
+        p = int(port)
+    except Exception:
+        return h
+    if omit_default_port and p in (80, 443):
+        return h
+    return "%s:%d" % (h, p)
+
 _IO_TIMEOUT = 20.0
 _RELAY_IDLE = 300.0
 _MAX_HEAD = 64 * 1024
@@ -70,7 +92,7 @@ def _parse_upstream(upstream_url):
     if (user or pwd) and not scheme.startswith("socks"):
         token = base64.b64encode(("%s:%s" % (user, pwd)).encode("utf-8")).decode("ascii")
         auth = "Basic " + token
-    host_url = "[%s]" % host if ":" in host else host
+    host_url = _format_host_literal(host)
     return {
         "scheme": scheme, "host": host, "port": port,
         "auth": auth, "url": "%s://%s:%d" % (scheme, host_url, port),
@@ -405,7 +427,7 @@ class ProxyRouter:
     @property
     def url(self):
         host, p = self._server.server_address[0], self._server.server_address[1]
-        return "http://%s:%d" % (host, int(p))
+        return "http://%s" % _format_authority(host, p)
 
     def set_upstream(self, upstream_url):
         """热切换上游时同步清空临时直连记忆与计数，避免沿用过期的直连白名单。"""
@@ -665,8 +687,7 @@ class _RouterHandler(socketserver.BaseRequestHandler):
         router = self.server.router
         strict_ips = None
         if router.strict_ssrf:
-            authority = ("[%s]:%d" % (host, int(port))
-                         if ":" in host and not host.startswith("[") else ("%s:%d" % (host, int(port))))
+            authority = _format_authority(host, port)
             err, info = router.strict_validate("https://%s/" % authority)
             if err:
                 router._note_route("upstream_error", "strict SSRF blocked: %s" % err)
@@ -734,7 +755,7 @@ class _RouterHandler(socketserver.BaseRequestHandler):
                 except Exception:
                     pass
             return
-        authority = ("[%s]:%d" % (connect_host, port)) if ":" in connect_host and not connect_host.startswith("[") else ("%s:%d" % (connect_host, port))
+        authority = _format_authority(connect_host, port)
         lines = [
             "CONNECT %s HTTP/1.1" % authority,
             "Host: %s" % authority,
@@ -825,7 +846,8 @@ class _RouterHandler(socketserver.BaseRequestHandler):
             if url is not None:
                 _val_target = target
             else:
-                _val_target = "http://%s:%d%s" % (host, int(port), path)
+                # P3-02：origin-form 的 Host 可能是 IPv6 字面量，拼校验 URL 时必须加 []。
+                _val_target = "http://%s%s" % (_format_authority(host, int(port)), path)
             err, info = router.strict_validate(_val_target)
             if err:
                 router._note_route("upstream_error", "strict SSRF blocked: %s" % err)
@@ -855,22 +877,21 @@ class _RouterHandler(socketserver.BaseRequestHandler):
                     first = "%s %s %s" % (method, path, version)
                     _extra = list(conn_hdr)
                     if not _header_get(headers, "Host"):
-                        _extra.append(("Host", host if int(port) in (80, 443) else ("%s:%d" % (host, int(port)))))
+                        _extra.append(("Host", _format_authority(host, int(port), omit_default_port=True)))
                     out_head = _rebuild_head(first, headers, extra_headers=_extra,
                                              drop=("Proxy-Connection", "Connection", "Proxy-Authorization"))
                 else:
                     if strict_ips:
                         # 严格模式：absolute-form 目标使用固定 IP，原 Host 头保持不变
-                        _auth = ("[%s]:%d" % (_pin_host, int(port))
-                                 if ":" in _pin_host and not _pin_host.startswith("[")
-                                 else ("%s:%d" % (_pin_host, int(port))))
+                        _auth = _format_authority(_pin_host, int(port))
                         _up_target = "%s://%s%s" % (scheme, _auth, path)
                     else:
-                        _up_target = target if "://" in target else ("http://%s:%d%s" % (host, port, path))
+                        _up_target = (target if "://" in target
+                                      else ("http://%s%s" % (_format_authority(host, port), path)))
                     first = "%s %s %s" % (method, _up_target, version)
                     extra = [("Proxy-Connection", "close" if not is_upgrade else "keep-alive")] + conn_hdr
                     if not _header_get(headers, "Host"):
-                        extra.append(("Host", host if int(port) in (80, 443) else ("%s:%d" % (host, int(port)))))
+                        extra.append(("Host", _format_authority(host, int(port), omit_default_port=True)))
                     if up.get("auth"):
                         extra.append(("Proxy-Authorization", up["auth"]))
                     out_head = _rebuild_head(first, headers, extra_headers=extra,

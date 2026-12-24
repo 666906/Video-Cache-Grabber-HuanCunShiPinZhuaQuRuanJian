@@ -1,5 +1,15 @@
 # Changelog
 
+## v5.2.9 增强版 修订 9（四审问题闭环修复，2026-12-24）
+
+> 基于 `v5.2.9-enhanced8`（commit `8e940af`）逐项闭环 `缓存视频抓取软件_v5.2.9-enhanced8_全面审查报告.docx` 的 P1-01、P3-01、P3-02、P3-03；界面版本号仍为 `v5.2.9`（下载引擎 5.3.0），不改变操作方式；既有设计保持不变（桌面手工本地/局域网 IPTV 计划继续允许，数据目录位于软件目录内仍中止卸载）。
+
+- **P1-01 严格任务标记全链路持久化**：`task_store` 白名单加入 `ssrf_strict`，新增严格布尔归一（`True/1/"1"/"true"/"yes"/"on"/"是"/"开启"` 为真，`"false"/"0"` 为假，避免 `bool("false")` 误判），`update_task()` 对已为严格的记录禁止显式降级；`douyin_helper` 的数据库 queued 任务恢复、自动队列同步、排队/暂停/恢复、手动重试（有/无任务行）、自动恢复失败任务、定时任务入队与队列项恢复全部带回 `ssrf_strict`，重启/崩溃/恢复/重试后严格任务不再退化成非严格。
+- **P3-01 卸载器包含关系定向判断**：`_save_dir_conflict()` 改为只拦截本次删除会实际误删的危险方向——数据目录位于软件目录内（含相等）仍硬中止，保存目录位于软件目录内（含相等）硬中止，仅 `delete_data=True` 且保存目录位于数据目录内才硬中止；保存目录是软件/数据目录的上级目录、或 `delete_data=False` 时保存目录位于数据目录内不再误中止，新增 `_save_dir_notices()` 在 `result["warnings"]` 明确说明只删子目录/不会删除保存目录；预检与删除软件目录前复核传入同一 `delete_data` 并补充提示，错误文案保留“包含关系”。
+- **P3-02 严格代理 IPv6 authority/origin-form**：`proxy_router` 新增 `_format_host_literal()`/`_format_authority()`，统一为 IPv6 字面量加方括号；修复 `_parse_upstream`、`ProxyRouter.url`、`_handle_connect`、`_connect_via_upstream` CONNECT authority、`_handle_http` 严格目标校验（origin-form IPv6 生成 `http://[2001:4860:4860::8888]:8080/path`）、上游 absolute-form 请求行与 Host 头，符合 RFC 3986 §3.2.2 / RFC 2732。
+- **P3-03 GUI 线程不同步 DNS + 计划消费不丢**：`ssrf_guard` 新增 `DNS_TIMEOUT=5.0` 与 `_resolve_host_timed()`（daemon 线程 + Event 等待，线程创建失败 fail-closed），`validate_target()`/`url_error()` 支持 `dns_timeout`，严格模式超时返回 `"url target resolution timed out"`，非严格仍放行；`automation.collect_due_schedules()` 记录被消费计划的 `consumed_last_run`，新增 `restore_consumed_schedules()` 在入队失败时仅对仍匹配的计划精确回滚。GUI `_auto_tick()` 对严格到期计划改为后台 `vcg-schedule-validate` 校验并经 `auto_schedules_done` 异步投递，`_complete_due_schedules()` 入队异常回滚并同时在界面状态/日志/状态栏显示错误，被拒计划显示“已跳过 N 个未通过校验的到期计划”不再静默丢弃；`_enqueue_link_urls`/`_enqueue_mixed_jobs`/`_enqueue_link_jobs` 新增 `prevalidated` 穿透，严格链接队列在后台 `link-ssrf-check` 预检（`_link_precheck_worker`/`_apply_link_precheck_result`），GUI 线程不再做严格 DNS；通过后标记内存态 `_ssrf_prevalidated` 再进原 worker（worker 内仍进入 `ssrf_guard.scope(allow_private=False)` 纵深防御），拒绝时出队、任务标失败并在界面与日志显示可见提示。
+- **测试与文档**：新增 `tests/test_v529_enhanced9_review_fixes.py` 19 项定向回归（任务持久化/归一化/不降级、DB/暂停/恢复/重试/自动恢复保留 strict、卸载器各方向包含关系与提示、IPv6 authority/origin-form/absolute-form/Host、DNS 超时 strict fail-closed/非 strict 放行、history 精确回滚、定时任务入队失败回滚与被拒可见、后台校验单次并预检入队、GUI 严格入队不 DNS 与异步预检通过/拒绝）；更新 `tests/test_v529_enhanced8_review_fixes.py` 对卸载器/异步预检契约的断言；修正 `tests/test_site_cookie_adaptation.py` 自动夹具显式关闭直播断流重试，避免外部 `feature_flags.json` 导致旧 Cookie 测试偶发失败（不改产品逻辑）；README、CHANGELOG、中英文使用说明与 Release 文案同步修订。Linux 全量 pytest **1391 passed, 12 skipped, 342 subtests passed**（0 failed）；Windows 实机全量 **1401 passed, 2 skipped, 342 subtests passed**（0 failed）；`pyflakes src tests` 零告警。
+
 ## v5.2.9 增强版 修订 8（三轮全面审查修复，2026-12-24）
 
 > 基于 `v5.2.9-enhanced7`（commit `432ad71`）逐项闭环 `缓存视频抓取软件_v5.2.9-enhanced7_全面审查报告.docx` 的 P1-01、P1-02/P3-01、P1-03、P2-01、P2-02；界面版本号仍为 `v5.2.9`（下载引擎 5.3.0），不改变原有操作方式，桌面用户手工添加的本地/局域网 IPTV 计划继续按原设计放行。
