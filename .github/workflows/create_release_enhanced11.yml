@@ -1,0 +1,39 @@
+name: Create enhanced11 release
+
+on:
+  push:
+    paths:
+      - "scripts/release_notes_enhanced11.b64"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Decode release notes
+        shell: python
+        run: |
+          import base64, gzip, pathlib
+          src = pathlib.Path("scripts/release_notes_enhanced11.b64").read_text(encoding="utf-8")
+          out = pathlib.Path("docs/RELEASE_NOTES_v5.2.9-enhanced11.md")
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_bytes(gzip.decompress(base64.b64decode(src)))
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v5.2.9-enhanced11" \
+            --target "cbb7e914dc5f0cd2de20dd1b2a7719bb821bbbde" \
+            --title "v5.2.9 增强版 修订 11 — 六审问题修复：IPv6 过渡前缀 SSRF 拦截、gzip 清单网关解压改写、MCP/API 布尔严格解析" \
+            --notes-file "docs/RELEASE_NOTES_v5.2.9-enhanced11.md"
+      - name: Commit release notes, remove temporary workflow
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/RELEASE_NOTES_v5.2.9-enhanced11.md
+          git rm scripts/release_notes_enhanced11.b64 .github/workflows/create_release_enhanced11.yml
+          git commit -m "docs: add v5.2.9 enhanced11 release notes"
+          git push
