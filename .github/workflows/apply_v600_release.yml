@@ -12,6 +12,9 @@ permissions:
 jobs:
   apply:
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -61,7 +64,7 @@ jobs:
           git add src tests README.md CHANGELOG.md docs
           git commit -m "release: v6.0.0 official - downloads action feedback and real task execution"
           git push
-          git rm .github/workflows/apply_v600_release.yml scripts/v600_trigger.txt
+          git rm -f .github/workflows/apply_v600_release.yml scripts/v600_trigger.txt apply_error.log
           git commit -m "chore: remove temporary v6.0.0 release workflow"
           git push
       - name: Record failure log for diagnosis
