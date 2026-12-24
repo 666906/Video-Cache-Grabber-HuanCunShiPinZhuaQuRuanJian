@@ -1,0 +1,24 @@
+patched: src/douyin_helper.py
+patched: src/douyin_helper.py
+patched: src/douyin_helper.py
+patched: src/douyin_helper.py
+patched: README.md
+patched: README.md
+Traceback (most recent call last):
+  File "D:\a\Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian\Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian\scripts\apply_queue_button_migration.py", line 98, in <module>
+    replace_once(
+    ~~~~~~~~~~~~^
+        "docs/\u4f7f\u7528\u8bf4\u660e.txt",
+        ^^^^^^^^^^^^^^^^^^^^
+        "- \u81ea\u52a8\u4fdd\u5b58\uff1a\u5f00\u542f/\u505c\u6b62\u3001\u961f\u5217\u6682\u505c\uff1b\u4e24\u680f\u72ec\u7acb\u8bbe\u7f6e��",
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        "- \u81ea\u52a8\u4fdd\u5b58\uff1a\u5f00\u542f/\u505c\u6b62\uff1b\u4e24\u680f\u72ec\u7acb\u8bbe\u7f6e��")
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\a\Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian\Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian\scripts\apply_queue_button_migration.py", line 34, in replace_once
+    print("patched:", rel)
+    ~~~~~^^^^^^^^^^^^^^^^^
+  File "C:\hostedtoolcache\windows\Python\3.13.17\x64\Lib\encodings\cp1252.py", line 19, in encode
+    return codecs.charmap_encode(input,self.errors,encoding_table)[0]
+           ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+UnicodeEncodeError: 'charmap' codec can't encode characters in position 5-8: character maps to <undefined>
+patched: 
