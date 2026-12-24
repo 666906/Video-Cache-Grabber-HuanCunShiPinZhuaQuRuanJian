@@ -447,9 +447,11 @@ app.processEvents()
 vbar = win.tree_hub.verticalScrollBar()
 dbar = win.txt_hub_detail.verticalScrollBar()
 vbar.setValue(35)
-dbar.setValue(85)
+d_target = max(1, min(85, int(dbar.maximum()) - 5))
+assert dbar.maximum() >= 10, dbar.maximum()
+dbar.setValue(d_target)
 app.processEvents()
-assert vbar.value() == 35 and dbar.value() == 85, (vbar.value(), dbar.value(), vbar.maximum(), dbar.maximum())
+assert vbar.value() == 35 and dbar.value() == d_target, (vbar.value(), dbar.value(), vbar.maximum(), dbar.maximum())
 v_selected_before = win._hub_current_row().get("task_id")
 # 另一条任务进度变化：触发自动刷新，但当前选中行内容不变
 task_store.update_task("perf-active", progress=30, bytes=33333, updated=time.time())
@@ -460,7 +462,7 @@ inc_wall_ms = (time.perf_counter() - t0) * 1000.0
 inc_internal_ms = float(getattr(win, "_hub_last_refresh_ms", 0.0))
 assert win._hub_current_row() and win._hub_current_row().get("task_id") == v_selected_before
 assert vbar.value() == 35, ("list scroll bounced to top", vbar.value())
-assert dbar.value() == 85, ("detail scroll bounced to top", dbar.value())
+assert dbar.value() == d_target, ("detail scroll bounced to top", dbar.value())
 # 新任务插入顶部（排序变化）：仍需恢复选中与滚动位置，不弹回顶部
 task_store.update_task("perf-new-top", source="link", kind="link", status="failed",
                        title="新插入顶部任务", url="https://example.com/new", err="新",
@@ -471,7 +473,7 @@ app.processEvents()
 insert_wall_ms = (time.perf_counter() - t0) * 1000.0
 assert win._hub_current_row() and win._hub_current_row().get("task_id") == v_selected_before
 assert vbar.value() >= 30, ("list scroll lost after reorder", vbar.value())
-assert dbar.value() == 85, ("detail scroll lost after reorder", dbar.value())
+assert dbar.value() == d_target, ("detail scroll lost after reorder", dbar.value())
 # 连续几轮自动刷新耗时（大库不能卡过 900ms 轮询间隔）
 _round_times = []
 for k in range(3):

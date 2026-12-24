@@ -2123,44 +2123,47 @@ class MainWindow(QMainWindow):
         """把内存链接队列同步到 capture/link_queue.json（媒体列表条目按“页面URL+列表类型/序号/媒体URL”区分）。"""
         try:
             import automation as auto
-            items = auto.load_queue()
-            if remove_key:
-                items = [it for it in items if self._link_queue_key(it) != remove_key]
-            elif remove_url:
-                # 兼容旧调用：只移除普通（无媒体选择）的同 URL 项，避免误删同页其它列表条目
-                items = [it for it in items
-                         if not (it.get("url") == remove_url and self._link_item_media(it) is None)]
-            active = getattr(self, "_link_active", None)
-            active_key = self._link_queue_key(active) if active else ""
-            paused_items = list((getattr(self, "_link_paused", {}) or {}).values())
-            paused_keys = {self._link_queue_key(p) for p in paused_items if p}
-            paused_keys.discard("")
-            local = {}
-            for it in list(getattr(self, "_link_queue", []) or []):
-                k = self._link_queue_key(it)
-                if k and k != active_key and k != remove_key and k not in paused_keys:
-                    local[k] = it
-            if paused_keys:
-                items = [it for it in items if self._link_queue_key(it) not in paused_keys]
-            known = {self._link_queue_key(it) for it in items}
-            # 已存在的队列项：若本地显式指定了非默认优先级（如导入清单为 high），同步升级
-            for it in items:
-                it_local = local.get(self._link_queue_key(it))
-                if it_local:
-                    pr = it_local.get("priority") or "normal"
-                    if pr != "normal":
-                        it["priority"] = auto.normalize_priority(pr)
-            for k, it in local.items():
-                if k not in known:
-                    raw = {"url": it.get("url") or "", "priority": it.get("priority") or "normal"}
-                    mi = self._link_item_media(it)
-                    if mi:
-                        raw["media_item"] = mi
-                    items, new_it = auto.queue_add(items, raw)
-                    if new_it:
-                        known.add(k)
-            items = auto.sort_queue_by_priority([it for it in items if it.get("status") == "queued"])
-            auto.save_queue(items[:500])
+
+            def _mut(items):
+                items = list(items or [])
+                if remove_key:
+                    items = [it for it in items if self._link_queue_key(it) != remove_key]
+                elif remove_url:
+                    # 兼容旧调用：只移除普通（无媒体选择）的同 URL 项，避免误删同页其它列表条目
+                    items = [it for it in items
+                             if not (it.get("url") == remove_url and self._link_item_media(it) is None)]
+                active = getattr(self, "_link_active", None)
+                active_key = self._link_queue_key(active) if active else ""
+                paused_items = list((getattr(self, "_link_paused", {}) or {}).values())
+                paused_keys = {self._link_queue_key(p) for p in paused_items if p}
+                paused_keys.discard("")
+                local = {}
+                for it in list(getattr(self, "_link_queue", []) or []):
+                    k = self._link_queue_key(it)
+                    if k and k != active_key and k != remove_key and k not in paused_keys:
+                        local[k] = it
+                if paused_keys:
+                    items = [it for it in items if self._link_queue_key(it) not in paused_keys]
+                known = {self._link_queue_key(it) for it in items}
+                # 已存在的队列项：若本地显式指定了非默认优先级（如导入清单为 high），同步升级
+                for it in items:
+                    it_local = local.get(self._link_queue_key(it))
+                    if it_local:
+                        pr = it_local.get("priority") or "normal"
+                        if pr != "normal":
+                            it["priority"] = auto.normalize_priority(pr)
+                for k, it in local.items():
+                    if k not in known:
+                        raw = {"url": it.get("url") or "", "priority": it.get("priority") or "normal"}
+                        mi = self._link_item_media(it)
+                        if mi:
+                            raw["media_item"] = mi
+                        items, new_it = auto.queue_add(items, raw)
+                        if new_it:
+                            known.add(k)
+                items = auto.sort_queue_by_priority([it for it in items if it.get("status") == "queued"])
+                return items[:500]
+            auto.update_queue(_mut)
         except Exception:
             pass
 
@@ -4539,31 +4542,16 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, T("未选择任务", "No task selected"),
                                     T("请先在列表中选中一个任务。", "Select a task in the list first."))
             return
-        items = auto.load_schedules()
-        hit = False
-        for s in items:
-            if str(s.get("id") or "") != sid:
-                continue
-            hit = True
-            new_on = not bool(s.get("enabled", True))
-            s["enabled"] = new_on
-            # 一次性任务跑完会自动停用；重新启用时清空 last_run，否则永远不会再到期
-            if new_on and str(s.get("repeat") or "once").lower() == "once":
-                try:
-                    if float(s.get("last_run") or 0) > 0:
-                        s["last_run"] = 0.0
-                except Exception:
-                    s["last_run"] = 0.0
-            break
+        # 原子读改写：并发 CLI/API/MCP 增删计划时不会互相覆盖
+        try:
+            hit, _new_on = auto.toggle_schedule(sid)
+        except Exception as e:
+            QMessageBox.warning(self, T("保存失败", "Save failed"), str(e))
+            return
         if not hit:
             self._refresh_schedules_ui()
             QMessageBox.information(self, T("任务不存在", "Task not found"),
                                     T("该任务已被删除，列表已刷新。", "That task no longer exists; the list was refreshed."))
-            return
-        try:
-            auto.save_schedules(items)
-        except Exception as e:
-            QMessageBox.warning(self, T("保存失败", "Save failed"), str(e))
             return
         self._refresh_schedules_ui()
         if hasattr(self, "lbl_sched_msg"):

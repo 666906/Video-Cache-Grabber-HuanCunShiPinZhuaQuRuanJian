@@ -19,6 +19,7 @@ Cookie / Authorization / 自定义认证头原样带给跨主机 CDN 分片和 3
 from __future__ import annotations
 
 import base64
+import email.message
 import gzip
 import html
 import http.cookiejar
@@ -29,6 +30,11 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+
+try:
+    import urllib3
+except Exception:  # pragma: no cover
+    urllib3 = None
 
 import safe_headers
 
@@ -157,6 +163,89 @@ class _StrictProxyHandler(urllib.request.ProxyHandler):
         return self.parent.open(req, timeout=req.timeout)
 
 
+class _PooledResponse:
+    """urllib3 响应的轻量适配层：与 urllib 响应一样支持 status/headers/read/close/geturl。
+
+    仅在有 Content-Length 且完整读完后把连接放回连接池；中途异常/提前关闭则关闭连接，
+    绝不把半读连接复用给下一个分片。
+    """
+
+    def __init__(self, resp, final_url):
+        self._resp = resp
+        self._final_url = final_url
+        self._released = False
+
+    @property
+    def status(self):
+        return int(getattr(self._resp, "status", 0) or 0)
+
+    @property
+    def headers(self):
+        return self._resp.headers
+
+    def geturl(self):
+        return self._final_url
+
+    def read(self, amt=None):
+        if self._released:
+            return b""
+        data = self._resp.read(amt, decode_content=False)
+        if not data:
+            self.release()
+        return data
+
+    def release(self):
+        if self._released:
+            return
+        self._released = True
+        try:
+            self._resp.release_conn()
+        except Exception:
+            pass
+
+    def close(self):
+        if self._released:
+            return
+        self._released = True
+        try:
+            self._resp.close()
+        except Exception:
+            pass
+
+
+class _UrllibResponseAdapter:
+    """无 urllib3 环境下的 urllib 响应适配（保留兼容路径）。"""
+
+    def __init__(self, resp):
+        self._resp = resp
+
+    @property
+    def status(self):
+        return int(getattr(self._resp, "status", None) or self._resp.getcode() or 0)
+
+    @property
+    def headers(self):
+        return self._resp.headers
+
+    def geturl(self):
+        try:
+            return self._resp.geturl()
+        except Exception:
+            return ""
+
+    def read(self, amt=None):
+        return self._resp.read() if amt is None else self._resp.read(amt)
+
+    def release(self):
+        pass
+
+    def close(self):
+        try:
+            self._resp.close()
+        except Exception:
+            pass
+
+
 class _OriginScopedCookieJar:
     """按完整 origin（scheme + host + port）隔离的上游 CookieJar。
 
@@ -234,22 +323,15 @@ class _GatewayState:
                     self.full_headers[name] = val
         self.proxy = str(proxy or "").strip()
         self._proxy_router = None
-        self._effective_proxy = self.proxy
+        self._effective_proxy = ""
+        self._pool = None
         if self.proxy:
-            low_proxy = self.proxy.lower()
-            if low_proxy.startswith(("http://", "https://")):
-                self._effective_proxy = self.proxy
-            elif low_proxy.startswith(("socks5://", "socks5h://")):
-                # 复用内置 SOCKS5 分流器起一个本地 HTTP 代理给 urllib 用；全部强制走上游，
-                # 不回退直连（避免敏感头网关场景泄露真实 IP）。
-                try:
-                    import proxy_router
-                    self._proxy_router = proxy_router.start_proxy_router(
-                        self.proxy, lambda _host: True, fallback_direct=False)
-                    self._effective_proxy = self._proxy_router.url
-                except Exception as e:
-                    raise ValueError("安全转发网关初始化 SOCKS5 代理失败：%s" % (e,))
-            else:
+            # D2/A2：统一走 proxy_transport；http/https 保留原地址（urllib3 自己处理凭据），
+            # socks5/socks5h 经共享本地桥转成 http://127.0.0.1:<port>；其余协议显式拒绝。
+            try:
+                import proxy_transport
+                self._effective_proxy = proxy_transport.upstream_http_proxy_url(self.proxy)
+            except ValueError:
                 # 安全要求：无法承担的代理协议必须明确失败，不能静默直连泄露真实 IP。
                 raise ValueError("安全转发网关不支持该代理协议（仅支持 HTTP/HTTPS/SOCKS5 代理）")
         self.timeout = float(timeout or 30.0)
@@ -260,7 +342,10 @@ class _GatewayState:
         self._manifests = {}
         self._manifest_lock = threading.Lock()
         self._load_cookies(cookies)
-        self.opener = self._build_opener()
+        self.opener = None
+        self._init_pool()
+        if self._pool is None:
+            self.opener = self._build_opener()
 
     def _load_cookies(self, cookies):
         """预加载已捕获的上游 Cookie（requests cookie 字典），按入口/清单最终 origin 与 path 隔离。"""
@@ -294,14 +379,126 @@ class _GatewayState:
         except Exception:
             pass
 
+    def _init_pool(self):
+        """建立上游连接池（HTTP/1.1 keep-alive）。urllib3 不可用时退回 urllib 兜底。"""
+        if urllib3 is None:
+            return
+        try:
+            if self._effective_proxy:
+                u = urllib.parse.urlsplit(self._effective_proxy)
+                scheme = (u.scheme or "http").lower()
+                host = u.hostname or ""
+                host_txt = "[%s]" % host if ":" in host else host
+                port = int(u.port or (443 if scheme == "https" else 80))
+                proxy_url = "%s://%s:%d" % (scheme, host_txt, port)
+                proxy_headers = None
+                if u.username is not None:
+                    user = urllib.parse.unquote(u.username or "")
+                    pwd = urllib.parse.unquote(u.password or "")
+                    proxy_headers = urllib3.make_headers(proxy_basic_auth="%s:%s" % (user, pwd))
+                self._pool = urllib3.ProxyManager(
+                    proxy_url, proxy_headers=proxy_headers,
+                    num_pools=16, maxsize=24, block=False)
+            else:
+                self._pool = urllib3.PoolManager(num_pools=16, maxsize=24, block=False)
+        except Exception:
+            self._pool = None
+
+    def _extract_response_cookies(self, request_url, headers):
+        """把上游响应里的 Set-Cookie 写进对应 origin 的 CookieJar（短锁，不包网络请求）。"""
+        try:
+            if headers is None:
+                return
+            if hasattr(headers, "getlist"):
+                vals = headers.getlist("Set-Cookie") or []
+            elif hasattr(headers, "get_all"):
+                vals = headers.get_all("Set-Cookie") or []
+            else:
+                one = headers.get("Set-Cookie")
+                vals = [one] if one else []
+            vals = [str(v) for v in vals if v]
+            if not vals:
+                return
+            msg = email.message.Message()
+            for v in vals:
+                msg.add_header("Set-Cookie", v)
+            class _RespShim:
+                def info(self_inner):
+                    return msg
+            req = urllib.request.Request(request_url)
+            with self._cookie_lock:
+                self.cookie_jar.extract_cookies(_RespShim(), req)
+        except Exception:
+            pass
+
+    def open_upstream(self, method, target_url, range_header=""):
+        """经连接池访问上游（手动逐跳重定向 + Cookie 提取 + 头裁剪），返回响应适配器。
+
+        锁只保护 CookieJar 读写，不包 DNS/TCP/TLS/TTFB；并发分片可同时建连并复用
+        HTTP/1.1 keep-alive 连接。重定向最多 10 跳，跨源裁剪由 upstream_headers 负责。
+        """
+        method = str(method or "GET").upper()
+        if self._pool is not None:
+            cur = str(target_url or "")
+            for _hop in range(10):
+                headers = self.upstream_headers(cur, range_header)
+                try:
+                    resp = self._pool.request(
+                        method, cur, headers=headers, preload_content=False, redirect=False,
+                        retries=False,
+                        timeout=urllib3.Timeout(connect=self.timeout, read=self.timeout))
+                except urllib3.exceptions.InvalidHeader:
+                    # 个别源站 HEAD 会同时回 Content-Length: 0 和真实长度，urllib3
+                    # 严格校验拒绝；这类边缘响应退回 urllib 兼容路径，避免误伤播放器探测。
+                    return self._open_with_urllib(method, cur, range_header)
+                self._extract_response_cookies(cur, resp.headers)
+                status = int(getattr(resp, "status", 0) or 0)
+                loc = None
+                if status in (301, 302, 303, 307, 308):
+                    try:
+                        loc = resp.headers.get("Location") or resp.headers.get("location")
+                    except Exception:
+                        loc = None
+                if loc:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    nxt = urllib.parse.urljoin(cur, _clean(loc))
+                    if not nxt.lower().startswith(("http://", "https://")):
+                        raise RuntimeError("unsupported redirect target")
+                    cur = nxt
+                    if status == 303:
+                        method = "GET"
+                    continue
+                return _PooledResponse(resp, cur)
+            raise RuntimeError("too many redirects")
+        # urllib 兜底路径（无 urllib3 时）：HTTPCookieProcessor 自己处理 Cookie
+        return self._open_with_urllib(method, target_url, range_header)
+
+    def _open_with_urllib(self, method, target_url, range_header=""):
+        if self.opener is None:
+            self.opener = self._build_opener()
+        req = urllib.request.Request(
+            target_url, headers=self.upstream_headers(target_url, range_header), method=method)
+        try:
+            resp = self.opener.open(req, timeout=self.timeout)
+        except urllib.error.HTTPError as e:
+            resp = e
+        return _UrllibResponseAdapter(resp)
+
     def _build_opener(self):
         eff = str(getattr(self, "_effective_proxy", self.proxy) or "")
-        if eff.lower().startswith(("http://", "https://")):
-            ph = _StrictProxyHandler({"http": eff, "https": eff})
-        else:
-            ph = urllib.request.ProxyHandler({})
-        return urllib.request.build_opener(
-            ph, urllib.request.HTTPCookieProcessor(self.cookie_jar), _GatewayRedirectHandler())
+        try:
+            import proxy_transport
+            return proxy_transport.build_opener(
+                eff, cookie_jar=self.cookie_jar, handlers=[_GatewayRedirectHandler()],
+                strict=True, use_bridge=False)
+        except Exception:
+            return urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                urllib.request.HTTPCookieProcessor(self.cookie_jar),
+                _GatewayRedirectHandler())
 
     def close(self):
         router = getattr(self, "_proxy_router", None)
@@ -309,6 +506,13 @@ class _GatewayState:
         if router is not None:
             try:
                 router.close()
+            except Exception:
+                pass
+        pool = getattr(self, "_pool", None)
+        self._pool = None
+        if pool is not None:
+            try:
+                pool.clear()
             except Exception:
                 pass
 
@@ -368,8 +572,9 @@ class _GatewayState:
         path = u.path or "/"
         if not path.startswith("/"):
             path = "/" + path
-        path = urllib.parse.quote(path, safe="/%:@!$&'()*+,;=-._~")
-        query = urllib.parse.quote(u.query or "", safe="=&%:@!$'()*+,;/?-._~")
+        # C1：保留 EXT-X-DEFINE 的 {$var} 字面量（{}/$ 不做百分号转义），否则 NMRE 变量替换失效
+        path = urllib.parse.quote(path, safe="/%:@!$&'()*+,;=-._~{}")
+        query = urllib.parse.quote(u.query or "", safe="=&%:@!$'()*+,;/?-._~{}")
         out = "%s%s%s/%s%s" % (self.local_origin, self._prefix_path, scheme, netloc, path)
         if query:
             out += "?" + query
@@ -537,7 +742,7 @@ class _GatewayState:
 
 
 class _GatewayHandler(http.server.BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.0"
+    protocol_version = "HTTP/1.1"
     server_version = "VCG-SafeGateway"
 
     def log_message(self, fmt, *args):
@@ -555,12 +760,21 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(code)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Connection", "close")
             self.end_headers()
             if not head_only:
                 self.wfile.write(body)
         except Exception:
             pass
+
+    def _send_manifest(self, out_ct, out, head_only=False):
+        self.send_response(200)
+        self.send_header("Content-Type", out_ct)
+        self.send_header("Content-Length", str(len(out)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Pragma", "no-cache")
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(out)
 
     def _serve(self, head_only=False):
         state = getattr(self.server, "gateway_state", None)
@@ -588,16 +802,7 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
                 else:
                     out_text = state.rewrite_dash(text, base_url)
                     out_ct = "application/dash+xml"
-                out = out_text.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", out_ct)
-                self.send_header("Content-Length", str(len(out)))
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Pragma", "no-cache")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                if not head_only:
-                    self.wfile.write(out)
+                self._send_manifest(out_ct, out_text.encode("utf-8"), head_only)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
             except Exception:
@@ -616,43 +821,19 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
         except Exception:
             incoming_range = ""
         method = "HEAD" if head_only else "GET"
-        req = urllib.request.Request(
-            target, headers=state.upstream_headers(target, incoming_range), method=method)
+        # A4：连接池请求 + 手动重定向；CookieJar 的读写锁只在 open_upstream 内部
+        # 包住 Cookie 读写，不再包住 DNS/TCP/TLS/TTFB，多个分片可并发建连与复用连接。
         try:
-            with state._cookie_lock:
-                resp = state.opener.open(req, timeout=state.timeout)
-        except urllib.error.HTTPError as e:
-            try:
-                with state._cookie_lock:
-                    state.cookie_jar.extract_cookies(e, req)
-            except Exception:
-                pass
-            try:
-                body = b"" if head_only else e.read(256 * 1024)
-            except Exception:
-                body = b""
-            try:
-                self.send_response(int(e.code or 502))
-                ct = e.headers.get("Content-Type") if e.headers else ""
-                self.send_header("Content-Type", ct or "application/octet-stream")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                if not head_only and body:
-                    self.wfile.write(body)
-            except Exception:
-                pass
-            try:
-                e.close()
-            except Exception:
-                pass
-            return
+            resp = state.open_upstream(method, target, incoming_range)
         except Exception as e:
             self._send_simple(502, "upstream fetch failed: %s" % type(e).__name__, head_only)
             return
 
         try:
-            status = int(getattr(resp, "status", 200) or resp.getcode() or 200)
+            status = int(getattr(resp, "status", 0) or 0)
+            if status <= 0:
+                self._send_simple(502, "upstream returned no status", head_only)
+                return
             if head_only:
                 # HEAD 原样转发给上游，不读取正文，避免预读 64KB 造成流量/阻塞
                 try:
@@ -661,7 +842,6 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
                         val = resp.headers.get(name)
                         if val:
                             self.send_header(name, val)
-                    self.send_header("Connection", "close")
                     self.end_headers()
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
@@ -703,44 +883,69 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
                     out_text = state.rewrite_dash(text, final_url)
                     out_ct = "application/dash+xml"
                 out = out_text.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", out_ct)
-                self.send_header("Content-Length", str(len(out)))
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Pragma", "no-cache")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.wfile.write(out)
+                self._send_manifest(out_ct, out, head_only=False)
             else:
+                clen = None
+                try:
+                    raw_cl = resp.headers.get("Content-Length")
+                    if raw_cl is not None and str(raw_cl).strip().isdigit():
+                        clen = int(str(raw_cl).strip())
+                except Exception:
+                    clen = None
+                no_body = status in (204, 304)
                 try:
                     self.send_response(status)
                     for name in _FORWARD_RESPONSE_HEADERS:
                         val = resp.headers.get(name)
                         if val:
                             self.send_header(name, val)
-                    self.send_header("Connection", "close")
+                    if no_body:
+                        pass
+                    elif clen is None:
+                        # 上游未给长度（chunked/EOF 流）：用关闭连接界定响应体
+                        self.send_header("Connection", "close")
+                        self.close_connection = True
                     self.end_headers()
+                    if no_body:
+                        return
+                    sent = 0
                     if first:
                         self.wfile.write(first)
+                        sent += len(first)
                     while True:
                         chunk = resp.read(65536)
                         if not chunk:
                             break
                         self.wfile.write(chunk)
+                        sent += len(chunk)
+                    if clen is not None and sent != clen:
+                        # 上游给的 Content-Length 与实际读到的不一致（常见于 206 被截断）：
+                        # 不能把不完整连接留在池里，也不能复用本地 keep-alive。
+                        self.close_connection = True
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                    pass
+                    self.close_connection = True
+                except Exception:
+                    self.close_connection = True
+                    if not self.wfile.closed:
+                        try:
+                            self.wfile.flush()
+                        except Exception:
+                            pass
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
+            self.close_connection = True
         except Exception:
             try:
-                self._send_simple(502, "gateway streaming failed", head_only)
+                if not getattr(self, "_headers_buffer", None):
+                    self._send_simple(502, "gateway streaming failed", head_only)
             except Exception:
                 pass
+            self.close_connection = True
         finally:
             try:
                 resp.close()
             except Exception:
                 pass
+
 
 class _ThreadedHTTPServer(http.server.ThreadingHTTPServer):
     daemon_threads = True

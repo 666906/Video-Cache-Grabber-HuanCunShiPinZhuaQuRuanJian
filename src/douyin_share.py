@@ -90,12 +90,10 @@ def _active_proxy_for(url=""):
 
 
 def _build_url_opener(proxy, ctx):
-    if proxy:
-        return urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-            urllib.request.HTTPSHandler(context=ctx))
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}),
-                                       urllib.request.HTTPSHandler(context=ctx))
+    # D2：统一出站工厂（SOCKS5 走共享本地桥；无代理显式直连；不支持协议抛 ValueError）。
+    import proxy_transport
+    return proxy_transport.build_opener(
+        proxy, handlers=[urllib.request.HTTPSHandler(context=ctx)])
 
 
 def _replace_playwm_url(u):

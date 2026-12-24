@@ -19,9 +19,11 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import app_core as core  # noqa: E402
+import async_tasks  # noqa: E402
 import format_policy as fmtp  # noqa: E402
 
 PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
 
 _TOOLS = [
     {
@@ -45,7 +47,7 @@ _TOOLS = [
     },
     {
         "name": "vcg_download",
-        "description": "用缓存视频抓取软件下载一个链接（同步阻塞直到完成）。支持清晰度上限、编码偏好、仅音频、合集、直播录制时长。",
+        "description": "用缓存视频抓取软件下载一个链接（默认同步阻塞直到完成；传 background:true 立即返回 task_id，用 vcg_task 查询/取消）。支持清晰度上限、编码偏好、仅音频、合集、直播录制时长。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -60,8 +62,24 @@ _TOOLS = [
                 "account_profile": {"type": "string", "description": "账号档案 id（可选）"},
                 "post_preset": {"type": "string", "description": "v5.2.0 后处理预设名（lossless/mp4-compatible/mobile-720p/audio-mp3/archive-mkv/hevc-compact 或自定义）"},
                 "postprocess": {"type": "object", "description": "v5.2.0 后处理选项覆盖（如 {resolution:'720p', video_codec:'h265', video_crf:'24', subtitle_lang:'zh', loudnorm:true}）"},
+                "background": {"type": "boolean", "description": "true 时立即返回 task_id，不阻塞 MCP 会话；用 vcg_task 查询进度或取消"},
             },
             "required": ["url"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "vcg_task",
+        "description": "查询或取消 background 下载任务（B3）：传入 task_id；cancel:true 请求取消；默认脱敏源 URL 与文件路径，reveal:true 可还原。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "cancel": {"type": "boolean"},
+                "action": {"type": "string", "enum": ["get", "cancel"]},
+                "reveal": {"type": "boolean"},
+            },
+            "required": ["task_id"],
             "additionalProperties": False,
         },
     },
@@ -87,6 +105,7 @@ _TOOLS = [
             "properties": {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200},
                 "status": {"type": "string", "description": "可选状态过滤：failed/saved/downloading 等"},
+                "reveal": {"type": "boolean", "description": "默认脱敏签名 URL 与完整路径；本机显式传 true 才返回原文"},
             },
             "additionalProperties": False,
         },
@@ -271,6 +290,13 @@ def call_tool(name, args):
         except ValueError as e:
             return _text_result(str(e), True)
         os.makedirs(cfg["link_dir"], exist_ok=True)
+        if args.get("background"):
+            try:
+                task = async_tasks.start_download_task(url, cfg)
+            except RuntimeError as e:
+                return _text_result(json.dumps({"ok": False, "error": str(e)[:200]}, ensure_ascii=False), True)
+            return _text_result(json.dumps({"ok": True, "async": True, "task_id": task["task_id"],
+                                            "status": task["status"], "task": task}, ensure_ascii=False))
         t0 = time.time()
         try:
             ok, msg, fp = core.run_link_download(url, cfg)
@@ -279,6 +305,23 @@ def call_tool(name, args):
         return _text_result(json.dumps({"ok": bool(ok), "message": str(msg or "")[:500],
                                         "file": str(fp or ""), "elapsed": round(time.time() - t0, 2)},
                                        ensure_ascii=False), not bool(ok))
+    if name == "vcg_task":
+        tid = str(args.get("task_id") or "").strip()
+        if not tid:
+            return _text_result(json.dumps({"ok": False, "error": "task_id required"}, ensure_ascii=False), True)
+        act = str(args.get("action") or "").strip().lower()
+        reveal = bool(args.get("reveal"))
+        if args.get("cancel") or act == "cancel":
+            task = async_tasks.cancel_task(tid)
+            if task is not None and not reveal:
+                task = dict(task)
+                task["source_url"] = async_tasks.redact_url(task.get("source_url"))
+                task["file"] = async_tasks.redact_path(task.get("file"))
+        else:
+            task = async_tasks.get_task(tid, reveal=reveal)
+        if task is None:
+            return _text_result(json.dumps({"ok": False, "error": "task not found"}, ensure_ascii=False), True)
+        return _text_result(json.dumps({"ok": True, "task": task}, ensure_ascii=False))
     if name == "vcg_accounts":
         import auth_profiles as ap
         act = str(args.get("action") or "list")
@@ -316,16 +359,14 @@ def call_tool(name, args):
             items = auto.load_queue()
             return _text_result(json.dumps({"ok": True, "items": items}, ensure_ascii=False))
         if act == "add":
-            items, item = auto.queue_add(auto.load_queue(), {"url": args.get("url", ""),
-                                                             "priority": args.get("priority", "normal"),
-                                                             "title": args.get("title", "")})
+            items, item = auto.queue_add_item({"url": args.get("url", ""),
+                                               "priority": args.get("priority", "normal"),
+                                               "title": args.get("title", "")})
             if not item:
                 return _text_result(json.dumps({"ok": False, "error": "invalid url"}, ensure_ascii=False), True)
-            auto.save_queue(items)
             return _text_result(json.dumps({"ok": True, "item": item}, ensure_ascii=False))
         if act == "pop":
-            items, item = auto.queue_pop_next(auto.load_queue())
-            auto.save_queue(items)
+            items, item = auto.queue_pop_item()
             return _text_result(json.dumps({"ok": bool(item), "item": item}, ensure_ascii=False), not bool(item))
         return _text_result(json.dumps({"ok": False, "error": "unknown action"}, ensure_ascii=False), True)
     if name == "vcg_post_presets":
@@ -391,23 +432,29 @@ def call_tool(name, args):
             return _text_result(json.dumps({"ok": True, "config": out_cfg}, ensure_ascii=False))
         if act == "set":
             vals = args.get("values") if isinstance(args.get("values"), dict) else {}
-            if pp is not None and str(vals.get("post_preset") or "").strip():
-                _pn = str(vals.get("post_preset")).strip()
-                out = pp.apply_preset_to_config(cfg, _pn)
-                if out is None:
-                    return _text_result(json.dumps({"ok": False, "error": "preset not found"}, ensure_ascii=False), True)
-                cfg = out
-                cfg["post_preset"] = _pn
-            for k in list(vals.keys()):
-                if k in allowed and k != "post_preset":
-                    cfg[k] = vals[k]
-                    if k in ("remove_source", "post_remove_source"):
-                        cfg["remove_source"] = vals[k]
-                        cfg["post_remove_source"] = vals[k]
-            errs = core.validate_config(cfg)
-            if errs:
-                return _text_result(json.dumps({"ok": False, "error": "; ".join(errs)[:400]}, ensure_ascii=False), True)
-            core.save_config(cfg)
+
+            def _apply_cfg(c):
+                if pp is not None and str(vals.get("post_preset") or "").strip():
+                    _pn = str(vals.get("post_preset")).strip()
+                    out = pp.apply_preset_to_config(c, _pn)
+                    if out is None:
+                        raise ValueError("preset not found")
+                    c = out
+                    c["post_preset"] = _pn
+                for k in list(vals.keys()):
+                    if k in allowed and k != "post_preset":
+                        c[k] = vals[k]
+                        if k in ("remove_source", "post_remove_source"):
+                            c["remove_source"] = vals[k]
+                            c["post_remove_source"] = vals[k]
+                errs = core.validate_config(c)
+                if errs:
+                    raise ValueError("; ".join(errs)[:400])
+                return c
+            try:
+                cfg = core.update_config(_apply_cfg)
+            except ValueError as e:
+                return _text_result(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False), True)
             try:
                 core.save_runtime_settings(cfg)
             except Exception:
@@ -421,7 +468,9 @@ def call_tool(name, args):
         except Exception:
             limit = 30
         import task_store
+        reveal = bool(args.get("reveal"))
         tasks = task_store.load_tasks(limit=limit, status=str(args.get("status") or ""))
+        tasks = [async_tasks.redact_task_record(t, reveal) for t in tasks]
         return _text_result(json.dumps({"ok": True, "tasks": tasks}, ensure_ascii=False))
     return _text_result("unknown tool: " + str(name), True)
 
@@ -436,7 +485,8 @@ def handle_message(msg):
     if mid is None:
         return None
     if method == "initialize":
-        proto = str(params.get("protocolVersion") or PROTOCOL_VERSION)
+        req_proto = str(params.get("protocolVersion") or "").strip()
+        proto = req_proto if req_proto in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
         return {"jsonrpc": "2.0", "id": mid, "result": {
             "protocolVersion": proto,
             "capabilities": {"tools": {"listChanged": False}},

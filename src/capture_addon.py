@@ -286,25 +286,20 @@ _OPENER_CACHE = {}
 
 
 def _probe_proxy_for(url):
-    """addon 内部探测/下载抖音原片时也遵循显式代理模式（smart/upstream/direct）。"""
+    """addon 内部探测/下载抖音原片时也遵循显式代理模式（smart/upstream/direct）。
+
+    D1/A3：统一调用 proxy_policy.should_use_upstream(..., media=True)；B站/CDN 与
+    浏览器插件快速通道保持一致，任何模式都直连（刻意避免代理节点触发 B站风控）。
+    """
     up = str(os.environ.get("DY_UPSTREAM_PROXY") or "").strip()
     mode = str(os.environ.get("DY_PROXY_MODE") or "smart").strip().lower()
     if not up or mode == "direct":
         return ""
-    # 与浏览器插件/B站快速通道一致的直连保护：B站/CDN 始终直连，不因全局代理触发节点风控
-    try:
-        _h = (urllib.parse.urlsplit(str(url or "")).hostname or "").lower()
-    except Exception:
-        _h = ""
-    for _d in ("bilibili.com", "b23.tv", "bilivideo.com", "bilivideo.cn", "hdslb.com",
-               "biliapi.com", "biliapi.net"):
-        if _h == _d or _h.endswith("." + _d):
-            return ""
     try:
         import proxy_policy as _pp
-        return up if _pp.should_use_upstream(url=url, mode=mode) else ""
+        return up if _pp.should_use_upstream(url=url, mode=mode, media=True) else ""
     except Exception:
-        return up if mode == "upstream" else ("" if (urllib.parse.urlsplit(str(url or "")).hostname or "").endswith(".cn") else up)
+        return up if mode == "upstream" else ""
 
 
 def _opener_for(url):
@@ -313,8 +308,10 @@ def _opener_for(url):
         return _DIRECT_OPENER
     op = _OPENER_CACHE.get(proxy)
     if op is None:
-        op = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-                                         urllib.request.HTTPSHandler(context=_ssl_context()))
+        # D2：统一出站工厂（HTTP/SOCKS5 都支持，凭据不出进程，非法协议显式报错）。
+        import proxy_transport
+        op = proxy_transport.build_opener(
+            proxy, handlers=[urllib.request.HTTPSHandler(context=_ssl_context())])
         _OPENER_CACHE[proxy] = op
     return op
 

@@ -419,13 +419,12 @@ class _SafeDashRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def _proxy_opener(proxy):
     p = str(proxy or "").strip()
-    if p.lower().startswith(("http://", "https://")):
-        handler = urllib.request.ProxyHandler({"http": p, "https": p})
-    elif p:
+    # D2：统一出站工厂；SOCKS5 经共享本地桥，空代理显式直连，非法协议显式报错不退回直连。
+    try:
+        import proxy_transport
+        return proxy_transport.build_opener(p, handlers=[_SafeDashRedirectHandler()])
+    except ValueError:
         raise DashRepairError("DASH 修复通道不支持该代理协议：%s" % p[:40])
-    else:
-        handler = urllib.request.ProxyHandler({})
-    return urllib.request.build_opener(handler, _SafeDashRedirectHandler())
 
 
 def _headers_for_target(src_url, dst_url, headers):
@@ -608,8 +607,7 @@ def _mux_with_ffmpeg(ffmpeg_path, video_path, audio_path, dest_mp4, timeout=1800
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=timeout)
     except Exception as e:
         return False, "ffmpeg 执行失败：" + repr(e)[:120]
-    if (r.returncode != 0 or not os.path.isfile(dest_mp4) or not _looks_like_media(dest_mp4)
-            or not _media_usable(dest_mp4, ffmpeg_path)):
+    if (r.returncode != 0 or not os.path.isfile(dest_mp4) or not _looks_like_media(dest_mp4)):
         detail = (r.stderr or "").strip().splitlines()[-1:] or [""]
         return False, "ffmpeg 封装失败：" + str(detail[0])[:160]
     return True, ""

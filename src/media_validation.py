@@ -100,20 +100,33 @@ def _validate_stbl(stbl_buf, box, fragmented=False):
     entry_count = _read_u32(sd, 4)
     if entry_count <= 0 or len(sd) < 8 + 8:
         return False, ""
-    # 真实样本表（stsz）或分片 mvex 至少满足一个
+    # 真实样本表（stsz/stz2）与块偏移表（stco/co64）：非分片 MP4 必须有实际样本与偏移，
+    # 空壳 moov（只有 stsd/tkhd 占位）一律拒绝，不能再依赖 ffmpeg 事后兜底。
     if not fragmented:
         stsz = by_type.get(b"stsz")
+        stz2 = by_type.get(b"stz2")
         if stsz is not None:
             sz = _box_payload(stbl_buf, stsz)
-            if len(sz) >= 12:
-                sample_count = _read_u32(sz, 8)
-                if sample_count <= 0 and _read_u32(sz, 4) == 0:
-                    return False, ""
-        stco = by_type.get(b"stco") or by_type.get(b"co64")
-        if stco is not None:
-            co = _box_payload(stbl_buf, stco)
-            if len(co) >= 8 and _read_u32(co, 4) <= 0:
+            if len(sz) < 12:
                 return False, ""
+            sample_count = _read_u32(sz, 8)
+            if sample_count <= 0:
+                return False, ""
+        elif stz2 is not None:
+            sz = _box_payload(stbl_buf, stz2)
+            if len(sz) < 12:
+                return False, ""
+            sample_count = _read_u32(sz, 8)
+            if sample_count <= 0:
+                return False, ""
+        else:
+            return False, ""
+        stco = by_type.get(b"stco") or by_type.get(b"co64")
+        if stco is None:
+            return False, ""
+        co = _box_payload(stbl_buf, stco)
+        if len(co) < 8 or _read_u32(co, 4) <= 0:
+            return False, ""
     return True, ""
 
 
@@ -239,9 +252,10 @@ def validate_mp4_file(path, require_mdat=True):
             moov_raw = f.read(moov[2])
     except Exception:
         return False
-    if len(moov_raw) != moov[2] or moov[2] > 64 * 1024 * 1024:
+    if len(moov_raw) != moov[2] or moov[2] > 512 * 1024 * 1024:
         return False
-    moov_local = (b"moov", 0, len(moov_raw), 8)
+    # 64 位 box 头（size==1 时真实头长 16 字节）必须保留原始 hlen，不能写死 8。
+    moov_local = (b"moov", 0, len(moov_raw), moov[3])
     ok_moov, handlers = _validate_moov_bytes(moov_raw, moov_local)
     if not ok_moov or not any(h in (b"vide", b"soun") for h in handlers):
         return False
@@ -475,8 +489,334 @@ def validate_flv_file(path):
     return tags >= 1 and has_av
 
 
+def _adts_frame_len(buf, off=0):
+    if off + 7 > len(buf):
+        return 0
+    if buf[off] != 0xFF or (buf[off + 1] & 0xF6) != 0xF0:
+        return 0
+    flen = ((buf[off + 3] & 0x03) << 11) | (buf[off + 4] << 3) | ((buf[off + 5] & 0xE0) >> 5)
+    return int(flen) if flen >= 7 else 0
+
+
+def _adts_frames_ok(buf, total_size):
+    """校验 ADTS AAC：首帧长度合法，且后续连续帧同步头正确（不只看开头两个字节）。"""
+    pos = 0
+    frames = 0
+    while pos + 7 <= len(buf) and frames < 32:
+        flen = _adts_frame_len(buf, pos)
+        if not flen or pos + flen > total_size:
+            return False
+        if pos + flen > len(buf):
+            break
+        pos += flen
+        frames += 1
+    return frames >= 1
+
+
+def _mpeg_audio_frame_len(buf, off=0):
+    if off + 4 > len(buf):
+        return 0
+    if buf[off] != 0xFF or (buf[off + 1] & 0xE0) != 0xE0:
+        return 0
+    b1, b2 = buf[off + 1], buf[off + 2]
+    ver = (b1 >> 3) & 0x03
+    layer = (b1 >> 1) & 0x03
+    if ver == 1 or layer == 0:
+        return 0
+    bitrate_idx = (b2 >> 4) & 0x0F
+    sr_idx = (b2 >> 2) & 0x03
+    if bitrate_idx in (0, 15) or sr_idx == 3:
+        return 0
+    if ver == 3:  # MPEG1
+        if layer == 3:
+            bits = [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448]
+        elif layer == 2:
+            bits = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384]
+        else:
+            bits = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+        srs = [44100, 48000, 32000]
+    else:  # MPEG2 / MPEG2.5
+        if layer == 3:
+            bits = [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256]
+        else:
+            bits = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+        srs = [11025, 12000, 8000] if ver == 0 else [22050, 24000, 16000]
+    br = bits[bitrate_idx]
+    sr = srs[sr_idx]
+    if br <= 0 or sr <= 0:
+        return 0
+    pad = (b2 >> 1) & 0x01
+    if layer == 3:
+        samples = 384
+    elif layer == 2:
+        samples = 1152
+    else:
+        samples = 1152 if ver == 3 else 576
+    flen = int((samples // 8) * br * 1000 / sr) + pad
+    return int(flen) if 4 <= flen <= 16384 else 0
+
+
+def strip_id3v2_bytes(data):
+    """剥离文件/分片开头的 ID3v2 标签链，返回标签后的负载；标签损坏或长度越界返回 b""。"""
+    b = bytes(data or b"")
+    pos = 0
+    while len(b) - pos >= 10 and b[pos:pos + 3] == b"ID3":
+        major = b[pos + 3]
+        if major not in (2, 3, 4):
+            return b""
+        if any(x & 0x80 for x in b[pos + 6:pos + 10]):
+            return b""
+        tag_size = ((b[pos + 6] & 0x7F) << 21) | ((b[pos + 7] & 0x7F) << 14) | \
+                   ((b[pos + 8] & 0x7F) << 7) | (b[pos + 9] & 0x7F)
+        total = 10 + tag_size + (10 if (major == 4 and (b[pos + 5] & 0x10)) else 0)
+        if pos + total > len(b):
+            return b""
+        pos += total
+    return b[pos:]
+
+
+def validate_adts_bytes(data):
+    """内存字节级 ADTS AAC 校验（至少一帧完整且连续帧同步头正确）。"""
+    b = bytes(data or b"")
+    return len(b) >= 7 and _adts_frames_ok(b, len(b))
+
+
+def validate_mpeg_audio_bytes(data):
+    """内存字节级 MPEG1/2/2.5 Layer I/II/III 音频帧校验。"""
+    b = bytes(data or b"")
+    return len(b) >= 4 and _mpeg_audio_frames_ok(b, len(b))
+
+
+def _mpeg_audio_frames_ok(buf, total_size):
+    pos = 0
+    frames = 0
+    while pos + 4 <= len(buf) and frames < 32:
+        flen = _mpeg_audio_frame_len(buf, pos)
+        if not flen or pos + flen > total_size:
+            return False
+        if pos + flen > len(buf):
+            break
+        pos += flen
+        frames += 1
+    return frames >= 1
+
+
+def _id3_payload_ok(path, head, size):
+    """校验 ID3v2 标签之后确有合法 MPEG/ADTS 音频帧（或 Ogg 页）。"""
+    if len(head) < 10 or head[:3] != b"ID3":
+        return False
+    major = head[3]
+    if major not in (2, 3, 4):
+        return False
+    if any(b & 0x80 for b in head[6:10]):
+        return False
+    tag_size = ((head[6] & 0x7F) << 21) | ((head[7] & 0x7F) << 14) | ((head[8] & 0x7F) << 7) | (head[9] & 0x7F)
+    pos = 10 + tag_size + (10 if (major == 4 and (head[5] & 0x10)) else 0)
+    if pos + 4 > size:
+        return False
+    try:
+        with open(path, "rb") as f:
+            f.seek(pos)
+            rest = f.read(min(65536, size - pos))
+    except Exception:
+        return False
+    if rest[:4] == b"OggS":
+        return _ogg_file_ok(path, rest, pos, size)
+    if _adts_frames_ok(rest, size - pos):
+        return True
+    return _mpeg_audio_frames_ok(rest, size - pos)
+
+
+def _ogg_file_ok(path, head, base, size):
+    """校验 Ogg 页链：页长不越界、后续页必须以 OggS 开始（非首尾页）。"""
+    pos = base
+    pages = 0
+    try:
+        with open(path, "rb") as f:
+            while pos < size and pages < 16:
+                f.seek(pos)
+                ph = f.read(27)
+                if len(ph) < 27 or ph[:4] != b"OggS" or ph[4] != 0:
+                    return False
+                segs = ph[26]
+                if segs <= 0:
+                    return False
+                table = f.read(segs)
+                if len(table) != segs:
+                    return False
+                body_len = sum(table)
+                end = pos + 27 + segs + body_len
+                if body_len <= 0 or end > size:
+                    return False
+                f.seek(pos + 27 + segs)
+                payload = f.read(min(body_len, 4096))
+                if not payload or not any(payload):
+                    return False
+                pos = end
+                pages += 1
+            if pos < size:
+                f.seek(pos)
+                return f.read(4) == b"OggS"
+    except Exception:
+        return False
+    return pages >= 1
+
+
+def _flac_file_ok(path, head, size):
+    if len(head) < 42 or head[:4] != b"fLaC":
+        return False
+    try:
+        with open(path, "rb") as f:
+            pos = 4
+            blocks = 0
+            has_streaminfo = False
+            while pos + 4 <= size and blocks < 64:
+                f.seek(pos)
+                bh = f.read(4)
+                if len(bh) < 4:
+                    return False
+                last = bool(bh[0] & 0x80)
+                btype = bh[0] & 0x7F
+                blen = int.from_bytes(bh[1:4], "big")
+                if blen < 0 or pos + 4 + blen > size:
+                    return False
+                if blocks == 0:
+                    if btype != 0 or blen != 34:
+                        return False
+                    has_streaminfo = True
+                pos += 4 + blen
+                blocks += 1
+                if last:
+                    break
+            else:
+                return False
+            if not has_streaminfo or pos + 16 > size:
+                return False
+            f.seek(pos)
+            audio = f.read(min(8192, size - pos))
+            return len(audio) >= 16 and any(audio)
+    except Exception:
+        return False
+
+
+def _aiff_file_ok(path, head, size):
+    if len(head) < 54 or head[:4] != b"FORM" or head[8:12] not in (b"AIFF", b"AIFC"):
+        return False
+    declared = int.from_bytes(head[4:8], "big") + 8
+    if declared > size + 1:
+        return False
+    try:
+        with open(path, "rb") as f:
+            pos = 12
+            has_comm = False
+            has_ssnd = False
+            while pos + 8 <= size:
+                f.seek(pos)
+                ch = f.read(8)
+                if len(ch) < 8:
+                    break
+                cid = ch[:4]
+                clen = int.from_bytes(ch[4:8], "big")
+                if pos + 8 + clen > size + 1:
+                    return False
+                if cid == b"COMM" and clen >= 18:
+                    has_comm = True
+                elif cid == b"SSND" and clen >= 8:
+                    f.seek(pos + 8)
+                    body = f.read(min(clen, 4096))
+                    if any(body[8:]) if len(body) > 8 else False:
+                        has_ssnd = True
+                pos += 8 + clen + (clen & 1)
+            return has_comm and has_ssnd
+    except Exception:
+        return False
+
+
+def _m2ts_file_ok(path, min_packets=4):
+    try:
+        size = os.path.getsize(path)
+    except Exception:
+        return False
+    if size < 192 * min_packets or size % 192 != 0:
+        return False
+    try:
+        with open(path, "rb") as f:
+            first = f.read(min(size, 192 * 256))
+            n = len(first) // 192
+            if first[4::192] != b"\x47" * n:
+                return False
+            # 去掉 4 字节到达时间戳后复用 TS 包校验前 64 包
+            cn = min(64, n)
+            stripped = b"".join(first[i * 192 + 4:(i + 1) * 192] for i in range(cn))
+            if not _ts_bytes_ok(stripped, min_packets=4, require_ps=True, require_tables=True):
+                return False
+            # 全文件 192 对齐同步字节抽检
+            f.seek(0)
+            while True:
+                chunk = f.read(192 * 4096)
+                if not chunk:
+                    break
+                if len(chunk) % 192 != 0:
+                    return False
+                cnt = len(chunk) // 192
+                if chunk[4::192] != b"\x47" * cnt:
+                    return False
+        return True
+    except Exception:
+        return False
+
+
+def _avi_file_ok(path, head, size):
+    if size < 128 or len(head) < 24 or head[:4] != b"RIFF" or head[8:12] != b"AVI ":
+        return False
+    if int.from_bytes(head[4:8], "little") + 8 > size + 1:
+        return False
+    if b"hdrl" not in head[:8192] or b"avih" not in head[:8192]:
+        return False
+    try:
+        with open(path, "rb") as f:
+            f.seek(0)
+            data = f.read(min(size, 512 * 1024))
+            pos = data.find(b"movi")
+            if pos < 4:
+                return False
+            payload = data[pos + 4: pos + 4 + 8192]
+            return len(payload) >= 16 and any(payload)
+    except Exception:
+        return False
+
+
+def _asf_file_ok(path, head, size):
+    guid = bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c")
+    if size < 128 or len(head) < 30 or head[:16] != guid:
+        return False
+    header_size = int.from_bytes(head[16:24], "little")
+    if header_size < 30 or header_size > size:
+        return False
+    try:
+        with open(path, "rb") as f:
+            f.seek(header_size)
+            rest = f.read(4096)
+        return len(rest) >= 24 and any(rest)
+    except Exception:
+        return False
+
+
+def _mpeg_ps_file_ok(path, head, size):
+    if size < 2048 or len(head) < 2048 or head[:4] != b"\x00\x00\x01\xba":
+        return False
+    try:
+        with open(path, "rb") as f:
+            sample = f.read(min(size, 65536))
+        pack_count = sample.count(b"\x00\x00\x01\xba")
+        has_sys = b"\x00\x00\x01\xbb" in sample
+        return pack_count >= 1 and has_sys and any(sample[2048:min(len(sample), 8192)])
+    except Exception:
+        return False
+
+
 def validate_other_file(path, kind=""):
-    """Matroska/Ogg/WAV/ID3/ADTS 结构边界校验。"""
+    """Matroska/Ogg/WAV/FLAC/AIFF/ASF/AVI/MPEG-PS/ID3/ADTS/MPEG 音频结构边界校验。"""
     try:
         size = os.path.getsize(path)
         if size < 64:
@@ -485,6 +825,7 @@ def validate_other_file(path, kind=""):
             head = f.read(min(size, 65536))
     except Exception:
         return False
+    ek = str(kind or "").lower()
     if head[:4] == b"RIFF" and len(head) >= 12 and head[8:12] == b"WAVE":
         riff_size = int.from_bytes(head[4:8], "little") + 8
         if riff_size > size + 1 or b"data" not in head[12:]:
@@ -497,61 +838,32 @@ def validate_other_file(path, kind=""):
             return False
         payload = head[data_pos + 8:data_pos + 8 + min(dlen, 8192)]
         return len(payload) > 0 and any(payload)
+    if head[:4] == b"RIFF" and len(head) >= 12 and head[8:12] == b"AVI ":
+        return _avi_file_ok(path, head, size)
+    if head[:16] == bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c"):
+        return _asf_file_ok(path, head, size)
+    if head[:4] == b"fLaC":
+        return _flac_file_ok(path, head, size)
+    if head[:4] == b"FORM" and head[8:12] in (b"AIFF", b"AIFC"):
+        return _aiff_file_ok(path, head, size)
+    if head[:4] == b"\x00\x00\x01\xba":
+        return _mpeg_ps_file_ok(path, head, size)
     if head[:4] in (b"\x1aE\xdf\xa3",):
         return size >= 128 and (b"\x18\x53\x80\x67" in head) and any(head[32:2048])
     if head[:4] == b"OggS":
-        if size < 64:
-            return False
-        # 校验至少一个完整 Ogg 页面边界
-        segs = head[26]
-        if 27 + segs + 1 > len(head):
-            return False
-        body_len = sum(head[27 + i] for i in range(segs))
-        end = 27 + segs + body_len
-        if end > size + 1:
-            return False
-        return any(head[27 + segs:min(end, len(head))]) and (end >= size or head[end:end + 4] == b"OggS" or end <= len(head))
+        return _ogg_file_ok(path, head, 0, size)
     if head[:3] == b"ID3":
-        if size < 128:
-            return False
-        # ID3v2 标签后应有 MPEG 帧同步
-        tag_size = ((head[6] & 0x7F) << 21) | ((head[7] & 0x7F) << 14) | ((head[8] & 0x7F) << 7) | (head[9] & 0x7F)
-        pos = 10 + tag_size
-        if pos + 2 <= len(head):
-            return (head[pos] == 0xFF and (head[pos + 1] & 0xE0) == 0xE0) or (head[pos:pos + 4] == b"OggS")
-        return size > pos
+        if ek in (".aac", "aac", "adts"):
+            return _id3_payload_ok(path, head, size)
+        return _id3_payload_ok(path, head, size)
     if head[:2] == b"ID3":
         return False
-    # 裸 MPEG/ADTS 帧：检查连续两个合法同步头
-    def _sync_at(off, adts=False):
-        if off + 7 > len(head):
-            return False
-        if head[off] != 0xFF:
-            return False
-        if adts:
-            return (head[off + 1] & 0xF6) == 0xF0
-        return (head[off + 1] & 0xE0) == 0xE0
-    if head[:2] == b"\xff\xf1" or head[:2] == b"\xff\xf9":
-        # ADTS: frame_length 字段用于找下一帧
-        flen = ((head[3] & 0x03) << 11) | (head[4] << 3) | ((head[5] & 0xE0) >> 5)
-        return 7 <= flen < size and flen < len(head) and _sync_at(flen, adts=True)
-    if head[:1] == b"\xff" and (head[1] & 0xE0) == 0xE0:
-        # MPEG audio: 粗略按帧长度字段校验后续同步
-        if head[1] & 0x18 != 0x08:
-            return False
-        bitrate_idx = (head[2] >> 4) & 0x0F
-        sr_idx = (head[2] >> 2) & 0x03
-        if bitrate_idx in (0, 15) or sr_idx == 3:
-            return False
-        br_tbl = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0] if (head[1] & 0x10) else \
-                 [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0]
-        sr_tbl = [44100, 48000, 32000] if not (head[1] & 0x08) else [22050, 24000, 16000]
-        sr = sr_tbl[sr_idx]
-        if sr <= 0:
-            return False
-        pad = (head[2] >> 1) & 0x01
-        flen = int((144000 * br_tbl[bitrate_idx]) / sr) + pad
-        return 4 <= flen < size and flen < len(head) and _sync_at(flen)
+    if ek in (".aac", "aac", "adts"):
+        return _adts_frames_ok(head, size)
+    if _adts_frames_ok(head, size):
+        return True
+    if _mpeg_audio_frames_ok(head, size):
+        return True
     return False
 
 
@@ -566,12 +878,35 @@ def validate_structural(path, expected_kind=""):
         return False
     if not head or size < 16:
         return False
-    ek = str(expected_kind or "").lower()
+    ek = str(expected_kind or "").lower().strip()
+    if ek in ("mp4", "video", "video/mp4"):
+        ek = ".mp4"
+    elif ek in ("ts", "mpegts", "m2ts", "video/mp2t"):
+        ek = ".ts" if ek != "m2ts" else ".m2ts"
     if head[:3] == b"FLV":
         return validate_flv_file(path)
+    if head[:4] == b"fLaC":
+        return _flac_file_ok(path, head, size)
+    if head[:4] == b"FORM" and len(head) >= 12 and head[8:12] in (b"AIFF", b"AIFC"):
+        return _aiff_file_ok(path, head, size)
+    if head[:16] == bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c"):
+        return _asf_file_ok(path, head, size)
+    if head[:4] == b"RIFF" and len(head) >= 12 and head[8:12] == b"AVI ":
+        return _avi_file_ok(path, head, size)
+    if head[:4] == b"\x00\x00\x01\xba":
+        return _mpeg_ps_file_ok(path, head, size)
+    # M2TS/MTS：每 192 字节包的第 4 字节固定为 0x47
+    if head[4:5] == b"\x47" and head[:1] != b"\x47":
+        if ek in (".ts", ".mp4"):
+            return False
+        return _m2ts_file_ok(path)
     if head[0:1] == b"\x47" and head[4:8] not in (b"ftyp", b"moov", b"moof", b"mdat"):
+        if ek == ".m2ts":
+            return False
         return validate_ts_file(path)
-    if head[:4] in (b"RIFF", b"OggS", b"ID3\x03", b"ID3\x04"):
+    if head[:4] in (b"RIFF", b"OggS") or head[:3] == b"ID3":
+        if ek in (".mp4", ".mov", ".m4v", "video", "mp4") and head[4:8] not in (b"ftyp", b"styp"):
+            return False
         return validate_other_file(path)
     if head[:3] == b"ID3" or head[:2] in (b"\xff\xf1", b"\xff\xf9") or (head[:1] == b"\xff" and (head[1] & 0xE0) == 0xE0):
         if ek in (".mp4", ".mov", ".m4v", "video", "mp4") and head[4:8] not in (b"ftyp", b"styp"):
@@ -582,35 +917,52 @@ def validate_structural(path, expected_kind=""):
     # ISO BMFF：允许无 ftyp 的旧 QuickTime MOV（首盒为 moov/wide/mdat/free）
     if head[4:8] in (b"ftyp", b"styp", b"moov", b"moof", b"mdat", b"wide", b"free") or (
             len(head) >= 4 and 8 <= int.from_bytes(head[:4], "big") <= 1024 and head[4:8].isalpha()):
-        if ek in (".ts", "ts", "mpegts"):
+        if ek in (".ts", ".m2ts", "mpegts"):
             return False
         return validate_mp4_file(path)
     return False
 
 
+def _first_existing(paths):
+    for c in paths:
+        try:
+            if c and os.path.isfile(c):
+                return c
+        except Exception:
+            continue
+    return ""
+
+
 def find_probe_binary(ffmpeg_path):
-    fp = str(ffmpeg_path or "").strip()
+    """解析 ffmpeg/ffprobe 配对路径，返回 ``(ffmpeg, ffprobe)``；任一可为空串。
+
+    修复 M5：传入 ffprobe 时优先在同目录寻找真正的 ffmpeg；找不到就返回
+    ``("", ffprobe)`` 只做 ffprobe 校验，绝不把 ffprobe 当 ffmpeg 去跑解码参数。
+    非法路径/非 ffmpeg 名称一律返回 ``("", "")``（视为没有探流二进制）。
+    """
+    fp = str(ffmpeg_path or "").strip().strip('"')
     if not fp or not os.path.isfile(fp):
         return "", ""
     base = os.path.basename(fp)
     low = base.lower()
-    # 仅接受真正的 ffmpeg/ffprobe 可执行文件；调用方把 python.exe 等占位当 FFMPEG 时按“无探流工具”处理
-    if ("ffmpeg" not in low) and ("ffprobe" not in low):
+    is_ffprobe = "ffprobe" in low
+    is_ffmpeg = ("ffmpeg" in low) and not is_ffprobe
+    if not is_ffmpeg and not is_ffprobe:
         return "", ""
     d = os.path.dirname(fp)
+    if is_ffprobe:
+        # 传入的本身就是 ffprobe：只尝试同目录找 ffmpeg，找不到就仅用 ffprobe 校验
+        ff = _first_existing((
+            os.path.join(d, base.replace("ffprobe", "ffmpeg").replace("FFprobe", "ffmpeg")),
+            os.path.join(d, "ffmpeg.exe"), os.path.join(d, "ffmpeg"),
+            os.path.join(d, "ffmpeg.sh"),
+        ))
+        return ff, fp
     cands = []
-    if "ffmpeg" in base.lower():
+    if "ffmpeg" in base:
         cands.append(os.path.join(d, base.replace("ffmpeg", "ffprobe").replace("FFmpeg", "ffprobe")))
     cands.extend((os.path.join(d, "ffprobe.exe"), os.path.join(d, "ffprobe")))
-    probe = ""
-    for c in cands:
-        try:
-            if os.path.isfile(c):
-                probe = c
-                break
-        except Exception:
-            continue
-    return fp, probe
+    return fp, _first_existing(cands)
 
 
 def _clean_env():
@@ -640,7 +992,12 @@ def _run_ffmpeg(args, timeout=60):
 
 
 def probe_media_with_ffmpeg(path, ffmpeg_path="", deep=True):
-    """真实探流 + 解码校验。返回 True/False；没有可用二进制返回 None（由结构校验兜底）。
+    """真实探流 + 解码校验，严格三态：
+
+    * True  ：ffprobe/ffmpeg 确认有真实轨道且全文件扫描/解码无错误；
+    * False ：有二进制但探流失败，包括 ffprobe/ffmpeg 超时、启动失败（缺 DLL/被杀软拦截/OSError）、
+               非零退出或 stderr 命中损坏模式；调用方必须拒绝成品，不能退回纯结构校验；
+    * None  ：只代表“确实找不到任何可用的 ffmpeg/ffprobe 二进制”，此时才允许结构校验兜底。
 
     * ffprobe 确认真实轨道与编码信息；
     * ffmpeg 全文件 ``-c copy`` 扫描并检查 stderr 错误模式（退出码为 0 也拒绝损坏 NAL）；
@@ -690,7 +1047,7 @@ def probe_media_with_ffmpeg(path, ffmpeg_path="", deep=True):
          "-i", path, "-map", "0:v?", "-map", "0:a?", "-c", "copy", "-f", "null", "-"],
         timeout=120)
     if rc is None:
-        return None
+        return False
     if not _stderr_clean(rc, err):
         return False
     # 2) 真实解码：小文件完整解码；大文件抽首/中/尾各 1 秒
@@ -700,7 +1057,7 @@ def probe_media_with_ffmpeg(path, ffmpeg_path="", deep=True):
              "-i", path, "-map", "0:v?", "-map", "0:a?", "-f", "null", "-"],
             timeout=90)
         if rc is None:
-            return None
+            return False
         return _stderr_clean(rc, err)
     dur = 0.0
     if probe:
@@ -724,7 +1081,7 @@ def probe_media_with_ffmpeg(path, ffmpeg_path="", deep=True):
         args += ["-i", path, "-map", "0:v?", "-map", "0:a?", "-t", "1.2", "-f", "null", "-"]
         rc, err = _run_ffmpeg(args, timeout=60)
         if rc is None:
-            return None
+            return False
         if not _stderr_clean(rc, err):
             return False
     return True
@@ -736,6 +1093,7 @@ def validate_media_file(path, expected_kind="", ffmpeg_path="", deep_probe=True)
         return False
     if ffmpeg_path:
         res = probe_media_with_ffmpeg(path, ffmpeg_path, deep=deep_probe)
+        # 只有 None（明确没有二进制）才允许结构校验兜底；超时/启动失败/探流失败均拒绝。
         if res is False:
             return False
     return True

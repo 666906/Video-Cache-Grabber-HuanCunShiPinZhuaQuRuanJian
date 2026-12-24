@@ -708,13 +708,14 @@ def _session_cookies(sess):
 _STRICT_MEDIA_EXTS = frozenset((
     ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".flv", ".ts", ".m4a", ".mp3",
     ".aac", ".ogg", ".oga", ".wav", ".opus", ".3gp", ".avi", ".wmv", ".m2ts", ".mts",
+    ".flac", ".aiff", ".aif", ".asf", ".mpg", ".mpeg",
 ))
 _PLAYLIST_SNIFF_WINDOW = 4096
 _MANIFEST_CAPTURE_CAP = 8 * 1024 * 1024
 
 
 def _download_direct(url, save_dir, save_name, *, kind="video", headers=None, proxy="",
-                     cancel_check=None, on_progress=None, timeout=30.0,
+                     ffmpeg_path="", cancel_check=None, on_progress=None, timeout=30.0,
                      large_confirm=None, confirm_threshold=0, _raise_needs_stream=False):
     """流式下载直链媒体文件，返回 (ok, filepath, err)。
 
@@ -728,10 +729,15 @@ def _download_direct(url, save_dir, save_name, *, kind="video", headers=None, pr
     pu = urlparse(url)
     if pu.scheme not in ("http", "https") or not pu.hostname:
         return False, "", "不支持的媒体地址"
+    use_proxy = ""
     if proxy:
-        psch = urlparse(proxy).scheme.lower()
-        if psch not in ("http", "https"):
-            return False, "", "直连下载不支持该代理类型（%s），请使用 HTTP 代理" % (psch or "unknown")
+        # D2：SOCKS 上游也经统一本地桥转 HTTP，绝不把 socks5:// 丢给不支持的 requests；
+        # 不支持的协议由 proxy_transport 显式报错，不静默直连。
+        try:
+            import proxy_transport as _pt
+            use_proxy = _pt.child_proxy_url(proxy)
+        except Exception as e:
+            return False, "", "不支持该代理类型 / 代理配置无效：%s" % (e,)
     sess = _SafeMediaSession()
     try:
         sess.trust_env = False
@@ -744,8 +750,8 @@ def _download_direct(url, save_dir, save_name, *, kind="video", headers=None, pr
             hdrs["Accept"] = "*/*"
         if not any(str(k).lower() == "accept-encoding" for k in hdrs):
             hdrs["Accept-Encoding"] = "identity"
-        if proxy:
-            sess.proxies = {"http": proxy, "https": proxy}
+        if use_proxy:
+            sess.proxies = {"http": use_proxy, "https": use_proxy}
         else:
             sess.proxies = {}
         safe = _safe_base(save_name)
@@ -928,6 +934,11 @@ def _download_direct(url, save_dir, save_name, *, kind="video", headers=None, pr
                     if _media_validation is not None and (low_ext in _STRICT_MEDIA_EXTS or looks_container):
                         if not _media_validation.validate_structural(part, expected_kind=low_ext):
                             raise _BadPayload("下载的媒体文件容器结构校验未通过（可能被拦截或为伪媒体）")
+                        # H2/H3：直链落盘自身也做真实探流（有 ffmpeg/ffprobe 时），不依赖主程序事后补检。
+                        if ffmpeg_path:
+                            res = _media_validation.probe_media_with_ffmpeg(part, ffmpeg_path, deep=True)
+                            if res is False:
+                                raise _BadPayload("下载的媒体文件真实探流/解码校验未通过（码流损坏或不完整）")
                 os.replace(part, final)
                 part = None
                 if on_progress:
@@ -1120,7 +1131,7 @@ def download_media_item(url, save_dir, save_name, *, kind="video", headers=None,
     try:
         return _download_direct(
             url, save_dir, save_name, kind=kind, headers=headers, proxy=proxy,
-            cancel_check=cancel_check, on_progress=on_progress, timeout=timeout,
+            ffmpeg_path=ffmpeg_path, cancel_check=cancel_check, on_progress=on_progress, timeout=timeout,
             large_confirm=large_confirm, confirm_threshold=confirm_threshold,
             _raise_needs_stream=True)
     except _NeedsStream as exc:

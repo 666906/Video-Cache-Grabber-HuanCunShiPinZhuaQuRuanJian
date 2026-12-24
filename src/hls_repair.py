@@ -189,15 +189,12 @@ def _http_get(url, headers=None, proxy="", timeout=20.0, max_bytes=256 * 1024 * 
         length, off = range_tuple
         hdrs["Range"] = "bytes=%d-%d" % (int(off), int(off) + int(length) - 1)
     proxy = str(proxy or "").strip()
-    if proxy.lower().startswith(("http://", "https://")):
-        opener = urllib.request.build_opener(_SafeRepairRedirectHandler(),
-                                             urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    elif proxy:
-        # 有上游代理但协议不是 urllib 能处理的 HTTP(S)（如 socks5）：绝不静默回退直连，避免海外流量泄露真实 IP
+    # D2：统一出站工厂；SOCKS5 经共享本地桥，空代理显式直连，非法协议显式报错不退回直连。
+    try:
+        import proxy_transport
+        opener = proxy_transport.build_opener(proxy, handlers=[_SafeRepairRedirectHandler()])
+    except ValueError:
         raise HlsRepairError("HLS 修复通道不支持该代理协议：%s" % _redact_url(proxy))
-    else:
-        opener = urllib.request.build_opener(_SafeRepairRedirectHandler(),
-                                             urllib.request.ProxyHandler({}))
     req = urllib.request.Request(url, headers=hdrs)
     last = None
     try:
@@ -448,41 +445,77 @@ def _aes128_cbc_decrypt(data, key, iv):
     return pt
 
 
-def _looks_like_media(data, expect_map=False):
-    """增强版4：严格校验解密后/下载的分片内容，拒绝 32B 伪 fMP4 与零负载伪 TS。"""
+def _segment_media_kind(data, expect_map=False):
+    """识别分片媒体类型：ts / fmp4 / aac / id3-ts / id3-aac / id3-fmp4；未知返回空串。
+
+    M2：ADTS/ID3 包装 AAC 与 TS/fMP4 分开识别，供后续按类型校验与封装，
+    不再把裸 AAC 当成 TS 去跑 validate_ts_file。
+    """
     if not data or len(data) < 4 or _mv is None:
-        return False
+        return ""
     d = bytes(data)
+    if d[:3] == b"ID3":
+        payload = _mv.strip_id3v2_bytes(d)
+        if not payload:
+            return ""
+        inner = _segment_media_kind(payload, expect_map=expect_map)
+        if inner in ("ts", "fmp4", "aac"):
+            return "id3-" + inner
+        return ""
     # MPEG-TS：188 字节包全同步 + PES + 非零载荷（片段级不强制每片都有 PAT/PMT）
     if len(d) >= 188 * 2 and d[0] == 0x47:
         if _mv.validate_ts_bytes(d, min_packets=2, require_tables=False):
-            return True
+            return "ts"
     # fMP4 init（moov 轨道表）或媒体分片（moof+mdat）
     head = d[:64]
     if expect_map:
         if len(d) >= 16 and (d[4:8] in (b"ftyp", b"styp", b"moov") or b"moov" in head):
-            return _mv.validate_mp4_bytes(d, expect_init=True)
-        return False
+            if _mv.validate_mp4_bytes(d, expect_init=True):
+                return "fmp4"
+        return ""
     if len(d) >= 16:
         if b"moof" in head or (len(d) >= 8 and d[4:8] in (b"styp", b"moof", b"sidx")):
-            return _mv.validate_mp4_bytes(d, expect_media=True)
+            if _mv.validate_mp4_bytes(d, expect_media=True):
+                return "fmp4"
         if d[4:8] in (b"ftyp", b"moov") or b"ftyp" in head:
             # 完整 MP4 或 init+片段拼接
-            return _mv.validate_mp4_bytes(d, expect_init=False)
-    # ADTS AAC / ID3 包装的媒体片段
-    if len(d) >= 7 and d[0] == 0xFF and (d[1] & 0xF0) == 0xF0:
-        return any(d[7:min(len(d), 4096)])
-    if d[:3] == b"ID3":
-        return len(d) >= 32 and any(d[10:min(len(d), 4096)])
-    return False
+            if _mv.validate_mp4_bytes(d, expect_init=False):
+                return "fmp4"
+    # ADTS AAC（严格帧长/连续同步头校验，不能只看 FF Fx + 非零字节）
+    if len(d) >= 7 and d[0] == 0xFF and (d[1] & 0xF6) == 0xF0:
+        if hasattr(_mv, "validate_adts_bytes"):
+            if _mv.validate_adts_bytes(d):
+                return "aac"
+        elif _mv._adts_frames_ok(d, len(d)):
+            return "aac"
+    return ""
 
 
-def _output_structure_ok(path, is_fmp4=False):
-    """增强版4：按完整容器结构校验修复产物（真实 moov 轨道表 / TS 全包连续性）。"""
+def _looks_like_media(data, expect_map=False):
+    """增强版4/M2：严格校验解密后/下载的分片内容（TS / fMP4 / ADTS AAC / ID3 包装媒体）。"""
+    return bool(_segment_media_kind(data, expect_map=expect_map))
+
+
+def _normalize_segment_kind(kind):
+    """把 id3-ts/id3-aac 包装类型规整为底层媒体类型；返回 (media_kind, strip_id3)。"""
+    k = str(kind or "")
+    if k.startswith("id3-"):
+        return k[4:], True
+    return k, False
+
+
+def _output_structure_ok(path, is_fmp4=False, media_kind=""):
+    """增强版4/M2：按完整容器结构校验修复产物（TS / fMP4 / ADTS AAC）。"""
     if _mv is None:
         return False
-    if is_fmp4:
+    mk = str(media_kind or ("fmp4" if is_fmp4 else "ts"))
+    if mk == "fmp4":
         return bool(_mv.validate_mp4_file(path))
+    if mk == "aac":
+        try:
+            return bool(_mv.validate_other_file(path, ".aac"))
+        except Exception:
+            return False
     return bool(_mv.validate_ts_file(path))
 
 
@@ -753,7 +786,8 @@ def repair_hls_to_file(url, dest_mp4, dest_ts="", headers=None, proxy="", custom
         fetcher = _SegmentFetcher(url, headers or {}, proxy or "", timeout,
                                   custom_key_raw=custom_key_s, custom_iv_raw=custom_iv_s)
         is_fmp4 = any(s.get("map") for s in usable)
-        raw_path = os.path.join(work, "init+segments.mp4" if is_fmp4 else "segments.ts")
+        media_kind = "fmp4" if is_fmp4 else ""
+        raw_path = os.path.join(work, "init+segments.mp4" if is_fmp4 else "segments.bin")
         written = 0
         written_media = 0
         downloaded_dur = 0.0
@@ -772,13 +806,24 @@ def repair_hls_to_file(url, dest_mp4, dest_ts="", headers=None, proxy="", custom
                         f.write(init_data)
                         written += len(init_data)
                         is_fmp4 = True
+                        media_kind = "fmp4"
                         written_map_uri = map_info.get("uri") or ""
                 data = fetcher.fetch_segment(seg)
                 if not data:
                     raise HlsRepairError("第 %d 个分片内容为空" % (idx + 1))
-                if idx == 0 and not is_fmp4 and not _looks_like_media(data):
-                    # 第一片既没有 MAP 也不像 TS/AAC：可能是加密方式或内容不匹配
-                    raise HlsRepairError("分片内容不是有效的 TS/fMP4 媒体数据（可能加密方式不支持）")
+                _sk = _segment_media_kind(data)
+                if not _sk:
+                    # 任何一片既不是有效 TS / fMP4 也不是 ADTS/ID3 包装 AAC：拒绝拼进成品
+                    raise HlsRepairError("第 %d 个分片内容不是有效的 TS/fMP4/ADTS AAC 媒体数据（可能加密方式不支持或分片损坏）" % (idx + 1))
+                _mk, _strip_id3 = _normalize_segment_kind(_sk)
+                if not media_kind:
+                    media_kind = _mk
+                elif media_kind != _mk:
+                    raise HlsRepairError("分片媒体类型不一致（%s 与 %s），无法拼接为单一成品" % (media_kind, _mk))
+                if _strip_id3:
+                    data = _mv.strip_id3v2_bytes(data) if _mv is not None else data
+                    if not data:
+                        raise HlsRepairError("第 %d 个分片 ID3 标签剥离后内容为空" % (idx + 1))
                 written_media += len(data)
                 downloaded_dur += max(0.0, float(seg.get("duration") or 0.0))
                 if confirm_large is not None:
@@ -802,10 +847,35 @@ def repair_hls_to_file(url, dest_mp4, dest_ts="", headers=None, proxy="", custom
                         progress(idx + 1, total)
                     except Exception:
                         pass
-        if not _output_structure_ok(raw_path, is_fmp4=is_fmp4):
-            raise HlsRepairError("修复结果过小或容器不完整（%d 字节），可能分片下载不完整" % written)
+        if not media_kind:
+            media_kind = "fmp4" if is_fmp4 else "ts"
+        if not _output_structure_ok(raw_path, is_fmp4=(media_kind == "fmp4"), media_kind=media_kind):
+            raise HlsRepairError("修复结果过小或容器不完整（%d 字节，类型 %s），可能分片下载不完整" % (written, media_kind))
         os.makedirs(os.path.dirname(dest_mp4) or ".", exist_ok=True)
-        if is_fmp4:
+        # M2：纯 ADTS AAC 音频 HLS：有 ffmpeg 时重封装为 .m4a 并复核；无 ffmpeg 时保留 .aac
+        if media_kind == "aac":
+            _base_out = os.path.splitext(dest_mp4)[0]
+            if ffmpeg_path and os.path.isfile(ffmpeg_path):
+                dest_m4a = _base_out + ".m4a"
+                tmp_m4a = os.path.join(work, "audio_remux.m4a")
+                cmd = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                       "-i", raw_path, "-c", "copy", "-movflags", "+faststart", "-f", "ipod", tmp_m4a]
+                try:
+                    r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                       text=True, encoding="utf-8", errors="replace",
+                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=900)
+                except Exception:
+                    r = None
+                if (r is None or r.returncode != 0 or not os.path.isfile(tmp_m4a)
+                        or not _mp4_container_ok(tmp_m4a)
+                        or not _media_fully_usable(tmp_m4a, ffmpeg_path)):
+                    raise HlsRepairError("ADTS AAC 重新封装或解码校验失败（分片可能损坏或伪造）")
+                shutil.move(tmp_m4a, dest_m4a)
+                return dest_m4a, ""
+            dest_aac = _base_out + ".aac"
+            shutil.move(raw_path, dest_aac)
+            return dest_aac, ""
+        if media_kind == "fmp4":
             # 已是 fMP4 容器：有 ffmpeg 时必须成功重新封装并通过真实解码校验，失败不得 raw 回退
             if ffmpeg_path and os.path.isfile(ffmpeg_path):
                 tmp_mp4 = os.path.join(work, "remux.mp4")

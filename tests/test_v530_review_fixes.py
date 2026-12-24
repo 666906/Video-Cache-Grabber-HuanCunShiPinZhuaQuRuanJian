@@ -4,10 +4,7 @@ import json
 import os
 import sys
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-import pytest
 
 import app_core as core
 import alt_media
@@ -47,7 +44,6 @@ time.sleep(30)
 # ---------------- L1：直播空闲超时保留可用录制，残片/截断仍失败 ----------------
 
 def test_live_idle_timeout_keeps_valid_recording_and_rejects_truncated(tmp_path, monkeypatch):
-    import base64
     save = tmp_path / "out"
     save.mkdir(exist_ok=True)
     # E9：40KB MP4 的 base64 约 53KB，超过 Windows 32,767 字符环境变量上限；改用临时文件传递。

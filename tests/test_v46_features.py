@@ -765,8 +765,13 @@ def test_hls_repair_rejects_live_playlist_bad_segments_and_bad_proxy(tmp_path):
         fp, err = hr.repair_hls_to_file(srv.url("/drm.m3u8"), str(tmp_path / "d.mp4"), ffmpeg_path="", work_dir=str(tmp_path))
         assert fp == "" and "SAMPLE-AES" in err
     with pytest.raises(hr.HlsRepairError) as ei:
+        hr._http_get("http://127.0.0.1:1/x", proxy="socks4://127.0.0.1:9999")
+    assert "不支持该代理" in str(ei.value)
+    # socks5 已改为经统一本地桥尝试连接（无服务时是网络 502，不再被误判为不支持）
+    try:
         hr._http_get("http://127.0.0.1:1/x", proxy="socks5://127.0.0.1:9999")
-    assert "不支持该代理协议" in str(ei.value)
+    except hr.HlsRepairError as e2:
+        assert "不支持该代理" not in str(e2)
     assert hr._looks_like_media(b"\x00" * 1000) is False
     assert hr._looks_like_media(_ts_bytes(2)) is True
     assert hr.parse_key_material("0x" + "0f" * 16) == bytes([15] * 16)

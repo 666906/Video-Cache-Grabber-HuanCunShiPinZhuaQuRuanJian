@@ -207,8 +207,16 @@ def _probe_url(url, cfg, timeout=90):
         return None, "解析代理配置失败：%r" % (e,)
     if perr:
         return None, perr
-    # 显式传入 --proxy（无上游时为空串），避免 yt-dlp 隐式读取系统/环境代理
-    cmd += ["--proxy", proxy]
+    # 显式传入 --proxy（无上游时为空串），避免 yt-dlp 隐式读取系统/环境代理；
+    # A1：带凭据/SOCKS 代理经本地桥转成无凭据 127.0.0.1 地址，凭据不进 argv
+    try:
+        import proxy_transport
+        _proxy_arg = proxy_transport.subprocess_proxy_url(proxy)
+    except ValueError as e:
+        return None, "代理配置无效：%s" % (e,)
+    except Exception:
+        _proxy_arg = proxy
+    cmd += ["--proxy", _proxy_arg]
     if _ytdlp_runtime is not None:
         try:
             cmd += _ytdlp_runtime.js_runtime_args(runtime_dir=core.RUNTIME)
@@ -237,7 +245,11 @@ def _probe_url(url, cfg, timeout=90):
 
 
 def cmd_formats(args):
-    cfg = _build_cfg(args)
+    try:
+        cfg = _build_cfg(args)
+    except ValueError as e:
+        print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+        return 2
     data, err = _probe_url(args.url, cfg)
     if err:
         print(json.dumps({"ok": False, "error": err}, ensure_ascii=False))
@@ -607,28 +619,29 @@ def cmd_queue(args):
             print(json.dumps({"ok": True, "items": items, "total": len(items)}, ensure_ascii=False, indent=2))
             return 0
         if act == "add":
-            items = auto.load_queue()
-            items, item = auto.queue_add(items, {"url": getattr(args, "url", "") or "",
-                                                 "priority": getattr(args, "priority", "") or "normal",
-                                                 "title": getattr(args, "title", "") or ""})
+            items, item = auto.queue_add_item({"url": getattr(args, "url", "") or "",
+                                               "priority": getattr(args, "priority", "") or "normal",
+                                               "title": getattr(args, "title", "") or ""})
             if not item:
                 print(json.dumps({"ok": False, "error": "无效链接"}, ensure_ascii=False))
                 return 2
-            auto.save_queue(items)
             print(json.dumps({"ok": True, "item": item, "total": len(items)}, ensure_ascii=False, indent=2))
             return 0
         if act == "import":
             src = getattr(args, "file", "") or ""
             got = auto.import_links_file(src)
-            items = auto.load_queue()
-            added = 0
-            for it in got:
-                items, item = auto.queue_add(items, {"url": it["url"], "priority": it.get("priority") or "normal",
+            added = [0]
+            def _add_many(items):
+                cur = list(items)
+                for it in got:
+                    cur, item = auto.queue_add(cur, {"url": it["url"],
+                                                     "priority": it.get("priority") or "normal",
                                                      "title": it.get("title") or ""})
-                if item:
-                    added += 1
-            auto.save_queue(items)
-            print(json.dumps({"ok": True, "imported": added, "total": len(items)}, ensure_ascii=False))
+                    if item:
+                        added[0] += 1
+                return cur
+            items, _ = auto.update_queue(_add_many)
+            print(json.dumps({"ok": True, "imported": added[0], "total": len(items)}, ensure_ascii=False))
             return 0
         if act == "export":
             dest = os.path.abspath(os.path.expanduser(getattr(args, "out", "") or "queue.csv"))
@@ -636,8 +649,7 @@ def cmd_queue(args):
             print(json.dumps({"ok": True, "exported": n, "file": dest}, ensure_ascii=False))
             return 0
         if act == "pop":
-            items, item = auto.queue_pop_next(auto.load_queue())
-            auto.save_queue(items)
+            items, item = auto.queue_pop_item()
             print(json.dumps({"ok": bool(item), "item": item, "remaining": len(items)}, ensure_ascii=False, indent=2))
             return 0 if item else 1
     except Exception as e:
@@ -771,8 +783,8 @@ def build_parser():
     common.add_argument("--format", default="", choices=["", "h264", "best"], help="兼容旧版：h264 优先 / best")
     common.add_argument("--playlist", action="store_true", help="允许下载合集/播放列表")
     common.add_argument("--live-minutes", type=int, default=None, help="直播录制分钟数（-1=录到结束，0=不录）")
-    common.add_argument("--proxy-mode", default="", choices=["", "smart", "upstream", "direct"],
-                        help="代理模式：smart 智能分流（默认配置）/ upstream 全部走上游 / direct 仅直连")
+    common.add_argument("--proxy-mode", default="",
+                        help="代理模式：smart/auto/智能、upstream/global/全部走上游、direct/直连（支持别名，非法值由下载前校验拒绝）")
     post_args = argparse.ArgumentParser(add_help=False)
     _add_post_args(post_args)
 

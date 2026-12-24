@@ -229,12 +229,15 @@ class _RouterServer(socketserver.ThreadingTCPServer):
         super().__init__(addr, handler)
 
 
+_DIRECT_FALLBACK_TTL = 90.0
+
+
 class ProxyRouter:
     """本地 HTTP 分流代理：upstream_url 为空时全部直连。
 
-    fallback_direct=True（智能分流）时，未收录的域名本来会走上游；若上游连不上或
-    CONNECT 被上游拒绝，则自动再试直连一次，并在 10 分钟内记住该域名直连，避免
-    长尾国内站点被海外节点 403/超时卡死。
+    fallback_direct=True（智能分流）时，未收录的域名本来会走上游；仅当“连不上上游 /
+    上游隧道无响应即断开”时才回退直连一次，并临时记住该域名 90 秒。上游明确应答
+    非 2xx（如 407 认证失败、403 拒绝）时绝不回退直连，避免绕过代理泄露真实 IP。
     """
 
     def __init__(self, upstream_url, classifier, host="127.0.0.1", port=0,
@@ -244,6 +247,9 @@ class ProxyRouter:
         self.fallback_direct = bool(fallback_direct)
         self._direct_hosts = {}
         self._direct_lock = threading.Lock()
+        self._route_lock = threading.Lock()
+        self._route_stats = {"direct": 0, "upstream": 0, "fallback_direct": 0,
+                             "upstream_error": 0, "last_error": ""}
         self._closed = False
         self._server = _RouterServer((host, int(port)), _RouterHandler, self)
         self._thread = threading.Thread(target=self._server.serve_forever,
@@ -259,7 +265,43 @@ class ProxyRouter:
         host, p = self._server.server_address[0], self._server.server_address[1]
         return "http://%s:%d" % (host, int(p))
 
-    def remember_direct(self, host, ttl=600.0):
+    def set_upstream(self, upstream_url):
+        """热切换上游时同步清空临时直连记忆与计数，避免沿用过期的直连白名单。"""
+        up = _parse_upstream(upstream_url) if str(upstream_url or "").strip() else None
+        with self._direct_lock:
+            self.upstream = up
+            self._direct_hosts.clear()
+        with self._route_lock:
+            self._route_stats["fallback_direct"] = 0
+            self._route_stats["last_error"] = ""
+        return up
+
+    update_upstream = set_upstream
+
+    def _note_route(self, kind, error=""):
+        key = str(kind or "")
+        with self._route_lock:
+            if key in self._route_stats:
+                self._route_stats[key] = int(self._route_stats.get(key) or 0) + 1
+            if error:
+                self._route_stats["last_error"] = str(error)[:200]
+
+    def stats(self):
+        """返回分流统计（direct / upstream / fallback_direct / upstream_error）与当前临时直连主机数。"""
+        now = time.time()
+        with self._direct_lock:
+            expired = [h for h, until in self._direct_hosts.items() if until <= now]
+            for h in expired:
+                self._direct_hosts.pop(h, None)
+            active_hosts = sorted(self._direct_hosts.keys())
+        with self._route_lock:
+            out = dict(self._route_stats)
+        out["fallback_hosts"] = len(active_hosts)
+        out["fallback_host_list"] = active_hosts[:20]
+        out["fallback_ttl"] = _DIRECT_FALLBACK_TTL
+        return out
+
+    def remember_direct(self, host, ttl=_DIRECT_FALLBACK_TTL):
         h = str(host or "").strip().lower().rstrip(".")
         if not h:
             return
@@ -436,8 +478,10 @@ class _RouterHandler(socketserver.BaseRequestHandler):
             return
         router = self.server.router
         if router.should_use_upstream(host):
+            router._note_route("upstream")
             self._connect_via_upstream(client, host, int(port), rest)
         else:
+            router._note_route("direct")
             self._connect_direct(client, host, int(port), rest)
 
     def _connect_direct(self, client, host, port, rest, remember=False):
@@ -523,6 +567,7 @@ class _RouterHandler(socketserver.BaseRequestHandler):
                 code = 0
             if not (200 <= code < 300):
                 # 上游已明确应答（如 407 认证失败/403）时不能绕过代理改走直连，避免泄露真实 IP
+                router._note_route("upstream_error", "upstream CONNECT rejected: HTTP %d" % code)
                 client.sendall(resp_head + b"\r\n\r\n" + (resp_rest or b""))
                 return
             client.sendall(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: VCG-Router\r\n\r\n")
@@ -567,6 +612,7 @@ class _RouterHandler(socketserver.BaseRequestHandler):
         up = router.upstream if use_up else None
         if use_up and not up:
             use_up = False
+        router._note_route("upstream" if use_up else "direct")
         is_upgrade = bool(_header_get(headers, "Upgrade")) or any(
             "upgrade" in str(v).lower() for k, v in headers if k.lower() == "connection")
         conn_hdr = [("Connection", "Upgrade")] if is_upgrade else [("Connection", "close")]
@@ -609,11 +655,13 @@ class _RouterHandler(socketserver.BaseRequestHandler):
                                      drop=("Proxy-Connection", "Connection", "Proxy-Authorization"))
             try:
                 out = router._connect(host, int(port))
-            except Exception:
+            except Exception as e:
+                router._note_route("upstream_error", "direct connect failed: %s" % (e,))
                 self._send_error(502, "Bad Gateway")
                 return
             if fallback_tried:
                 router.remember_direct(host)
+                router._note_route("fallback_direct")
         try:
             out.sendall(out_head + (rest or b""))
             _relay(client, out, idle_timeout=(_RELAY_IDLE if is_upgrade else 120.0))

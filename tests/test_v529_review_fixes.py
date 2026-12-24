@@ -2,11 +2,8 @@
 import json
 import os
 import sys
-import threading
 import time
 import types
-
-import pytest
 
 import app_core as core
 import media_parser_bridge as mpb
@@ -184,9 +181,6 @@ def test_parser_discovery_survives_single_module_failure(monkeypatch):
     from media_parsers.parser_factory import ParserFactory
     fake_pkg = types.SimpleNamespace(__path__=[str(os.path.dirname(ParserFactory.__module__))])
     monkeypatch.setattr("media_parsers.parser_factory._parsers_pkg", fake_pkg)
-    real_import = __import__("importlib").import_module
-    mods = iter([("ok_mod", object()), ("bad_mod", ImportError("No module named 'bs4'")),
-                 ("ok2_mod", object())])
     def fake_iter_modules(path):
         for name in ("bad_mod", "ok_mod", "ok2_mod"):
             yield None, name, None

@@ -272,17 +272,15 @@ class _Http:
         self.timeout = float(timeout or 10.0)
         self.max_bytes = int(max_bytes or 3_000_000)
         self.jar = http.cookiejar.CookieJar()
-        handlers = [urllib.request.HTTPCookieProcessor(self.jar), _SafeSiteRedirectHandler()]
-        if proxy:
-            handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-        else:
-            handlers.append(urllib.request.ProxyHandler({}))
+        handlers = [_SafeSiteRedirectHandler()]
         try:
             ctx = _ssl_context()
             handlers.append(urllib.request.HTTPSHandler(context=ctx))
         except Exception:
             pass
-        self.opener = urllib.request.build_opener(*handlers)
+        # D2：统一出站工厂（SOCKS5 自动走本地桥；空代理显式直连；非法协议抛 ValueError）。
+        import proxy_transport
+        self.opener = proxy_transport.build_opener(proxy, cookie_jar=self.jar, handlers=handlers)
         self.headers = {
             "User-Agent": _DESKTOP_UA,
             "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",

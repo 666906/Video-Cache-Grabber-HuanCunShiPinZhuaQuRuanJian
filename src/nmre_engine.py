@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -31,6 +32,7 @@ import time
 import urllib.parse
 import urllib.request
 
+import proxy_transport
 import safe_headers
 try:
     import media_validation as _mv
@@ -146,18 +148,13 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _build_safe_opener(proxy="", cookie_jar=None):
-    pxy = str(proxy or "").strip()
-    if pxy.lower().startswith(("http://", "https://")):
-        ph = urllib.request.ProxyHandler({"http": pxy, "https": pxy})
-    else:
-        ph = urllib.request.ProxyHandler({})
-    handlers = [ph, _SafeRedirectHandler()]
-    if cookie_jar is not None:
-        try:
-            handlers.insert(0, urllib.request.HTTPCookieProcessor(cookie_jar))
-        except Exception:
-            pass
-    return urllib.request.build_opener(*handlers)
+    """统一走 proxy_transport：支持 http/https/socks5/socks5h，空代理显式直连。
+
+    不支持的协议（如 socks4://）直接抛 ValueError，绝不静默退回直连。
+    """
+    return proxy_transport.build_opener(
+        proxy, cookie_jar=cookie_jar, handlers=[_SafeRedirectHandler()],
+        strict=True, use_bridge=False)
 
 
 def _headers_for_target(src_url, dst_url, headers):
@@ -208,41 +205,97 @@ def _url_looks_manifest_path(url):
     return False
 
 _PROBE_CACHE = {}
+# Cookie 捕获票据与探测正文分开存放：正文缓存本身不含 Cookie；只有带相同请求指纹
+# （URL + 全部请求头指纹 + 代理指纹）的 download 在 pop 时才能原子取走对应 Cookie。
+_PROBE_COOKIE_TICKETS = {}
 _PROBE_CACHE_LOCK = threading.Lock()
 _PROBE_CACHE_TTL = 30.0
 _PROBE_CACHE_MAX = 16
 
 
-def _probe_cache_put(url, kind, text, final_url, cookies=None, source="probe"):
-    key = str(url or "").strip()
-    if not key or not kind or not text:
+def _sensitive_headers_fingerprint(headers):
+    """只输出不可逆摘要，缓存键绝不保存 Cookie/Authorization 原值。"""
+    if not isinstance(headers, dict) or not headers:
+        return "noheaders"
+    items = []
+    for k, v in headers.items():
+        name = clean_header_value(k).lower()
+        if not name or name in _SKIP_HEADERS:
+            continue
+        val = clean_header_value(v)
+        if val:
+            items.append(name + "=" + val)
+    items.sort()
+    return hashlib.sha256("\n".join(items).encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def _proxy_fingerprint(proxy):
+    s = str(proxy or "").strip()
+    if not s:
+        return "noproxy"
+    return hashlib.sha256(s.encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def _probe_cache_key(url, headers=None, proxy=""):
+    raw = "%s\0%s\0%s" % (str(url or "").strip(),
+                              _sensitive_headers_fingerprint(headers),
+                              _proxy_fingerprint(proxy))
+    return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
+
+
+def _purge_probe_cache_locked(now):
+    for k in [k for k, v in _PROBE_CACHE.items() if now - float(v.get("ts", 0)) > _PROBE_CACHE_TTL]:
+        _PROBE_CACHE.pop(k, None)
+        _PROBE_COOKIE_TICKETS.pop(k, None)
+    for k in [k for k, v in _PROBE_COOKIE_TICKETS.items()
+              if now - float((v or {}).get("ts", 0)) > _PROBE_CACHE_TTL]:
+        _PROBE_COOKIE_TICKETS.pop(k, None)
+
+
+def _probe_cache_put(url, kind, text, final_url, cookies=None, source="probe",
+                     headers=None, proxy="", fetch_sig=None):
+    base = str(url or "").strip()
+    if not base or not kind or not text:
         return
+    key = _probe_cache_key(base, headers=headers, proxy=proxy)
     now = time.time()
-    rec = {"kind": str(kind), "text": str(text), "final_url": str(final_url or key),
-           "cookies": list(cookies or []), "source": source, "ts": now}
+    rec = {"kind": str(kind), "text": str(text), "final_url": str(final_url or base),
+           "source": source, "ts": now}
+    if fetch_sig is not None:
+        rec["fetch_sig"] = fetch_sig
     with _PROBE_CACHE_LOCK:
-        for k in [k for k, v in _PROBE_CACHE.items() if now - float(v.get("ts", 0)) > _PROBE_CACHE_TTL]:
-            _PROBE_CACHE.pop(k, None)
+        _purge_probe_cache_locked(now)
         while len(_PROBE_CACHE) >= _PROBE_CACHE_MAX:
             oldest = min(_PROBE_CACHE.items(), key=lambda kv: kv[1].get("ts", 0))[0]
             _PROBE_CACHE.pop(oldest, None)
+            _PROBE_COOKIE_TICKETS.pop(oldest, None)
         _PROBE_CACHE[key] = rec
+        if cookies:
+            _PROBE_COOKIE_TICKETS[key] = {"cookies": [dict(c) for c in cookies if isinstance(c, dict)], "ts": now}
+        else:
+            _PROBE_COOKIE_TICKETS.pop(key, None)
 
 
-def _probe_cache_get(url, pop=False, source=None):
-    key = str(url or "").strip()
-    if not key:
+def _probe_cache_get(url, pop=False, source=None, headers=None, proxy="", fetch_sig=None):
+    base = str(url or "").strip()
+    if not base:
         return None
+    key = _probe_cache_key(base, headers=headers, proxy=proxy)
     now = time.time()
     with _PROBE_CACHE_LOCK:
+        _purge_probe_cache_locked(now)
         rec = _PROBE_CACHE.get(key)
-        if rec is not None and now - float(rec.get("ts", 0)) > _PROBE_CACHE_TTL:
-            _PROBE_CACHE.pop(key, None)
-            rec = None
         if rec is not None and source and rec.get("source") != source:
             rec = None
+        if rec is not None and fetch_sig is not None and rec.get("fetch_sig") != fetch_sig:
+            rec = None
         if rec is not None and pop:
-            _PROBE_CACHE.pop(key, None)
+            # dict.pop 原子取走正文与对应 Cookie 票据；并发请求只有一个能拿到。
+            rec = _PROBE_CACHE.pop(key, None)
+            ticket = _PROBE_COOKIE_TICKETS.pop(key, None) or {}
+            if rec is not None:
+                rec = dict(rec)
+                rec["captured_cookies"] = list(ticket.get("cookies") or [])
         return dict(rec) if rec is not None else None
 
 
@@ -323,6 +376,9 @@ def probe_media_kind(url, headers=None, proxy="", timeout=6.0):
                 hdr[name] = val
     hdr["Accept-Encoding"] = "identity"
     jar = http.cookiejar.CookieJar()
+    if str(proxy or "").strip():
+        # M4：不支持的代理协议显式抛 ValueError，不能被 except 吞掉后退回直连。
+        proxy_transport.validated_proxy_url(proxy)
     try:
         opener = _build_safe_opener(proxy, cookie_jar=jar)
         req = urllib.request.Request(s, headers=hdr)
@@ -363,7 +419,8 @@ def probe_media_kind(url, headers=None, proxy="", timeout=6.0):
                 chunks.append(chunk)
                 total += len(chunk)
             text = _decode_manifest_bytes(b"".join(chunks))
-            _probe_cache_put(s, kind, text, final_url, _cookies_from_jar(jar), source="probe")
+            _probe_cache_put(s, kind, text, final_url, _cookies_from_jar(jar), source="probe",
+                             headers=headers, proxy=proxy)
             return kind
     except Exception:
         return ""
@@ -458,10 +515,14 @@ def build_command(nmre_path, url, save_dir, save_name="", headers=None, proxy=""
             if not val:
                 continue
             args += ["-H", "%s: %s" % (name, val)]
-    # 代理：总是禁用系统代理；有显式上游代理才用 --custom-proxy
+    # 代理：总是禁用系统代理；有显式上游代理才用 --custom-proxy。
+    # M4/A1/D2：SOCKS5 或带账号密码的代理经共享本地 HTTP 桥转成 127.0.0.1 地址，
+    # 既不静默直连，也不让凭据出现在子进程 argv；不支持的协议显式抛 ValueError。
     pxy = str(proxy or "").strip()
-    if pxy.lower().startswith(("http://", "https://")):
-        args += ["--custom-proxy", pxy]
+    if pxy:
+        eff_proxy = proxy_transport.subprocess_proxy_url(pxy)
+        if eff_proxy:
+            args += ["--custom-proxy", eff_proxy]
     args += list(extra_args or [])
     return args
 
@@ -970,13 +1031,13 @@ def download(url, save_dir, save_name="", headers=None, proxy="", ffmpeg_path=""
         return False, "", "无法创建临时目录：%s" % (e,)
     before_outputs = _snapshot_output_files(save_dir, save_name=save_name)
     # E4：复用同一份已捕获清单/Cookie，避免一次性签名清单被探测+下载请求两次。
-    _cached = _probe_cache_get(url, pop=True)
+    _cached = _probe_cache_get(url, pop=True, headers=headers, proxy=proxy)
     if not manifest_text and _cached and not live:
         manifest_text = _cached.get("text") or ""
         manifest_base_url = _cached.get("final_url") or str(url)
         manifest_kind = _cached.get("kind") or ""
     if _cached:
-        captured_cookies = _merge_cookie_lists(captured_cookies, _cached.get("cookies") or [])
+        captured_cookies = _merge_cookie_lists(captured_cookies, _cached.get("captured_cookies") or [])
     if live:
         # 直播必须持续刷新真实清单地址，不能使用静态快照
         manifest_text = ""
@@ -1008,11 +1069,14 @@ def download(url, save_dir, save_name="", headers=None, proxy="", ffmpeg_path=""
                 pass
             return False, "", "安全转发网关启动失败：%s" % (e,)
     try:
-        cmd = build_command(
-            exe, effective_url, save_dir, save_name=save_name, headers=effective_headers,
-            proxy=effective_proxy, ffmpeg_path=ffmpeg_path, live=live, max_sec=max_sec,
-            tmp_dir=use_tmp, thread_count=thread_count, timeout=timeout,
-            retry_count=retry_count, extra_args=extra_args, pre_args=pre_args)
+        try:
+            cmd = build_command(
+                exe, effective_url, save_dir, save_name=save_name, headers=effective_headers,
+                proxy=effective_proxy, ffmpeg_path=ffmpeg_path, live=live, max_sec=max_sec,
+                tmp_dir=use_tmp, thread_count=thread_count, timeout=timeout,
+                retry_count=retry_count, extra_args=extra_args, pre_args=pre_args)
+        except ValueError as _pe:
+            return False, "", "代理配置无效：%s" % (_pe,)
         res = run_command(cmd, cancel_check=cancel_check, timeout=timeout_limit,
                           on_line=on_line, popen=popen, large_confirm=large_confirm,
                           confirm_threshold=confirm_threshold,
@@ -1045,12 +1109,18 @@ def download(url, save_dir, save_name="", headers=None, proxy="", ffmpeg_path=""
     return True, fp, ""
 
 
-def fetch_manifest_text(url, headers=None, proxy="", timeout=10.0, max_bytes=512 * 1024):
-    """轻量拉取 HLS/DASH 清单文本（用于判断直播/点播）；失败返回空串。"""
-    import urllib.request
+def fetch_manifest_with_meta(url, headers=None, proxy="", timeout=10.0, max_bytes=512 * 1024):
+    """拉取清单正文并返回 ``(text, final_url, cookies)``。
+
+    M1：显式 .m3u8/.mpd 经 302 跳转后必须保留最终 URL（相对分片/变体解析基准）与
+    Set-Cookie（交给后续下载）；UTF-16 BOM 清单同样正确解码。
+    """
+    import http.cookiejar
     s = str(url or "").strip()
     if not s.lower().startswith(("http://", "https://")):
-        return ""
+        return "", s, []
+    if str(proxy or "").strip():
+        proxy_transport.validated_proxy_url(proxy)
     hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                          "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"}
     if isinstance(headers, dict):
@@ -1063,14 +1133,29 @@ def fetch_manifest_text(url, headers=None, proxy="", timeout=10.0, max_bytes=512
             if val:
                 hdr[name] = val
     hdr["Accept-Encoding"] = "identity"
+    jar = http.cookiejar.CookieJar()
     try:
-        opener = _build_safe_opener(proxy)
+        opener = _build_safe_opener(proxy, cookie_jar=jar)
         req = urllib.request.Request(s, headers=hdr)
         with opener.open(req, timeout=float(timeout or 10.0)) as resp:
+            try:
+                final_url = resp.geturl() or s
+            except Exception:
+                final_url = s
             data = resp.read(int(max_bytes))
-        return data.decode("utf-8", "replace")
+        return _decode_manifest_bytes(data), final_url, _cookies_from_jar(jar)
     except Exception:
-        return ""
+        return "", s, []
+
+
+def fetch_manifest_text(url, headers=None, proxy="", timeout=10.0, max_bytes=512 * 1024):
+    """轻量拉取 HLS/DASH 清单文本（用于判断直播/点播）；失败返回空串。"""
+    text, _final, _cookies = fetch_manifest_with_meta(
+        url, headers=headers, proxy=proxy, timeout=timeout, max_bytes=max_bytes)
+    return text
+
+
+_ORIGINAL_FETCH_MANIFEST_TEXT = fetch_manifest_text
 
 
 def manifest_live_from_text(text, kind, url, headers=None, proxy="", timeout=8.0,
@@ -1119,25 +1204,51 @@ def manifest_is_live(url, headers=None, proxy="", timeout=8.0):
     """经清单内容判断是否直播流：返回 True/False，无法判断返回 None。
 
     优先使用 probe_media_kind 已捕获的清单（零额外请求）；显式 .m3u8/.mpd 地址
-    拉取一次并缓存，随后 NMRE download() 复用同一份正文。
+    拉取一次并缓存正文、最终 URL 与 Set-Cookie，随后 NMRE download() 复用同一份正文。
     """
+    if str(proxy or "").strip():
+        proxy_transport.validated_proxy_url(proxy)
     kind = media_kind(url)
-    cached = _probe_cache_get(url, source="probe")
+    cached = _probe_cache_get(url, source="probe", headers=headers, proxy=proxy)
+    fetch_sig = id(fetch_manifest_text)
     if not kind:
         if cached:
             kind = cached.get("kind") or ""
         else:
-            kind = probe_media_kind(url, headers=headers, proxy=proxy, timeout=min(6.0, float(timeout or 6.0)))
-            cached = _probe_cache_get(url, source="probe")
+            kind = probe_media_kind(url, headers=headers, proxy=proxy,
+                                    timeout=min(6.0, float(timeout or 6.0)))
+            cached = _probe_cache_get(url, source="probe", headers=headers, proxy=proxy)
     if not kind:
         return None
     text = (cached or {}).get("text") or ""
+    final_url = (cached or {}).get("final_url") or str(url)
     if not text:
-        text = fetch_manifest_text(url, headers=headers, proxy=proxy, timeout=timeout)
-        if not text:
-            return None
-        _probe_cache_put(url, kind, text, url, [], source="live")
-    return manifest_live_from_text(text, kind, url, headers=headers, proxy=proxy, timeout=timeout)
+        # 同一 fetch 实现下复用显式清单的 live 缓存（零二次请求）；测试替换
+        # fetch_manifest_text 后 fetch_sig 变化，旧缓存自动失效并重新拉取。
+        live_cached = _probe_cache_get(url, source="live", headers=headers, proxy=proxy,
+                                       fetch_sig=fetch_sig)
+        if live_cached and live_cached.get("text"):
+            text = live_cached.get("text") or ""
+            final_url = live_cached.get("final_url") or str(url)
+        else:
+            if fetch_manifest_text is not _ORIGINAL_FETCH_MANIFEST_TEXT:
+                # 保持旧测试 monkeypatch fetch_manifest_text(...) -> str 的兼容
+                text = fetch_manifest_text(url, headers=headers, proxy=proxy, timeout=timeout)
+                final_url = str(url)
+                cookies = []
+            else:
+                text, final_url, cookies = fetch_manifest_with_meta(
+                    url, headers=headers, proxy=proxy, timeout=timeout)
+            if not text:
+                return None
+            _probe_cache_put(url, kind, text, final_url, cookies, source="live",
+                             headers=headers, proxy=proxy, fetch_sig=fetch_sig)
+    _eff_headers = headers
+    if final_url and final_url != str(url):
+        _eff_headers = _headers_for_target(url, final_url, headers)
+    return manifest_live_from_text(text, kind, final_url or str(url),
+                                   headers=_eff_headers, proxy=proxy, timeout=timeout)
+
 
 def engine_available(runtime_dir=None, engine_dir=None):
     """供诊断/调用方快速判断二引擎是否就位。"""

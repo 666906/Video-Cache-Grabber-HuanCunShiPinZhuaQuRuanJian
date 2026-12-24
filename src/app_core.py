@@ -72,8 +72,8 @@ except Exception:  # pragma: no cover
 
 APP_NAME = "缓存视频抓取软件"
 APP_VERSION = "5.2.9"
-# v5.3.0：在同一版本号（5.2.8，与上游正式版一致）上叠加下载引擎增强，界面/文档单独标注，
-# 避免用户以为“打开还是 5.2.8，说明没更新”。
+# v5.3.0：在同一版本号（5.2.9，与上游正式版一致）上叠加下载引擎增强，界面/文档单独标注，
+# 避免用户以为“打开还是 5.2.9，说明没更新”。
 APP_EDITION_ZH = "正式版（下载引擎 5.3.0）"
 APP_EDITION_EN = "Official (download engine 5.3.0)"
 APP_AUTHOR = "Glum Ghost (666906)"
@@ -1226,8 +1226,51 @@ def _replace_retry(src, dst, attempts=15, delay=0.02):
         raise last
 
 
-def save_config(cfg, path=None):
-    """原子写入配置（只保存已知字段）。同进程线程间串行写入，Windows 共享冲突自动重试。"""
+def save_config(cfg, path=None, _lock=True):
+    """原子写入配置（只保存已知字段）。跨进程文件锁 + 同进程线程锁串行写入。"""
+    path = path or CONFIG
+    if not _lock:
+        return _save_config_body(cfg, path)
+    try:
+        from file_lock import FileLock
+    except Exception:
+        return _save_config_body(cfg, path)
+    with FileLock(path):
+        return _save_config_body(cfg, path)
+
+
+def update_config(mutator, path=None):
+    """原子读改写配置：mutator(cfg) 可就地修改并返回 None，或抛异常中止且不落盘。"""
+    path = path or CONFIG
+    try:
+        from file_lock import FileLock
+    except Exception:
+        cfg = load_config(path)
+        res = mutator(cfg)
+        if res is not None:
+            cfg = res
+        _save_config_under_lock(cfg, path)
+        return cfg
+    with FileLock(path):
+        cfg = load_config(path)
+        res = mutator(cfg)
+        if res is not None:
+            cfg = res
+        _save_config_under_lock(cfg, path)
+        return cfg
+
+
+def _save_config_under_lock(cfg, path):
+    """锁内保存；兼容旧测试把 save_config  monkeypatch 成 (cfg, path=None) 的情况。"""
+    try:
+        return save_config(cfg, path, _lock=False)
+    except TypeError as e:
+        if "_lock" not in str(e):
+            raise
+        return save_config(cfg, path)
+
+
+def _save_config_body(cfg, path=None):
     path = path or CONFIG
     data = {k: cfg.get(k, DEFAULT_CONFIG[k]) for k in DEFAULT_CONFIG}
     data["feature_flags"] = normalize_feature_flags(data.get("feature_flags"))
@@ -2163,23 +2206,38 @@ def _host_port_text(host, port):
 
 
 def _proxy_entries_full(srv):
-    """解析 ProxyServer 值，保留每一项的原始写法。返回 [{'raw','host','port','local'}]。"""
+    """解析 ProxyServer 值，保留每一项的原始写法与协议。返回 [{'raw','host','port','local','scheme'}]。
+
+    修复 A2：Windows ProxyServer 形如 ``socks=127.0.0.1:1080;https=...`` 时必须保留
+    ``socks5``/``https`` 协议，不能再一律补成 http://（否则会向 SOCKS 端口发 HTTP CONNECT）。
+    """
     res = []
     for part in re.split(r"[;\s]+", str(srv or "").strip()):
         raw = part.strip()
         if not raw:
             continue
         val = raw
+        scheme = "http"
         if "=" in val and "://" not in val.split("=", 1)[0]:
-            val = val.split("=", 1)[1].strip()
+            key, rest = val.split("=", 1)
+            key = key.strip().lower()
+            val = rest.strip()
+            if key in ("http", "https", "socks", "socks5", "socks5h"):
+                scheme = "socks5" if key == "socks" else key
+            elif key == "ftp":
+                scheme = "ftp"
+        elif "://" in val:
+            scheme = (val.split("://", 1)[0] or "http").strip().lower()
+            if scheme == "socks":
+                scheme = "socks5"
         if not val:
             continue
-        parsed = val if "://" in val else "http://" + val
+        parsed = val if "://" in val else (scheme + "://" + val)
         try:
             u = urllib.parse.urlparse(parsed)
             if u.hostname and u.port:
                 host = str(u.hostname)
-                item = {"raw": raw, "host": host, "port": int(u.port),
+                item = {"raw": raw, "host": host, "port": int(u.port), "scheme": scheme,
                         "local": host.lower() in ("127.0.0.1", "localhost", "::1")}
                 if not any(e["raw"] == item["raw"] for e in res):
                     res.append(item)
@@ -2199,10 +2257,34 @@ def _proxy_entries(srv):
 
 
 def _first_local_proxy(srv):
-    for host, port in _proxy_entries(srv):
-        if str(host).lower() in ("127.0.0.1", "localhost", "::1"):
-            return str(host), int(port)
+    for ent in _proxy_entries_full(srv):
+        if str(ent.get("host") or "").lower() in ("127.0.0.1", "localhost", "::1"):
+            return str(ent["host"]), int(ent["port"])
     return None
+
+
+def _first_local_proxy_entry(srv, supported_only=False):
+    supported = ("http", "https", "socks5", "socks5h")
+    for ent in _proxy_entries_full(srv):
+        if supported_only and str(ent.get("scheme") or "http").lower() not in supported:
+            continue
+        if str(ent.get("host") or "").lower() in ("127.0.0.1", "localhost", "::1"):
+            return ent
+    return None
+
+
+def read_system_pac():
+    """读取 Windows 系统 PAC 自动配置地址（AutoConfigURL）；非 Windows 或读取失败返回空串。"""
+    if os.name != "nt":
+        return ""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") as k:
+            val, _typ = winreg.QueryValueEx(k, "AutoConfigURL")
+            return str(val or "").strip()[:1024]
+    except Exception:
+        return ""
 
 
 def _is_local_proxy_server(srv):
@@ -2231,15 +2313,20 @@ def _port_owned_by_our_mitm(port):
 def _classify_system_proxy(port=None):
     """区分：本软件残留 / 失效本地代理 / 用户正在运行的外部本地代理（Hiddify 等）。"""
     en, srv = read_system_proxy()
+    pac_url = read_system_pac()
     info = {
         "enabled": en == 1, "server": srv, "local": None, "live": False,
         "ours": False, "external": False, "owner": "", "upstream_url": "",
-        "risky": False, "stale": False,
+        "risky": False, "stale": False, "scheme": "http", "pac_url": pac_url,
     }
-    loc = _first_local_proxy(srv)
-    if loc is None:
+    ent = _first_local_proxy_entry(srv, supported_only=True)
+    if ent is None:
         return info
-    host, p = loc
+    host, p = str(ent["host"]), int(ent["port"])
+    scheme = str(ent.get("scheme") or "http").lower()
+    if scheme == "socks":
+        scheme = "socks5"
+    info["scheme"] = scheme
     info["local"] = (host, p)
     live = port_listening(p, PROXY_HOST)
     info["live"] = live
@@ -2255,20 +2342,34 @@ def _classify_system_proxy(port=None):
     if en == 1:
         info["risky"] = not info["external"]   # 指向我们自己 / 死代理 → 异常；指向运行中的外部代理 → 正常上游
     if info["external"]:
-        info["upstream_url"] = _proxy_url(host, p)
+        info["upstream_url"] = _proxy_url(host, p, scheme=scheme)
     return info
 
 
 def detect_upstream_proxy(port=None):
-    """检测可用的外部网络代理（Hiddify / 系统代理 / 进程环境代理）。不会修改任何系统设置。"""
+    """检测可用的外部网络代理（Hiddify / 系统代理 / 进程环境代理）。不会修改任何系统设置。
+
+    修复 C7：
+    · 系统代理保留 socks=/https= 协议；PAC（AutoConfigURL）无法自动解析时把状态明确写入
+      ``pac_url``/``desc``，避免用户误以为已识别 PAC；
+    · 环境变量回退保留协议与账号密码，并允许显式的非回环上游（不再只认 127.0.0.1）；
+      回环代理仍要求端口正在监听且不是本软件自己的 mitm 端口。
+    """
     info = _classify_system_proxy(port)
+    pac_url = str(info.get("pac_url") or "")
+    pac_note = ""
+    if pac_url:
+        pac_note = "；注意：系统启用了 PAC 自动配置（%s），本软件不自动解析 PAC，请手动填写上游代理或关闭 PAC 后使用系统代理" % pac_url
     if info["external"] and info["upstream_url"]:
         owner = info["owner"] or ""
         src = "Hiddify" if "hiddify" in owner.lower() else "系统代理"
+        desc = f"{src}（{_host_port_text(info['local'][0], info['local'][1])}）"
+        if info.get("scheme") and info.get("scheme") != "http":
+            desc += f"[{info.get('scheme')}]"
         return {"url": info["upstream_url"], "source": src,
-                "desc": f"{src}（{_host_port_text(info['local'][0], info['local'][1])}）",
-                "stale": False, "raw": info}
-    # 环境变量兜底（仅当当前进程环境里确实有可用的本地代理，且不是我们的服务端口）
+                "desc": desc + pac_note,
+                "stale": False, "raw": info, "pac_url": pac_url}
+    # 环境变量兜底（显式设置的环境代理：本地回环需在监听且非本软件端口；远程主机按显式配置信任）
     for var in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "ALL_PROXY", "all_proxy"):
         val = (os.environ.get(var) or "").strip()
         if not val:
@@ -2278,26 +2379,36 @@ def detect_upstream_proxy(port=None):
             u = urllib.parse.urlparse(raw)
             host = u.hostname or ""
             p = int(u.port or 0)
+            scheme = (u.scheme or "http").lower()
+            if scheme == "socks":
+                scheme = "socks5"
         except Exception:
             continue
-        if host.lower() not in ("127.0.0.1", "localhost", "::1") or not p:
+        if scheme not in ("http", "https", "socks5", "socks5h") or not host or not p:
             continue
-        if port is not None and p == int(port):
-            continue
-        if port_listening(p, PROXY_HOST) and not _port_owned_by_our_mitm(p):
+        is_local = host.lower() in ("127.0.0.1", "localhost", "::1")
+        if is_local:
+            if port is not None and p == int(port):
+                continue
+            if not port_listening(p, PROXY_HOST) or _port_owned_by_our_mitm(p):
+                continue
             owner = port_owner(p) or ""
-            src = "Hiddify" if "hiddify" in owner.lower() else "环境代理"
-            auth = ""
-            if u.username:
-                auth = urllib.parse.quote(urllib.parse.unquote(u.username), safe="")
-                if u.password is not None:
-                    auth += ":" + urllib.parse.quote(urllib.parse.unquote(u.password), safe="")
-            return {"url": _proxy_url(host, p, auth=auth), "source": src,
-                    "desc": f"{src}（{_host_port_text(host, p)}）", "stale": False, "raw": info}
+        else:
+            owner = ""
+        src = "Hiddify" if "hiddify" in owner.lower() else "环境代理"
+        auth = ""
+        if u.username is not None:
+            auth = urllib.parse.quote(urllib.parse.unquote(u.username), safe="")
+            if u.password is not None:
+                auth += ":" + urllib.parse.quote(urllib.parse.unquote(u.password), safe="")
+        return {"url": _proxy_url(host, p, scheme=scheme, auth=auth), "source": src,
+                "desc": f"{src}（{_host_port_text(host, p)}）" + pac_note,
+                "stale": False, "raw": info, "pac_url": pac_url}
     if info["stale"]:
-        return {"url": "", "source": "", "desc": "系统代理指向未运行的本地代理（不启用上游）",
-                "stale": True, "raw": info}
-    return {"url": "", "source": "", "desc": "未检测到外部网络代理", "stale": False, "raw": info}
+        return {"url": "", "source": "", "desc": "系统代理指向未运行的本地代理（不启用上游）" + pac_note,
+                "stale": True, "raw": info, "pac_url": pac_url}
+    return {"url": "", "source": "", "desc": "未检测到外部网络代理" + pac_note,
+            "stale": False, "raw": info, "pac_url": pac_url}
 
 
 def clean_system_proxy(port=None, log=None):
@@ -7714,7 +7825,14 @@ def build_ytdlp_args(url, cfg, out_dir, proxy="", cookie_jar="", unique_names=Fa
     if has_ff:
         args += ["--merge-output-format", "mp4", "--ffmpeg-location", FFMPEG]
     if proxy:
-        args += ["--proxy", proxy]
+        # A1/A2/D2：无认证 HTTP(S) 保持原地址；带账号密码或 SOCKS5 经本地桥转成
+        # http://127.0.0.1:<port>，argv 中绝不出现凭据，且不会把 socks5:// 丢给错协议。
+        import proxy_transport as _pt
+        try:
+            _eff_proxy = _pt.subprocess_proxy_url(proxy)
+        except ValueError as e:
+            raise ValueError("上游代理配置无效：%s" % (e,))
+        args += ["--proxy", _eff_proxy]
     else:
         # Windows 系统代理（如 Hiddify 系统代理）会被 urllib 自动读取；显式空值强制直连，
         # 保证「国内站点直连、海外站点走上游」策略不被系统代理绕过。

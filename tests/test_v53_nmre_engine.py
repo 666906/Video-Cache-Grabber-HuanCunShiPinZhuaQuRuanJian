@@ -108,9 +108,11 @@ def test_build_command_proxy_live_and_pre_args():
     assert "--live-real-time-merge" in cmd
     assert cmd[cmd.index("--live-record-limit") + 1] == "00:10:05"
     assert "--live-idle-timeout" not in cmd
-    # socks/空代理不会传给 --custom-proxy（只接受 http/https）
+    # socks5 经统一本地桥转成无凭据 HTTP 代理再传给 --custom-proxy；非法协议才拒绝
     cmd2 = ne.build_command("nmre", "https://x/a.m3u8", "/out", proxy="socks5://127.0.0.1:1")
-    assert "--custom-proxy" not in cmd2
+    assert cmd2[cmd2.index("--custom-proxy") + 1].startswith("http://127.0.0.1:")
+    with pytest.raises(ValueError):
+        ne.build_command("nmre", "https://x/a.m3u8", "/out", proxy="socks4://127.0.0.1:1")
 
 
 def test_find_output_file_prefers_exact_mp4(tmp_path):

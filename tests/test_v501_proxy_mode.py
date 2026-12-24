@@ -322,13 +322,22 @@ def test_prepare_mitm_args_three_modes():
     assert args == ["--listen-host", "127.0.0.1", "--listen-port", "18080"]
     assert eff == "" and router is None
 
-    # upstream：直接指向上游；带认证时把 user:pass@ 拆到 --upstream-auth（mitmproxy 不接受地址内凭据）
-    args, eff, router = worker_mitm.prepare_mitm_args(base, "upstream", "http://up:7890")
-    assert args[-2:] == ["--mode", "upstream:http://up:7890"]
-    assert eff == "http://up:7890" and router is None
-    args2, eff2, router2 = worker_mitm.prepare_mitm_args(base, "upstream", "http://alice:s%40cret@127.0.0.1:7890")
-    assert args2[-4:] == ["--mode", "upstream:http://127.0.0.1:7890", "--upstream-auth", "alice:s@cret"]
-    assert eff2 == "http://alice:s%40cret@127.0.0.1:7890" and router2 is None
+    # upstream：所有协议都经本地 ProxyRouter 桥，凭据绝不进 mitmdump argv
+    holder_up = {}
+
+    def fake_start_up(up):
+        holder_up["up"] = up
+        return _FakeRouter()
+
+    args, eff, router = worker_mitm.prepare_mitm_args(base, "upstream", "http://up:7890",
+                                                      start_router=fake_start_up)
+    assert args[-2:] == ["--mode", "upstream:http://127.0.0.1:45678"]
+    assert eff == "http://up:7890" and router is not None and holder_up["up"] == "http://up:7890"
+    args2, eff2, router2 = worker_mitm.prepare_mitm_args(
+        base, "upstream", "http://alice:s%40cret@127.0.0.1:7890", start_router=fake_start_up)
+    assert "--upstream-auth" not in args2 and "alice" not in " ".join(args2) and "cret" not in " ".join(args2)
+    assert args2[-2:] == ["--mode", "upstream:http://127.0.0.1:45678"]
+    assert eff2 == "http://alice:s%40cret@127.0.0.1:7890" and router2 is not None
 
     # smart：mitmproxy 指向内置分流器，而不是直达上游
     holder = {}

@@ -35,7 +35,7 @@ def _route_state_path():
     return os.path.join(root, _ROUTE_FILE_NAME)
 
 
-def _write_route_state(mode, upstream, router_port=0, port=0):
+def _write_route_state(mode, upstream, router_port=0, port=0, router_stats=None):
     path = _route_state_path()
     if not path:
         return
@@ -56,6 +56,7 @@ def _write_route_state(mode, upstream, router_port=0, port=0):
             "upstream_hash": up_hash,
             "router_port": int(router_port or 0),
             "port": int(port or 0),
+            "router_stats": dict(router_stats or {}),
             "ts": time.time(),
         }
         tmp = "%s.tmp.%d" % (path, os.getpid())
@@ -98,25 +99,6 @@ def _strip_upstream_mode(args):
     return out
 
 
-def _split_upstream_auth(upstream_url):
-    """mitmproxy 的 upstream 模式地址不接受 user:pass@；拆成无凭据地址与 --upstream-auth 参数。"""
-    raw = str(upstream_url or "").strip()
-    try:
-        from urllib.parse import urlsplit, unquote
-        u = urlsplit(raw)
-        if u.scheme in ("http", "https") and u.hostname:
-            host = "[%s]" % u.hostname if ":" in u.hostname else u.hostname
-            port = u.port or (443 if u.scheme == "https" else 80)
-            base = "%s://%s:%d" % (u.scheme, host, port)
-            auth = ""
-            if u.username is not None:
-                auth = "%s:%s" % (unquote(u.username), unquote(u.password or ""))
-            return base, auth
-    except Exception:
-        pass
-    return raw, ""
-
-
 def _listen_port_from_args(args):
     try:
         for i, tok in enumerate(args):
@@ -132,8 +114,12 @@ def _listen_port_from_args(args):
 def prepare_mitm_args(argv, mode="smart", upstream="", start_router=None):
     """按代理模式准备 mitmdump 参数。
 
-    返回 (args, effective_upstream, router_obj)。router_obj 仅在 smart 且有上游时非 None；
-    调用方必须保持该对象存活到 mitmdump 退出，并在退出时调用 close()。
+    返回 (args, effective_upstream, router_obj)。router_obj 仅在 smart/upstream 且有上游时
+    非 None；调用方必须保持该对象存活到 mitmdump 退出，并在退出时调用 close()。
+
+    A1：upstream 模式所有协议（http/https/socks5/socks5h）都经 ProxyRouter 本地桥，
+    mitmproxy 只看到无凭据的 127.0.0.1 地址；不再使用 --upstream-auth，账号密码不会
+    出现在任何子进程命令行中。不支持的代理协议显式抛 ValueError。
     """
     try:
         from proxy_policy import norm_proxy_mode
@@ -150,20 +136,20 @@ def prepare_mitm_args(argv, mode="smart", upstream="", start_router=None):
     if m == "direct" or not up:
         return args, "", None
     if m == "upstream":
-        scheme = up.split("://", 1)[0].lower() if "://" in up else ""
-        if scheme in ("socks5", "socks5h"):
-            # mitmproxy 原生 upstream 模式不接受 socks5：复用内置分流器（全部走上游、失败不直连）
-            if start_router is None:
-                def start_router(upstream_url):
-                    from proxy_router import start_proxy_router
-                    return start_proxy_router(upstream_url, lambda host: True, fallback_direct=False)
-            router = start_router(up)
-            return args + ["--mode", "upstream:%s" % router.url], up, router
-        base, auth = _split_upstream_auth(up)
-        extra = ["--mode", "upstream:%s" % base]
-        if auth:
-            extra += ["--upstream-auth", auth]
-        return args + extra, up, None
+        # 无论 HTTP 还是 SOCKS，一律经本地分流器（恒走上游、失败不直连、凭据不进 argv）
+        try:
+            import proxy_transport
+            proxy_transport.validated_proxy_url(up)
+        except ValueError as e:
+            raise ValueError("上游代理协议无效：%s" % (e,))
+        if start_router is None:
+            def start_router(upstream_url):
+                from proxy_router import start_proxy_router
+                return start_proxy_router(upstream_url, lambda host: True, fallback_direct=False)
+        router = start_router(up)
+        if router is None:
+            raise ValueError("无法启动本地代理桥")
+        return args + ["--mode", "upstream:%s" % router.url], up, router
     # smart：内部起一个本地分流器，让 mitmproxy 的 upstream 指向它
     if start_router is None:
         from proxy_policy import should_use_upstream
@@ -192,9 +178,16 @@ def main():
     router = None
     try:
         args, effective_upstream, router = prepare_mitm_args(raw_args, mode, upstream)
+        _stats = None
+        if router is not None and hasattr(router, "stats"):
+            try:
+                _stats = router.stats()
+            except Exception:
+                _stats = None
         _write_route_state(mode, effective_upstream,
                            router_port=int(getattr(router, "port", 0) or 0),
-                           port=_listen_port_from_args(args))
+                           port=_listen_port_from_args(args),
+                           router_stats=_stats)
         from mitmproxy.tools.main import mitmdump
         return mitmdump(args)
     except ValueError as e:

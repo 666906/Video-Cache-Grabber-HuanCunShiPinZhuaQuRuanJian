@@ -363,12 +363,9 @@ def _http_get(url, headers=None, proxy="", timeout=20.0, max_bytes=16 * 1024 * 1
         else:
             hdr[str(k)] = str(v)
     p = str(proxy or "").strip()
-    if p:
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": p, "https": p}), _SafeAltRedirectHandler())
-    else:
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), _SafeAltRedirectHandler())
+    # D2：统一出站工厂。HTTP(S)/SOCKS5 均可，空代理显式直连，非法协议抛 ValueError。
+    import proxy_transport
+    opener = proxy_transport.build_opener(p, handlers=[_SafeAltRedirectHandler()])
     req = urllib.request.Request(url, headers=hdr)
     with opener.open(req, timeout=timeout) as r:
         data = r.read(max_bytes + 1)

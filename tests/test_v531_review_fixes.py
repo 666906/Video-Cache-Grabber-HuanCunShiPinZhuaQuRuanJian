@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 """v5.2.9 三次审查修复回归：M1 无扩展名清单、R3 自定义认证头、L1b 录制成品边界。"""
-import base64
 import os
 import sys
 import threading

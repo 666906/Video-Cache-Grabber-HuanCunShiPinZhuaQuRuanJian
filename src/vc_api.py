@@ -14,18 +14,20 @@
   · 默认绑定 127.0.0.1，除非用户显式传 --host 0.0.0.0。
 """
 import hmac
+import ipaddress
 import json
 import os
-import threading
+import socket
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import app_core as core
+import async_tasks
 import format_policy as fmtp
 
 _MAX_BODY = 1024 * 1024
-_DOWNLOAD_SLOTS = threading.Semaphore(2)
+_DOWNLOAD_SLOTS = async_tasks.DOWNLOAD_SLOTS
 
 
 def _sanitize_pp_cfg(pp_cfg):
@@ -46,12 +48,92 @@ def _valid_url(u):
         return False
 
 
-def _safe_cfg(payload):
+def _is_loopback_host(host):
+    h = str(host or "").strip().lower()
+    if h in ("localhost", "::1"):
+        return True
+    if h.startswith("127."):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except Exception:
+        return False
+
+
+def _ip_blocked(ip):
+    return bool(ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
+                or ip.is_reserved or ip.is_unspecified)
+
+
+def _target_url_error(url, allow_private=False):
+    """B1 SSRF 防护：拒绝回环/内网/链路本地/保留地址及常见内网域名。"""
+    try:
+        p = urllib.parse.urlparse(str(url or "").strip())
+    except Exception:
+        return "invalid url"
+    if p.scheme.lower() not in ("http", "https") or not p.netloc:
+        return "invalid url"
+    host = (p.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return "invalid url"
+    if host in ("localhost", "localhost.localdomain") or host.endswith(
+            (".localhost", ".local", ".internal", ".lan", ".home.arpa")):
+        if not allow_private:
+            return "url target is not allowed (local/private host)"
+        return ""
+    if allow_private:
+        return ""
+    try:
+        ip = ipaddress.ip_address(host)
+        if _ip_blocked(ip):
+            return "url target is not allowed (private/loopback address)"
+        return ""
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except Exception:
+        # 离线/无法解析时不能额外阻断正常公网域名；请求阶段仍会失败
+        return ""
+    for info in infos:
+        try:
+            addr = str((info or [None, None, None, None, None])[4][0]).split("%", 1)[0]
+            ip = ipaddress.ip_address(addr)
+            if _ip_blocked(ip):
+                return "url target is not allowed (resolves to private/loopback address)"
+        except Exception:
+            continue
+    return ""
+
+
+def _safe_out_dir_value(payload, cfg, allow_any=False):
+    raw = payload.get("out_dir") if isinstance(payload, dict) else None
+    if not raw:
+        return None
+    requested = os.path.abspath(os.path.expanduser(str(raw)[:1000]))
+    if allow_any:
+        return requested
+    base_raw = str(cfg.get("link_dir") or "").strip() or os.path.join(
+        os.path.expanduser("~"), "Downloads")
+    base = os.path.realpath(os.path.abspath(os.path.expanduser(base_raw)))
+    try:
+        real_req = os.path.realpath(requested)
+        if os.path.commonpath([base, real_req]) != base:
+            raise ValueError("out_dir 必须位于当前链接下载目录内（可在服务端显式允许自定义目录）")
+    except ValueError as e:
+        if "out_dir" in str(e):
+            raise
+        raise ValueError("out_dir 必须位于当前链接下载目录内（可在服务端显式允许自定义目录）")
+    return requested
+
+
+def _safe_cfg(payload, allow_any_out_dir=False):
     cfg = core.load_config()
     if not isinstance(payload, dict):
         payload = {}
-    if payload.get("out_dir"):
-        cfg["link_dir"] = os.path.abspath(os.path.expanduser(str(payload["out_dir"])[:1000]))
+    _od = _safe_out_dir_value(payload, cfg, allow_any=allow_any_out_dir)
+    if _od:
+        cfg["link_dir"] = _od
     if payload.get("quality"):
         cfg["video_quality"] = fmtp.norm_quality(payload.get("quality"))
     if payload.get("codec"):
@@ -154,12 +236,34 @@ class _Handler(BaseHTTPRequestHandler):
         token = getattr(self.server, "vcg_token", "") or ""
         if not token:
             return True
-        h = self.headers.get("X-VCG-Token") or ""
-        if not h:
-            auth = self.headers.get("Authorization") or ""
-            if auth.lower().startswith("bearer "):
-                h = auth[7:].strip()
-        return hmac.compare_digest(str(h), str(token))
+        try:
+            h = self.headers.get("X-VCG-Token") or ""
+            if not h:
+                auth = self.headers.get("Authorization") or ""
+                if auth.lower().startswith("bearer "):
+                    h = auth[7:].strip()
+            # B2：按 UTF-8 字节比较，非 ASCII token/请求头不再触发 TypeError
+            return hmac.compare_digest(str(h).encode("utf-8", "surrogateescape"),
+                                       str(token).encode("utf-8", "surrogateescape"))
+        except Exception:
+            return False
+
+    def _client_is_loopback(self):
+        try:
+            addr = str((self.client_address or [""])[0] or "").split("%", 1)[0]
+            return _is_loopback_host(addr)
+        except Exception:
+            return False
+
+    def _allow_reveal(self, q):
+        try:
+            want = str((q.get("reveal") or ["0"])[0]).strip().lower() in ("1", "true", "yes", "on")
+        except Exception:
+            want = False
+        if not want:
+            return False
+        # 仅本机回环，或已配置访问令牌并携带合法令牌的请求可还原完整 URL/路径
+        return bool(self._client_is_loopback() or getattr(self.server, "vcg_token", ""))
 
     def do_GET(self):
         if not self._authorized():
@@ -169,6 +273,14 @@ class _Handler(BaseHTTPRequestHandler):
             p = urllib.parse.urlparse(self.path)
             path = p.path.rstrip("/") or "/"
             q = urllib.parse.parse_qs(p.query)
+            if path.startswith("/v1/tasks/"):
+                tid = urllib.parse.unquote(path[len("/v1/tasks/"):]).strip("/")
+                task = async_tasks.get_task(tid, reveal=self._allow_reveal(q))
+                if task is None:
+                    self._send(404, {"ok": False, "error": "task not found"})
+                else:
+                    self._send(200, {"ok": True, "task": task})
+                return
             if path in ("/", "/health"):
                 self._send(200, {"ok": True, "name": "Video Cache Grabber API",
                                  "version": core.APP_VERSION})
@@ -230,6 +342,10 @@ class _Handler(BaseHTTPRequestHandler):
                 if not _valid_url(url):
                     self._send(400, {"ok": False, "error": "invalid url"})
                     return
+                _t_err = _target_url_error(url, allow_private=bool(getattr(self.server, "vcg_allow_private", False)))
+                if _t_err:
+                    self._send(403, {"ok": False, "error": _t_err})
+                    return
                 import vc_cli
                 cfg = _safe_cfg({})
                 data, err = vc_cli._probe_url(url, cfg)
@@ -256,7 +372,9 @@ class _Handler(BaseHTTPRequestHandler):
                     limit = 50
                 status = (q.get("status") or [""])[0]
                 import task_store
+                _reveal = self._allow_reveal(q)
                 tasks = task_store.load_tasks(limit=limit, status=status)
+                tasks = [async_tasks.redact_task_record(t, _reveal) for t in tasks]
                 self._send(200, {"ok": True, "data": {"tasks": tasks, "counts": task_store.task_counts(
                     task_store.load_tasks(limit=1000))}})
             else:
@@ -271,9 +389,19 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             p = urllib.parse.urlparse(self.path)
             path = p.path.rstrip("/") or "/"
+            _is_task_cancel = path.startswith("/v1/tasks/") and path.endswith("/cancel")
             if path not in ("/v1/download", "/v1/config", "/v1/accounts", "/v1/schedules", "/v1/queue",
-                            "/v1/queue/pop", "/v1/post-presets"):
+                            "/v1/queue/pop", "/v1/post-presets") and not _is_task_cancel:
                 self._send(404, {"ok": False, "error": "not found"})
+                return
+            if _is_task_cancel:
+                tid = urllib.parse.unquote(path[len("/v1/tasks/"):-len("/cancel")]).strip("/")
+                task = async_tasks.cancel_task(tid)
+                if task is None:
+                    self._send(404, {"ok": False, "error": "task not found"})
+                else:
+                    self._send(200, {"ok": True, "task_id": tid, "status": task.get("status"),
+                                     "task": task})
                 return
             try:
                 length = int(self.headers.get("Content-Length") or "0")
@@ -340,26 +468,29 @@ class _Handler(BaseHTTPRequestHandler):
                            "live_merge_segments", "live_record_chat", "live_replay_fallback",
                            "auto_resume_failed", "auto_resume_max", "active_account_profile"}
                 allowed |= set(pp.CFG_TO_OPTION.keys()) | {"post_remove_source"}
-                cfg = core.load_config()
-                if str(payload.get("post_preset") or "").strip():
-                    _pn = str(payload.get("post_preset")).strip()
-                    out = pp.apply_preset_to_config(cfg, _pn)
-                    if out is None:
-                        self._send(400, {"ok": False, "error": "post preset not found"})
-                        return
-                    cfg = out
-                    cfg["post_preset"] = _pn
-                for k in list(payload.keys()):
-                    if k in allowed and k != "post_preset":
-                        cfg[k] = payload[k]
-                        if k in ("remove_source", "post_remove_source"):
-                            cfg["remove_source"] = payload[k]
-                            cfg["post_remove_source"] = payload[k]
-                errs = core.validate_config(cfg)
-                if errs:
-                    self._send(400, {"ok": False, "error": "; ".join(str(x) for x in errs)[:500]})
+                def _apply_cfg(cfg):
+                    if str(payload.get("post_preset") or "").strip():
+                        _pn = str(payload.get("post_preset")).strip()
+                        out = pp.apply_preset_to_config(cfg, _pn)
+                        if out is None:
+                            raise ValueError("post preset not found")
+                        cfg = out
+                        cfg["post_preset"] = _pn
+                    for k in list(payload.keys()):
+                        if k in allowed and k != "post_preset":
+                            cfg[k] = payload[k]
+                            if k in ("remove_source", "post_remove_source"):
+                                cfg["remove_source"] = payload[k]
+                                cfg["post_remove_source"] = payload[k]
+                    errs = core.validate_config(cfg)
+                    if errs:
+                        raise ValueError("; ".join(str(x) for x in errs)[:500])
+                    return cfg
+                try:
+                    cfg = core.update_config(_apply_cfg)
+                except ValueError as e:
+                    self._send(400, {"ok": False, "error": str(e)[:500]})
                     return
-                core.save_config(cfg)
                 try:
                     core.save_runtime_settings(cfg)
                 except Exception:
@@ -378,28 +509,44 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             if path == "/v1/queue":
                 import automation as auto
-                items, item = auto.queue_add(auto.load_queue(), payload)
+                items, item = auto.queue_add_item(payload)
                 if not item:
                     self._send(400, {"ok": False, "error": "invalid url"})
                     return
-                auto.save_queue(items)
                 self._send(200, {"ok": True, "data": {"item": item, "total": len(items)}})
                 return
             if path == "/v1/queue/pop":
                 import automation as auto
-                items, item = auto.queue_pop_next(auto.load_queue())
-                auto.save_queue(items)
+                items, item = auto.queue_pop_item()
                 self._send(200, {"ok": bool(item), "data": {"item": item, "remaining": len(items)}})
                 return
             if not isinstance(payload, dict) or not _valid_url(payload.get("url")):
                 self._send(400, {"ok": False, "error": "invalid url"})
                 return
+            _t_err = _target_url_error(payload.get("url"),
+                                       allow_private=bool(getattr(self.server, "vcg_allow_private", False)))
+            if _t_err:
+                self._send(403, {"ok": False, "error": _t_err})
+                return
             try:
-                cfg = _safe_cfg(payload)
+                cfg = _safe_cfg(payload, allow_any_out_dir=bool(getattr(self.server, "vcg_allow_any_out_dir", False)))
             except ValueError as e:
                 self._send(400, {"ok": False, "error": str(e)})
                 return
             os.makedirs(cfg["link_dir"], exist_ok=True)
+            _wait_v = payload.get("wait", None)
+            _async = bool(payload.get("async") or payload.get("background"))
+            if _wait_v is not None and (str(_wait_v).strip().lower() in ("0", "false", "no", "off")):
+                _async = True
+            if _async:
+                try:
+                    task = async_tasks.start_download_task(payload["url"], cfg)
+                except RuntimeError as e:
+                    self._send(429, {"ok": False, "error": str(e)[:200]})
+                    return
+                self._send(202, {"ok": True, "async": True, "task_id": task["task_id"],
+                                 "status": task["status"], "task": task})
+                return
             if not _DOWNLOAD_SLOTS.acquire(blocking=False):
                 self._send(429, {"ok": False, "error": "too many concurrent downloads (max 2)"})
                 return
@@ -435,8 +582,14 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def serve(host="127.0.0.1", port=8765, token=""):
-    srv = ThreadingHTTPServer((str(host or "127.0.0.1"), int(port)), _Handler)
-    srv.vcg_token = str(token or "")
+    host_s = str(host or "127.0.0.1").strip() or "127.0.0.1"
+    token_s = str(token or "")
+    # B1：非回环监听必须带访问令牌，否则拒绝启动，避免局域网/公网无鉴权控制本机下载
+    if not _is_loopback_host(host_s) and not token_s.strip():
+        raise ValueError("拒绝在没有访问令牌（--token）的情况下监听非回环地址；"
+                         "请改用 127.0.0.1 或显式设置访问令牌")
+    srv = ThreadingHTTPServer((host_s, int(port)), _Handler)
+    srv.vcg_token = token_s
     srv.daemon_threads = True
     print("Video Cache Grabber API v%s listening on http://%s:%d (token: %s)"
           % (core.APP_VERSION, host, int(port), "ON" if token else "OFF"), flush=True)

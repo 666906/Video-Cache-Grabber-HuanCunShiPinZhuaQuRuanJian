@@ -46,6 +46,16 @@ _MODE_ALIASES = {
     "仅直连": "direct",
 }
 
+# B站页面/接口/官方媒体 CDN 主机（A3 方案 B，刻意保留的设计初衷）：
+# B站媒体与探测通道（browser_worker 媒体直链、capture_addon 探测、NMRE 探流）
+# 在任何代理模式下都直连，避免海外代理节点触发 B站地区风控/403 导致播放与下载失败。
+# 注意：普通“链接下载”（yt-dlp / 用户粘贴链接）仍按 should_use_upstream(media=False)
+# 遵循通用规则（smart 直连、upstream 走上游），不要把它和媒体/探测快速通道混为一谈。
+BILI_DIRECT_HOSTS = (
+    "bilibili.com", "b23.tv", "bilivideo.com", "bilivideo.cn", "hdslb.com",
+    "biliapi.com", "biliapi.net",
+)
+
 # 国内常见视频站/CDN/登录支付相关域名；site_registry 未收录的长尾域名靠这里兜底。
 DOMESTIC_DOMAINS = (
     "bilibili.com", "b23.tv", "bilivideo.com", "bilivideo.cn", "hdslb.com",
@@ -255,12 +265,28 @@ def is_domestic_host(host):
     return _matches_any(h, DOMESTIC_DOMAINS)
 
 
-def should_use_upstream(url=None, mode=DEFAULT_PROXY_MODE, host=None):
+def is_bilibili_host(host_or_url):
+    """判断主机/URL 是否属于 B站页面或官方 CDN（A3 媒体/探测直连例外）。"""
+    s = str(host_or_url or "").strip()
+    if not s:
+        return False
+    if "://" in s:
+        h = _host_from_url(s)
+    else:
+        # 可能是 host、host:port 或带路径的写法
+        h = _host_from_hostport(s.split("/", 1)[0], default_port=443)
+    if not h:
+        return False
+    return _matches_any(h, BILI_DIRECT_HOSTS)
+
+
+def should_use_upstream(url=None, mode=DEFAULT_PROXY_MODE, host=None, media=False):
     """是否应把该请求交给上游代理。
 
     · 本机/局域网/无点主机名：永远 False
     · direct ：False
-    · upstream：True（排除本机/局域网）
+    · 媒体/探测快速通道（media=True）：B站官方域名永远 False（A3 方案 B，见 BILI_DIRECT_HOSTS）
+    · upstream：True（排除本机/局域网；media=False 的普通链接下载保持这一语义）
     · smart  ：已知海外站点或未识别域名 → True；国内站点/CDN → False
     """
     m = norm_proxy_mode(mode)
@@ -271,6 +297,9 @@ def should_use_upstream(url=None, mode=DEFAULT_PROXY_MODE, host=None):
     if not host or is_local_host(host):
         return False
     if m == "direct":
+        return False
+    if media and is_bilibili_host(host):
+        # B站媒体/探测快速通道：任何模式都直连，避免代理节点触发风控（刻意设计）
         return False
     if m == "upstream":
         return True

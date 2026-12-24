@@ -2745,15 +2745,15 @@ def _download_direct_parallel(url, dest, base_h, total, timeout=45, page_url="",
                 h["Range"] = "bytes=%d-%d" % (start, end)
                 h["Accept-Encoding"] = "identity"
                 media_proxy = _proxy_for_media_url(url)
+                import proxy_transport
                 handlers = [
-                    urllib.request.ProxyHandler({"http": media_proxy, "https": media_proxy} if media_proxy else {}),
                     _SafeRedirectHandler(lambda newurl, _pu=page_url, _sid=site_id, _site=site:
                                          _cookie_header_for_url(newurl, page_url=_pu, site_id=_sid, site=_site)),
                     urllib.request.HTTPSHandler(context=_ssl_context()),
                 ]
                 req = urllib.request.Request(url, headers=h)
                 got = 0
-                with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as r:
+                with proxy_transport.build_opener(media_proxy, handlers=handlers).open(req, timeout=timeout) as r:
                     status = getattr(r, "status", 200)
                     if status != 206:
                         raise _ParallelUnavailable("server ignored Range (status %s)" % status)
@@ -2898,15 +2898,15 @@ def _download_direct(url, dest, headers=None, timeout=None, max_bytes=None,
                 h["Range"] = "bytes=%d-" % size
             req = urllib.request.Request(url, headers=h)
             media_proxy = _proxy_for_media_url(url)
+            import proxy_transport
             handlers = [
-                urllib.request.ProxyHandler({"http": media_proxy, "https": media_proxy} if media_proxy else {}),
                 _SafeRedirectHandler(lambda newurl, _pu=page_url, _sid=site_id, _site=site:
                                      _cookie_header_for_url(newurl, page_url=_pu, site_id=_sid, site=_site)),
                 urllib.request.HTTPSHandler(context=_ssl_context()),
             ]
             progressed = False
             try:
-                with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as r:
+                with proxy_transport.build_opener(media_proxy, handlers=handlers).open(req, timeout=timeout) as r:
                     status = getattr(r, "status", 200)
                     _ct_direct = str(r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
                     if _ct_direct in ("text/html", "application/xhtml+xml", "application/json", "text/plain"):
@@ -3137,18 +3137,23 @@ def _mp4_structure_ok(path):
         return False
     return bool(_mv.validate_mp4_file(path))
 
-def _quick_file_ok(path, ext):
-    """直链产物快速校验：体积、文件头魔数、明显错误页（HTML/JSON）与尾部署名检查。"""
+def _quick_file_ok(path, ext, ffmpeg_path=None):
+    """落盘成品校验：容器结构 + 有 ffmpeg/ffprobe 时真实探流解码（E8/H2/H3）。
+
+    - 结构校验要求真实容器表（拒绝空壳 moov、全零 mdat、非 188 对齐 TS 等）；
+    - 只要找到 ffmpeg/ffprobe，就必须通过全文件扫描/真实解码；探流超时、启动失败、
+      非零退出与损坏 stderr 一律拒绝（不再 fail-open），仅在确实没有二进制时退回结构校验；
+    - ffmpeg_path 未传时自动使用随包/系统 ffmpeg 路径 `_ffmpeg_path()`。
+    """
     try:
         sz = os.path.getsize(path)
         # E8：短小但结构完整的成品（如 0.4s MP4 ~2KB、2s TS ~25KB）不能被固定 30KB 门槛误杀；
-        # 是否合法由下方扩展名/魔数/HTML-JSON 校验决定。
+        # 是否合法由下方容器结构/探流决定。
         if sz < 1024:
             return False
         with open(path, "rb") as f:
             head = f.read(512)
             try:
-                tail = b""
                 f.seek(max(0, sz - 1024))
                 tail = f.read(1024)
             except Exception:
@@ -3163,32 +3168,38 @@ def _quick_file_ok(path, ext):
         if b"</html>" in tail_low[-256:]:
             return False
         ext = (ext or os.path.splitext(path)[1]).lower()
-        if ext in (".mp4", ".m4v", ".mov", ".m4a"):
-            # 增强版4：必须解析真实 moov 轨道表与 mdat（拒绝 32B/64B 伪容器与全零 mdat）
-            return bool(_mv and _mv.validate_mp4_file(path))
-        if ext in (".webm", ".mkv"):
-            if _mv is not None:
-                return bool(_mv.validate_other_file(path, "mkv"))
-            return head[:4] == b"\x1aE\xdf\xa3"
-        if ext == ".flv":
-            return bool(_mv and _mv.validate_flv_file(path))
-        if ext == ".ts":
-            return bool(_mv and _mv.validate_ts_file(path))
-        if ext == ".mp3":
-            if _mv is not None:
-                return bool(_mv.validate_other_file(path, "mp3"))
-            return head[:3] == b"ID3" or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)
-        if ext == ".aac":
-            if _mv is not None:
-                return bool(_mv.validate_other_file(path, "aac"))
-            return len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xF0) == 0xF0
-        if ext in (".ogg", ".opus"):
-            if _mv is not None:
-                return bool(_mv.validate_other_file(path, "ogg"))
-            return head[:4] == b"OggS"
         if ext in (".m3u8", ".mpd"):
             return False
-        # 未知扩展名：至少要求文件头不是文本/JSON
+        if _mv is not None:
+            known = (".mp4", ".m4v", ".mov", ".m4a", ".webm", ".mkv", ".flv", ".ts", ".mp3",
+                     ".aac", ".ogg", ".opus", ".wav", ".flac", ".aiff", ".aif", ".avi", ".wmv",
+                     ".asf", ".m2ts", ".mts", ".mpg", ".mpeg")
+            if ext in known:
+                if not _mv.validate_structural(path, expected_kind=ext):
+                    return False
+            elif head_stripped[:1] in (b"<", b"{", b"["):
+                return False
+            ff = ffmpeg_path if ffmpeg_path is not None else (_ffmpeg_path() or "")
+            probe_ff, probe_fp = _mv.find_probe_binary(ff)
+            if probe_ff or probe_fp:
+                # 只要存在探流二进制，就必须明确返回 True；超时/启动失败/损坏返回 False。
+                return _mv.probe_media_with_ffmpeg(path, ff, deep=True) is True
+            return True
+        # _mv 导入失败（裁剪版环境）时保留最低限度魔数与文本页拒绝逻辑
+        if ext in (".mp4", ".m4v", ".mov", ".m4a"):
+            return b"ftyp" in head or head[4:8] in (b"moov", b"mdat", b"wide")
+        if ext in (".webm", ".mkv"):
+            return head[:4] == b"\x1aE\xdf\xa3"
+        if ext == ".flv":
+            return head[:3] == b"FLV"
+        if ext == ".ts":
+            return head[:1] == b"\x47"
+        if ext == ".mp3":
+            return head[:3] == b"ID3" or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)
+        if ext == ".aac":
+            return len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xF0) == 0xF0
+        if ext in (".ogg", ".opus"):
+            return head[:4] == b"OggS"
         if head_stripped[:1] in (b"<", b"{", b"["):
             return False
         return True
@@ -3603,29 +3614,42 @@ def _run_bili_ytdlp(url, title_hint="", site="", referer="", user_agent="", ext_
     return None, err
 
 
-def _proxy_allowed(url):
-    """按显式代理模式判断该 URL 是否应走上游；本机/内网永远直连。"""
+def _proxy_allowed(url, media=False):
+    """按显式代理模式判断该 URL 是否应走上游；本机/内网永远直连。
+
+    D1：代理决策唯一来源是 proxy_policy.should_use_upstream；本函数不再自带域名表。
+    media=True 表示页面探测/媒体快速通道（B站官方域名始终直连，见 proxy_policy 注释）。
+    """
     if not url:
         return PROXY_MODE != "direct"
     if _proxy_policy is not None:
         try:
-            return bool(_proxy_policy.should_use_upstream(url=url, mode=PROXY_MODE))
+            return bool(_proxy_policy.should_use_upstream(
+                url=url, mode=PROXY_MODE, media=bool(media)))
+        except TypeError:
+            # 兼容旧版 proxy_policy（无 media 关键字）
+            try:
+                return bool(_proxy_policy.should_use_upstream(url=url, mode=PROXY_MODE))
+            except Exception:
+                pass
         except Exception:
             pass
     if PROXY_MODE == "direct":
         return False
-    if PROXY_MODE == "upstream":
-        return True
     try:
         h = (urllib.parse.urlparse(str(url or "")).hostname or "").lower()
     except Exception:
         return False
     if not h or h in ("localhost", "::1") or h.startswith("127."):
         return False
-    return not (h.endswith(".cn") or any(h == d or h.endswith("." + d) for d in (
-        "bilibili.com", "bilivideo.com", "hdslb.com", "douyin.com", "iesdouyin.com",
-        "douyinvod.com", "douyincdn.com", "baidu.com", "qq.com", "gtimg.com",
-        "iqiyi.com", "youku.com", "mgtv.com", "weibo.com", "xiaohongshu.com", "kuaishou.com")))
+    if media and h.endswith((".bilibili.com", ".bilivideo.com", ".bilivideo.cn", ".hdslb.com",
+                             ".biliapi.com", ".biliapi.net")) or (media and h in (
+            "bilibili.com", "b23.tv", "bilivideo.com", "bilivideo.cn", "hdslb.com",
+            "biliapi.com", "biliapi.net")):
+        return False
+    if PROXY_MODE == "upstream":
+        return True
+    return not h.endswith(".cn")
 
 
 def _proxy_for_request(url=""):
@@ -3641,12 +3665,14 @@ def _proxy_for_request(url=""):
 
 
 def _proxy_for_media_url(url=""):
-    """直链/流媒体下载的代理策略：B站官方 CDN 一律直连；其余按显式代理模式分流。"""
+    """直链/流媒体下载的代理策略（只调 proxy_policy，不再各自写 B站 if）。
+
+    A3 方案 B：B站官方 CDN 在媒体/探测快速通道始终直连（刻意避免节点风控）；
+    其余主机按显式代理模式分流。普通链接下载（_proxy_for_request / app_core）不受影响。
+    """
     if not UPSTREAM or PROXY_MODE == "direct":
         return ""
-    if _is_bili_host_url(url):
-        return ""
-    if not _proxy_allowed(url):
+    if not _proxy_allowed(url, media=True):
         return ""
     return UPSTREAM
 
@@ -4086,7 +4112,12 @@ def _run_ytdlp(url, title_hint="", site="", referer="", user_agent="", extra_kin
         if ffmpeg:
             a += ["--ffmpeg-location", ffmpeg]
         if use_proxy:
-            a += ["--proxy", use_proxy]
+            try:
+                import proxy_transport
+                _eff_proxy = proxy_transport.subprocess_proxy_url(use_proxy)
+            except ValueError as _pe:
+                return None, "代理配置无效：%s" % (_pe,)
+            a += ["--proxy", _eff_proxy]
         else:
             # 显式空值：忽略 Windows 系统代理/环境代理，确保 B站直连与按策略的直连不被系统代理接管
             a += ["--proxy", ""]
@@ -4256,10 +4287,13 @@ def _decode_http_body(raw, headers=None):
 
 
 def _http_get_text(url, hdr=None, proxy="", timeout=6.0, max_bytes=300000):
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {}),
-        _SafeRedirectHandler(),
-        urllib.request.HTTPSHandler(context=_ssl_context()),
+    import proxy_transport
+    opener = proxy_transport.build_opener(
+        proxy,
+        handlers=[
+            _SafeRedirectHandler(),
+            urllib.request.HTTPSHandler(context=_ssl_context()),
+        ],
     )
     h = hdr or {}
     if _sanitize_active():
@@ -4466,6 +4500,11 @@ def _ytdlp_live_info(job):
     jar = _write_cookie_jar()
     proxy = _proxy_for_request(url)
     if proxy:
+        try:
+            import proxy_transport
+            proxy = proxy_transport.subprocess_proxy_url(proxy)
+        except ValueError:
+            return None
         base_args += ["--proxy", proxy]
     else:
         base_args += ["--proxy", ""]
@@ -4877,9 +4916,13 @@ def _run_live_ffmpeg_once(urls, dest, hdr, max_sec, transcode_audio=False,
     ua = (hdr or {}).get("user_agent") or (hdr or {}).get("User-Agent") or (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
-    use_proxy = str(proxy or "").strip()
-    if not use_proxy.lower().startswith(("http://", "https://")):
-        use_proxy = ""
+    use_proxy = ""
+    if str(proxy or "").strip():
+        try:
+            import proxy_transport
+            use_proxy = proxy_transport.subprocess_proxy_url(proxy)
+        except ValueError as e:
+            return -1, "代理配置无效：%s" % (e,), False
     cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostdin"]
     for u in urls:
         if use_proxy:
@@ -7393,8 +7436,9 @@ def _bili_log_paths():
 
 def _bili_http_json(url, timeout=4.5):
     try:
-        op = urllib.request.build_opener(urllib.request.ProxyHandler({}),
-                                         urllib.request.HTTPSHandler(context=_ssl_context()))
+        import proxy_transport
+        op = proxy_transport.build_opener(
+            "", handlers=[urllib.request.HTTPSHandler(context=_ssl_context())])
         req = urllib.request.Request(url, headers={
             "User-Agent": _BILI_UA, "Referer": "https://www.bilibili.com/", "Accept": "application/json",
             "Accept-Encoding": "gzip, deflate"})

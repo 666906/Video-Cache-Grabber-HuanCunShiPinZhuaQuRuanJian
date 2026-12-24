@@ -16,6 +16,7 @@ import shutil
 import time
 import uuid
 
+from file_lock import FileLock
 from task_store import _default_root as default_root
 
 PRIORITY_HIGH = "high"
@@ -124,11 +125,33 @@ def load_schedules(root=""):
     return out
 
 
-def save_schedules(items, root=""):
+def _save_schedules_unlocked(items, root=""):
     p = schedules_path(root)
     clean = [s for s in (sanitize_schedule(x) for x in items or []) if s]
     _write_json_atomic(p, {"version": 1, "schedules": clean}, indent=2)
     return clean
+
+
+def save_schedules(items, root=""):
+    """跨进程加锁覆盖保存计划表（直接改写整表时使用；RMW 请用 update_schedules/add/delete）。"""
+    with FileLock(schedules_path(root)):
+        return _save_schedules_unlocked(items, root)
+
+
+def update_schedules(mutator, root=""):
+    """原子读改写计划表：mutator(items) -> None 或新 items（或 (items, extra)）。"""
+    with FileLock(schedules_path(root)):
+        items = load_schedules(root)
+        res = mutator(items)
+        extra = None
+        if res is None:
+            new_items = items
+        elif isinstance(res, tuple) and len(res) == 2:
+            new_items, extra = res
+        else:
+            new_items = res
+        clean = _save_schedules_unlocked(new_items, root)
+        return clean, extra
 
 
 def sanitize_schedule(raw):
@@ -185,22 +208,47 @@ def sanitize_schedule(raw):
 
 
 def add_schedule(raw, root=""):
-    items = load_schedules(root)
     s = sanitize_schedule(raw)
     if not s:
         raise ValueError("定时任务格式无效（需要 http(s) 链接与 at 时间）")
-    items = [x for x in items if x["id"] != s["id"]] + [s]
-    save_schedules(items, root)
+    with FileLock(schedules_path(root)):
+        items = load_schedules(root)
+        items = [x for x in items if x["id"] != s["id"]] + [s]
+        _save_schedules_unlocked(items, root)
     return s
 
 
 def delete_schedule(schedule_id, root=""):
-    items = load_schedules(root)
-    kept = [x for x in items if x["id"] != schedule_id]
-    if len(kept) == len(items):
-        return False
-    save_schedules(kept, root)
+    with FileLock(schedules_path(root)):
+        items = load_schedules(root)
+        kept = [x for x in items if x["id"] != schedule_id]
+        if len(kept) == len(items):
+            return False
+        _save_schedules_unlocked(kept, root)
     return True
+
+
+def toggle_schedule(schedule_id, root=""):
+    """原子切换计划启停；返回 (found, enabled)。一次性任务重新启用时清空 last_run。"""
+    with FileLock(schedules_path(root)):
+        items = load_schedules(root)
+        hit, new_on = False, False
+        for s in items:
+            if str(s.get("id") or "") != str(schedule_id or ""):
+                continue
+            hit = True
+            new_on = not bool(s.get("enabled", True))
+            s["enabled"] = new_on
+            if new_on and str(s.get("repeat") or "once").lower() == "once":
+                try:
+                    if float(s.get("last_run") or 0) > 0:
+                        s["last_run"] = 0.0
+                except Exception:
+                    s["last_run"] = 0.0
+            break
+        if hit:
+            _save_schedules_unlocked(items, root)
+    return hit, new_on
 
 
 def parse_at(at, now=None):
@@ -286,21 +334,22 @@ def schedule_due(schedule, now=None):
 
 
 def collect_due_schedules(now=None, root=""):
-    """返回到期的计划并更新 last_run；一次性计划执行后自动禁用。"""
+    """返回到期的计划并更新 last_run；一次性计划执行后自动禁用（全程跨进程加锁）。"""
     now = time.time() if now is None else float(now)
-    items = load_schedules(root)
-    due = []
-    changed = False
-    for s in items:
-        if not schedule_due(s, now):
-            continue
-        s["last_run"] = now
-        if s.get("repeat") == "once":
-            s["enabled"] = False
-        due.append(s)
-        changed = True
-    if changed:
-        save_schedules(items, root)
+    with FileLock(schedules_path(root)):
+        items = load_schedules(root)
+        due = []
+        changed = False
+        for s in items:
+            if not schedule_due(s, now):
+                continue
+            s["last_run"] = now
+            if s.get("repeat") == "once":
+                s["enabled"] = False
+            due.append(s)
+            changed = True
+        if changed:
+            _save_schedules_unlocked(items, root)
     return due
 
 
@@ -564,10 +613,48 @@ def load_queue(root=""):
     return out
 
 
-def save_queue(items, root=""):
+def _save_queue_unlocked(items, root=""):
     p = queue_path(root)
     _write_json_atomic(p, {"version": 1, "items": list(items or [])}, indent=2)
     return list(items or [])
+
+
+def save_queue(items, root=""):
+    with FileLock(queue_path(root)):
+        return _save_queue_unlocked(items, root)
+
+
+def update_queue(mutator, root=""):
+    """原子读改写队列：mutator(items) -> None / 新 items / (新 items, extra)。"""
+    with FileLock(queue_path(root)):
+        items = load_queue(root)
+        res = mutator(list(items))
+        extra = None
+        if res is None:
+            new_items = items
+        elif isinstance(res, tuple) and len(res) == 2:
+            new_items, extra = res
+        else:
+            new_items = res
+        saved = _save_queue_unlocked(new_items, root)
+        return saved, extra
+
+
+def queue_add_item(raw, root="", limit=None):
+    """原子入队（并发 API/MCP/CLI/GUI 不丢更新）；返回 (items, item)。"""
+    def _mut(items):
+        out, item = queue_add(items, raw)
+        if limit:
+            out = out[:int(limit)]
+        return out, item
+    return update_queue(_mut, root=root)
+
+
+def queue_pop_item(root=""):
+    """原子取出队首；返回 (items, item)。"""
+    def _mut(items):
+        return queue_pop_next(items)
+    return update_queue(_mut, root=root)
 
 
 def queue_add(items, raw):

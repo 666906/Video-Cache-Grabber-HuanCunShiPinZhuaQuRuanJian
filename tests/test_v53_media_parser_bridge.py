@@ -367,8 +367,12 @@ def test_direct_download_disk_space_and_proxy_guard(http_srv, tmp_path, monkeypa
     assert ok is False and "磁盘空间不足" in err
     monkeypatch.undo()
     ok, fp, err = mpb.download_media_item(
-        http_srv + "/v.mp4", str(tmp_path), "p", proxy="socks5://127.0.0.1:1080")
+        http_srv + "/v.mp4", str(tmp_path), "p", proxy="socks4://127.0.0.1:1080")
     assert ok is False and "不支持该代理类型" in err
+    # socks5 不再被误拒：经本地桥尝试连接（此端口无 SOCKS 服务，返回 HTTP 502 而非“不支持”）
+    ok2, fp2, err2 = mpb.download_media_item(
+        http_srv + "/v.mp4", str(tmp_path), "p2", proxy="socks5://127.0.0.1:1080")
+    assert ok2 is False and "不支持该代理类型" not in err2
 
 
 def test_download_media_item_hls_uses_nmre(monkeypatch, tmp_path):

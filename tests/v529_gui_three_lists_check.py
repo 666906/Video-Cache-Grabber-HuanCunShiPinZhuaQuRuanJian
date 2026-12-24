@@ -5,7 +5,6 @@ import os
 import shutil
 import sys
 import tempfile
-import threading
 import time
 
 ROOT = tempfile.mkdtemp(prefix="vcg_v529_gui_")
@@ -30,7 +29,6 @@ SRC = os.path.join(os.path.dirname(HERE), "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 import app_core as core  # noqa: E402
