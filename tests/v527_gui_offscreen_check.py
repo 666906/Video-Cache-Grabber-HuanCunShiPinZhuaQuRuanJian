@@ -243,57 +243,75 @@ win.chk_hub_show_log.setChecked(False)
 app.processEvents()
 assert win.hub_log_panel.isHidden()
 
-# ---- 5. 操作：重试（网页/深度任务）、重试（链接任务不留重复行）、恢复暂挂链接、移除历史、清空 ----
-win._auto_save_running = lambda: True
+# ---- 5. 操作：重试（网页/深度任务）、重试（链接任务复用 task_id）、恢复暂挂链接、移除历史、清空 ----
+win._hub_worker_snapshot = lambda: (True, True)
 _cmds = []
+_watched_cmds = []
 _orig_send = task_store.send_command
+_orig_watch_cmd = win._hub_watch_worker_command
 def _fake_send_command(action, task_id="", **kw):
     _cmds.append((action, task_id, kw))
     return "test-cmd-%d" % len(_cmds)
+def _fake_watch_cmd(tid, row, label, action="", timeout=6.0):
+    _watched_cmds.append((tid, action, label))
+    win._hub_set_action_feedback("…%s中" % label, "pending", task={"id": tid}, row=row,
+                                 detail="已发送给后台自动保存任务，等待响应")
 task_store.send_command = _fake_send_command
+win._hub_watch_worker_command = _fake_watch_cmd
 try:
     select_only(item_by_title("深度视频"))
     win.retry_selected_hub_rows()
     app.processEvents()
     assert any(c[0] == "retry" and c[1] == "t-deep" for c in _cmds), _cmds
+    assert ("t-deep", "retry", "重试") in _watched_cmds, _watched_cmds
+    # 自动保存任务必须回到 browser_worker，不进入 GUI 链接队列
+    assert all(it.get("task_id") != "t-deep" for it in list(win._link_queue) + list(win._link_paused.values()))
     deep = {t["id"]: t for t in task_store.load_tasks(limit=0)}["t-deep"]
-    # GUI 不再抢写 worker 状态：点击重试只发命令并标记“已请求重试”，
-    # 真正 failed -> queued 的状态迁移由 worker 在命令 ack 前完成（单写者，避免互写覆盖）。
+    # GUI 不抢写 worker 状态（单写者）：点击重试只发命令并显示行反馈/顶部常驻提示，
+    # 真正 failed -> queued 的状态迁移由 worker 处理命令后完成。
     assert deep["status"] == "failed", deep
-    assert "已请求重试" in (deep.get("detail") or ""), deep
+    _fb = win._hub_action_feedback.get(("task", "t-deep")) or {}
+    assert "重试中" in (_fb.get("text") or ""), _fb
+    assert win.lbl_hub_action_msg.isVisible() and "重试中" in win.lbl_hub_action_msg.text()
 finally:
     task_store.send_command = _orig_send
+    win._hub_watch_worker_command = _orig_watch_cmd
 
-# 重试链接失败任务：旧失败任务被新排队任务接替（测试用假入队，不联网）
+# 重试链接失败任务：复用原 task_id 重新入队（测试用假入队，不联网）
 _enq = []
-_orig_enq = win._enqueue_link_urls
-win._enqueue_link_urls = lambda urls: (_enq.extend(urls), len(urls))[1]
+_req = []
+_orig_enq_jobs = win._enqueue_link_jobs
+def _fake_enqueue_jobs(jobs, **kw):
+    for job in jobs or []:
+        _pair = (job.get("url"), (job.get("task_hint") or {}).get("id"))
+        _enq.append(_pair)
+        _req.append(_pair)
+    return len(jobs or [])
+win._enqueue_link_jobs = _fake_enqueue_jobs
 try:
     select_only(item_by_title("失败链接视频"))
     win.retry_selected_hub_rows()
     app.processEvents()
-    assert _enq == ["https://www.douyin.com/video/999"], _enq
-    assert item_by_title("失败链接视频") is None, "old failed link task should be replaced"
-    assert {t["id"] for t in task_store.load_tasks(limit=0)}.isdisjoint({"t-link-fail"})
+    assert _enq == [("https://www.douyin.com/video/999", "t-link-fail")], _enq
 finally:
-    win._enqueue_link_urls = _orig_enq
+    win._enqueue_link_jobs = _orig_enq_jobs
 
-# 重启后遗留的暂挂/等待链接任务恢复：不在内存时可重新入队并删除旧占位任务
-_req = []
+# 重启后遗留的暂挂/等待链接任务恢复：不在内存时按原 task_id 重新入队
+_enq.clear()
+_req.clear()
 _orig_resume = win._resume_link_task
 _orig_known = win._link_known_urls
 win._resume_link_task = lambda tid: False
 win._link_known_urls = lambda: []
-win._enqueue_link_urls = lambda urls: (_req.extend(urls), len(urls))[1]
+win._enqueue_link_jobs = _fake_enqueue_jobs
 try:
     t_paused = {t["id"]: t for t in task_store.load_tasks(limit=0)}["t-link-paused"]
     assert win._hub_requeue_link_task(t_paused) is True
-    assert _req == ["https://www.douyin.com/video/777"], _req
-    assert "t-link-paused" not in {t["id"] for t in task_store.load_tasks(limit=0)}
+    assert _req == [("https://www.douyin.com/video/777", "t-link-paused")], _req
 finally:
     win._resume_link_task = _orig_resume
     win._link_known_urls = _orig_known
-    win._enqueue_link_urls = _orig_enq
+    win._enqueue_link_jobs = _orig_enq_jobs
 
 # 移除“仅历史失败”的记录：只删历史，不碰文件
 select_only(item_by_title("待移除历史"))

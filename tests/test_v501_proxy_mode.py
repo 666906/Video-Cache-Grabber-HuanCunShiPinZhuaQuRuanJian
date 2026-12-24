@@ -365,7 +365,7 @@ def test_prepare_mitm_args_three_modes():
 # 4. app_core 配置 / 环境 / 状态识别
 # ======================================================================
 def test_v501_defaults_validation_and_env(tmp_path, monkeypatch):
-    assert core.APP_VERSION == "6.0.0"
+    assert core.APP_VERSION == "6.0.1"
     d = core.DEFAULT_CONFIG
     assert d["proxy_mode"] == "smart"
     assert core.validate_config(dict(d)) == []

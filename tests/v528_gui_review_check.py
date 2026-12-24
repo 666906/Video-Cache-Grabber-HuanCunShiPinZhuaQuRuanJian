@@ -320,7 +320,11 @@ win._link_queue.append({"seq": 1, "url": "https://example.com/dup", "task_id": "
                         "site": "example.com", "priority": "normal"})
 _enq_calls = []
 _orig_enq = win._enqueue_link_urls
-win._enqueue_link_urls = lambda urls, **kw: (_enq_calls.extend(urls), len(urls))[1]
+_orig_enq_jobs = win._enqueue_link_jobs
+_orig_pump = win._link_pump
+win._enqueue_link_jobs = lambda jobs, **kw: (_enq_calls.extend(
+    (j.get("url") for j in (jobs or []))), len(jobs or []))[1]
+win._link_pump = lambda: None
 try:
     refresh()
     it_dup = item_by_title("重复链接失败")
@@ -337,12 +341,14 @@ try:
     assert not any("没有可重试" in t for _title, t in _info_calls), _info_calls
 finally:
     win._enqueue_link_urls = _orig_enq
+    win._enqueue_link_jobs = _orig_enq_jobs
+    win._link_pump = _orig_pump
 
 # 直接再测 _enqueue_link_urls 的兜底去重（模拟外部调用）也不应产生第二条同 URL
 _n = win._enqueue_link_urls(["https://example.com/dup"], pump=False)
 assert _n == 0 and len([it for it in win._link_queue if it.get("url") == "https://example.com/dup"]) == 1
 
-# ---------------- F. F5：未开自动保存点重试失败网页任务，只提示开启自动保存，不再弹“没有可重试的记录” ----------------
+# ---------------- F. F5：未开自动保存点重试失败网页任务，明确提示先开启自动保存，不再弹“没有可重试的记录” ----------------
 task_store.update_task("t-deep-off", source="deep", status="failed", title="自动保存关闭重试",
                        url="https://weibo.com/tv/show/off", err="超时", ts=now - 4, updated=now)
 refresh()
@@ -351,17 +357,23 @@ _orig_send = task_store.send_command
 task_store.send_command = lambda action, task_id="", **kw: (_sent_cmds.append((action, task_id)), "cmd-1")[1]
 try:
     win._auto_save_running = lambda: False
+    win._hub_worker_snapshot = lambda: (False, False)
+    _before_q = [it.get("url") for it in (win._link_queue or [])]
     select_only(item_by_title("自动保存关闭重试"))
     _info_calls.clear()
     _set_msg_calls.clear()
     win.retry_selected_hub_rows()
     app.processEvents()
     assert _sent_cmds == [], _sent_cmds
-    assert any("开启自动保存" in t for t, _ok in _set_msg_calls), _set_msg_calls
+    _fb_off = win._hub_action_feedback.get(("task", "t-deep-off")) or {}
+    assert "开启自动保存" in (_fb_off.get("detail") or ""), _fb_off
+    assert "开启自动保存" in (win.lbl_hub_action_msg.text() or ""), win.lbl_hub_action_msg.text()
+    assert _before_q == [it.get("url") for it in (win._link_queue or [])], "自动保存任务不应被送入链接队列"
     assert not any("没有可重试" in t for _title, t in _info_calls), _info_calls
 finally:
     task_store.send_command = _orig_send
     win._auto_save_running = lambda: True
+    win._hub_worker_snapshot = lambda: (True, True)
 
 # ---------------- G. F6：下载记录页有导出按钮，按当前筛选导出 CSV ----------------
 assert isinstance(win.btn_hub_export, QPushButton) and win.btn_hub_export.isEnabled()

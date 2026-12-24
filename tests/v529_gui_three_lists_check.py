@@ -233,8 +233,10 @@ try:
     win._resume_link_task = lambda tid: False
     assert win._hub_requeue_link_task(t_failed) is True
     assert len(win._link_queue) == 1 and win._link_queue[0]["media_item"]["list_key"] == "bgm"
-    assert win._link_queue[0]["task_id"] != "t-media-failed"
-    assert task_store.get_task("t-media-failed") is None
+    # v6.0.x：重试复用原 task_id 重新入队，左侧同一行继续显示，不再先删旧任务再建新行
+    assert win._link_queue[0]["task_id"] == "t-media-failed"
+    _restarted = task_store.get_task("t-media-failed")
+    assert _restarted and _restarted["status"] == "queued", _restarted
 
     # ---- 7. 切换语言重建界面：三列表仍保留条目与数量 ----
     win._link_queue.clear(); win._link_paused.clear(); auto.save_queue([])

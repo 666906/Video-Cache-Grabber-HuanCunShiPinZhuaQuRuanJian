@@ -6,15 +6,15 @@
 
 **抖音、B 站、网页视频、复制出来的链接、直播一个软件全包。面对同类工具，最大优势就一句：抓国外网站的视频更稳——别家漏抓、断流、卡证书，我们照样把完整视频带回来。想存哪个开哪个，新手小白打开就能用。**
 
-**当前版本：v6.0.0 正式版（下载记录页交互与任务执行修复，2026-12-25）**
+**当前版本：v6.0.1 正式版（排队任务控制闭环修复，2026-12-25）**
 
-[![Version](https://img.shields.io/badge/version-v6.0.0-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
+[![Version](https://img.shields.io/badge/version-v6.0.1-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
 [![Release](https://img.shields.io/badge/release-%E6%AD%A3%E5%BC%8F%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
-[![Tests](https://img.shields.io/badge/tests-Windows%201411%20passed%20%2F%20Linux%201401%20passed-success)](tests/)
+[![Tests](https://img.shields.io/badge/tests-Linux%201429%20passed%20%2F%2012%20skipped-success)](tests/)
 [![License](https://img.shields.io/badge/license-Non--Commercial-red)](LICENSE)
 
-**[⬇ 立即下载 v6.0.0 正式版便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
+**[⬇ 立即下载 v6.0.1 正式版便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
 
 > **你负责看视频，剩下的交给它。** 不用学，不用配，不用折腾。
 >
@@ -42,7 +42,7 @@
 - **中文、空格路径真能跑**：签名器依赖在中文便携目录下自动切到纯英文临时缓存加载，不再 V8 崩溃；短小但合法的 MP4 / TS / FLV 成品也不再被体积门槛误拒。
 - **视频 / 音频 / 背景音乐 / 图片分开下**：粘贴链接点「解析媒体列表」，视频、音频、背景音乐、图片各自成列，想下哪个下哪个；短视频没有独立音轨时，「视频原声」自动从视频里抽出完整人声，绝不用背景音乐冒充；图文帖默认下载全部图片，不再只下配乐；同页条目可分别排队、暂停、取消，重启不丢。
 - **YouTube 等站点更稳**：便携包自带 QuickJS-ng、yt-dlp-ejs 与 curl-cffi，自动处理 JS 挑战与浏览器 TLS 指纹。
-- **真测过再发**：Windows 实机全量 **1411 项通过、2 项按环境跳过、342 项子测试通过**（0 失败），Linux **1401 项通过、12 项按平台跳过、342 项子测试通过**；9 套离屏 GUI 虚拟桌面检查在 Linux 与 Windows 均全量通过；独立「卸载软件.exe」交互确认框与静默端到端实测通过（自动点掉根证书确认框、按指纹精确删净测试证书且 4 个现有 mitmproxy 证书零误删、停止目录内进程、恢复联网、删除软件目录、保留数据目录、临时副本自清理）；真实 Windows 便携包端到端实测覆盖真实 ffmpeg 资产的有效 MP4、全零/中段损坏 mdat、伪 HLS/DASH 拒绝、Set-Cookie HLS、跨端口 Cookie 隔离、慢速 chunked 清单、一次性签名直链与清单、中文路径签名器；便携 exe `--smoke`、真实窗口启动/正常退出也重新实测通过。
+- **真测过再发**：Linux 全量 **1429 项通过、12 项按平台跳过、342 项子测试通过**（0 失败），9 套离屏 GUI 虚拟桌面检查全量通过；Windows 实机运行与便携 exe 复测需用户在本机确认（v6.0.0 Windows 基线为 1411 项通过、2 项跳过）；独立「卸载软件.exe」交互确认框与静默端到端实测通过（自动点掉根证书确认框、按指纹精确删净测试证书且 4 个现有 mitmproxy 证书零误删、停止目录内进程、恢复联网、删除软件目录、保留数据目录、临时副本自清理）；真实 Windows 便携包端到端实测覆盖真实 ffmpeg 资产的有效 MP4、全零/中段损坏 mdat、伪 HLS/DASH 拒绝、Set-Cookie HLS、跨端口 Cookie 隔离、慢速 chunked 清单、一次性签名直链与清单、中文路径签名器；便携 exe `--smoke`、真实窗口启动/正常退出也重新实测通过。
 
 ## 三步上手
 
@@ -55,7 +55,17 @@
 ## 中文文档
 
 <details>
-<summary><b>更新日志（v5.2.9 增强版及历史版本）</b></summary>
+<summary><b>更新日志（v6.0.1 正式版及历史版本）</b></summary>
+
+### v6.0.1 正式版（排队任务控制闭环修复，2026-12-25）
+
+> 撤回 v6.0.0 把自动保存/深度嗅探任务误送进 GUI 链接队列的做法，回归 `browser_worker` 单写者执行；下载记录页的暂挂、取消、重试、开始所选、全局保存队列暂停、后台保存进程失联恢复与旧版跨队列残留迁移全部闭环，既有界面布局与功能不变。
+
+- **正确执行链路**：自动保存/深度嗅探/客户端/直播任务的重试、继续、开始所选回到 `browser_worker`，保留原保存目录、浏览器请求头、缓存清单、清晰度与命名模板；链接任务仍走链接队列；按实际队列归属判定任务来源，不误伤旧任务。
+- **有反馈、有结果**：排队/等待/暂挂任务立即落盘；活动任务取消由 worker 用旧 run_id 终止后再落 `cancelled`；行内状态与顶部常驻提示条同时显示“重试中/取消中/已暂挂/已取消/失败原因”，等待后台确认不再静默。
+- **暂停保存队列不绕过**：链接队列泵、严格预检、暂挂、重试与下载完成路径统一尊重全局暂停；点“继续保存队列”立即按原顺序恢复，worker 同样保留任务为 queued 等待继续。
+- **失联与旧数据自愈**：运行期 `browser_worker` 连续缺失 2 秒自动受控重启一次并补发在途操作；恢复失败不无限拉起并把孤儿任务转为可重试失败态；启动时迁移/清理 v6.0.0 误写入 `link_queue.json` 的自动保存任务，未完成转失败提示正确重试，已结束任务不复活。
+- **验证**：新增 14 项排队控制回归并更新离屏 GUI 断言；Linux 全量 **1429 passed, 12 skipped, 342 subtests passed**，9 套离屏 GUI 全部通过，`compileall` / `pyflakes` 零告警。当前为 Linux 环境，未做 Windows 实机复测。
 
 ### v5.2.9 增强版 修订 10（五审问题闭环修复，2026-12-24）
 
@@ -735,7 +745,15 @@ One app for Douyin, Bilibili, Edge/Chrome web videos, video links, and live stre
 
 **You watch. It saves.**
 
-**Current official release: v5.2.8 (2026-12-23)** — [Portable ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.8/Video-Cache-Grabber-v5.2.8-Portable.zip) · [Source ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.8/video-cache-grabber-v5.2.8-source.zip)
+**Current official release: v6.0.1 (2026-12-25)** — [Portable ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest) · [Source ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
+
+### What's New in v6.0.1 Official (queue control fixes)
+
+- Auto-save/deep-sniff/client/live retries, resume and "Start selected" go back to `browser_worker` (preserving save folder, browser headers, cached manifests, quality and naming rules); link tasks stay in the GUI link queue.
+- Pause/cancel/resume/retry now persist immediately with visible row feedback and a persistent banner; active cancels use the worker's old `run_id` before marking cancelled; global "Pause queue" blocks every link-queue path and resumes immediately in order.
+- A missing background worker is detected within 2 seconds, restarted once under control, and pending actions replay automatically; if recovery fails, orphaned queued/downloading/recording tasks become retryable failures instead of hanging forever.
+- Startup migration clears v6.0.0 auto-save jobs wrongly persisted into `link_queue.json`: unfinished ones fail loudly for retry with full context, finished ones never restart.
+- Linux full pytest: 1429 passed, 12 skipped, 342 subtests; all 9 offscreen GUI checks passed; compileall/pyflakes clean. Windows native re-check is still required in this environment.
 
 <details>
 <summary><b>Changelog (v5.2.8 official and earlier)</b></summary>

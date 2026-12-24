@@ -1491,6 +1491,60 @@ def _keys_for_task(task_id):
     return keys
 
 
+def _scan_job_spec_on_disk(task_id):
+    """按 task_id 从持久化任务定义里找回完整 job（保留 headers / cached_m3u8 等）。
+
+    优先读尚未完成的 retry job 日志，再回退到 browser_jobs.jsonl 的最后一条匹配行。
+    仅用于内存 _JOB_SPECS 尚未加载（worker 刚启动/队列暂停/定义被挤掉）时兜底。
+    """
+    tid = str(task_id or "").strip()
+    if not tid:
+        return None, None
+    try:
+        with _RETRY_LOCK:
+            rd = _load_retry_jobs_locked()
+        for k, ent in reversed(list(rd.items())):
+            if str((ent or {}).get("task_id") or "").strip() != tid:
+                continue
+            jb = (ent or {}).get("job")
+            if isinstance(jb, dict):
+                jb = dict(jb)
+                jb.setdefault("task_id", tid)
+                return str(jb.get("key") or k), jb
+    except Exception:
+        pass
+    found_key = None
+    found_job = None
+    try:
+        with open(JOBS, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                jtid = str(obj.get("task_id") or "").strip()
+                jkey = str(obj.get("key") or "").strip()
+                if jtid == tid or (not jtid and jkey == tid):
+                    found_key = jkey or tid
+                    found_job = obj
+    except Exception:
+        pass
+    if isinstance(found_job, dict):
+        return found_key, dict(found_job)
+    return None, None
+
+
+def _command_key_suffix(cmd, task_id, now):
+    cmd_id = str((cmd or {}).get("id") or "").strip()
+    return (re.sub(r"[^A-Za-z0-9]", "", cmd_id)[-32:]
+            or hashlib.sha1(("%s|%s|%d" % (task_id, cmd_id, int(now * 1000))).encode("utf-8")).hexdigest()[:16])
+
+
 def _handle_control_command(cmd, state, processed):
     if not isinstance(cmd, dict):
         return
@@ -1521,8 +1575,16 @@ def _handle_control_command(cmd, state, processed):
                 if ev is None:
                     ev = threading.Event()
                     _JOB_CANCEL[jk] = ev
-                if cur_rid:
-                    _JOB_CANCEL_RID[jk] = cur_rid
+                cancel_rid = cur_rid
+                if cur_status == "cancelled" and cur_rid:
+                    # 排队态取消：GUI 已先把任务库置为 cancelled 并 bump_run 到新 rid，防止迟到派发；
+                    # 但主线程可能在命令到达前刚取走旧 job（仍持旧 rid）。取消标记必须对准 worker
+                    # 内存里的旧 run，否则旧线程的 _is_cancel_requested() 会因 rid 不匹配继续跑。
+                    cancel_rid = str(_RUN_ID_BY_JOBKEY.get(jk) or "")
+                    if not cancel_rid:
+                        cancel_rid = str((_JOB_SPECS.get(jk) or {}).get("run_id") or "")
+                if cancel_rid:
+                    _JOB_CANCEL_RID[jk] = cancel_rid
                 else:
                     _JOB_CANCEL_RID.pop(jk, None)
                 ev.set()
@@ -1597,14 +1659,16 @@ def _handle_control_command(cmd, state, processed):
             if src_key is not None:
                 src_job = dict(_JOB_SPECS.get(src_key) or {})
         if not src_job or not src_key:
+            src_key, src_job = _scan_job_spec_on_disk(task_id)
+        if not src_job or not src_key:
             if _task_store is not None:
+                # 终态（尤其 cancelled）不能普通改回 failed；只写错误说明，GUI 轮询能立刻识别并提示
                 _task_store.update_task(
-                    task_id, status="failed", updated=now,
-                    err="原任务定义已丢失，无法自动重试（可重新播放该页面或粘贴链接下载）")
+                    task_id, updated=now,
+                    err="原任务定义已丢失，无法自动重试（可重新播放该页面或粘贴链接下载）",
+                    detail="原任务定义已丢失，无法自动重试（可重新播放该页面或粘贴链接下载）")
             return
-        cmd_id = str(cmd.get("id") or "").strip()
-        cmd_suffix = re.sub(r"[^A-Za-z0-9]", "", cmd_id)[-32:] or hashlib.sha1(
-            ("%s|%s|%d" % (task_id, cmd_id, int(now * 1000))).encode("utf-8")).hexdigest()[:16]
+        cmd_suffix = _command_key_suffix(cmd, task_id, now)
         new_key = "%s_r%s" % (src_key[:48], cmd_suffix)
         new_rid = _new_run_id()
         with _CTL_LOCK:
@@ -1679,15 +1743,51 @@ def _handle_control_command(cmd, state, processed):
                 _JOB_CANCEL.pop(use_key, None)
                 _JOB_CANCEL_RID.pop(use_key, None)
         rid = cur_rid or _run_id_for_job(use_key, task_id)
+        if job is None:
+            # worker 刚启动/队列暂停时内存 _JOB_SPECS 可能还没扫描到磁盘里的旧 job：
+            # 先按 task_id 从持久化定义恢复完整上下文，再按新 key 入队（保留 headers/cached_m3u8）。
+            _dk, _dj = _scan_job_spec_on_disk(task_id)
+            if _dj is not None and _dk:
+                _suf = _command_key_suffix(cmd, task_id, now)
+                use_key = "%s_s%s" % (_dk[:48], _suf)
+                job = dict(_dj)
+                job["key"] = use_key
+                job["ts"] = now
+                job["task_id"] = task_id
+                job.pop("manual_hold", None)
+                job.pop("_live_classified", None)
+                if not rid:
+                    rid = _new_run_id()
+                job["run_id"] = rid
+                with _CTL_LOCK:
+                    _JOB_SPECS[use_key] = dict(job)
+                    _TASK_ID_BY_JOBKEY[use_key] = task_id
+                    _RUN_ID_BY_JOBKEY[use_key] = rid
+                    _PAUSED_TASKS.discard(use_key)
+                    _PAUSED_RUN_BY_KEY.pop(use_key, None)
+                    _JOB_CANCEL.pop(use_key, None)
+                    _JOB_CANCEL_RID.pop(use_key, None)
+        if not rid:
+            rid = _new_run_id()
         if job is not None:
             job["task_id"] = task_id
             job["run_id"] = rid
         if job is None:
-            # 任务尚未被 worker 读取（极短窗口）：放行 manual 标记，等主循环读到时直接排队
-            with _CTL_LOCK:
-                _APPROVED_KEYS.add(task_id)
+            # 磁盘上也找不到原任务定义时不能假装排队成功：转为可重试的失败态，
+            # 否则 DB 会停在 queued、主队列却没有对应 job，形成永远不动的僵尸任务。
+            msg = "原任务定义已丢失，无法开始（可重新播放该页面或粘贴链接下载）"
             if _task_store is not None:
-                _task_store.update_task(task_id, status="queued", updated=now, err="", why="", run_id=rid)
+                _ok_missing = _task_store.update_task(
+                    task_id, status="failed", updated=now, err=msg, why="原任务定义已丢失",
+                    detail=msg, finished=now, run_id=rid)
+                if not _ok_missing:
+                    try:
+                        _latest = _task_store.get_task(task_id) or {}
+                    except Exception:
+                        _latest = {}
+                    if str(_latest.get("status") or "") in ("queued", "downloading", "recording", "saved"):
+                        return
+                    raise RuntimeError("start missing job update rejected: %s" % (_task_store.get_last_reject() or ""))
             return
         ok = True
         if _task_store is not None:
@@ -1819,6 +1919,31 @@ def _handle_control_command(cmd, state, processed):
                     jobs_to_run.append((jk, dict(job)))
                 elif jk in _HELD_JOBS:
                     still_held = True
+        if not jobs_to_run and not still_held:
+            # 暂停发生在 worker 尚未把该 job 读入内存（或进程重启后 _DEFERRED_JOBS 丢失）时，
+            # 仅把任务库改成 queued 不会真的继续下载；按 task_id 找回完整定义再重新入队。
+            _dk, _dj = _scan_job_spec_on_disk(task_id)
+            if _dj is not None and _dk:
+                if not rid:
+                    rid = _new_run_id()
+                _suf = _command_key_suffix(cmd, task_id, now)
+                _rk = "%s_r%s" % (_dk[:48], _suf)
+                _rjob = dict(_dj)
+                _rjob["key"] = _rk
+                _rjob["ts"] = now
+                _rjob["task_id"] = task_id
+                _rjob["run_id"] = rid
+                _rjob.pop("manual_hold", None)
+                _rjob.pop("_live_classified", None)
+                with _CTL_LOCK:
+                    _JOB_SPECS[_rk] = dict(_rjob)
+                    _TASK_ID_BY_JOBKEY[_rk] = task_id
+                    _RUN_ID_BY_JOBKEY[_rk] = rid
+                    _PAUSED_TASKS.discard(_rk)
+                    _PAUSED_RUN_BY_KEY.pop(_rk, None)
+                    _JOB_CANCEL.pop(_rk, None)
+                    _JOB_CANCEL_RID.pop(_rk, None)
+                jobs_to_run.append((_rk, _rjob))
         _resume_failed = False
         for jk, job in jobs_to_run:
             job["task_id"] = task_id
@@ -1837,8 +1962,13 @@ def _handle_control_command(cmd, state, processed):
             if not _task_store.update_task(task_id, status="waiting", updated=now, run_id=rid):
                 raise RuntimeError("resume waiting task update rejected: %s" % (_task_store.get_last_reject() or ""))
         elif not jobs_to_run and _task_store is not None:
-            if not _task_store.update_task(task_id, status="queued", updated=now, detail="", run_id=rid):
-                raise RuntimeError("resume queued task update rejected: %s" % (_task_store.get_last_reject() or ""))
+            # 没有任何可恢复的 job 定义（_DEFERRED_JOBS/_HELD_JOBS/JOBS 磁盘日志都没有）：
+            # 不能把任务改成 queued 后什么都不跑；转 failed 并说明原因，让用户可重试/移除。
+            msg = "原任务定义已丢失，无法继续（可重新播放该页面或粘贴链接下载）"
+            if not _task_store.update_task(
+                    task_id, status="failed", updated=now, err=msg, why="原任务定义已丢失",
+                    detail=msg, finished=now, run_id=rid):
+                raise RuntimeError("resume missing job update rejected: %s" % (_task_store.get_last_reject() or ""))
 
 def _drain_collided_jobs(state, processed):
     """把同 key 暂存的新 run 任务在旧直播探测/录制释放后重新派发（主循环每轮调用）。"""

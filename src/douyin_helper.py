@@ -418,6 +418,21 @@ class DiagDialog(QDialog):
 # ======================================================================
 # 主窗口
 # ======================================================================
+def _kick_link_pump(win):
+    """安全推动队列：完整窗口走带暂停/忙碌检查的入口，测试桩只提供 _link_pump 时回退。"""
+    try:
+        fn = getattr(win, "_link_pump_if_ready", None)
+        if callable(fn):
+            return bool(fn())
+        fn = getattr(win, "_link_pump", None)
+        if callable(fn):
+            fn()
+            return True
+    except Exception:
+        pass
+    return False
+
+
 class MainWindow(QMainWindow):
     def __init__(self, smoke=False):
         super().__init__()
@@ -478,6 +493,13 @@ class MainWindow(QMainWindow):
         self._thumb_request_path = ""
         self._notify_pos = core.autolog_size()
         self._notify_recent = {}
+        # 下载记录页任务控制状态：worker 命令等待/自动恢复与健康对账（防重复重启）
+        self._hub_worker_pending = {}
+        self._hub_worker_actions_after_recover = []
+        self._worker_missing_since = 0.0
+        self._worker_recover_last = 0.0
+        self._worker_recover_inflight = False
+        self._worker_recover_notice = False
         self._tray = None
         self._tray_menu = None
         self.msg_default = T(
@@ -1542,7 +1564,7 @@ class MainWindow(QMainWindow):
             self.set_msg(T("▶ 已继续保存队列：排队中的任务会按原顺序继续保存。",
                            "▶ Save queue resumed: queued tasks continue in order."), ok=True)
             # 点击“继续保存队列”后立即启动下一个排队任务，不再等 15 秒定时器
-            self._link_pump_if_ready()
+            _kick_link_pump(self)
         try:
             if hasattr(self, "tree_hub"):
                 self.refresh_downloads(force=True)
@@ -2334,6 +2356,69 @@ class MainWindow(QMainWindow):
                                 job["media_item"] = mi
                             pending.append(job)
                             prio[key] = "normal"
+            # v6.0.0 曾把自动保存/深度嗅探重试误塞进持久化链接队列（只记录 URL，没有 headers/save_dir）。
+            # 升级恢复时若同一 URL 没有真实链接任务、却有没跑完的 worker 任务，则不要按链接目录
+            # 重新下载；把该 worker 任务落为失败并提示重试，重试会回到 worker 保留完整上下文。
+            legacy_skip_keys = set()
+            legacy_stale_keys = set()
+            if pending and _task_store is not None and self._task_store_enabled():
+                try:
+                    _all_ts = _task_store.load_tasks(limit=0)
+                except Exception:
+                    _all_ts = []
+                link_keys_any = set()
+                worker_by_key = {}
+                worker_terminal_by_key = {}
+                for _t in _all_ts or []:
+                    _u = str((_t or {}).get("url") or "").strip()
+                    if not _u:
+                        continue
+                    _k = self._link_queue_key(_u, self._link_task_media_item(_t))
+                    if not _k:
+                        continue
+                    _src = str((_t or {}).get("source") or "").strip().lower()
+                    if _src == "link":
+                        link_keys_any.add(_k)
+                    elif MainWindow._task_queue_backend(self, _t) == "worker":
+                        _st_t = str((_t or {}).get("status") or "").strip().lower()
+                        if _st_t in ("waiting", "queued", "paused", "downloading", "recording"):
+                            worker_by_key.setdefault(_k, _t)
+                        elif _st_t in ("saved", "failed", "cancelled", "skipped"):
+                            # v6.0.0 把自动保存任务误加入链接队列后：取消/失败/跳过/已完成只会留任务库结果，
+                            # 旧 link_queue.json 却可能还留着排队项；升级后绝不能把已结束任务重新下载。
+                            worker_terminal_by_key.setdefault(_k, _t)
+                for _pj in list(pending):
+                    _pk = self._link_queue_key(_pj)
+                    if not _pk or _pk in link_keys_any:
+                        continue
+                    if _pk in worker_by_key:
+                        legacy_skip_keys.add(_pk)
+                    elif _pk in worker_terminal_by_key:
+                        legacy_stale_keys.add(_pk)
+                legacy_all_keys = legacy_skip_keys | legacy_stale_keys
+                if legacy_all_keys:
+                    pending = [j for j in pending if self._link_queue_key(j) not in legacy_all_keys]
+                    prio = {k: pr for k, pr in prio.items() if k not in legacy_all_keys}
+                    hints = {k: v for k, v in hints.items() if k not in legacy_all_keys}
+                    for _k in legacy_skip_keys:
+                        _wt = worker_by_key.get(_k) or {}
+                        _wtid = str(_wt.get("id") or "")
+                        if not _wtid or _wtid in paused_keys:
+                            continue
+                        _wst = str(_wt.get("status") or "").strip().lower()
+                        if _wst in ("saved", "cancelled", "failed", "skipped"):
+                            continue
+                        self._task_upsert_safe(
+                            _wtid, status="failed",
+                            err="旧版本把自动保存重试误加入链接队列；未按错误目录下载，请重新重试（会保留原保存目录与请求上下文）",
+                            why="旧版本跨队列任务已迁移",
+                            detail="旧版本跨队列任务已跳过，请重新重试",
+                            finished=now, updated=now, run_id=_wt.get("run_id") or "")
+                    try:
+                        auto.update_queue(lambda items: [it for it in items
+                                                         if self._link_queue_key(it) not in legacy_all_keys])
+                    except Exception:
+                        pass
             # DB 明确为 paused 的链接不再从旧持久化队列复活成 queued（老版本暂停时没清 link_queue.json）
             if paused_keys:
                 pending = [j for j in pending if self._link_queue_key(j) not in paused_keys]
@@ -2599,7 +2684,7 @@ class MainWindow(QMainWindow):
         if pending_urls:
             try:
                 # 全局保存队列暂停时不绕过暂停开关，等用户点“继续保存队列”再启动
-                self._link_pump_if_ready()
+                _kick_link_pump(self)
             except Exception:
                 pass
         msg = MainWindow._sched_status_text(self, len(due), rejected)
@@ -3016,10 +3101,6 @@ class MainWindow(QMainWindow):
                 fields = dict(status="queued", progress=0, bytes=0, updated=now, detail=_detail)
                 if _retry_restart:
                     fields.update(err="", why="", restart=True)
-                elif raw.get("takeover"):
-                    # 等待/排队/暂挂任务改由 GUI 链接队列立刻执行：显式接管并换新 run_id，
-                    # 作废旧 worker 线程之后的迟到回调，避免同任务重复写状态。
-                    fields["takeover"] = True
             else:
                 _base_t = str(raw.get("title") or "").strip()
                 if mi:
@@ -3058,7 +3139,7 @@ class MainWindow(QMainWindow):
                         item["run_id"] = rid
                 except Exception:
                     pass
-            if _task_store is not None and (_retry_restart or raw.get("takeover") or not rid):
+            if _task_store is not None and (_retry_restart or not rid):
                 try:
                     _fresh = _task_store.get_task(tid) or {}
                     if _fresh.get("run_id"):
@@ -3083,7 +3164,7 @@ class MainWindow(QMainWindow):
             self._sync_persist_queue()
             self._update_link_queue_ui()
             if pump:
-                self._link_pump()
+                _kick_link_pump(self)
         return added
 
     def _link_precheck_worker(self, item):
@@ -3176,6 +3257,10 @@ class MainWindow(QMainWindow):
 
     def _link_pump(self):
         if getattr(self, "_closing", False) or getattr(self, "dl_running", False):
+            self._update_link_queue_ui()
+            return
+        if core.queue_paused():
+            # 全局“暂停保存队列”统一闸门：任何调用路径（重试/暂挂/继续/预检/入队）都不能绕过
             self._update_link_queue_ui()
             return
         q = getattr(self, "_link_queue", None)
@@ -3498,7 +3583,11 @@ class MainWindow(QMainWindow):
         self.btn_hub_pause = self._btn(T("暂挂", "Pause"), self.pause_selected_tasks, kind="outline")
         self.btn_hub_resume = self._btn(T("继续", "Resume"), self.resume_selected_tasks, kind="outline")
         self.btn_hub_start = self._btn(T("开始所选", "Start selected"), self.start_selected_tasks, kind="outline")
+        self.btn_hub_start.setToolTip(T("开始等待中的任务，或重新开始已取消/失败/跳过的任务",
+                                        "Start waiting tasks, or restart cancelled/failed/skipped tasks"))
         self.btn_hub_remove = self._btn(T("移除", "Remove"), self.remove_selected_hub_rows, kind="outline")
+        self.btn_hub_remove.setToolTip(T("移除所选任务或历史记录（只删记录，不删除视频文件）",
+                                         "Remove selected task/history records (records only; video files are kept)"))
         for b in (self.btn_hub_retry, self.btn_hub_cancel, self.btn_hub_pause,
                   self.btn_hub_resume, self.btn_hub_start, self.btn_hub_remove):
             act.addWidget(b)
@@ -3512,6 +3601,13 @@ class MainWindow(QMainWindow):
         self.btn_hub_clear = self._btn(T("清空记录", "Clear records"), self.clear_hub_records, kind="outline")
         act.addWidget(self.btn_hub_clear)
         lay.addLayout(act)
+
+        # 常驻操作反馈条：行内 5 秒反馈消失后，上次任务操作结果/失败原因仍可见
+        self.lbl_hub_action_msg = QLabel("")
+        self.lbl_hub_action_msg.setObjectName("hint")
+        self.lbl_hub_action_msg.setWordWrap(True)
+        self.lbl_hub_action_msg.setVisible(False)
+        lay.addWidget(self.lbl_hub_action_msg)
 
         # ---- 统一列表 + 详情预览 ----
         split = QSplitter(Qt.Horizontal)
@@ -3844,6 +3940,21 @@ class MainWindow(QMainWindow):
                 out.append(k)
         return out
 
+    def _hub_set_action_banner(self, text, group="pending"):
+        """下载记录页常驻操作结果/错误提示（不随 5 秒行反馈一起消失）。"""
+        lbl = getattr(self, "lbl_hub_action_msg", None)
+        if lbl is None:
+            return
+        txt = str(text or "").strip()
+        color = {"success": "#00a870", "failed": "#dc2626", "pending": "#b45309",
+                 "cancelled": "#4b5563"}.get(str(group or ""), "#4b5563")
+        try:
+            lbl.setText(txt)
+            lbl.setStyleSheet("color:%s; font-weight:600;" % color)
+            lbl.setVisible(bool(txt))
+        except Exception:
+            pass
+
     def _hub_set_action_feedback(self, text, group, task=None, row=None, url="",
                                  detail="", ttl=None):
         """在左侧列表行显示短暂的操作反馈（成功绿/失败红/处理中橙），而不是只改右侧详情。"""
@@ -3865,6 +3976,10 @@ class MainWindow(QMainWindow):
                 return False
             for k in keys:
                 self._hub_action_feedback[k] = entry
+            _banner = entry["text"]
+            if entry["detail"]:
+                _banner = "%s · %s" % (_banner, entry["detail"])
+            self._hub_set_action_banner(_banner[:600], entry["group"])
             QTimer.singleShot(int(ttl * 1000) + 120, self._hub_feedback_expire)
             return True
         except Exception:
@@ -4175,6 +4290,85 @@ class MainWindow(QMainWindow):
             return True
         return False
 
+    def _link_task_state(self, tid):
+        """按任务 ID 定位链接队列归属（活动/排队/暂挂）；比 source 字段更可靠。"""
+        tid = str(tid or "").strip()
+        if not tid:
+            return "", None
+        act = getattr(self, "_link_active", None) or {}
+        if str(act.get("task_id") or "") == tid:
+            return "active", act
+        for it in list(getattr(self, "_link_queue", []) or []):
+            if str((it or {}).get("task_id") or "") == tid:
+                return "queued", it
+        pit = (getattr(self, "_link_paused", {}) or {}).get(tid)
+        if pit is not None:
+            return "paused", pit
+        return "", None
+
+    def _task_queue_backend(self, task):
+        """统一判定任务由哪条队列负责：优先看实际所在队列，再看 source/kind。
+
+        兼容只绑定少量方法的轻量测试桩：没有 _link_task_state 时直接检查队列属性。
+        """
+        task = task if isinstance(task, dict) else {}
+        tid = str(task.get("id") or "").strip()
+        _state = ""
+        fn = getattr(self, "_link_task_state", None)
+        if callable(fn) and tid:
+            try:
+                _state, _ = fn(tid)
+            except Exception:
+                _state = ""
+        elif tid:
+            act = getattr(self, "_link_active", None) or {}
+            if str(act.get("task_id") or "") == tid:
+                _state = "active"
+            elif any(str((it or {}).get("task_id") or "") == tid
+                     for it in (getattr(self, "_link_queue", []) or [])):
+                _state = "queued"
+            elif tid in (getattr(self, "_link_paused", {}) or {}):
+                _state = "paused"
+        if _state:
+            return "link"
+        src = str(task.get("source") or "").strip().lower()
+        kind = str(task.get("kind") or "").strip().lower()
+        if src == "link" or kind == "link":
+            return "link"
+        return "worker"
+
+    def _hub_sync_remove_button(self, rows=None):
+        """按所选行状态同步“移除”按钮可用性与不可用原因 tooltip。"""
+        btn = getattr(self, "btn_hub_remove", None)
+        if btn is None:
+            return
+        rows = list(rows if rows is not None else self._hub_selected_rows())
+        can_remove = any(self._hub_row_removable(r) for r in rows)
+        btn.setEnabled(can_remove)
+        if can_remove:
+            tip = T("移除所选任务或历史记录（只删记录，不删除视频文件）",
+                    "Remove selected task/history records (records only; video files are kept)")
+        else:
+            active = any(
+                _hub.normalize_status(r.get("status")) not in _hub.TERMINAL_STATUSES
+                and (r.get("has_task") or r.get("has_record")) for r in rows)
+            local_only = any(
+                _hub.normalize_status(r.get("status")) in _hub.TERMINAL_STATUSES
+                and not (r.get("has_task") or r.get("has_record")) for r in rows)
+            if not rows:
+                tip = T("请先选择已结束的任务或历史记录（只删记录，不删除视频文件）",
+                        "Select a finished task or history record first (records only; video files are kept)")
+            elif active:
+                tip = T("任务仍在队列中或正在下载，请先取消后再移除；移除只删记录，不删除视频文件",
+                        "Task is still queued or downloading—cancel it first. Removing only deletes records, not video files")
+            elif local_only:
+                tip = T("纯本地文件没有任务/历史记录，不能移除；请打开所在目录管理文件",
+                        "Local-only files have no task/history record and cannot be removed here; manage them in their folder")
+            else:
+                tip = T("移除所选任务或历史记录（只删记录，不删除视频文件）",
+                        "Remove selected task/history records (records only; video files are kept)")
+        btn.setToolTip(tip)
+
     def _on_hub_selection_changed(self, preserve_scroll=False):
         if not hasattr(self, "btn_hub_start"):
             return
@@ -4182,14 +4376,16 @@ class MainWindow(QMainWindow):
         task_rows = [r for r in rows if r.get("has_task") and r.get("task_id")]
         statuses = {_hub.normalize_status(r.get("status")) for r in task_rows}
         task_on = bool(_task_store is not None and self._task_store_enabled())
-        self.btn_hub_start.setEnabled(task_on and any(r.get("has_task") and _hub.normalize_status(r.get("status")) == "waiting" for r in rows))
+        _startable = ("waiting", "failed", "cancelled", "skipped")
+        self.btn_hub_start.setEnabled(task_on and any(
+            r.get("has_task") and _hub.normalize_status(r.get("status")) in _startable for r in rows))
         self.btn_hub_pause.setEnabled(task_on and any(r.get("has_task") and _hub.normalize_status(r.get("status")) in ("queued", "waiting") for r in rows))
         self.btn_hub_resume.setEnabled(task_on and any(r.get("has_task") and _hub.normalize_status(r.get("status")) == "paused" for r in rows))
         self.btn_hub_cancel.setEnabled(task_on and bool(statuses - _hub.TERMINAL_STATUSES))
         self.btn_hub_retry.setEnabled(any(
             _hub.normalize_status(r.get("status")) in ("failed", "cancelled", "skipped")
             and (r.get("has_task") or self._hub_has_http_url(r)) for r in rows))
-        self.btn_hub_remove.setEnabled(any(self._hub_row_removable(r) for r in rows))
+        self._hub_sync_remove_button(rows)
         self.btn_hub_play.setEnabled(any(bool(r.get("exists")) for r in rows))
         self.btn_hub_folder.setEnabled(any(bool(r.get("exists")) for r in rows))
         self.btn_hub_copy_url.setEnabled(any(self._hub_has_http_url(r) for r in rows))
@@ -4539,7 +4735,7 @@ class MainWindow(QMainWindow):
         sel = self._hub_selected_rows()
         if not sel:
             return
-        handled = handled_duplicate = bad = pending_cmd = 0
+        handled = handled_duplicate = bad = pending_cmd = recovering = 0
         for r in sel:
             st = _hub.normalize_status(r.get("status"))
             if st not in ("failed", "cancelled", "skipped"):
@@ -4549,35 +4745,27 @@ class MainWindow(QMainWindow):
             if r.get("has_task") and tid and tid in (getattr(self, "_hub_task_rows", {}) or {}):
                 task = (getattr(self, "_hub_task_rows", {}) or {}).get(tid) or {}
             if task:
-                if str(task.get("source") or "").lower() == "link":
+                if MainWindow._task_queue_backend(self, task) == "link":
                     ok = bool(self._hub_requeue_link_task(task, row=r))
                     if ok:
+                        detail = "已重新加入下载队列并开始下载"
+                        if MainWindow._hub_queue_paused(self):
+                            detail = MainWindow._hub_queue_paused_detail(self,detail)
                         self._hub_set_action_feedback("✔ 已重试", "success", task=task, row=r,
-                                                      detail="已重新加入下载队列并开始下载")
+                                                      detail=detail)
                         handled += 1
                     else:
                         self._hub_mark_task_action_result(task, r, False, "重试",
                                                           "缺少来源链接或链接校验未通过")
                         bad += 1
-                elif self._hub_task_is_live(task):
-                    if not self._auto_save_running():
-                        self._hub_mark_task_action_result(task, r, False, "重试", "直播任务需要先开启自动保存")
-                        bad += 1
-                    else:
-                        cmd_r = _task_store.send_command("retry", tid) if _task_store is not None else None
-                        if cmd_r is None:
-                            self._hub_mark_task_action_result(task, r, False, "重试", "命令发送失败")
-                            bad += 1
-                        else:
-                            pending_cmd += 1
-                            self._hub_watch_worker_command(tid, r, "重试")
                 else:
-                    # 网页/客户端/深度嗅探任务：不再只发命令干等，直接通过 GUI 链接队列立刻执行
-                    ok, detail = self._hub_requeue_task_via_link(task, row=r)
-                    if ok:
-                        self._hub_set_action_feedback("✔ 已重试", "success", task=task, row=r,
-                                                      detail=detail or "已重新加入下载队列并开始下载")
-                        handled += 1
+                    # 自动保存/深度嗅探/客户端/直播任务一律回到 browser_worker 执行：
+                    # 保留原保存目录、浏览器请求头、缓存清单、清晰度与命名规则。
+                    state, detail = self._hub_send_worker_action(task, r, "retry", "重试")
+                    if state == "sent":
+                        pending_cmd += 1
+                    elif state == "recovering":
+                        recovering += 1
                     else:
                         self._hub_mark_task_action_result(task, r, False, "重试", detail)
                         bad += 1
@@ -4600,10 +4788,14 @@ class MainWindow(QMainWindow):
                                                               detail="恢复已暂挂任务失败")
                                 bad += 1
                                 continue
-                            _ddetail = "已恢复队列中的暂挂任务并开始下载"
+                            _ddetail = "已恢复队列中的暂挂任务"
+                            if MainWindow._hub_queue_paused(self):
+                                _ddetail = MainWindow._hub_queue_paused_detail(self,_ddetail)
                         elif _dkind == "queued":
-                            self._link_pump()
+                            _kick_link_pump(self)
                             _ddetail = "该链接已在下载队列中，已继续推动队列"
+                            if MainWindow._hub_queue_paused(self):
+                                _ddetail = MainWindow._hub_queue_paused_detail(self,"该链接已在下载队列中")
                         elif _dkind == "active":
                             _ddetail = "该链接正在下载中"
                         else:
@@ -4622,8 +4814,11 @@ class MainWindow(QMainWindow):
                     job["ssrf_strict"] = True
                 added = self._enqueue_link_jobs([job], pump=True)
                 if added:
+                    detail = "已重新加入下载队列并开始下载"
+                    if MainWindow._hub_queue_paused(self):
+                        detail = MainWindow._hub_queue_paused_detail(self,detail)
                     self._hub_set_action_feedback("✔ 已重试", "success", row=r, url=u,
-                                                  detail="已重新加入下载队列并开始下载")
+                                                  detail=detail)
                     handled += 1
                 else:
                     self._hub_set_action_feedback("✖ 重试失败", "failed", row=r, url=u,
@@ -4634,6 +4829,9 @@ class MainWindow(QMainWindow):
             self.set_msg(TF("已重新开始 {n} 个任务，正在下载。", "Restarted {n} task(s); downloading now.", n=handled), ok=True)
         elif handled_duplicate:
             self.set_msg(T("该链接已在下载队列中，已继续处理。", "This link is already queued; continuing."), ok=True)
+        elif recovering:
+            self.set_msg(T("后台保存进程未运行，正在自动重启，重启完成后会自动继续重试。",
+                           "Background save worker is not running; restarting automatically and retry will continue."), ok=True)
         elif pending_cmd:
             self.set_msg(T("已发送重试请求，等待后台自动保存确认。", "Retry request sent; waiting for auto-save confirmation."), ok=True)
         elif bad:
@@ -4800,7 +4998,7 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self._update_link_queue_ui()
-        self._link_pump()
+        _kick_link_pump(self)
         return True
 
     def _cancel_link_task(self, task_id):
@@ -4869,14 +5067,14 @@ class MainWindow(QMainWindow):
         if qitem:
             if act.get("task_id") == tid and getattr(self, "dl_running", False):
                 # 已经是当前正在下载的任务：保持 downloading 状态，不能反写成 queued
-                self._link_pump()
+                _kick_link_pump(self)
                 return True
             _q_fields = dict(status="queued", detail="", updated=now,
                              run_id=qitem.get("run_id") or "")
             if qitem.get("ssrf_strict"):
                 _q_fields["ssrf_strict"] = True
             self._task_upsert_safe(tid, **_q_fields)
-            self._link_pump()
+            _kick_link_pump(self)
             return True
         u = self._hub_pick_url(row) or str(task.get("url") or "").strip()
         if not u.lower().startswith(("http://", "https://")):
@@ -4898,7 +5096,7 @@ class MainWindow(QMainWindow):
                 if not (_ptid and self._resume_link_task(_ptid)):
                     return False
             elif _dkind == "queued":
-                self._link_pump()
+                _kick_link_pump(self)
             elif _dkind != "active":
                 return False
             if _task_store is not None:
@@ -4924,111 +5122,412 @@ class MainWindow(QMainWindow):
         kind = str(task.get("kind") or "").strip().lower()
         return bool(task.get("live")) or kind in ("live", "live_recording", "live-record")
 
-    def _hub_requeue_task_via_link(self, task, row=None):
-        """把网页/客户端/深度嗅探任务直接交给 GUI 链接队列执行，保证点击后真的开始下载。
-
-        不再只向后台 worker 写一条命令后干等：优先复用原 task_id，终态任务走 restart，
-        等待/排队/暂挂任务走 takeover 并换新 run_id，旧 worker 的迟到回调无法覆盖新状态。
-        返回 (ok, detail)。
-        """
-        task = task if isinstance(task, dict) else {}
-        tid = str(task.get("id") or "").strip()
-        if not tid:
-            return False, "缺少任务 ID"
-        if self._hub_task_is_live(task):
-            return False, "直播/录制任务需要先开启自动保存后才能重试"
-        u = str(task.get("url") or "").strip()
-        if not u.lower().startswith(("http://", "https://")):
-            u = self._hub_pick_url(row) or str(task.get("page_url") or "").strip()
-        if not u.lower().startswith(("http://", "https://")):
-            return False, "缺少可下载的来源链接"
-        # 已经在链接队列 / 正在下载 / 暂挂里：直接推动队列，不重复新建任务
+    def _hub_worker_snapshot(self):
+        """读取真实的浏览器保存 worker 存活状态与自动保存服务运行状态（不能只看代理在跑）。"""
         try:
-            act = getattr(self, "_link_active", None) or {}
-            if act.get("task_id") == tid:
-                self._link_pump()
-                return True, "已在下载队列中"
-            for it in list(getattr(self, "_link_queue", []) or []):
-                if it.get("task_id") == tid:
-                    self._link_pump()
-                    return True, "已在下载队列中"
-            if tid in (getattr(self, "_link_paused", {}) or {}):
-                if self._resume_link_task(tid):
-                    self._link_pump()
-                    return True, "已恢复并开始下载"
+            snap = core.snapshot(self.cfg) or {}
         except Exception:
-            pass
-        mi = self._link_task_media_item(task)
-        try:
-            qkey = self._link_queue_key(u, mi)
-            if qkey and qkey in self._link_known_keys():
-                # 同一链接/条目已有任务：暂挂则恢复，排队则推动，下载中直接算成功
-                _dkind, _ditem = self._link_find_duplicate(qkey)
-                if _dkind == "paused":
-                    _ptid = str((_ditem or {}).get("task_id") or "").strip()
-                    if _ptid and self._resume_link_task(_ptid):
-                        return True, "已恢复队列中的暂挂任务并开始下载"
-                    return False, "恢复已暂挂任务失败"
-                if _dkind == "queued":
-                    self._link_pump()
-                    return True, "该链接已在下载队列中，已推动队列立即继续"
-                if _dkind == "active":
-                    return True, "该链接正在下载中"
-                return False, "队列状态异常，无法确认任务是否已启动"
-        except Exception:
-            pass
-        job = {"url": u, "task_hint": dict(task)}
-        if mi:
-            job["media_item"] = mi
-        if task.get("ssrf_strict"):
-            job["ssrf_strict"] = True
-        cur_st = str(task.get("status") or "").strip().lower()
-        if cur_st in ("waiting", "queued", "paused"):
-            job["takeover"] = True
-        try:
-            added = self._enqueue_link_jobs([job], pump=True)
-        except Exception as e:
-            return False, "启动失败：%s" % e
-        if added:
-            return True, "已开始下载"
-        try:
-            if (getattr(self, "_link_active", None) or {}).get("task_id") == tid:
-                return True, "已在下载队列中"
-            if any(it.get("task_id") == tid for it in (getattr(self, "_link_queue", []) or [])):
-                self._link_pump()
-                return True, "已在下载队列中"
-        except Exception:
-            pass
-        return False, "链接校验未通过或状态写入失败，无法开始下载"
+            snap = {}
+        alive = bool(snap.get("browser_worker") or snap.get("browser_worker_pids"))
+        return alive, bool(snap.get("running"))
 
-    def _hub_watch_worker_command(self, tid, row, action_label):
-        """仅用于直播等仍需后台 worker 的任务：等待实际状态变化再报成功/失败，不假报成功。"""
-        self._hub_set_action_feedback("…%s中" % action_label, "pending", task={"id": tid}, row=row,
-                                      detail="已发送给后台自动保存任务，等待响应", ttl=3.2)
-        self.refresh_downloads(force=True)
+    def _hub_queue_paused(self):
+        try:
+            return bool(core.queue_paused())
+        except Exception:
+            return False
 
-        def _check():
+    def _hub_queue_paused_detail(self, default=""):
+        if MainWindow._hub_queue_paused(self):
+            return T("已加入等待队列；保存队列当前已暂停，点「继续保存队列」后开始",
+                     "Queued; the save queue is paused and will start after clicking Resume queue")
+        return default
+
+    def _hub_worker_expected(self):
+        """当前配置是否本来就该有 browser_worker 在跑（避免关掉网页保存后被健康检查反复拉起）。"""
+        if bool(self.cfg.get("browser_capture", True)):
+            return True
+        if bool(self.cfg.get("bili_capture", True)):
             try:
-                if getattr(self, "_closing", False):
-                    return
-                t = _task_store.get_task(tid) if _task_store is not None else None
-                t = t if isinstance(t, dict) else {"id": tid}
-                st = _hub.normalize_status(t.get("status"))
-                if st in ("queued", "downloading", "recording", "saved"):
-                    self._hub_set_action_feedback("✔ 已%s" % action_label, "success",
-                                                  task=t, row=row, detail="后台自动保存任务已开始处理")
-                    self.set_msg(TF("已开始{action}。", "Started: {action}.", action=action_label), ok=True)
-                else:
-                    detail = "%s失败：后台自动保存未响应，请先在首页开启自动保存" % action_label
-                    self._task_upsert_safe(tid, detail=detail, updated=time.time())
-                    self._hub_set_action_feedback("✖ %s失败" % action_label, "failed",
-                                                  task=t, row=row, detail=detail)
-                    self.set_msg(detail, ok=False)
+                if core._is_bili_exe(self.cfg.get("bili_exe") or ""):
+                    return True
+            except Exception:
+                return False
+        return False
+
+    def _queue_worker_action_after_recover(self, tid, action, label):
+        """记录因 worker 失联而暂缓的任务操作，自动重启成功后自动补发（不要求用户再点一次）。"""
+        items = getattr(self, "_hub_worker_actions_after_recover", None)
+        if not isinstance(items, list):
+            items = []
+            self._hub_worker_actions_after_recover = items
+        tid = str(tid or "").strip()
+        if not tid or not action:
+            return
+        if any(it.get("tid") == tid and it.get("action") == action for it in items):
+            return
+        if len(items) < 100:
+            items.append({"tid": tid, "action": str(action), "label": str(label or "操作")})
+
+    def _hub_request_worker_recovery(self):
+        """后台受控重启一次 browser_worker（带冷却与在途防重，不会无限拉起/卡住 GUI）。"""
+        if getattr(self, "_closing", False):
+            return False
+        if getattr(self, "_worker_recover_inflight", False):
+            return False
+        now = time.time()
+        last = float(getattr(self, "_worker_recover_last", 0.0) or 0.0)
+        if now - last < 15.0:
+            return False
+        self._worker_recover_last = now
+        self._worker_recover_inflight = True
+        try:
+            cfg_copy = dict(self.cfg)
+        except Exception:
+            cfg_copy = self.cfg
+        try:
+            up = core.worker_upstream_now(int(cfg_copy.get("port", 8080)))
+        except Exception:
+            up = None
+
+        def _run():
+            ok, msg = False, ""
+            try:
+                ok, msg = core.ensure_browser_worker(cfg_copy, up, lambda _s: None)
+            except Exception:
+                ok, msg = False, ""
+            try:
+                self.bridge.sig.emit("worker_recover_done", (bool(ok), str(msg or "")))
+            except Exception:
+                self._worker_recover_inflight = False
+
+        try:
+            threading.Thread(target=_run, daemon=True, name="worker-recover").start()
+            return True
+        except Exception:
+            self._worker_recover_inflight = False
+            return False
+
+    def _observe_worker_health(self, snap):
+        """运行期对账：自动保存服务在跑但 browser_worker 连续缺失时，受控重启一次。"""
+        if getattr(self, "_closing", False):
+            return
+        snap = snap if isinstance(snap, dict) else {}
+        alive = bool(snap.get("browser_worker") or snap.get("browser_worker_pids"))
+        running = bool(snap.get("running"))
+        if not running or alive or not self._hub_worker_expected():
+            self._worker_missing_since = 0.0
+            self._worker_recover_notice = False
+            return
+        if getattr(self, "_worker_recover_notice", False):
+            # 本轮失联已自动恢复失败并提示过：不再周期性无限拉起，等 worker 恢复或用户重启自动保存
+            return
+        if getattr(self, "_worker_recover_inflight", False):
+            return
+        now = time.time()
+        if not float(getattr(self, "_worker_missing_since", 0.0) or 0.0):
+            self._worker_missing_since = now
+            return
+        if now - float(self._worker_missing_since or 0.0) < 2.0:
+            return
+        if self._hub_request_worker_recovery():
+            self._hub_set_action_banner(
+                T("后台保存进程未运行，正在自动重启…", "Background save worker is not running; restarting automatically…"),
+                "pending")
+
+    def _fail_orphan_worker_tasks(self, reason):
+        """自动恢复也失败时，把没有进程可执行的自动保存任务纠正为可重试的失败态。
+
+        包含 queued/waiting 以及已失去执行线程的 downloading/recording；已暂挂、链接队列
+        和终态任务不动。
+        """
+        if _task_store is None or not self._task_store_enabled():
+            return 0
+        now = time.time()
+        fixed = 0
+        try:
+            tasks = _task_store.load_tasks(limit=0)
+        except Exception:
+            return 0
+        for t in tasks or []:
+            tid = str((t or {}).get("id") or "")
+            st = str((t or {}).get("status") or "").strip().lower()
+            if not tid or st not in ("waiting", "queued", "downloading", "recording"):
+                continue
+            if MainWindow._task_queue_backend(self, t) != "worker":
+                continue
+            msg = ("后台保存进程未运行，任务已中止，可重新开始/重试（%s）" % str(reason or "").strip()).strip()
+            ok = self._task_upsert_safe(tid, status="failed", err=msg[:600], why="后台保存进程未运行",
+                                        detail="后台保存进程未运行，任务已中止，可重新开始/重试",
+                                        finished=now, updated=now, run_id=t.get("run_id") or "")
+            if ok:
+                fixed += 1
+        return fixed
+
+    def _on_worker_recover_done(self, data):
+        try:
+            ok, msg = data
+        except Exception:
+            ok, msg = False, ""
+        self._worker_recover_inflight = False
+        if getattr(self, "_closing", False):
+            return
+        if ok:
+            self._worker_missing_since = 0.0
+            self._worker_recover_notice = False
+            self._hub_set_action_banner(T("✔ 后台保存进程已自动重启", "✔ Background save worker restarted"), "success")
+            self.set_msg(T("后台保存进程已自动重启。", "Background save worker restarted automatically."), ok=True)
+            pending = list(getattr(self, "_hub_worker_actions_after_recover", []) or [])
+            self._hub_worker_actions_after_recover = []
+            for item in pending:
+                tid = str((item or {}).get("tid") or "").strip()
+                if not tid:
+                    continue
+                try:
+                    task = (_task_store.get_task(tid) if _task_store is not None else None) or {"id": tid}
+                except Exception:
+                    task = {"id": tid}
+                _state, _detail = self._hub_send_worker_action(task, None, (item or {}).get("action"),
+                                                               (item or {}).get("label"), allow_recover=False,
+                                                               assume_alive=True)
+                if _state == "failed":
+                    self._hub_mark_task_action_result(task, None, False, str((item or {}).get("label") or "操作"),
+                                                      _detail)
+            try:
+                self.refresh_downloads(force=True)
+            except Exception:
+                pass
+        else:
+            self._worker_missing_since = 0.0
+            self._worker_recover_notice = True
+            detail = T("后台保存进程自动重启失败，请重启自动保存后再试",
+                       "Failed to restart the background save worker; restart auto-save and try again")
+            if msg:
+                detail = "%s：%s" % (detail, msg[:200])
+            self._hub_set_action_banner("✖ " + detail, "failed")
+            self.set_msg(detail, ok=False)
+            self._hub_worker_actions_after_recover = []
+            self._fail_orphan_worker_tasks("自动重启失败")
+            try:
                 self.refresh_downloads(force=True)
             except Exception:
                 pass
 
-        QTimer.singleShot(3000, _check)
+    def _hub_send_worker_action(self, task, row, action, label, allow_recover=True, assume_alive=False):
+        """向 browser_worker 发送任务控制命令；返回 (state, detail)，state=sent/recovering/failed。
+
+        非直播自动保存任务必须继续由 worker 执行：保留原 save_dir、浏览器 headers、
+        cached_m3u8、清晰度/编码/命名模板与高清升级逻辑，不能改走链接队列。
+        """
+        task = task if isinstance(task, dict) else {}
+        tid = str(task.get("id") or "").strip()
+        if not tid or _task_store is None:
+            return "failed", "缺少任务 ID 或任务库不可用"
+        if MainWindow._task_queue_backend(self, task) == "link":
+            return "failed", "该任务属于链接队列，请使用链接队列操作"
+        pend = getattr(self, "_hub_worker_pending", None)
+        if not isinstance(pend, dict):
+            pend = {}
+            self._hub_worker_pending = pend
+        now = time.time()
+        ent = pend.get(tid)
+        if isinstance(ent, dict) and ent.get("action") == action and float(ent.get("until") or 0) > now:
+            return "sent", "已发送请求，正在等待后台确认"
+        if assume_alive:
+            alive, running = True, True
+        else:
+            alive, running = self._hub_worker_snapshot()
+        if not alive:
+            if running and allow_recover and self._hub_worker_expected():
+                if getattr(self, "_worker_recover_inflight", False):
+                    self._queue_worker_action_after_recover(tid, action, label)
+                    self._hub_set_action_feedback(
+                        "…正在重启后台保存进程", "pending", task=task, row=row,
+                        detail="后台保存进程未运行，重启完成后自动继续%s" % label, ttl=12.0)
+                    return "recovering", "后台保存进程正在自动重启，稍后自动继续"
+                if getattr(self, "_worker_recover_notice", False):
+                    return "failed", "后台保存进程自动重启失败，请重启自动保存后再试"
+                if self._hub_request_worker_recovery():
+                    self._queue_worker_action_after_recover(tid, action, label)
+                    self._hub_set_action_feedback(
+                        "…正在重启后台保存进程", "pending", task=task, row=row,
+                        detail="后台保存进程未运行，重启完成后自动继续%s" % label, ttl=12.0)
+                    return "recovering", "后台保存进程未运行，正在自动重启，稍后自动继续"
+                return "failed", "后台保存进程未运行，请稍后重试或重启自动保存"
+            if self._hub_task_is_live(task):
+                return "failed", "直播任务需要先开启自动保存"
+            return "failed", "自动保存未开启，请先在首页开启自动保存"
+        try:
+            cmd = _task_store.send_command(action, tid)
+        except Exception:
+            cmd = None
+        if cmd is None:
+            return "failed", "命令发送失败"
+        self._hub_watch_worker_command(tid, row, label, action=action)
+        return "sent", "已发送请求，等待后台确认"
+
+    def _hub_watch_worker_command(self, tid, row, action_label, action="", timeout=6.0):
+        """等待后台 worker 的真实状态变化再报成功/失败；超时给出明确失败原因，不假报成功。"""
+        timeout = max(1.0, float(timeout or 6.0))
+        try:
+            _init = _task_store.get_task(tid) if _task_store is not None else None
+        except Exception:
+            _init = None
+        _init = _init if isinstance(_init, dict) else {}
+        _init_sig = (_hub.normalize_status(_init.get("status")),
+                     str(_init.get("detail") or ""), str(_init.get("err") or ""))
+        self._hub_set_action_feedback("…%s中" % action_label, "pending", task={"id": tid}, row=row,
+                                      detail="已发送给后台自动保存任务，等待响应", ttl=timeout + 0.5)
+        self.refresh_downloads(force=True)
+        pend = getattr(self, "_hub_worker_pending", None)
+        if not isinstance(pend, dict):
+            pend = {}
+            self._hub_worker_pending = pend
+        token = object()
+        deadline = time.time() + timeout
+        pend[str(tid)] = {"action": action, "label": action_label, "until": deadline + 0.5, "token": token}
+
+        def _is_current():
+            cur = pend.get(str(tid))
+            return isinstance(cur, dict) and cur.get("token") is token
+
+        def _finish():
+            cur = pend.get(str(tid))
+            if isinstance(cur, dict) and cur.get("token") is token:
+                pend.pop(str(tid), None)
+
+        def _poll():
+            try:
+                if not _is_current():
+                    return
+                if getattr(self, "_closing", False):
+                    _finish()
+                    return
+                raw_t = _task_store.get_task(tid) if _task_store is not None else None
+                if not isinstance(raw_t, dict):
+                    _finish()
+                    self._hub_set_action_banner(
+                        "✖ 任务记录已被移除，无法%s" % action_label, "failed")
+                    self.refresh_downloads(force=True)
+                    return
+                t = raw_t
+                st = _hub.normalize_status(t.get("status"))
+                if st in ("queued", "downloading", "recording", "saved"):
+                    _finish()
+                    detail = "后台自动保存任务已开始处理"
+                    if st == "queued" and MainWindow._hub_queue_paused(self):
+                        detail = "已加入等待队列；保存队列当前已暂停，点「继续保存队列」后开始"
+                    elif st == "queued":
+                        detail = "已重新加入队列，正在开始下载"
+                    elif st == "saved":
+                        detail = "任务已完成保存"
+                    self._hub_set_action_feedback("✔ 已%s" % action_label, "success", task=t, row=row, detail=detail)
+                    self.set_msg(TF("已{action}。", "Started: {action}.", action=action_label), ok=True)
+                    self.refresh_downloads(force=True)
+                    return
+                dtxt = str(t.get("detail") or "")
+                etxt = str(t.get("err") or "")
+                cur_sig = (st, dtxt, etxt)
+                changed = cur_sig != _init_sig
+                msg_txt = dtxt or etxt
+                if changed and any(tok in (dtxt + " " + etxt) for tok in
+                                  ("原任务定义已丢失", "无法自动重试", "无法开始", "无法继续")):
+                    _finish()
+                    self._hub_mark_task_action_result(t, row, False, action_label, msg_txt)
+                    self.refresh_downloads(force=True)
+                    return
+                if changed and st in ("failed", "cancelled", "skipped"):
+                    _finish()
+                    self._hub_mark_task_action_result(t, row, False, action_label,
+                                                      msg_txt or ("任务当前状态为「%s」" % self._hub_status_text(st)))
+                    self.refresh_downloads(force=True)
+                    return
+                if time.time() < deadline:
+                    QTimer.singleShot(250, _poll)
+                    return
+                _finish()
+                reason = "后台保存进程未响应，请重启自动保存后再试"
+                if msg_txt and ("原任务定义已丢失" in msg_txt
+                                or (changed and ("失败" in msg_txt or "未响应" in msg_txt))):
+                    reason = msg_txt
+                self._hub_mark_task_action_result(t, row, False, action_label, reason)
+                self.refresh_downloads(force=True)
+            except Exception:
+                _finish()
+
+        QTimer.singleShot(250, _poll)
+
+    def _hub_watch_worker_cancel(self, tid, row, timeout=8.0):
+        """活动 worker 任务取消：等待 worker 用旧 run_id 设置取消事件并落 cancelled。"""
+        timeout = max(1.0, float(timeout or 8.0))
+        self._hub_set_action_feedback("…取消中", "pending", task={"id": tid}, row=row,
+                                      detail="正在取消，任务结束后变为已取消", ttl=timeout + 0.5)
+        self.refresh_downloads(force=True)
+        pend = getattr(self, "_hub_worker_pending", None)
+        if not isinstance(pend, dict):
+            pend = {}
+            self._hub_worker_pending = pend
+        token = object()
+        deadline = time.time() + timeout
+        pend[str(tid)] = {"action": "cancel", "label": "取消", "until": deadline + 0.5, "token": token}
+
+        def _is_current():
+            cur = pend.get(str(tid))
+            return isinstance(cur, dict) and cur.get("token") is token
+
+        def _finish():
+            cur = pend.get(str(tid))
+            if isinstance(cur, dict) and cur.get("token") is token:
+                pend.pop(str(tid), None)
+
+        def _poll():
+            try:
+                if not _is_current():
+                    return
+                if getattr(self, "_closing", False):
+                    _finish()
+                    return
+                t = _task_store.get_task(tid) if _task_store is not None else None
+                if not isinstance(t, dict):
+                    _finish()
+                    self._hub_set_action_banner(
+                        "✖ 任务记录已被移除，无法确认取消结果", "failed")
+                    self.refresh_downloads(force=True)
+                    return
+                st = _hub.normalize_status(t.get("status"))
+                if st == "cancelled":
+                    _finish()
+                    self._hub_set_action_feedback("✔ 已取消", "cancelled", task=t, row=row, detail="后台任务已取消")
+                    self.set_msg(T("已取消任务。", "Task cancelled."), ok=True)
+                    self.refresh_downloads(force=True)
+                    return
+                if st in ("saved", "failed", "skipped"):
+                    _finish()
+                    if st == "saved":
+                        self._hub_set_action_feedback(
+                            "✔ 任务已完成", "success", task=t, row=row,
+                            detail="取消生效前任务已经保存完成")
+                    elif st == "failed":
+                        self._hub_set_action_feedback(
+                            "✖ 任务已失败", "failed", task=t, row=row,
+                            detail="取消生效前任务已失败，可重新重试")
+                    else:
+                        self._hub_set_action_feedback(
+                            "✔ 任务已跳过", "pending", task=t, row=row,
+                            detail="取消生效前任务已跳过")
+                    self.refresh_downloads(force=True)
+                    return
+                if time.time() < deadline:
+                    QTimer.singleShot(250, _poll)
+                    return
+                _finish()
+                self._hub_mark_task_action_result(t, row, False, "取消",
+                                                  "后台保存进程未响应，请重启自动保存后再试")
+                self.refresh_downloads(force=True)
+            except Exception:
+                _finish()
+
+        QTimer.singleShot(250, _poll)
 
     def _hub_mark_task_action_result(self, task, row, ok, action_label, detail=""):
         task = task if isinstance(task, dict) else {}
@@ -5062,46 +5561,45 @@ class MainWindow(QMainWindow):
         if not sel:
             return
         rows_map = self._hub_selected_task_row_map()
-        started = failed = pending_cmd = 0
+        started = failed = pending_cmd = recovering = 0
         for t in sel:
             tid = str(t.get("id") or "")
-            if str(t.get("status") or "").lower() != "waiting":
+            st = str(t.get("status") or "").strip().lower()
+            if st not in ("waiting", "failed", "cancelled", "skipped"):
                 continue
             r = rows_map.get(tid)
-            if str(t.get("source") or "").lower() == "link":
+            if MainWindow._task_queue_backend(self, t) == "link":
                 ok = bool(self._hub_requeue_link_task(t, row=r))
-                detail = "" if ok else "无法重新送入下载队列"
-            elif self._hub_task_is_live(t):
-                if not self._auto_save_running():
-                    self._hub_mark_task_action_result(t, r, False, "开始", "直播任务需要先开启自动保存")
-                    failed += 1
-                    continue
-                cmd = _task_store.send_command("start", tid) if _task_store is not None else None
-                if cmd is None:
-                    self._hub_mark_task_action_result(t, r, False, "开始", "命令发送失败")
-                    failed += 1
+                if ok:
+                    detail = "已开始下载"
+                    if MainWindow._hub_queue_paused(self):
+                        detail = MainWindow._hub_queue_paused_detail(self,"已重新加入下载队列")
+                    self._hub_set_action_feedback("✔ 已开始", "success", task=t, row=r, detail=detail)
+                    started += 1
                 else:
+                    self._hub_mark_task_action_result(t, r, False, "开始", "无法重新送入下载队列")
+                    failed += 1
+            else:
+                action = "start" if st == "waiting" else "retry"
+                state, detail = self._hub_send_worker_action(t, r, action, "开始")
+                if state == "sent":
                     pending_cmd += 1
-                    self._hub_watch_worker_command(tid, r, "开始")
-                continue
-            else:
-                # 网页/客户端/深度嗅探任务由 GUI 链接队列立刻执行，不再只发命令干等
-                ok, detail = self._hub_requeue_task_via_link(t, row=r)
-            if ok:
-                self._hub_set_action_feedback("✔ 已开始", "success", task=t, row=r,
-                                              detail=detail or "已开始下载")
-                started += 1
-            else:
-                self._hub_mark_task_action_result(t, r, False, "开始", detail)
-                failed += 1
+                elif state == "recovering":
+                    recovering += 1
+                else:
+                    self._hub_mark_task_action_result(t, r, False, "开始", detail)
+                    failed += 1
         self.refresh_downloads(force=True)
         if started:
             self.set_msg(TF("已开始 {n} 个任务，正在下载。", "Started {n} task(s); downloading now.", n=started), ok=True)
+        elif recovering:
+            self.set_msg(T("后台保存进程未运行，正在自动重启，重启完成后会自动继续开始任务。",
+                           "Background save worker is not running; restarting automatically and start will continue."), ok=True)
+        elif pending_cmd:
+            self.set_msg(T("已发送开始请求，等待后台自动保存确认。", "Start request sent; waiting for auto-save confirmation."), ok=True)
         elif failed:
             self.set_msg(TF("有 {n} 个任务开始失败，请查看左侧状态列的红色提示。",
                             "{n} task(s) failed to start; check the red status in the list.", n=failed), ok=False)
-        elif pending_cmd:
-            self.set_msg(T("已发送开始请求，等待后台自动保存确认。", "Start request sent; waiting for auto-save confirmation."), ok=True)
 
     def pause_selected_tasks(self):
         sel = self._selected_task_objs()
@@ -5112,16 +5610,18 @@ class MainWindow(QMainWindow):
         paused = failed = 0
         for t in sel:
             tid = str(t.get("id") or "")
-            if str(t.get("status") or "").lower() not in ("queued", "waiting"):
+            if str(t.get("status") or "").strip().lower() not in ("queued", "waiting"):
                 continue
             r = rows_map.get(tid)
-            if str(t.get("source") or "").lower() == "link":
+            if MainWindow._task_queue_backend(self, t) == "link":
                 ok = bool(self._pause_link_task(tid))
                 if not ok:
                     ok = bool(self._task_upsert_safe(tid, status="paused", detail="已暂挂，点继续后排队", updated=now))
             else:
-                # 后台 worker 活着就同步通知它暂停；同时立即落盘 paused，左侧状态列马上变色
-                if _task_store is not None and self._auto_save_running():
+                # 只有 worker 真正存活时才发命令；worker 不在时只落盘 paused，
+                # 避免把过期命令留给下次启动的新 worker 误执行。
+                alive, _running = self._hub_worker_snapshot()
+                if alive and _task_store is not None:
                     try:
                         _task_store.send_command("pause_task", tid)
                     except Exception:
@@ -5134,7 +5634,7 @@ class MainWindow(QMainWindow):
                 self._hub_set_action_feedback("✖ 暂挂失败", "failed", task=t, row=r, detail="状态写入失败，无法暂挂")
                 failed += 1
         # 多选暂挂全部处理完后再推动剩余队列，避免把“也选了暂挂”的下一条提前启动
-        self._link_pump_if_ready()
+        _kick_link_pump(self)
         self.refresh_downloads(force=True)
         if paused:
             self.set_msg(TF("已暂挂 {n} 个任务。", "Paused {n} task(s).", n=paused), ok=True)
@@ -5146,45 +5646,43 @@ class MainWindow(QMainWindow):
         if not sel:
             return
         rows_map = self._hub_selected_task_row_map()
-        resumed = failed = pending_cmd = 0
+        resumed = failed = pending_cmd = recovering = 0
         for t in sel:
             tid = str(t.get("id") or "")
-            if str(t.get("status") or "").lower() != "paused":
+            if str(t.get("status") or "").strip().lower() != "paused":
                 continue
             r = rows_map.get(tid)
-            if str(t.get("source") or "").lower() == "link":
+            if MainWindow._task_queue_backend(self, t) == "link":
                 ok = bool(self._hub_requeue_link_task(t, row=r))
-                detail = "" if ok else "无法恢复链接下载"
-            elif self._hub_task_is_live(t):
-                if not self._auto_save_running():
-                    self._hub_mark_task_action_result(t, r, False, "继续", "直播任务需要先开启自动保存")
-                    failed += 1
-                    continue
-                cmd = _task_store.send_command("resume_task", tid) if _task_store is not None else None
-                if cmd is None:
-                    self._hub_mark_task_action_result(t, r, False, "继续", "命令发送失败")
-                    failed += 1
+                if ok:
+                    detail = "已继续并开始下载"
+                    if MainWindow._hub_queue_paused(self):
+                        detail = MainWindow._hub_queue_paused_detail(self,"已恢复链接下载队列")
+                    self._hub_set_action_feedback("✔ 已继续", "success", task=t, row=r, detail=detail)
+                    resumed += 1
                 else:
+                    self._hub_mark_task_action_result(t, r, False, "继续", "无法恢复链接下载")
+                    failed += 1
+            else:
+                state, detail = self._hub_send_worker_action(t, r, "resume_task", "继续")
+                if state == "sent":
                     pending_cmd += 1
-                    self._hub_watch_worker_command(tid, r, "继续")
-                continue
-            else:
-                ok, detail = self._hub_requeue_task_via_link(t, row=r)
-            if ok:
-                self._hub_set_action_feedback("✔ 已继续", "success", task=t, row=r,
-                                              detail=detail or "已继续并开始下载")
-                resumed += 1
-            else:
-                self._hub_mark_task_action_result(t, r, False, "继续", detail)
-                failed += 1
+                elif state == "recovering":
+                    recovering += 1
+                else:
+                    self._hub_mark_task_action_result(t, r, False, "继续", detail)
+                    failed += 1
         self.refresh_downloads(force=True)
         if resumed:
             self.set_msg(TF("已继续 {n} 个任务，正在下载。", "Resumed {n} task(s); downloading now.", n=resumed), ok=True)
+        elif recovering:
+            self.set_msg(T("后台保存进程未运行，正在自动重启，重启完成后会自动继续任务。",
+                           "Background save worker is not running; restarting automatically and resume will continue."), ok=True)
+        elif pending_cmd:
+            self.set_msg(T("已发送继续请求，等待后台自动保存确认。", "Resume request sent; waiting for auto-save confirmation."), ok=True)
         elif failed:
             self.set_msg(TF("有 {n} 个任务恢复失败，请查看左侧状态列的红色提示。",
                             "{n} task(s) failed to resume; check the red status in the list.", n=failed), ok=False)
-        elif pending_cmd:
-            self.set_msg(T("已发送继续请求，等待后台自动保存确认。", "Resume request sent; waiting for auto-save confirmation."), ok=True)
 
     def cancel_selected_tasks(self):
         sel = self._selected_task_objs()
@@ -5192,50 +5690,86 @@ class MainWindow(QMainWindow):
             return
         rows_map = self._hub_selected_task_row_map()
         now = time.time()
-        cancelled = failed = 0
+        cancelled = failed = pending_cancel = 0
         for t in sel:
             tid = str(t.get("id") or "")
-            st = str(t.get("status") or "").lower()
-            if st in ("saved", "failed", "skipped", "cancelled"):
+            st = str(t.get("status") or "").strip().lower()
+            st_norm = _hub.normalize_status(st)
+            if st_norm in ("saved", "failed", "skipped", "cancelled"):
                 continue
             r = rows_map.get(tid)
-            if str(t.get("source") or "").lower() == "link":
+            if MainWindow._task_queue_backend(self, t) == "link":
                 ok = bool(self._cancel_link_task(tid))
                 if not ok:
                     ok = bool(self._task_upsert_safe(tid, status="cancelled", err="已取消下载", why="已取消下载",
                                                      finished=now, updated=now, bump_run=True))
                 if ok:
-                    if _hub.normalize_status(st) in ("downloading", "recording"):
+                    if st_norm in ("downloading", "recording"):
                         self._hub_set_action_feedback("…取消中", "pending", task=t, row=r,
                                                       detail="正在取消，任务结束后变为已取消")
+                        pending_cancel += 1
                     else:
                         self._hub_set_action_feedback("✔ 已取消", "cancelled", task=t, row=r,
                                                       detail="已取消下载")
-                    cancelled += 1
+                        cancelled += 1
                 else:
                     self._hub_set_action_feedback("✖ 取消失败", "failed", task=t, row=r, detail="状态写入失败，无法取消")
                     failed += 1
             else:
-                # 同步通知后台 worker 取消；同时立刻在任务库落为 cancelled 并换新 run_id，
-                # 保证左侧列表立刻变灰显示“已取消”，后台迟到的进度/保存事件也无法复活任务。
-                if _task_store is not None and self._auto_save_running():
-                    try:
-                        _task_store.send_command("cancel", tid)
-                    except Exception:
-                        pass
-                ok = bool(self._task_upsert_safe(tid, status="cancelled", err="已取消下载", why="已取消下载",
-                                                 finished=now, updated=now, bump_run=True))
-                if ok:
-                    self._hub_set_action_feedback("✔ 已取消", "cancelled", task=t, row=r, detail="已取消下载")
-                    cancelled += 1
+                alive, _running = self._hub_worker_snapshot()
+                if st_norm in ("downloading", "recording"):
+                    # 活动任务：绝对不能在 worker 读命令前先 bump_run，否则 worker 拿新 run_id
+                    # 匹配不上旧线程，取消事件失效；交给 worker 用旧 run_id 取消并自己 bump_run。
+                    if alive and _task_store is not None:
+                        try:
+                            cmd = _task_store.send_command("cancel", tid)
+                        except Exception:
+                            cmd = None
+                        if cmd is None:
+                            self._hub_set_action_feedback("✖ 取消失败", "failed", task=t, row=r,
+                                                          detail="命令发送失败，无法取消")
+                            failed += 1
+                        else:
+                            self._hub_watch_worker_cancel(tid, r)
+                            pending_cancel += 1
+                    else:
+                        ok = bool(self._task_upsert_safe(tid, status="cancelled", err="已取消下载（后台进程未运行）",
+                                                         why="已取消下载", finished=now, updated=now, bump_run=True))
+                        if ok:
+                            self._hub_set_action_feedback("✔ 已取消", "cancelled", task=t, row=r,
+                                                          detail="后台保存进程未运行，任务已标记为取消")
+                            cancelled += 1
+                        else:
+                            self._hub_set_action_feedback("✖ 取消失败", "failed", task=t, row=r,
+                                                          detail="状态写入失败，无法取消")
+                            failed += 1
                 else:
-                    self._hub_set_action_feedback("✖ 取消失败", "failed", task=t, row=r, detail="状态写入失败，无法取消")
-                    failed += 1
+                    # 排队/等待/已暂挂任务还没有活动线程：先立即落 cancelled+bump_run 防迟到派发，
+                    # 再通知 worker 清理队列/暂存定义（worker 不在时不留过期命令）。
+                    ok = bool(self._task_upsert_safe(tid, status="cancelled", err="已取消下载", why="已取消下载",
+                                                     finished=now, updated=now, bump_run=True))
+                    if ok and alive and _task_store is not None:
+                        try:
+                            _task_store.send_command("cancel", tid)
+                        except Exception:
+                            pass
+                    if ok:
+                        self._hub_set_action_feedback("✔ 已取消", "cancelled", task=t, row=r, detail="已取消下载")
+                        cancelled += 1
+                    else:
+                        self._hub_set_action_feedback("✖ 取消失败", "failed", task=t, row=r, detail="状态写入失败，无法取消")
+                        failed += 1
         # 多选取消全部处理完后再推动剩余队列，避免提前启动其它选中项
-        self._link_pump_if_ready()
+        _kick_link_pump(self)
         self.refresh_downloads(force=True)
-        if cancelled:
+        if cancelled and pending_cancel:
+            self.set_msg(TF("已取消 {n} 个任务，另有 {m} 个正在取消。",
+                            "Cancelled {n} task(s); {m} more cancelling.", n=cancelled, m=pending_cancel), ok=True)
+        elif cancelled:
             self.set_msg(TF("已取消 {n} 个任务。", "Cancelled {n} task(s).", n=cancelled), ok=True)
+        elif pending_cancel:
+            self.set_msg(TF("已发送取消请求，正在取消 {n} 个任务…",
+                            "Cancel requested; cancelling {n} task(s)…", n=pending_cancel), ok=True)
         elif failed:
             self.set_msg(T("取消失败，请查看左侧状态列的红色提示。", "Cancel failed; check the red status in the list."), ok=False)
 
@@ -8396,6 +8930,9 @@ class MainWindow(QMainWindow):
             if kind == "auto_schedules_done":
                 self._auto_schedules_done(data)
                 return
+            if kind == "worker_recover_done":
+                self._on_worker_recover_done(data)
+                return
             if kind == "link_precheck_done":
                 try:
                     _item, _err = data
@@ -8786,6 +9323,10 @@ class MainWindow(QMainWindow):
                 snap = core.snapshot(self.cfg)
                 self._apply_snapshot(snap)
                 self._maybe_refresh_upstream(snap)
+                try:
+                    self._observe_worker_health(snap)
+                except Exception:
+                    pass
             except Exception:
                 pass
         try:
