@@ -17,15 +17,33 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+import http.client
 import threading
 import urllib.parse
 import urllib.request
 
+import proxy_policy
+import ssrf_guard
+
 SUPPORTED_PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
 _ALIAS_SCHEMES = {"socks": "socks5"}
 
-_BRIDGES = {}
+# R5：进程级桥缓存有界 LRU，避免长驻 GUI 反复切换代理/轮换密码不断累积线程与端口。
+_BRIDGES = OrderedDict()
 _BRIDGES_LOCK = threading.Lock()
+_BRIDGES_MAX = 8
+# R5：被淘汰出 LRU 但仍被活跃调用方（例如正在运行的网关/下载）持有的桥延迟到释放后关闭，
+# 避免轮换代理时把正在传输的隧道一脚踢断；引用计数为 0 的旧桥仍立即关闭。
+_BRIDGE_REFS = {}
+_RETIRED_BRIDGES = {}
+
+
+def _redact_proxy(proxy):
+    try:
+        return proxy_policy.redact_proxy_url(proxy)
+    except Exception:
+        return "<proxy>"
 
 
 def _canonical_proxy_url(proxy):
@@ -37,27 +55,28 @@ def _canonical_proxy_url(proxy):
     try:
         u = urllib.parse.urlsplit(s)
     except Exception:
-        raise ValueError("上游代理地址无效：%s" % (str(proxy)[:120],))
+        raise ValueError("上游代理地址无效：%s" % (_redact_proxy(proxy),))
     scheme = (u.scheme or "").lower()
     scheme = _ALIAS_SCHEMES.get(scheme, scheme)
     if scheme not in SUPPORTED_PROXY_SCHEMES:
         raise ValueError("不支持的上游代理协议：%s（仅支持 http/https/socks5/socks5h）" % (scheme or "空",))
     host = (u.hostname or "").strip()
     if not host:
-        raise ValueError("上游代理地址无效：%s" % (str(proxy)[:120],))
+        raise ValueError("上游代理地址无效：%s" % (_redact_proxy(proxy),))
     try:
         port = int(u.port or (443 if scheme == "https" else (1080 if scheme.startswith("socks") else 80)))
     except Exception:
-        raise ValueError("上游代理端口无效：%s" % (str(proxy)[:120],))
+        raise ValueError("上游代理端口无效：%s" % (_redact_proxy(proxy),))
     if not (1 <= port <= 65535):
-        raise ValueError("上游代理端口无效：%s" % (str(proxy)[:120],))
+        raise ValueError("上游代理端口无效：%s" % (_redact_proxy(proxy),))
     user = urllib.parse.unquote(u.username or "")
     pwd = urllib.parse.unquote(u.password or "")
     host_txt = "[%s]" % host if ":" in host else host
-    if user or pwd:
-        auth = urllib.parse.quote(user, safe="")
-        if u.password is not None:
-            auth += ":" + urllib.parse.quote(pwd, safe="")
+    # R5：只要原 URL 带 userinfo（含仅用户名/空密码），规范化时统一保留冒号，
+    # 与 urllib._parse_proxy、网关 urllib3 及本地桥的认证语义保持一致。
+    if "@" in (u.netloc or "") or user or pwd:
+        auth = (urllib.parse.quote(user, safe="") + ":" +
+                urllib.parse.quote(pwd, safe=""))
         return "%s://%s@%s:%d" % (scheme, auth, host_txt, port)
     return "%s://%s:%d" % (scheme, host_txt, port)
 
@@ -78,17 +97,35 @@ def upstream_http_proxy_url(proxy):
     return _bridge_for(canon)[1]
 
 
-def _bridge_for(canon):
+def _ensure_bridge(canon, acquire=False):
+    """获取或创建 canon 对应的本地桥；acquire=True 时同时增加引用计数。"""
     with _BRIDGES_LOCK:
         entry = _BRIDGES.get(canon)
         if entry is not None:
+            _BRIDGES.move_to_end(canon)
+            if acquire:
+                _BRIDGE_REFS[canon] = int(_BRIDGE_REFS.get(canon) or 0) + 1
             return entry
+        if acquire:
+            _BRIDGE_REFS[canon] = int(_BRIDGE_REFS.get(canon) or 0) + 1
     # 启动本地分流器（恒走上游、失败不直连）。启动期间不持锁，避免阻塞其它请求。
-    from proxy_router import start_proxy_router
-    router = start_proxy_router(canon, lambda _host: True, fallback_direct=False)
+    try:
+        from proxy_router import start_proxy_router
+        router = start_proxy_router(canon, lambda _host: True, fallback_direct=False)
+    except Exception:
+        if acquire:
+            with _BRIDGES_LOCK:
+                n = int(_BRIDGE_REFS.get(canon) or 0) - 1
+                if n > 0:
+                    _BRIDGE_REFS[canon] = n
+                else:
+                    _BRIDGE_REFS.pop(canon, None)
+        raise
+    evicted = None
     with _BRIDGES_LOCK:
         entry = _BRIDGES.get(canon)
         if entry is not None:
+            _BRIDGES.move_to_end(canon)
             try:
                 router.close()
             except Exception:
@@ -96,8 +133,66 @@ def _bridge_for(canon):
             return entry
         entry = (router, router.url)
         _BRIDGES[canon] = entry
-        return entry
+        while len(_BRIDGES) > _BRIDGES_MAX:
+            _old_key, evicted = _BRIDGES.popitem(last=False)
+            if int(_BRIDGE_REFS.get(_old_key) or 0) > 0:
+                # 仍被使用中：转入 retired，等最后一个引用释放后关闭
+                _RETIRED_BRIDGES[_old_key] = evicted
+                evicted = None
+    if evicted is not None:
+        try:
+            evicted[0].close()
+        except Exception:
+            pass
+    return entry
 
+
+def _bridge_for(canon):
+    return _ensure_bridge(canon, acquire=False)
+
+
+def acquire_bridge(proxy):
+    """获取一个带引用计数的本地桥，返回 ``(proxy_url, release_callable)``。
+
+    调用方在不再使用该桥（网关/下载结束）时调用 release；被 LRU 淘汰但仍被持有的桥
+    会等到 release 后才真正 close，避免活跃传输被代理轮换打断。
+    """
+    if not str(proxy or "").strip():
+        return "", (lambda: None)
+    canon = _canonical_proxy_url(proxy)
+    entry = _ensure_bridge(canon, acquire=True)
+    released = [False]
+
+    def _release():
+        if released[0]:
+            return
+        released[0] = True
+        retired = None
+        with _BRIDGES_LOCK:
+            n = int(_BRIDGE_REFS.get(canon) or 0) - 1
+            if n > 0:
+                _BRIDGE_REFS[canon] = n
+                return
+            _BRIDGE_REFS.pop(canon, None)
+            retired = _RETIRED_BRIDGES.pop(canon, None)
+        if retired is not None:
+            try:
+                retired[0].close()
+            except Exception:
+                pass
+
+    return str(entry[1]), _release
+
+
+def acquire_upstream_http_proxy_url(proxy):
+    """网关池专用：返回 ``(upstream_proxy_url, release_callable)``。"""
+    if not str(proxy or "").strip():
+        return "", (lambda: None)
+    canon = _canonical_proxy_url(proxy)
+    scheme = canon.split("://", 1)[0].lower()
+    if scheme in ("http", "https"):
+        return canon, (lambda: None)
+    return acquire_bridge(canon)
 
 def child_proxy_url(proxy):
     """返回无凭据的本地 HTTP 桥地址（供需要强制隐藏凭据/统一协议的子进程使用）。"""
@@ -117,7 +212,10 @@ def subprocess_proxy_url(proxy):
         return ""
     canon = _canonical_proxy_url(proxy)
     scheme = canon.split("://", 1)[0].lower()
-    if scheme in ("http", "https") and "@" not in canon.split("://", 1)[1]:
+    authority = canon.split("://", 1)[1]
+    # R1：只有“无认证的 http:// 上游”可以原样交给外部子进程；https:// 上游在
+    # CPython urllib 中会以明文 CONNECT/错把代理自身当目标，必须改走本地桥。
+    if scheme == "http" and "@" not in authority:
         return canon
     return child_proxy_url(canon)
 
@@ -135,9 +233,10 @@ class StrictProxyHandler(urllib.request.ProxyHandler):
             proxy_type = orig_type
         # urllib 内部会给 req.type 改成代理 scheme，这里保留原始目标 scheme
         req.type = orig_type
-        if user and password:
+        if user is not None or password is not None:
             import base64
-            user_pass = "%s:%s" % (urllib.parse.unquote(user), urllib.parse.unquote(password))
+            user_pass = "%s:%s" % (urllib.parse.unquote(user or ""),
+                                   urllib.parse.unquote(password or ""))
             creds = base64.b64encode(user_pass.encode("utf-8")).decode("ascii")
             req.add_header("Proxy-authorization", "Basic " + creds)
         hostport = urllib.parse.unquote(hostport)
@@ -147,11 +246,47 @@ class StrictProxyHandler(urllib.request.ProxyHandler):
         return self.parent.open(req, timeout=req.timeout)
 
 
+class _PinnedConnectMixin:
+    """连接前启用 ssrf_guard 的 DNS 固定表（无固定表时与原行为完全一致）。"""
+
+    def connect(self):
+        orig = self._create_connection
+        self._create_connection = ssrf_guard.pin_create_connection
+        try:
+            super().connect()
+        finally:
+            self._create_connection = orig
+
+
+class _PinnedHTTPConnection(_PinnedConnectMixin, http.client.HTTPConnection):
+    pass
+
+
+class _PinnedHTTPSConnection(_PinnedConnectMixin, http.client.HTTPSConnection):
+    pass
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_PinnedHTTPConnection, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
+
+
 def make_proxy_handler(proxy="", strict=True, use_bridge=True):
     """构造 urllib 的 ProxyHandler；空代理时显式禁用环境代理。"""
     if not str(proxy or "").strip():
         return (StrictProxyHandler if strict else urllib.request.ProxyHandler)({})
-    resolved = child_proxy_url(proxy) if use_bridge else upstream_http_proxy_url(proxy)
+    canon = _canonical_proxy_url(proxy)
+    scheme = canon.split("://", 1)[0].lower()
+    authority = canon.split("://", 1)[1]
+    needs_bridge = scheme != "http" or "@" in authority
+    # R1：https/socks/带凭据上游一律走本地桥（桥内支持 TLS 上游与 SOCKS5 握手），
+    # 避免 urllib 对 https 代理的错误明文 CONNECT；仅无认证 http 保持直传兼容。
+    resolved = child_proxy_url(canon) if (use_bridge or needs_bridge) else canon
     handler_cls = StrictProxyHandler if strict else urllib.request.ProxyHandler
     return handler_cls({"http": resolved, "https": resolved})
 
@@ -171,14 +306,44 @@ def build_opener(proxy="", cookie_jar=None, handlers=None, strict=True, use_brid
     for h in handlers or ():
         if h is not None:
             items.append(h)
+    # F-06：严格校验后的域名解析结果在本线程上下文固定，urllib 建连只连已校验 IP
+    # （防校验后 DNS 重绑定到内网）；没有激活固定表时与默认 HTTP(S)Handler 等价。
+    items.extend([_PinnedHTTPHandler(), _PinnedHTTPSHandler()])
     return urllib.request.build_opener(*items)
+
+
+def close_idle_bridges():
+    """关闭当前没有引用计数的空闲共享桥（代理模式/代理配置切换时调用）。
+
+    仍被网关等调用方持有（_BRIDGE_REFS > 0）的桥保持不变，等最后一个 release 或
+    close_all_bridges() 再关闭，避免切换设置时打断正在进行的下载。
+    """
+    idle = []
+    with _BRIDGES_LOCK:
+        for key in list(_BRIDGES.keys()):
+            if int(_BRIDGE_REFS.get(key) or 0) > 0:
+                continue
+            router = _BRIDGES.get(key)[0]
+            try:
+                if router.active_connections() > 0:
+                    continue  # 有正在转发的连接，保留到下次切换/退出再回收
+            except Exception:
+                pass
+            idle.append(_BRIDGES.pop(key))
+    for router, _url in idle:
+        try:
+            router.close()
+        except Exception:
+            pass
 
 
 def close_all_bridges():
     """关闭全部共享本地桥（测试清理/进程退出用）。"""
     with _BRIDGES_LOCK:
-        items = list(_BRIDGES.values())
+        items = list(_BRIDGES.values()) + list(_RETIRED_BRIDGES.values())
         _BRIDGES.clear()
+        _RETIRED_BRIDGES.clear()
+        _BRIDGE_REFS.clear()
     for router, _url in items:
         try:
             router.close()

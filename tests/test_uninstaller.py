@@ -89,15 +89,31 @@ def test_is_app_dir_accepts_portable_layout_markers(tmp_path):
 
 def test_is_safe_data_dir_only_default_or_explicit_custom(tmp_path, monkeypatch):
     monkeypatch.delenv("DY_DATA_DIR", raising=False)
-    default = tmp_path / "DouyinVideoHelper"
-    default.mkdir()
+    monkeypatch.setattr(uc, "local_appdata", lambda env=None: str(tmp_path))
+    # H1：仅同名/空目录不再放行，默认根同样必须存在强数据标记
+    empty_default = tmp_path / "DouyinVideoHelper"
+    empty_default.mkdir()
+    assert not uc.is_safe_data_dir(str(empty_default))
+    default = _make_data_dir(tmp_path)
     assert uc.is_safe_data_dir(str(default))
+    assert uc.is_safe_data_dir(str(default), allow_custom=False)  # 默认根且有强标记始终允许
     custom = tmp_path / "custom-data"
     custom.mkdir()
     assert not uc.is_safe_data_dir(str(custom))
+    assert not uc.is_safe_data_dir(str(custom), allow_custom=True)  # 无标记，显式确认也不允许
+    (custom / "config.json").write_text('{"save_dir":"/tmp/v"}', encoding="utf-8")
     assert uc.is_safe_data_dir(str(custom), allow_custom=True)
+    assert not uc.is_safe_data_dir(str(custom), allow_custom=False)
+    monkeypatch.setenv("DY_DATA_DIR", str(custom))
+    assert uc.is_safe_data_dir(str(custom))  # DY_DATA_DIR 精确指向 + 强标记
+    # 仅 basename 相同但不在默认根、也非显式确认的自定义根：拒绝
+    other_root = tmp_path / "elsewhere" / "DouyinVideoHelper"
+    other_root.mkdir(parents=True)
+    (other_root / "mitmproxy").mkdir()
+    (other_root / "mitmproxy" / "mitmproxy-ca-cert.cer").write_bytes(b"der")
+    monkeypatch.delenv("DY_DATA_DIR", raising=False)
+    assert not uc.is_safe_data_dir(str(other_root))
     assert not uc.is_safe_data_dir(str(tmp_path))
-    assert uc.is_safe_data_dir(str(default), allow_custom=False)  # 默认名称始终允许
     assert not uc.is_safe_data_dir("/")
 
 
@@ -316,6 +332,7 @@ def test_perform_uninstall_delete_data_true_removes_data_dir(tmp_path, monkeypat
     data = _make_data_dir(tmp_path, raw=b"current-cert-2")
     cur = _thumb(b"current-cert-2")
     _patch_uninstall_env(monkeypatch, _FakeCertStore({"user": [cur]}))
+    monkeypatch.setenv("DY_DATA_DIR", str(data))
     result = uc.perform_uninstall(str(app), str(data), delete_data=True)
     assert result["ok"] is True, result["errors"]
     assert result["data_dir_removed"] is True
@@ -364,18 +381,25 @@ def test_perform_uninstall_keeps_legacy_when_not_requested(tmp_path, monkeypatch
     assert store.is_installed("user", old)
 
 
-def test_perform_uninstall_cert_delete_failure_marks_error_but_cleans_app(tmp_path, monkeypatch):
+def test_perform_uninstall_cert_delete_failure_aborts_and_keeps_app_and_data(tmp_path, monkeypatch):
     app = _make_app_dir(tmp_path)
     data = _make_data_dir(tmp_path, raw=b"cur-fail")
     cur = _thumb(b"cur-fail")
     store = _FakeCertStore({"user": [cur]})
     store.fail_delete = "access denied"
     _patch_uninstall_env(monkeypatch, store)
-    result = uc.perform_uninstall(str(app), str(data), delete_data=False)
+    monkeypatch.setenv("DY_DATA_DIR", str(data))
+    result = uc.perform_uninstall(str(app), str(data), delete_data=True)
     assert result["ok"] is False
+    assert result["aborted_for_cert"] is True
     assert result["cert_failures"] and result["cert_failures"][0]["thumbprint"] == cur
     assert any("证书移除失败" in e for e in result["errors"])
-    assert not app.exists()  # 证书失败不阻止删除软件目录，用户可重新运行/手动清理
+    assert any("已中止删除软件目录与数据目录" in e and "以管理员身份运行" in e for e in result["errors"])
+    # H2：证书仍有残留时不得删除软件目录、数据目录或证书文件
+    assert app.exists() and (app / "缓存视频抓取软件.exe").exists()
+    assert data.exists() and (data / "mitmproxy" / "mitmproxy-ca-cert.cer").exists()
+    assert result["app_dir_removed"] is False and result["data_dir_removed"] is False
+    assert store.is_installed("user", cur)
 
 
 def test_perform_uninstall_cert_not_generated_is_ok_with_warning(tmp_path, monkeypatch):
@@ -412,7 +436,8 @@ def test_perform_uninstall_unsafe_custom_data_dir_not_deleted(tmp_path, monkeypa
     assert result["ok"] is False
     assert any("数据目录不在允许清理的范围" in e for e in result["errors"])
     assert custom.exists() and (custom / "keep.txt").exists()
-    assert not app.exists()
+    # 不安全请求在动手前整体中止：证书/软件/数据均原样保留，便于用户修正参数后重试
+    assert app.exists()
 
 
 def test_perform_uninstall_remaining_process_is_error(tmp_path, monkeypatch):
@@ -540,12 +565,30 @@ def test_launcher_invalid_target_silent_returns_1(tmp_path):
     assert obj["ok"] is False and obj["errors"]
 
 
-def test_apply_mode_explicit_custom_data_dir_can_delete(tmp_path, monkeypatch):
+def test_apply_mode_custom_data_dir_requires_env_confirmation(tmp_path, monkeypatch):
+    # H1：仅 --data-dir 不自动授予任意自定义目录删除权；无 DY_DATA_DIR 确认必须在动手前中止
+    app = _make_app_dir(tmp_path)
+    data = _make_data_dir(tmp_path, raw=b"cur-custom-cli", name="custom_data")
+    _patch_uninstall_env(monkeypatch, _FakeCertStore({"user": [_thumb(b"cur-custom-cli")]}))
+    monkeypatch.delenv("DY_DATA_DIR", raising=False)
+    res_file = tmp_path / "result.json"
+    rc = uninstaller.main([
+        "--apply", "--silent", "--target", str(app), "--data-dir", str(data),
+        "--delete-data", "--result-file", str(res_file),
+    ])
+    assert rc == 1
+    obj = json.loads(res_file.read_text(encoding="utf-8"))
+    assert obj["ok"] is False and obj["aborted_for_cert"] is False
+    assert any("不在允许清理的范围" in e for e in obj["errors"])
+    assert app.exists() and data.exists()
+
+
+def test_apply_mode_env_confirmed_custom_data_dir_can_delete(tmp_path, monkeypatch):
     app = _make_app_dir(tmp_path)
     data = _make_data_dir(tmp_path, raw=b"cur-custom-cli", name="custom_data")
     cur = _thumb(b"cur-custom-cli")
     _patch_uninstall_env(monkeypatch, _FakeCertStore({"user": [cur]}))
-    monkeypatch.delenv("DY_DATA_DIR", raising=False)
+    monkeypatch.setenv("DY_DATA_DIR", str(data))
     rc = uninstaller.main([
         "--apply", "--silent", "--target", str(app), "--data-dir", str(data), "--delete-data",
     ])
@@ -558,6 +601,7 @@ def test_apply_mode_silent_writes_result_file_and_cleans_temp(tmp_path, monkeypa
     data = _make_data_dir(tmp_path, raw=b"cur-result")
     cur = _thumb(b"cur-result")
     _patch_uninstall_env(monkeypatch, _FakeCertStore({"user": [cur]}))
+    monkeypatch.setattr(uc, "local_appdata", lambda env=None: str(tmp_path))
     res_file = tmp_path / "result.json"
     rc = uninstaller.main([
         "--apply", "--silent", "--target", str(app), "--data-dir", str(data),
@@ -574,6 +618,7 @@ def test_launcher_silent_direct_apply_removes_fake_app(tmp_path, monkeypatch):
     data = _make_data_dir(tmp_path, raw=b"cur-launch")
     cur = _thumb(b"cur-launch")
     _patch_uninstall_env(monkeypatch, _FakeCertStore({"user": [cur]}))
+    monkeypatch.setattr(uc, "local_appdata", lambda env=None: str(tmp_path))
     # 未打包脚本且目标在外部：直接走 _apply_mode
     rc = uninstaller.main(["--silent", "--target", str(app), "--data-dir", str(data)])
     assert rc == 0

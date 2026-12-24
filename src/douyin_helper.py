@@ -2155,6 +2155,8 @@ class MainWindow(QMainWindow):
                 for k, it in local.items():
                     if k not in known:
                         raw = {"url": it.get("url") or "", "priority": it.get("priority") or "normal"}
+                        if it.get("ssrf_strict"):
+                            raw["ssrf_strict"] = True
                         mi = self._link_item_media(it)
                         if mi:
                             raw["media_item"] = mi
@@ -2188,6 +2190,8 @@ class MainWindow(QMainWindow):
                     continue
                 seen_keys.add(key)
                 job = {"url": u, "priority": it.get("priority") or "normal"}
+                if it.get("ssrf_strict"):
+                    job["ssrf_strict"] = True
                 if mi:
                     job["media_item"] = mi
                 pending.append(job)
@@ -2359,12 +2363,25 @@ class MainWindow(QMainWindow):
                 return
             import automation as auto
             new_urls = []
+            strict_by_url = {}
             due = []
             if self.cfg.get("schedule_enabled", True):
                 try:
                     due = auto.collect_due_schedules() or []
+                    import ssrf_guard as _ssrf
+                    kept_due = []
                     for s in due:
-                        new_urls.append(s.get("url") or "")
+                        _u = s.get("url") or ""
+                        _strict = bool(s.get("ssrf_strict"))
+                        # M1：API/MCP 写入的计划（ssrf_strict）执行前仍按不可信 URL 严格校验；
+                        # 桌面用户手工添加的计划保留原有本地/内网流媒体设计，不拦 localhost。
+                        if _ssrf.url_error(_u, allow_private=not _strict, strict_dns=_strict):
+                            continue
+                        kept_due.append(s)
+                        new_urls.append(_u)
+                        if _strict:
+                            strict_by_url[_u] = True
+                    due = kept_due
                 except Exception:
                     due = []
             if due and hasattr(self, "tree_schedules"):
@@ -2384,7 +2401,7 @@ class MainWindow(QMainWindow):
                     pass
             new_urls = [u for u in dict.fromkeys(new_urls) if u]
             if new_urls:
-                self._enqueue_link_urls(new_urls, pump=True)
+                self._enqueue_link_urls(new_urls, pump=True, strict_by_url=strict_by_url)
             # 队列空闲时自动继续（尊重全局保存队列暂停开关）
             if (not getattr(self, "dl_running", False) and getattr(self, "_link_queue", None)
                     and not core.queue_paused() and not self.busy):
@@ -2467,15 +2484,19 @@ class MainWindow(QMainWindow):
         except Exception:
             return False
 
-    def _enqueue_link_urls(self, urls, pump=True, priority_by_url=None, task_hints=None):
+    def _enqueue_link_urls(self, urls, pump=True, priority_by_url=None, task_hints=None,
+                           strict_by_url=None):
         priority_by_url = priority_by_url or {}
         task_hints = task_hints or {}
+        strict_by_url = strict_by_url or {}
         jobs = []
         for u in urls or []:
             u = str(u or "").strip()
             if not u:
                 continue
             job = {"url": u, "priority": priority_by_url.get(u) or "normal"}
+            if strict_by_url.get(u):
+                job["ssrf_strict"] = True
             if task_hints.get(u):
                 job["task_hint"] = task_hints.get(u)
             jobs.append(job)
@@ -2529,6 +2550,17 @@ class MainWindow(QMainWindow):
             u = str(raw.get("url") or "").strip()
             if not u.lower().startswith(("http://", "https://")):
                 continue
+            _strict = bool(raw.get("ssrf_strict"))
+            try:
+                import ssrf_guard as _ssrf
+                if _ssrf.url_error(u, allow_private=not _strict, strict_dns=_strict):
+                    continue
+                _mi0 = self._link_item_media(raw) or {}
+                if isinstance(_mi0, dict) and _mi0.get("url"):
+                    if _ssrf.url_error(_mi0.get("url"), allow_private=not _strict, strict_dns=_strict):
+                        continue
+            except Exception:
+                pass
             mi = self._link_item_media(raw)
             key = self._link_queue_key(u, mi)
             if not key or key in seen_in_call:
@@ -2565,6 +2597,8 @@ class MainWindow(QMainWindow):
             item = {"seq": seq, "url": u, "task_id": tid, "run_id": rid,
                     "cancel": threading.Event(), "proc_holder": {}, "site": host,
                     "priority": priority}
+            if _strict:
+                item["ssrf_strict"] = True
             if mi:
                 item["media_item"] = dict(mi)
             self._link_queue.append(item)
@@ -2616,9 +2650,35 @@ class MainWindow(QMainWindow):
         item = self._link_queue.pop(0)
         url = item.get("url") or ""
         try:
+            import ssrf_guard as _ssrf
+            _mi_chk = self._link_item_media(item) or {}
+            _strict = bool(item.get("ssrf_strict"))
+            _reject = _ssrf.url_error(url, allow_private=not _strict, strict_dns=_strict)
+            if not _reject and isinstance(_mi_chk, dict) and _mi_chk.get("url"):
+                _reject = _ssrf.url_error(_mi_chk.get("url"), allow_private=not _strict,
+                                          strict_dns=_strict)
+        except Exception:
+            _reject = ""
+        try:
             self._sync_persist_queue(remove_key=self._link_queue_key(item))
         except Exception:
             pass
+        if _reject:
+            try:
+                self._task_upsert_safe(item.get("task_id") or "", status="failed", progress=100,
+                                       finished=time.time(), updated=time.time(),
+                                       err="链接被安全策略拒绝（%s）" % _reject,
+                                       detail="链接被安全策略拒绝", run_id=item.get("run_id") or "")
+            except Exception:
+                pass
+            try:
+                self.lbl_dl.setText(T("链接被安全策略拒绝", "Link blocked by security policy"))
+            except Exception:
+                pass
+            self._update_link_queue_ui()
+            if getattr(self, "_link_queue", None) and not getattr(self, "dl_running", False):
+                self._link_pump()
+            return
         job = item.get("seq") or 0
         self._link_active = item
         self.dl_job = job
@@ -4920,8 +4980,8 @@ class MainWindow(QMainWindow):
                       T("安全证书在首次开启自动保存时生成；首页「检查与日志」和「自动保存」页的网页视频运行状态会显示证书、代理连接、端口和浏览器/客户端接入状态。",
                         "The security certificate is generated on first auto-save; Checks & Log and the Web video status on the Auto-save tab show certificate, proxy, port and browser/app connection state.")),
                      (T("卸载软件与证书清理", "Uninstaller & certificate cleanup"),
-                      T("便携目录中的独立「卸载软件.exe」确认后会停止主程序与后台服务、恢复普通联网、按证书指纹移除本软件的 Windows 受信任根证书（发现历史 mitmproxy 证书会单独询问），并可选择是否删除配置/记录/缓存，不会删除已保存的视频。",
-                        "The standalone Uninstaller.exe in the portable folder stops the app and background services, restores normal networking, removes this app's Windows trusted root certificate by thumbprint (asking separately about legacy mitmproxy certificates) and optionally deletes settings/history/cache without touching saved videos.")),
+                      T("便携目录中的独立「卸载软件.exe」（会请求管理员权限）确认后会停止主程序与后台服务、恢复普通联网、按证书指纹移除本软件的 Windows 受信任根证书（发现历史 mitmproxy 证书会单独询问），并可选择是否删除配置/记录/缓存，不会删除已保存的视频。删除数据目录前会检查保存/下载目录、当前目录、软链接与安全标记，不安全或证书删除失败时整个卸载中止并保留软件、证书与数据。",
+                        "The standalone Uninstaller.exe in the portable folder (requests administrator rights) stops the app and background services, restores normal networking, removes this app's Windows trusted root certificate by thumbprint (asking separately about legacy mitmproxy certificates) and optionally deletes settings/history/cache without touching saved videos. It preflights save/link folders, the current directory, symlinks and strong data markers, and aborts the whole uninstall while preserving the app, certificate and data if anything is unsafe or certificate removal fails.")),
                  ]),
             _sec("直播录制", "Live recording",
                  "不限时/限时录制、分段、开播监控、断流重试和直播增强。",
@@ -5085,8 +5145,8 @@ class MainWindow(QMainWindow):
                       T("vc_cli 支持 version、formats、download、batch、retry-failed、media、accounts、schedules、queue、import-links、export-records、post-presets、serve、mcp；下载命令支持代理、账号档案与全部后处理参数。",
                         "vc_cli supports version, formats, download, batch, retry-failed, media, accounts, schedules, queue, import-links, export-records, post-presets, serve and mcp, with proxy, account profiles and all post-processing flags.")),
                      (T("HTTP API", "HTTP API"),
-                      T("本地 HTTP 服务（默认仅监听 127.0.0.1，可配 token）提供 /v1/download、/v1/config、/v1/tasks、/v1/formats、/v1/accounts、/v1/schedules、/v1/queue、/v1/post-presets。",
-                        "The local HTTP service (127.0.0.1 by default, optional token) exposes /v1/download, /v1/config, /v1/tasks, /v1/formats, /v1/accounts, /v1/schedules, /v1/queue and /v1/post-presets.")),
+                      T("本地 HTTP 服务（默认仅监听 127.0.0.1，可配 token）提供 /v1/download、/v1/config、/v1/tasks、/v1/formats、/v1/accounts、/v1/schedules、/v1/queue、/v1/post-presets。无令牌时默认只读，写接口需 `--token`；POST 必须 application/json 并同源，严格拒绝私网/回环下载目标并固定解析 IP；任务记录默认脱敏，仅显式 `reveal=1`（回环或带有效令牌）返回原文。",
+                        "The local HTTP service (127.0.0.1 by default, optional token) exposes /v1/download, /v1/config, /v1/tasks, /v1/formats, /v1/accounts, /v1/schedules, /v1/queue and /v1/post-presets. Without a token it is read-only by default and writes require `--token`; POSTs require application/json and same-origin headers, private/loopback download targets are rejected with pinned IP connections, and task records are redacted unless `reveal=1` is explicitly requested on loopback or with a valid token.")),
                      (T("MCP 接入", "MCP"),
                       T("以 MCP stdio 服务器供 AI 客户端接入，工具包括 vcg_version、vcg_formats、vcg_download、vcg_post_presets、vcg_tasks、vcg_accounts、vcg_schedules、vcg_queue、vcg_config。",
                         "Runs an MCP stdio server for AI clients with vcg_version, vcg_formats, vcg_download, vcg_post_presets, vcg_tasks, vcg_accounts, vcg_schedules, vcg_queue and vcg_config.")),

@@ -1,0 +1,372 @@
+# -*- coding: utf-8 -*-
+"""统一 SSRF 防护（API / MCP / 清单与重定向拉取共享）。
+
+设计参考 OWASP SSRF Prevention Cheat Sheet：
+  · 只允许 http/https，必须有主机名；
+  · 拒绝 localhost / *.local / *.internal / *.lan / *.home.arpa 等内网名称；
+  · 拒绝私网、回环、链路本地、多播、保留、未指定地址（含 IPv4-mapped IPv6）；
+  · 域名解析失败必须按失败关闭处理（不能静默放行）；
+  · 每次重定向都重新校验目标 URL 与 DNS 解析结果；
+  · 通过 contextvars 在 API / MCP / 异步任务线程内传播严格模式（异步线程用
+    contextvars.copy_context() 继承父上下文）。
+"""
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import ipaddress
+import socket
+import urllib.parse
+
+_ACTIVE = contextvars.ContextVar("vcg_ssrf_active", default=False)
+_ALLOW_PRIVATE = contextvars.ContextVar("vcg_ssrf_allow_private", default=False)
+# 已通过校验的公网域名解析结果（host, port -> IP 列表）。严格作用域/网关请求内
+# 建连时只连接这里固定的 IP，避免“校验时解析到公网、真正连接时 DNS 重绑定到内网”。
+_PINS = contextvars.ContextVar("vcg_ssrf_pins", default=None)
+
+_BLOCKED_SUFFIXES = (
+    ".localhost", ".local", ".localdomain", ".internal", ".lan", ".home.arpa",
+    ".intranet", ".corp", ".private",
+)
+_LOCAL_NAMES = ("localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback")
+
+
+@contextlib.contextmanager
+def scope(allow_private=False):
+    """在 with 块内启用严格 SSRF 校验，并指定是否允许访问本机/内网地址。"""
+    t1 = _ACTIVE.set(True)
+    t2 = _ALLOW_PRIVATE.set(bool(allow_private))
+    t3 = _PINS.set({})
+    try:
+        yield
+    finally:
+        _PINS.reset(t3)
+        _ALLOW_PRIVATE.reset(t2)
+        _ACTIVE.reset(t1)
+
+
+@contextlib.contextmanager
+def pin_scope():
+    """启用一份新的 DNS 固定表（供网关工作线程在无 strict contextvar 时使用）。"""
+    token = _PINS.set({})
+    try:
+        yield
+    finally:
+        _PINS.reset(token)
+
+
+def pins_active():
+    return _PINS.get() is not None
+
+
+def _remember_pins(host, port, addrs):
+    pins = _PINS.get()
+    if pins is None:
+        return
+    key = (_strip_host(host), int(port))
+    out = []
+    for ip in addrs or []:
+        txt = str(ip)
+        if txt and txt not in out:
+            out.append(txt)
+    if out:
+        pins[key] = out
+
+
+def pinned_ips(host, port):
+    """返回当前上下文内为此 (host, port) 校验并固定的 IP 列表（无则空）。"""
+    pins = _PINS.get()
+    if not pins:
+        return []
+    try:
+        key = (_strip_host(host), int(port))
+    except Exception:
+        return []
+    return list(pins.get(key) or ())
+
+
+def pin_create_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+                          source_address=None, **kwargs):
+    """带 DNS 固定的 socket.create_connection 兼容封装。
+
+    当前上下文没有固定 IP 时与原函数完全一致；有固定 IP 时只尝试校验时解析出的
+    公网地址，绝不重新解析域名。
+    """
+    try:
+        host, port = address[0], int(address[1])
+    except Exception:
+        return socket.create_connection(address, timeout, source_address, **kwargs)
+    ips = pinned_ips(host, port)
+    if not ips:
+        return socket.create_connection(address, timeout, source_address, **kwargs)
+    last_err = None
+    for ip in ips:
+        try:
+            return socket.create_connection((ip, port), timeout, source_address, **kwargs)
+        except OSError as e:
+            last_err = e
+    if last_err is not None:
+        raise last_err
+    return socket.create_connection(address, timeout, source_address, **kwargs)
+
+
+_URLLIB3_HOOK_LOCK = __import__("threading").Lock()
+
+
+def install_urllib3_pin_hook():
+    """给 urllib3 的底层 create_connection 安装上下文感知的 DNS 固定包装。
+
+    只在当前线程上下文存在 pin_scope() 固定表时替换连接 IP；其他线程/普通 GUI
+    调用完全透传原函数，不改变任何既有行为。重复调用幂等。
+    """
+    with _URLLIB3_HOOK_LOCK:
+        try:
+            import urllib3.util.connection as u3conn
+        except Exception:
+            return False
+        cur = getattr(u3conn, "create_connection", None)
+        if cur is None or getattr(cur, "_vcg_pin_wrapper", False):
+            return True
+        orig = cur
+
+        def _wrapped(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+                     source_address=None, **kwargs):
+            try:
+                host, port = address[0], int(address[1])
+            except Exception:
+                return orig(address, timeout, source_address=source_address, **kwargs)
+            ips = pinned_ips(host, port)
+            if not ips:
+                return orig(address, timeout, source_address=source_address, **kwargs)
+            last_err = None
+            for ip in ips:
+                try:
+                    return orig((ip, port), timeout, source_address=source_address, **kwargs)
+                except OSError as e:
+                    last_err = e
+            if last_err is not None:
+                raise last_err
+            return orig(address, timeout, source_address=source_address, **kwargs)
+
+        _wrapped._vcg_pin_wrapper = True
+        _wrapped._vcg_original = orig
+        u3conn.create_connection = _wrapped
+        return True
+
+
+def is_active():
+    return bool(_ACTIVE.get())
+
+
+def allow_private():
+    return bool(_ALLOW_PRIVATE.get())
+
+
+def _strip_host(host):
+    h = str(host or "").strip().lower().rstrip(".")
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    return h
+
+
+def _ip_blocked(ip):
+    try:
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if ip.is_multicast or ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+            return True
+        if getattr(ip, "is_site_local", False):
+            return True
+        return not ip.is_global
+    except Exception:
+        return True
+
+
+def _is_local_host_literal(host):
+    h = _strip_host(host)
+    if not h:
+        return False
+    if h in _LOCAL_NAMES or h.endswith(_BLOCKED_SUFFIXES):
+        return True
+    try:
+        return _ip_blocked(ipaddress.ip_address(h.split("%", 1)[0]))
+    except ValueError:
+        return False
+
+
+def _resolve_host(host, port):
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except Exception:
+        return None
+    out = []
+    for info in infos or []:
+        try:
+            addr = str(info[4][0]).split("%", 1)[0]
+            out.append(ipaddress.ip_address(addr))
+        except Exception:
+            continue
+    return out
+
+
+def url_error(url, allow_private=False, strict_dns=True):
+    """返回错误字符串；空串表示允许。strict_dns=True 时解析失败按失败关闭处理。"""
+    raw = str(url or "").strip()
+    if not raw or any(ord(ch) < 0x20 for ch in raw):
+        return "invalid url"
+    try:
+        p = urllib.parse.urlsplit(raw)
+    except Exception:
+        return "invalid url"
+    if p.scheme.lower() not in ("http", "https") or not p.netloc:
+        return "invalid url"
+    try:
+        port = p.port
+    except Exception:
+        return "invalid url"
+    host = _strip_host(p.hostname)
+    if not host:
+        return "invalid url"
+    if host in _LOCAL_NAMES or host.endswith(_BLOCKED_SUFFIXES):
+        if not allow_private:
+            return "url target is not allowed (local/private host)"
+        return ""
+    if allow_private:
+        return ""
+    # IP 字面量（含 IPv6 / IPv4-mapped）
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+        if _ip_blocked(ip):
+            return "url target is not allowed (private/loopback address)"
+        return ""
+    except ValueError:
+        pass
+    # 域名：必须成功解析且所有地址都是公网地址
+    addrs = _resolve_host(host, port or (443 if p.scheme.lower() == "https" else 80))
+    if addrs is None:
+        if strict_dns:
+            return "url target could not be resolved"
+        return ""
+    if not addrs:
+        return "url target could not be resolved" if strict_dns else ""
+    for ip in addrs:
+        if _ip_blocked(ip):
+            return "url target is not allowed (resolves to private/loopback address)"
+    _remember_pins(host, port or (443 if p.scheme.lower() == "https" else 80), addrs)
+    return ""
+
+
+def assert_url_allowed(url, allow_private_override=None, strict_dns=None):
+    """校验待请求 URL；不通过时抛出 ValueError。
+
+    - 处于 API/MCP 严格作用域时：默认使用作用域内的 allow_private，且 DNS 失败必须拒绝；
+    - 未启用作用域（本地 GUI/CLI/测试）：允许直接访问本机/内网地址（用户显式操作的本地内容），
+      但对公网地址仍会拒绝解析到内网的目标；DNS 失败时交由真实连接阶段报错。
+    """
+    if allow_private_override is not None:
+        allow = bool(allow_private_override)
+    elif is_active():
+        allow = allow_private()
+    else:
+        allow = _is_local_url(url)
+    if strict_dns is None:
+        strict_dns = is_active()
+    err = url_error(url, allow_private=allow, strict_dns=bool(strict_dns))
+    if err:
+        raise ValueError(err)
+
+
+def _is_local_url(url):
+    try:
+        p = urllib.parse.urlsplit(str(url or "").strip())
+        return _is_local_host_literal(p.hostname)
+    except Exception:
+        return False
+
+
+def assert_redirect_allowed(old_url, new_url):
+    """重定向逐跳校验：公网 -> 内网/本机始终拒绝；严格作用域下按作用域策略执行。"""
+    if is_active():
+        allow = allow_private()
+        strict = True
+    else:
+        # 本地显式访问（旧地址本身是本机/内网）时允许本地重定向，保留本地 HLS/测试；
+        # 从公网/未知地址跳转到内网/本机则始终拒绝。
+        allow = _is_local_url(old_url)
+        strict = False
+    err = url_error(new_url, allow_private=allow, strict_dns=strict)
+    if err:
+        raise ValueError("redirect blocked: " + err)
+
+
+def _local_interface_ips():
+    """返回本机网卡地址集合（用于 0.0.0.0/:: 监听时允许通过本机局域网 IP 访问）。"""
+    out = set()
+    try:
+        import psutil
+        for _name, addrs in (psutil.net_if_addrs() or {}).items():
+            for a in addrs or ():
+                try:
+                    addr = str(getattr(a, "address", "") or "").split("%", 1)[0].strip().lower()
+                    if not addr:
+                        continue
+                    ip = ipaddress.ip_address(addr)
+                    out.add(str(ip))
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None):
+            try:
+                addr = str(info[4][0]).split("%", 1)[0].strip().lower()
+                ip = ipaddress.ip_address(addr)
+                out.add(str(ip))
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return out
+
+
+def host_header_ok(host_header, bind_host):
+    """校验 HTTP Host 头是否为绑定地址/回环地址之一，防 DNS rebinding 访问 API。"""
+    raw = str(host_header or "").strip()
+    if not raw:
+        return False
+    if raw.startswith("["):
+        host = raw[1:].split("]", 1)[0]
+    else:
+        host = raw.rsplit(":", 1)[0] if raw.count(":") == 1 else raw
+    host = _strip_host(host)
+    if not host:
+        return False
+    bind = _strip_host(bind_host)
+    if host in _LOCAL_NAMES or host == "127.0.0.1" or host == "::1":
+        # 绑定非回环地址时，回环 Host 也允许（服务同时可被本机访问）
+        return True
+    if bind and host == bind:
+        return True
+    try:
+        if bind and ipaddress.ip_address(host) == ipaddress.ip_address(bind):
+            return True
+    except Exception:
+        pass
+    if bind in ("0.0.0.0", "::", ""):
+        # 绑定全部网卡时也只允许本机实际地址/主机名，拒绝任意外部域名 Host（防 DNS rebinding）
+        local_names = {"localhost", "127.0.0.1", "::1"}
+        local_names.add(_strip_host(socket.gethostname()))
+        local_ips = _local_interface_ips()
+        local_names.update(local_ips)
+        if host in local_names:
+            return True
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_loopback:
+                return True
+            # 仅允许确实配置在本机网卡上的地址，拒绝任意外部域名/伪造私网 Host
+            return str(ip) in local_ips
+        except Exception:
+            return False
+    return False

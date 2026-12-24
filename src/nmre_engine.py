@@ -34,6 +34,7 @@ import urllib.request
 
 import proxy_transport
 import safe_headers
+import ssrf_guard
 try:
     import media_validation as _mv
 except Exception:  # pragma: no cover
@@ -135,6 +136,8 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """跨源/跨端口/降级重定向时仅保留安全头白名单，避免任意自定义认证头泄露。"""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # M1：每一次重定向都重新验证目标（独立于初始 URL 检查，防公网→内网跳转）。
+        ssrf_guard.assert_redirect_allowed(req.full_url, newurl)
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is None:
             return None
@@ -276,7 +279,26 @@ def _probe_cache_put(url, kind, text, final_url, cookies=None, source="probe",
             _PROBE_COOKIE_TICKETS.pop(key, None)
 
 
-def _probe_cache_get(url, pop=False, source=None, headers=None, proxy="", fetch_sig=None):
+def _probe_cache_set_variant(url, variant, headers=None, proxy="", source=None):
+    """把主清单探测得到的变体快照登记到对应主清单缓存记录（不覆盖主清单本身）。"""
+    base = str(url or "").strip()
+    if not base or not isinstance(variant, dict):
+        return
+    key = _probe_cache_key(base, headers=headers, proxy=proxy)
+    with _PROBE_CACHE_LOCK:
+        rec = _PROBE_CACHE.get(key)
+        if rec is None:
+            return
+        if source and rec.get("source") != source:
+            return
+        rec = dict(rec)
+        rec["variant"] = dict(variant)
+        rec["ts"] = time.time()
+        _PROBE_CACHE[key] = rec
+
+
+def _probe_cache_get(url, pop=False, source=None, headers=None, proxy="", fetch_sig=None,
+                     include_cookies=False):
     base = str(url or "").strip()
     if not base:
         return None
@@ -296,21 +318,96 @@ def _probe_cache_get(url, pop=False, source=None, headers=None, proxy="", fetch_
             if rec is not None:
                 rec = dict(rec)
                 rec["captured_cookies"] = list(ticket.get("cookies") or [])
+        elif rec is not None and include_cookies:
+            # 仅读取（不消费）主清单 Cookie，供变体预载/直播判断使用，不能破坏后续 download 票据。
+            ticket = _PROBE_COOKIE_TICKETS.get(key) or {}
+            rec = dict(rec)
+            rec["captured_cookies"] = list(ticket.get("cookies") or [])
         return dict(rec) if rec is not None else None
 
 
-def _cookies_from_jar(jar):
+def _cookies_from_jar(jar, origin_url=""):
     out = []
     try:
         for c in jar:
-            out.append({
+            item = {
                 "name": str(c.name), "value": str(c.value), "domain": str(c.domain),
                 "path": str(c.path or "/"), "secure": bool(c.secure),
                 "expires": c.expires,
-            })
+            }
+            if origin_url:
+                item["origin"] = str(origin_url)
+            out.append(item)
     except Exception:
         return []
     return out
+
+
+def _cookie_matches_target(cookie, target_url):
+    """按 domain/path 判断 Cookie 是否适用于目标 URL（不跨源，仅用于同源预载）。"""
+    try:
+        host = (urllib.parse.urlsplit(str(target_url or "")).hostname or "").lower()
+        path = urllib.parse.urlsplit(str(target_url or "")).path or "/"
+        dom = str(cookie.get("domain") or "").strip().lower()
+        if dom:
+            if dom.startswith("."):
+                if not (host == dom[1:] or host.endswith(dom)):
+                    return False
+            elif host != dom:
+                return False
+        cpath = str(cookie.get("path") or "/")
+        if cpath and not path.startswith(cpath):
+            return False
+        if cookie.get("secure") and urllib.parse.urlsplit(str(target_url or "")).scheme.lower() != "https":
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _cookies_for_target(cookies, cookie_origin, target_url):
+    """M3：仅当目标与 Cookie 来源同源（scheme+host+port）时才附加预载 Cookie。"""
+    if not cookies or not cookie_origin:
+        return []
+    try:
+        if safe_headers.url_origin(cookie_origin) != safe_headers.url_origin(target_url):
+            return []
+    except Exception:
+        return []
+    out = []
+    for c in cookies:
+        if not isinstance(c, dict) or not c.get("name"):
+            continue
+        c_origin = c.get("origin") or cookie_origin
+        try:
+            if safe_headers.url_origin(c_origin) != safe_headers.url_origin(target_url):
+                continue
+        except Exception:
+            continue
+        if _cookie_matches_target(c, target_url):
+            out.append(dict(c))
+    return out
+
+
+def _merge_cookie_headers(*headers):
+    """合并多段 Cookie 头，同名 cookie 以后出现的（服务端新下发）为准。"""
+    pairs = []
+    index = {}
+    for raw in headers:
+        for part in str(raw or "").split(";"):
+            item = part.strip()
+            if not item or "=" not in item:
+                continue
+            name, val = item.split("=", 1)
+            name = name.strip()
+            if not name:
+                continue
+            if name in index:
+                pairs[index[name]] = (name, val.strip())
+            else:
+                index[name] = len(pairs)
+                pairs.append((name, val.strip()))
+    return "; ".join("%s=%s" % (k, v) for k, v in pairs)
 
 
 def _merge_cookie_lists(*lists):
@@ -380,6 +477,7 @@ def probe_media_kind(url, headers=None, proxy="", timeout=6.0):
         # M4：不支持的代理协议显式抛 ValueError，不能被 except 吞掉后退回直连。
         proxy_transport.validated_proxy_url(proxy)
     try:
+        ssrf_guard.assert_url_allowed(s)
         opener = _build_safe_opener(proxy, cookie_jar=jar)
         req = urllib.request.Request(s, headers=hdr)
         with opener.open(req, timeout=float(timeout or 6.0)) as resp:
@@ -419,7 +517,8 @@ def probe_media_kind(url, headers=None, proxy="", timeout=6.0):
                 chunks.append(chunk)
                 total += len(chunk)
             text = _decode_manifest_bytes(b"".join(chunks))
-            _probe_cache_put(s, kind, text, final_url, _cookies_from_jar(jar), source="probe",
+            _probe_cache_put(s, kind, text, final_url,
+                             _cookies_from_jar(jar, origin_url=final_url), source="probe",
                              headers=headers, proxy=proxy)
             return kind
     except Exception:
@@ -595,8 +694,9 @@ def kill_process(proc):
 
 def _clean_env():
     env = os.environ.copy()
+    # F-09：N_m3u8DL-RE 子进程只用 --custom-proxy 参数，不继承含凭据的上游环境变量。
     for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy",
-              "all_proxy", "NO_PROXY", "no_proxy"):
+              "all_proxy", "NO_PROXY", "no_proxy", "DY_UPSTREAM_PROXY", "DY_PROXY_MODE"):
         env.pop(k, None)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
@@ -1031,16 +1131,22 @@ def download(url, save_dir, save_name="", headers=None, proxy="", ffmpeg_path=""
         return False, "", "无法创建临时目录：%s" % (e,)
     before_outputs = _snapshot_output_files(save_dir, save_name=save_name)
     # E4：复用同一份已捕获清单/Cookie，避免一次性签名清单被探测+下载请求两次。
+    # M3/F-05：直播同样先采用探测到的最终 URL/变体快照/Cookie；虚拟清单首次交付后，
+    # 网关会为直播刷新回源最终变体地址，不再回头请求原始一次性签名 URL。
     _cached = _probe_cache_get(url, pop=True, headers=headers, proxy=proxy)
-    if not manifest_text and _cached and not live:
-        manifest_text = _cached.get("text") or ""
-        manifest_base_url = _cached.get("final_url") or str(url)
-        manifest_kind = _cached.get("kind") or ""
+    _variant = None
     if _cached:
-        captured_cookies = _merge_cookie_lists(captured_cookies, _cached.get("captured_cookies") or [])
-    if live:
-        # 直播必须持续刷新真实清单地址，不能使用静态快照
-        manifest_text = ""
+        if not manifest_text:
+            manifest_text = _cached.get("text") or ""
+            manifest_base_url = _cached.get("final_url") or str(url)
+            manifest_kind = _cached.get("kind") or manifest_kind
+        if isinstance(_cached.get("variant"), dict):
+            _variant = dict(_cached.get("variant") or {})
+        captured_cookies = _merge_cookie_lists(captured_cookies,
+                                               _cached.get("captured_cookies") or [])
+        if _variant:
+            captured_cookies = _merge_cookie_lists(captured_cookies,
+                                                   _variant.get("cookies") or [])
     # E1：请求头含认证/自定义头、或捕获了上游 Cookie、或需复用一次性清单时，
     # 由本地安全网关承接真实请求；NMRE 只拿本地地址和白名单安全头。
     gateway = None
@@ -1051,16 +1157,35 @@ def download(url, save_dir, save_name="", headers=None, proxy="", ffmpeg_path=""
     if _need_gateway:
         try:
             from safe_stream_gateway import SafeStreamGateway
+            _entry_url = ""
+            if _cached and not manifest_text:
+                _entry_url = manifest_base_url or str(url)
             gateway = SafeStreamGateway(url, headers=headers, proxy=proxy,
                                         timeout=max(10.0, float(timeout or 30)),
                                         cookies=captured_cookies or None,
-                                        cookie_origin=manifest_base_url or str(url))
+                                        cookie_origin=manifest_base_url or str(url),
+                                        entry_url=_entry_url)
             effective_url = gateway.start()
             effective_headers = safe_headers.filter_cross_origin_headers(headers)
             effective_proxy = ""
             if manifest_text:
+                # 先登记变体快照映射：主清单经 local_url() 改写变体地址时会命中 /m/<mid>。
+                if _variant and _variant.get("text"):
+                    _vfinal = str(_variant.get("final_url") or _variant.get("request_url") or "")
+                    _vreq = str(_variant.get("request_url") or _vfinal)
+                    if _vfinal:
+                        gateway.register_manifest(
+                            _variant.get("text") or "",
+                            _variant.get("final_url") or _vfinal,
+                            kind=_variant.get("kind") or "hls",
+                            target_url=_vreq or _vfinal,
+                            alias_urls=[_vfinal],
+                            refreshable=bool(live),
+                            refresh_url=_vfinal)
                 effective_url = gateway.register_manifest(
-                    manifest_text, manifest_base_url or str(url), kind=manifest_kind)
+                    manifest_text, manifest_base_url or str(url), kind=manifest_kind,
+                    target_url=manifest_base_url or str(url), refreshable=bool(live),
+                    refresh_url=manifest_base_url or str(url))
         except Exception as e:
             try:
                 if gateway is not None:
@@ -1109,11 +1234,13 @@ def download(url, save_dir, save_name="", headers=None, proxy="", ffmpeg_path=""
     return True, fp, ""
 
 
-def fetch_manifest_with_meta(url, headers=None, proxy="", timeout=10.0, max_bytes=512 * 1024):
+def fetch_manifest_with_meta(url, headers=None, proxy="", timeout=10.0, max_bytes=512 * 1024,
+                             cookies=None, cookie_origin=""):
     """拉取清单正文并返回 ``(text, final_url, cookies)``。
 
     M1：显式 .m3u8/.mpd 经 302 跳转后必须保留最终 URL（相对分片/变体解析基准）与
     Set-Cookie（交给后续下载）；UTF-16 BOM 清单同样正确解码。
+    M3：cookies/cookie_origin 允许主清单阶段捕获的同源 Cookie 带到变体请求。
     """
     import http.cookiejar
     s = str(url or "").strip()
@@ -1132,9 +1259,20 @@ def fetch_manifest_with_meta(url, headers=None, proxy="", timeout=10.0, max_byte
             val = clean_header_value(v)
             if val:
                 hdr[name] = val
+    matched = _cookies_for_target(cookies or [], cookie_origin, s)
+    if matched:
+        sent_cookie = "; ".join("%s=%s" % (c.get("name"), c.get("value", "")) for c in matched)
+        ck_key = next((k for k in hdr if safe_headers.header_name(k) == "cookie"), None)
+        existing = hdr.get(ck_key, "") if ck_key else ""
+        merged = _merge_cookie_headers(existing, sent_cookie)
+        if ck_key:
+            hdr[ck_key] = merged
+        else:
+            hdr["Cookie"] = merged
     hdr["Accept-Encoding"] = "identity"
     jar = http.cookiejar.CookieJar()
     try:
+        ssrf_guard.assert_url_allowed(s)
         opener = _build_safe_opener(proxy, cookie_jar=jar)
         req = urllib.request.Request(s, headers=hdr)
         with opener.open(req, timeout=float(timeout or 10.0)) as resp:
@@ -1143,7 +1281,9 @@ def fetch_manifest_with_meta(url, headers=None, proxy="", timeout=10.0, max_byte
             except Exception:
                 final_url = s
             data = resp.read(int(max_bytes))
-        return _decode_manifest_bytes(data), final_url, _cookies_from_jar(jar)
+        new_cookies = _cookies_from_jar(jar, origin_url=final_url)
+        return (_decode_manifest_bytes(data), final_url,
+                _merge_cookie_lists(matched, new_cookies))
     except Exception:
         return "", s, []
 
@@ -1159,8 +1299,14 @@ _ORIGINAL_FETCH_MANIFEST_TEXT = fetch_manifest_text
 
 
 def manifest_live_from_text(text, kind, url, headers=None, proxy="", timeout=8.0,
-                            allow_variant_fetch=True):
-    """按清单正文判断直播/点播：True 直播，False 点播，None 无法判定。"""
+                            allow_variant_fetch=True, cookies=None, cookie_origin="",
+                            cache_url="", cache_headers=None, cache_proxy="",
+                            cache_source=None):
+    """按清单正文判断直播/点播：True 直播，False 点播，None 无法判定。
+
+    M3：主清单携带的同源 Cookie 会传给变体请求；变体正文/最终 URL/Cookie 同步写入
+    主清单探测缓存，下载阶段可直接建立虚拟变体清单映射，避免二次请求一次性变体地址。
+    """
     low = str(text or "").lower()
     kind = str(kind or "").lower()
     if kind == "hls":
@@ -1183,9 +1329,28 @@ def manifest_live_from_text(text, kind, url, headers=None, proxy="", timeout=8.0
             if not nxt:
                 return None
             _vhdrs = _headers_for_target(url, nxt, headers)
-            vtext = fetch_manifest_text(nxt, headers=_vhdrs, proxy=proxy, timeout=timeout)
+            vfinal = nxt
+            vcookies = []
+            if fetch_manifest_text is not _ORIGINAL_FETCH_MANIFEST_TEXT:
+                # 保持旧测试 monkeypatch fetch_manifest_text(...) -> str 的兼容
+                vtext = fetch_manifest_text(nxt, headers=_vhdrs, proxy=proxy, timeout=timeout)
+            else:
+                vtext, vfinal, vcookies = fetch_manifest_with_meta(
+                    nxt, headers=_vhdrs, proxy=proxy, timeout=timeout,
+                    cookies=cookies or [], cookie_origin=cookie_origin or url)
             if not vtext:
                 return None
+            if cache_url:
+                try:
+                    _probe_cache_set_variant(
+                        cache_url,
+                        {"text": vtext, "final_url": vfinal or nxt, "request_url": nxt,
+                         "kind": "hls", "cookies": list(vcookies or []),
+                         "origin": cookie_origin or url},
+                        headers=cache_headers if cache_headers is not None else headers,
+                        proxy=cache_proxy, source=cache_source)
+                except Exception:
+                    pass
             low = vtext.lower()
         return "#ext-x-endlist" not in low
     # DASH
@@ -1209,15 +1374,19 @@ def manifest_is_live(url, headers=None, proxy="", timeout=8.0):
     if str(proxy or "").strip():
         proxy_transport.validated_proxy_url(proxy)
     kind = media_kind(url)
-    cached = _probe_cache_get(url, source="probe", headers=headers, proxy=proxy)
+    cached = _probe_cache_get(url, source="probe", headers=headers, proxy=proxy,
+                              include_cookies=True)
     fetch_sig = id(fetch_manifest_text)
+    cookies = list((cached or {}).get("captured_cookies") or [])
     if not kind:
         if cached:
             kind = cached.get("kind") or ""
         else:
             kind = probe_media_kind(url, headers=headers, proxy=proxy,
                                     timeout=min(6.0, float(timeout or 6.0)))
-            cached = _probe_cache_get(url, source="probe", headers=headers, proxy=proxy)
+            cached = _probe_cache_get(url, source="probe", headers=headers, proxy=proxy,
+                                      include_cookies=True)
+            cookies = list((cached or {}).get("captured_cookies") or [])
     if not kind:
         return None
     text = (cached or {}).get("text") or ""
@@ -1226,10 +1395,11 @@ def manifest_is_live(url, headers=None, proxy="", timeout=8.0):
         # 同一 fetch 实现下复用显式清单的 live 缓存（零二次请求）；测试替换
         # fetch_manifest_text 后 fetch_sig 变化，旧缓存自动失效并重新拉取。
         live_cached = _probe_cache_get(url, source="live", headers=headers, proxy=proxy,
-                                       fetch_sig=fetch_sig)
+                                       fetch_sig=fetch_sig, include_cookies=True)
         if live_cached and live_cached.get("text"):
             text = live_cached.get("text") or ""
             final_url = live_cached.get("final_url") or str(url)
+            cookies = list(live_cached.get("captured_cookies") or [])
         else:
             if fetch_manifest_text is not _ORIGINAL_FETCH_MANIFEST_TEXT:
                 # 保持旧测试 monkeypatch fetch_manifest_text(...) -> str 的兼容
@@ -1246,8 +1416,10 @@ def manifest_is_live(url, headers=None, proxy="", timeout=8.0):
     _eff_headers = headers
     if final_url and final_url != str(url):
         _eff_headers = _headers_for_target(url, final_url, headers)
-    return manifest_live_from_text(text, kind, final_url or str(url),
-                                   headers=_eff_headers, proxy=proxy, timeout=timeout)
+    return manifest_live_from_text(
+        text, kind, final_url or str(url), headers=_eff_headers, proxy=proxy,
+        timeout=timeout, cookies=cookies, cookie_origin=final_url or str(url),
+        cache_url=url, cache_headers=headers, cache_proxy=proxy)
 
 
 def engine_available(runtime_dir=None, engine_dir=None):

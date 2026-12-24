@@ -589,13 +589,22 @@ def cmd_schedules(args):
             due = auto.collect_due_schedules()
             cfg = _build_cfg(args)
             os.makedirs(cfg["link_dir"], exist_ok=True)
+            import ssrf_guard as _ssrf
+            import async_tasks as _at
             results = []
             for i, s in enumerate(due):
+                _u = str(s.get("url") or "")
+                _ue = _ssrf.url_error(_u, allow_private=False, strict_dns=True)
+                if _ue:
+                    results.append({"ok": False, "error": "url blocked: " + _ue,
+                                    "schedule_id": s.get("id", ""),
+                                    "url": _at.redact_url(_u)})
+                    continue
                 cfg_s = cfg
                 if str(s.get("profile") or "").strip():
                     cfg_s = dict(cfg)
                     cfg_s["active_account_profile"] = str(s["profile"]).strip()
-                res = _download_one(s["url"], cfg_s, index=i, total=len(due), quiet=True)
+                res = _download_one(_u, cfg_s, index=i, total=len(due), quiet=True)
                 res["schedule_id"] = s.get("id", "")
                 results.append(res)
             all_ok = all(r.get("ok") for r in results)

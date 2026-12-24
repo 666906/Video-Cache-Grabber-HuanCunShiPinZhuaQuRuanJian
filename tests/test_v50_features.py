@@ -474,7 +474,13 @@ def test_v50_mcp_protocol_and_tools(monkeypatch):
     call2 = vc_mcp.handle_message({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
                                   "params": {"name": "vcg_download", "arguments": {"url": "https://example.com/v"}}})
     payload2 = json.loads(call2["result"]["content"][0]["text"])
-    assert payload2["ok"] is True and payload2["file"] == "/tmp/a.mp4"
+    # M2：默认脱敏本机路径，显式 reveal 才返回原文
+    assert payload2["ok"] is True and payload2["file"] == "…/a.mp4"
+    call2r = vc_mcp.handle_message({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                                   "params": {"name": "vcg_download",
+                                              "arguments": {"url": "https://example.com/v", "reveal": True}}})
+    payload2r = json.loads(call2r["result"]["content"][0]["text"])
+    assert payload2r["ok"] is True and payload2r["file"] == "/tmp/a.mp4"
     unk = vc_mcp.handle_message({"jsonrpc": "2.0", "id": 5, "method": "nope"})
     assert unk["error"]["code"] == -32601
 
@@ -499,7 +505,12 @@ def test_v50_http_api_health_auth_and_download(monkeypatch):
                                       headers={"X-VCG-Token": "tok123", "Content-Type": "application/json"})
         with urllib.request.urlopen(req2, timeout=10) as r:
             j = json.loads(r.read().decode())
-            assert j["ok"] is True and j["file"] == "/tmp/x.mp4"
+            assert j["ok"] is True and j["file"] == "…/x.mp4"
+        req2r = urllib.request.Request("http://127.0.0.1:%d/v1/download?reveal=1" % port, data=body,
+                                       headers={"X-VCG-Token": "tok123", "Content-Type": "application/json"})
+        with urllib.request.urlopen(req2r, timeout=10) as r:
+            jr = json.loads(r.read().decode())
+            assert jr["ok"] is True and jr["file"] == "/tmp/x.mp4"
     finally:
         srv.shutdown(); srv.server_close()
 

@@ -6,10 +6,11 @@
 """
 from __future__ import annotations
 
+import contextvars
 import inspect
 import ntpath
-import os
 import posixpath
+import re
 import threading
 import time
 import urllib.parse
@@ -27,48 +28,147 @@ def _now():
 
 
 def redact_url(url):
-    """默认脱敏：去掉 userinfo/query/fragment，只保留协议、主机与路径。"""
+    """默认脱敏：去掉 userinfo/query/fragment，只保留协议、主机与路径；本地路径转 redact_path。"""
     s = str(url or "").strip()
     if not s:
         return ""
+    if "://" not in s:
+        return redact_path(s)
     try:
         u = urllib.parse.urlsplit(s)
+        if not u.scheme or not u.netloc:
+            return redact_path(s)
         host = u.hostname or ""
         if ":" in host and not host.startswith("["):
             host = "[%s]" % host
         netloc = host
-        if u.port:
-            netloc += ":%d" % u.port
+        try:
+            if u.port:
+                netloc += ":%d" % u.port
+        except Exception:
+            pass
         path = u.path or ""
-        out = "%s://%s%s" % (u.scheme, netloc, path) if u.scheme and netloc else path
+        out = "%s://%s%s" % (u.scheme, netloc, path)
         if u.query:
             out += "?<redacted>"
         return out
     except Exception:
-        return s.split("?", 1)[0].split("#", 1)[0]
+        cleaned = s.split("?", 1)[0].split("#", 1)[0]
+        cleaned = re.sub(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@]*@", r"\1", cleaned)
+        return cleaned
 
 
 def redact_path(path):
-    """默认脱敏：只保留文件名，不暴露用户目录结构。"""
-    s = str(path or "").strip()
+    """默认脱敏：先剥离 query/fragment 与盘符目录，只保留最终文件名，兼容 Windows 路径与 UNC。"""
+    s = str(path or "").strip().strip('"').strip("'")
     if not s:
         return ""
-    base = ntpath.basename(s) if ("\\" in s or ":" in s[:3]) else posixpath.basename(s)
-    base = base or os.path.basename(s.replace("\\", "/"))
-    return ("…" + os.sep + base) if base and base != s.replace("\\", "/") else base
+    s = re.split(r"[?#]", s, 1)[0].strip()
+    if not s:
+        return ""
+    if s.lower().startswith("file://"):
+        try:
+            s = urllib.parse.unquote(urllib.parse.urlsplit(s).path or "")
+        except Exception:
+            pass
+    # 统一分隔符后取最终文件名（Windows 盘符/UNC/混合斜杠都安全）
+    norm = s.replace("\\", "/").rstrip("/")
+    base = posixpath.basename(norm)
+    if not base:
+        base = ntpath.basename(s.rstrip("\\/")) or ""
+    if not base:
+        return ""
+    if norm == base:
+        return base
+    return "…/" + base
+
+
+_CRED_RE = re.compile(
+    r"(?i)\b(token|access_token|refresh_token|password|passwd|pwd|secret|client_secret|"
+    r"cookie|set-cookie|authorization|api[_-]?key|signature|sig|x-vcg-token)\b"
+    r"(\s*[:=]\s*)([^\s&;,\"'<>]+)")
+_BEARER_RE = re.compile(r"(?i)(\bBearer\s+)([^\s\"',;]+)")
+_URL_RE = re.compile(r"(?i)(?:https?|file)://[^\s\"'<>]+")
+_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9])(?:[A-Za-z]:[\\/]|\\\\)[^\s\"'<>|]+")
+_POSIX_PATH_RE = re.compile(r"(?<![A-Za-z0-9:/])/(?:[^\s/\"'<>]+/)+[^\s\"'<>]*")
+
+
+def redact_text(text):
+    """对任意消息/错误文本做最小必要脱敏：URL 凭据、路径与常见凭据键值。
+
+    先 URL/Windows 路径替换为私有区占位符，再跑凭据与 POSIX 路径正则，最后还原，
+    避免已脱敏 URL 中的路径段被 POSIX 路径规则二次替换成 ``…/name``。
+    """
+    s = str(text or "")
+    if not s:
+        return ""
+    saved = []
+
+    def _hold(val):
+        idx = len(saved)
+        saved.append(val)
+        return "\ue000%d\ue001" % idx
+
+    def _u(m):
+        raw = m.group(0)
+        tail = ""
+        while raw and raw[-1] in ".,;:)]}":
+            tail = raw[-1] + tail
+            raw = raw[:-1]
+        return _hold(redact_url(raw)) + tail
+
+    def _wp(m):
+        return _hold(redact_path(m.group(0)))
+
+    s = _URL_RE.sub(_u, s)
+    s = _WIN_PATH_RE.sub(_wp, s)
+    s = _BEARER_RE.sub(r"\1<redacted>", s)
+    s = _CRED_RE.sub(r"\1\2<redacted>", s)
+    s = _POSIX_PATH_RE.sub(_wp, s)
+    for idx, val in enumerate(saved):
+        s = s.replace("\ue000%d\ue001" % idx, val)
+    return s
 
 
 def redact_task_record(item, reveal=False):
-    if not isinstance(item, dict) or reveal:
+    """返回脱敏后的任务/计划/队列记录（不修改原对象）；reveal=True 原样返回。"""
+    if reveal or not isinstance(item, (dict, list, tuple)):
         return item
-    out = dict(item)
-    for key in ("url", "page_url", "source_url", "target", "cached_m3u8"):
-        if isinstance(out.get(key), str) and out.get(key):
-            out[key] = redact_url(out[key])
-    for key in ("file", "path", "out_dir", "save_dir"):
-        if isinstance(out.get(key), str) and out.get(key):
-            out[key] = redact_path(out[key])
-    return out
+
+    url_keys = {"url", "page_url", "source_url", "target", "cached_m3u8", "link", "href",
+                "media_url", "download_url", "stream_url", "origin_url", "referer"}
+    path_keys = {"file", "path", "out_dir", "save_dir", "dir", "dest", "dest_dir",
+                 "output", "output_path", "filepath", "filename", "link_dir", "download_dir",
+                 "cwd", "cert_file"}
+
+    def _walk(obj, depth=0):
+        if depth > 10:
+            return obj
+        if isinstance(obj, dict):
+            out = {}
+            for k, v in obj.items():
+                low = str(k).strip().lower()
+                if isinstance(v, str) and v:
+                    if low in url_keys:
+                        out[k] = redact_url(v)
+                    elif low in path_keys:
+                        out[k] = redact_path(v)
+                    else:
+                        out[k] = redact_text(v)
+                elif isinstance(v, (dict, list, tuple)):
+                    out[k] = _walk(v, depth + 1)
+                else:
+                    out[k] = v
+            return out
+        if isinstance(obj, list):
+            return [_walk(v, depth + 1) for v in obj]
+        if isinstance(obj, tuple):
+            return tuple(_walk(v, depth + 1) for v in obj)
+        if isinstance(obj, str):
+            return redact_text(obj)
+        return obj
+
+    return _walk(item)
 
 
 class DownloadTask:
@@ -98,8 +198,8 @@ class DownloadTask:
             "finished": round(self.finished, 3) if self.finished else 0,
             "elapsed": round((self.finished or _now()) - (self.started or self.created), 2),
             "ok": bool(self.ok),
-            "message": str(self.message or "")[:600],
-            "error": str(self.error or "")[:600],
+            "message": (str(self.message or "") if reveal else redact_text(str(self.message or "")))[:600],
+            "error": (str(self.error or "") if reveal else redact_text(str(self.error or "")))[:600],
             "source_url": self.url if reveal else redact_url(self.url),
             "file": self.file if reveal else redact_path(self.file),
             "cancel_requested": bool(self.cancel_event.is_set()),
@@ -143,33 +243,44 @@ def _terminate_proc(holder):
 
 
 def _run_task(task):
-    task.started = _now()
-    task.status = "running"
-    if task.cancel_event.is_set():
-        task.status = "cancelled"
-        task.message = "cancelled"
-        task.finished = _now()
-        _release(task)
-        return
+    with _TASKS_LOCK:
+        if task.status in _TERMINAL or task.cancel_event.is_set():
+            if task.status not in _TERMINAL:
+                task.status = "cancelled"
+                task.message = "cancelled"
+                task.finished = _now()
+            task.ok = False
+            _release(task)
+            return
+        task.started = _now()
+        task.status = "running"
     try:
         ok, msg, fp = _call_download(task.url, task.cfg, task.cancel_event, task.proc_holder)
-        task.ok = bool(ok)
-        task.message = str(msg or "")
-        task.file = str(fp or "")
+        with _TASKS_LOCK:
+            if task.status in _TERMINAL:
+                return
+            task.ok = bool(ok)
+            task.message = str(msg or "")
+            task.file = str(fp or "")
     except Exception as e:
-        task.ok = False
-        task.error = repr(e)[:400]
-        task.message = "error: " + task.error
-    finally:
-        if task.cancel_event.is_set():
-            task.status = "cancelled"
+        with _TASKS_LOCK:
+            if task.status in _TERMINAL:
+                return
             task.ok = False
-            if not task.message:
-                task.message = "cancelled"
-        else:
-            task.status = "done" if task.ok else "failed"
-        task.finished = _now()
-        _release(task)
+            task.error = repr(e)[:400]
+            task.message = "error: " + task.error
+    finally:
+        with _TASKS_LOCK:
+            if task.status not in _TERMINAL:
+                if task.cancel_event.is_set():
+                    task.status = "cancelled"
+                    task.ok = False
+                    if not task.message:
+                        task.message = "cancelled"
+                else:
+                    task.status = "done" if task.ok else "failed"
+                task.finished = _now()
+            _release(task)
 
 
 def _release(task):
@@ -184,26 +295,39 @@ def _release(task):
 def _prune_locked():
     if len(_TASKS) <= _MAX_TASKS:
         return
-    finished = [(t.finished or t.created, tid) for tid, t in _TASKS.items()
-                if t.status in _TERMINAL]
-    finished.sort()
-    while len(_TASKS) > _MAX_TASKS and finished:
-        _, tid = finished.pop(0)
+    # 优先淘汰已结束的最旧任务；若全部仍在运行，也必须有界淘汰最旧项，避免内存无限增长。
+    candidates = [(t.finished or t.created, tid) for tid, t in _TASKS.items()
+                  if t.status in _TERMINAL]
+    candidates.sort()
+    while len(_TASKS) > _MAX_TASKS and candidates:
+        _, tid = candidates.pop(0)
         _TASKS.pop(tid, None)
+    if len(_TASKS) > _MAX_TASKS:
+        oldest = sorted((t.created, tid) for tid, t in _TASKS.items())
+        while len(_TASKS) > _MAX_TASKS and oldest:
+            _, tid = oldest.pop(0)
+            _TASKS.pop(tid, None)
 
 
-def start_download_task(url, cfg):
+def start_download_task(url, cfg, reveal=False):
     """创建后台任务并立即返回公开字典；并发槽满时抛 RuntimeError('busy')。"""
     if not DOWNLOAD_SLOTS.acquire(blocking=False):
         raise RuntimeError("too many concurrent downloads (max 2)")
     task = DownloadTask(url, cfg)
-    task.thread = threading.Thread(target=_run_task, args=(task,), name="vcg-api-dl-" + task.id,
-                                   daemon=True)
+    ctx = contextvars.copy_context()
+    task.thread = threading.Thread(target=ctx.run, args=(_run_task, task),
+                                   name="vcg-api-dl-" + task.id, daemon=True)
     with _TASKS_LOCK:
         _TASKS[task.id] = task
         _prune_locked()
-    task.thread.start()
-    return task.public(reveal=True)
+    try:
+        task.thread.start()
+    except Exception:
+        with _TASKS_LOCK:
+            _TASKS.pop(task.id, None)
+            _release(task)
+        raise
+    return task.public(reveal=reveal)
 
 
 def get_task(task_id, reveal=False):
@@ -214,14 +338,14 @@ def get_task(task_id, reveal=False):
         return task.public(reveal=reveal)
 
 
-def cancel_task(task_id):
-    """请求取消；返回最新公开字典，任务不存在返回 None。"""
+def cancel_task(task_id, reveal=False):
+    """请求取消；返回最新公开字典，任务不存在返回 None。所有状态迁移均在锁内完成。"""
     with _TASKS_LOCK:
         task = _TASKS.get(str(task_id or ""))
         if task is None:
             return None
         if task.status in _TERMINAL:
-            return task.public(reveal=True)
+            return task.public(reveal=reveal)
         task.cancel_event.set()
         if task.status == "queued":
             task.status = "cancelled"
@@ -232,12 +356,14 @@ def cancel_task(task_id):
                 DOWNLOAD_SLOTS.release()
             except Exception:
                 pass
-            return task.public(reveal=True)
-        task.status = "cancelling"
+            return task.public(reveal=reveal)
+        if task.status != "cancelling":
+            task.status = "cancelling"
         holder = task.proc_holder
+        # 取出 holder 后尽快释放锁再终止进程；最终状态由工作线程在锁内收敛为 cancelled。
     _terminate_proc(holder)
     with _TASKS_LOCK:
-        return task.public(reveal=True)
+        return task.public(reveal=reveal)
 
 
 def reset_tasks():

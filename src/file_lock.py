@@ -28,10 +28,12 @@ def _path_rlock(path):
 class FileLock:
     """跨进程互斥文件锁；用法 ``with FileLock(target_path, timeout=5.0):``。"""
 
-    def __init__(self, target, timeout=8.0, stale=20.0):
-        self.path = str(target) + ".lock"
+    def __init__(self, target, timeout=8.0):
+        # R8：同一文件的不同写法（相对路径/8.3 短名/大小写/符号链接）必须映射到同一锁，
+        # 因此先 realpath + abspath 归一，再拼 .lock。
+        self.target_path = os.path.realpath(os.path.abspath(str(target)))
+        self.path = self.target_path + ".lock"
         self.timeout = float(timeout)
-        self.stale = float(stale)
         self._fh = None
         self._rlock = None
 
@@ -43,11 +45,18 @@ class FileLock:
             _THREAD_STATE.held = held
         if held.get(self.path, 0) > 0:
             raise RuntimeError("不允许嵌套获取同一路径文件锁：%s" % self.path)
+        # R8：deadline 只计算一次，线程锁等待与文件锁重试共享同一总超时预算。
+        budget = max(0.0, self.timeout)
+        deadline = time.time() + budget
         self._rlock = _path_rlock(self.path)
-        if not self._rlock.acquire(timeout=max(0.2, self.timeout)):
+        remain = deadline - time.time()
+        if budget <= 0:
+            got = self._rlock.acquire(blocking=False)
+        else:
+            got = remain > 0 and self._rlock.acquire(timeout=max(0.001, remain))
+        if not got:
             self._rlock = None
             raise TimeoutError("file lock timeout: " + self.path)
-        deadline = time.time() + max(0.2, self.timeout)
         try:
             self._fh = open(self.path, "a+b")
             while True:
@@ -66,9 +75,10 @@ class FileLock:
                     held[self.path] = 1
                     return self
                 except (OSError, IOError):
-                    if time.time() >= deadline:
+                    remain = deadline - time.time()
+                    if remain <= 0:
                         raise TimeoutError("file lock timeout: " + self.path)
-                    time.sleep(0.02)
+                    time.sleep(min(0.02, remain))
         except Exception:
             try:
                 if self._fh is not None:

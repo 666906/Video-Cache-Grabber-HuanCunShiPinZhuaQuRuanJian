@@ -18,6 +18,13 @@ import os
 import re
 import shutil
 import subprocess
+try:
+    from child_env import clean_child_env
+    def _aux_env():
+        return clean_child_env()
+except Exception:
+    def _aux_env():
+        return None
 import tempfile
 import time
 import urllib.error
@@ -424,7 +431,12 @@ def _proxy_opener(proxy):
         import proxy_transport
         return proxy_transport.build_opener(p, handlers=[_SafeDashRedirectHandler()])
     except ValueError:
-        raise DashRepairError("DASH 修复通道不支持该代理协议：%s" % p[:40])
+        try:
+            import proxy_policy
+            _safe = proxy_policy.redact_proxy_url(p)
+        except Exception:
+            _safe = ""
+        raise DashRepairError("DASH 修复通道不支持该代理协议：%s" % (_safe or "无效代理地址"))
 
 
 def _headers_for_target(src_url, dst_url, headers):
@@ -603,7 +615,7 @@ def _mux_with_ffmpeg(ffmpeg_path, video_path, audio_path, dest_mp4, timeout=1800
     cmd += [dest_mp4]
     try:
         r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                           encoding="utf-8", errors="replace",
+                           encoding="utf-8", errors="replace", env=_aux_env(),
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=timeout)
     except Exception as e:
         return False, "ffmpeg 执行失败：" + repr(e)[:120]

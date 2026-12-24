@@ -37,6 +37,7 @@ except Exception:  # pragma: no cover
     urllib3 = None
 
 import safe_headers
+import ssrf_guard
 
 _HOP_BY_HOP = frozenset((
     "host", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -104,6 +105,12 @@ class _GatewayRedirectHandler(urllib.request.HTTPRedirectHandler):
     """跨源/跨端口/降级重定向时剥离非白名单头。"""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # M1：逐跳重定向校验（网关线程无 contextvars，按非作用域规则至少阻断公网→内网）。
+        old_url = getattr(req, "full_url", "") or ""
+        try:
+            ssrf_guard.assert_redirect_allowed(old_url, newurl)
+        except ValueError:
+            raise
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is None:
             return None
@@ -311,9 +318,14 @@ class _OriginScopedCookieJar:
 
 class _GatewayState:
     def __init__(self, original_url, headers=None, proxy="", timeout=30.0, cookies=None,
-                 cookie_origin=""):
+                 cookie_origin="", entry_url=""):
         self.original_url = str(original_url or "").strip()
-        self.cookie_origin = str(cookie_origin or self.original_url).strip()
+        self.entry_url = str(entry_url or "").strip() or self.original_url
+        self.cookie_origin = str(cookie_origin or self.entry_url).strip()
+        # 在 API/MCP 严格作用域内创建时，记录严格 SSRF 策略；网关工作线程本身不继承
+        # contextvars，因此必须在状态里显式携带，拒绝公网清单把分片/变体指向内网。
+        self._ssrf_strict = bool(ssrf_guard.is_active())
+        self._ssrf_allow_private = bool(ssrf_guard.allow_private())
         self.full_headers = {}
         if isinstance(headers, dict):
             for k, v in headers.items():
@@ -323,6 +335,7 @@ class _GatewayState:
                     self.full_headers[name] = val
         self.proxy = str(proxy or "").strip()
         self._proxy_router = None
+        self._proxy_release = None
         self._effective_proxy = ""
         self._pool = None
         if self.proxy:
@@ -330,7 +343,8 @@ class _GatewayState:
             # socks5/socks5h 经共享本地桥转成 http://127.0.0.1:<port>；其余协议显式拒绝。
             try:
                 import proxy_transport
-                self._effective_proxy = proxy_transport.upstream_http_proxy_url(self.proxy)
+                self._effective_proxy, self._proxy_release = \
+                    proxy_transport.acquire_upstream_http_proxy_url(self.proxy)
             except ValueError:
                 # 安全要求：无法承担的代理协议必须明确失败，不能静默直连泄露真实 IP。
                 raise ValueError("安全转发网关不支持该代理协议（仅支持 HTTP/HTTPS/SOCKS5 代理）")
@@ -340,6 +354,7 @@ class _GatewayState:
         self.cookie_jar = _OriginScopedCookieJar()
         self._cookie_lock = threading.RLock()
         self._manifests = {}
+        self._url_manifests = {}
         self._manifest_lock = threading.Lock()
         self._load_cookies(cookies)
         self.opener = None
@@ -373,7 +388,8 @@ class _GatewayState:
                     path=path, path_specified=True, secure=secure, expires=expires,
                     discard=expires is None, comment=None, comment_url=None, rest={}, rfc2109=False)
                 try:
-                    self.cookie_jar.set_cookie_for_origin(ck, self.cookie_origin)
+                    ck_origin = _clean(c.get("origin")) or self.cookie_origin
+                    self.cookie_jar.set_cookie_for_origin(ck, ck_origin)
                 except Exception:
                     continue
         except Exception:
@@ -384,6 +400,11 @@ class _GatewayState:
         if urllib3 is None:
             return
         try:
+            # F-06：严格模式下连接必须固定到校验时解析的公网 IP，防 DNS 重绑定。
+            try:
+                ssrf_guard.install_urllib3_pin_hook()
+            except Exception:
+                pass
             if self._effective_proxy:
                 u = urllib.parse.urlsplit(self._effective_proxy)
                 scheme = (u.scheme or "http").lower()
@@ -431,13 +452,39 @@ class _GatewayState:
         except Exception:
             pass
 
+    def _assert_target_allowed(self, target_url):
+        if self._ssrf_strict:
+            err = ssrf_guard.url_error(target_url, allow_private=self._ssrf_allow_private,
+                                       strict_dns=True)
+            if err:
+                raise ValueError("gateway target blocked: " + err)
+        else:
+            ssrf_guard.assert_url_allowed(target_url)
+
+    def _assert_redirect_allowed(self, old_url, new_url):
+        if self._ssrf_strict:
+            err = ssrf_guard.url_error(new_url, allow_private=self._ssrf_allow_private,
+                                       strict_dns=True)
+            if err:
+                raise ValueError("gateway redirect blocked: " + err)
+        else:
+            ssrf_guard.assert_redirect_allowed(old_url, new_url)
+
     def open_upstream(self, method, target_url, range_header=""):
+        """经连接池访问上游；严格模式下在 DNS 固定上下文内完成校验与建连。"""
+        if self._ssrf_strict:
+            with ssrf_guard.pin_scope():
+                return self._open_upstream_inner(method, target_url, range_header)
+        return self._open_upstream_inner(method, target_url, range_header)
+
+    def _open_upstream_inner(self, method, target_url, range_header=""):
         """经连接池访问上游（手动逐跳重定向 + Cookie 提取 + 头裁剪），返回响应适配器。
 
         锁只保护 CookieJar 读写，不包 DNS/TCP/TLS/TTFB；并发分片可同时建连并复用
         HTTP/1.1 keep-alive 连接。重定向最多 10 跳，跨源裁剪由 upstream_headers 负责。
         """
         method = str(method or "GET").upper()
+        self._assert_target_allowed(target_url)
         if self._pool is not None:
             cur = str(target_url or "")
             for _hop in range(10):
@@ -467,6 +514,7 @@ class _GatewayState:
                     nxt = urllib.parse.urljoin(cur, _clean(loc))
                     if not nxt.lower().startswith(("http://", "https://")):
                         raise RuntimeError("unsupported redirect target")
+                    self._assert_redirect_allowed(cur, nxt)
                     cur = nxt
                     if status == 303:
                         method = "GET"
@@ -479,6 +527,7 @@ class _GatewayState:
     def _open_with_urllib(self, method, target_url, range_header=""):
         if self.opener is None:
             self.opener = self._build_opener()
+        self._assert_target_allowed(target_url)
         req = urllib.request.Request(
             target_url, headers=self.upstream_headers(target_url, range_header), method=method)
         try:
@@ -489,16 +538,11 @@ class _GatewayState:
 
     def _build_opener(self):
         eff = str(getattr(self, "_effective_proxy", self.proxy) or "")
-        try:
-            import proxy_transport
-            return proxy_transport.build_opener(
-                eff, cookie_jar=self.cookie_jar, handlers=[_GatewayRedirectHandler()],
-                strict=True, use_bridge=False)
-        except Exception:
-            return urllib.request.build_opener(
-                urllib.request.ProxyHandler({}),
-                urllib.request.HTTPCookieProcessor(self.cookie_jar),
-                _GatewayRedirectHandler())
+        # R2：禁止异常时回退直连代理，否则会绕过已配置上游代理暴露真实 IP。
+        import proxy_transport
+        return proxy_transport.build_opener(
+            eff, cookie_jar=self.cookie_jar, handlers=[_GatewayRedirectHandler()],
+            strict=True, use_bridge=False)
 
     def close(self):
         router = getattr(self, "_proxy_router", None)
@@ -515,9 +559,34 @@ class _GatewayState:
                 pool.clear()
             except Exception:
                 pass
+        release = getattr(self, "_proxy_release", None)
+        self._proxy_release = None
+        if release is not None:
+            try:
+                release()
+            except Exception:
+                pass
 
-    def register_manifest(self, text, base_url, kind=""):
-        """把已捕获的清单正文登记为本地网关虚拟清单，返回可供 NMRE 访问的本地地址。"""
+    @staticmethod
+    def _manifest_url_key(url):
+        s = str(url or "").strip()
+        if not s:
+            return ""
+        try:
+            p = urllib.parse.urlsplit(s)
+            return urllib.parse.urlunsplit((p.scheme, p.netloc, p.path, p.query, ""))
+        except Exception:
+            return s.split("#", 1)[0]
+
+    def register_manifest(self, text, base_url, kind="", target_url="",
+                          refreshable=False, alias_urls=None, refresh_url=""):
+        """把已捕获的清单正文登记为本地网关虚拟清单，返回可供 NMRE 访问的本地地址。
+
+        target_url/alias_urls 建立「上游 URL → 虚拟清单」映射，使 NMRE 请求清单内
+        的变体地址时直接命中缓存快照（M3/F-05），不再二次请求一次性签名地址。
+        refreshable=True 且首次虚拟响应已交付后，后续刷新请求回源 refresh_url，
+        保证真实直播能持续刷新最新分片列表。
+        """
         k = str(kind or "").strip().lower()
         if k not in ("hls", "dash"):
             try:
@@ -530,13 +599,53 @@ class _GatewayState:
         ext = ".m3u8" if k == "hls" else ".mpd"
         mid = secrets.token_urlsafe(12) + ext
         clean_text = str(text or "").lstrip("\ufeff \t\r\n\x00")
+        base = str(base_url or self.entry_url or self.original_url)
+        tgt = str(target_url or "").strip()
+        ref = str(refresh_url or tgt or base).strip()
+        aliases = []
+        for raw in [tgt] + list(alias_urls or []):
+            key = self._manifest_url_key(raw)
+            if key and key not in aliases:
+                aliases.append(key)
+        item = {
+            "text": clean_text, "base_url": base, "kind": k,
+            "target_url": tgt, "refresh_url": ref if refreshable else "",
+            "refreshable": bool(refreshable), "consumed": False,
+        }
         with self._manifest_lock:
-            self._manifests[mid] = (clean_text, str(base_url or self.original_url), k)
+            self._manifests[mid] = item
+            for key in aliases:
+                self._url_manifests[key] = mid
         return "%s/%s/m/%s" % (self.local_origin, self.token, mid)
 
     def lookup_manifest(self, mid):
         with self._manifest_lock:
-            return self._manifests.get(str(mid or ""))
+            item = self._manifests.get(str(mid or ""))
+            return dict(item) if item is not None else None
+
+    def claim_manifest(self, mid):
+        """领取一次虚拟清单响应；直播清单首次交付后后续请求转回源刷新。"""
+        with self._manifest_lock:
+            item = self._manifests.get(str(mid or ""))
+            if item is None:
+                return None
+            item = dict(item)
+            if item.get("refreshable") and item.get("consumed"):
+                item["serve_virtual"] = False
+                return item
+            if item.get("refreshable"):
+                stored = self._manifests.get(str(mid))
+                if stored is not None:
+                    stored["consumed"] = True
+            item["serve_virtual"] = True
+            return item
+
+    def lookup_url_manifest(self, target_url):
+        key = self._manifest_url_key(target_url)
+        if not key:
+            return ""
+        with self._manifest_lock:
+            return self._url_manifests.get(key) or ""
 
     @property
     def local_origin(self):
@@ -559,6 +668,10 @@ class _GatewayState:
         # 已是本地网关地址时避免二次包装
         if s.startswith(self.local_origin + "/" + self.token + "/"):
             return s
+        # M3/F-05：已登记虚拟清单（如探测阶段捕获的变体清单）直接映射到 /m/<mid>。
+        mapped_mid = self.lookup_url_manifest(s)
+        if mapped_mid:
+            return "%s/%s/m/%s" % (self.local_origin, self.token, mapped_mid)
         host = u.hostname
         if ":" in host and not host.startswith("["):
             host = "[%s]" % host
@@ -644,23 +757,10 @@ class _GatewayState:
 
     @staticmethod
     def manifest_kind(target_url, final_url, content_type, first_bytes):
-        ct = str(content_type or "").lower()
-        if "mpegurl" in ct or "x-mpegurl" in ct:
-            return "hls"
-        if "dash+xml" in ct:
-            return "dash"
-        for u in (final_url, target_url):
-            try:
-                ext = urllib.parse.urlsplit(str(u or "")).path.lower().rsplit(".", 1)[-1]
-            except Exception:
-                ext = ""
-            if ext in ("m3u8", "m3u"):
-                return "hls"
-            if ext == "mpd":
-                return "dash"
+        """M4：只按正文确认清单类型，不再仅凭 Content-Type/URL 后缀误改写普通响应。"""
         head = first_bytes[:8192] if first_bytes else b""
         try:
-            text_head = _decode_manifest_text(head).lstrip("\ufeff \t\r\n").lower()
+            text_head = _decode_manifest_text(head).lstrip("\ufeff \t\r\n\x00").lower()
         except Exception:
             text_head = ""
         if text_head.startswith("#extm3u"):
@@ -744,6 +844,8 @@ class _GatewayState:
 class _GatewayHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "VCG-SafeGateway"
+    # R3：单连接读写超时，防止慢速/僵死客户端长期占住网关线程。
+    timeout = 30
 
     def log_message(self, fmt, *args):
         pass
@@ -766,8 +868,35 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
         except Exception:
             pass
 
-    def _send_manifest(self, out_ct, out, head_only=False):
-        self.send_response(200)
+    _HOP_BY_HOP_RESPONSE = frozenset((
+        "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+        "te", "trailer", "trailers", "transfer-encoding", "upgrade",
+        # send_response 会自动补 Server/Date，避免重复头
+        "server", "date",
+        # E1 既有安全设计：Cookie 只由网关内部 CookieJar 按 origin 管理，绝不暴露给本地客户端
+        "set-cookie", "set-cookie2",
+    ))
+
+    def _forward_upstream_headers(self, resp):
+        """M4：原样透传上游端到端响应头（含自定义头/WWW-Authenticate）；Cookie 由内部 Jar 管理不暴露。"""
+        try:
+            items = list(resp.headers.items())
+        except Exception:
+            items = []
+        for name, val in items:
+            try:
+                low = str(name or "").strip().lower()
+            except Exception:
+                continue
+            if not low or low in self._HOP_BY_HOP_RESPONSE:
+                continue
+            try:
+                self.send_header(str(name), str(val))
+            except Exception:
+                pass
+
+    def _send_manifest(self, out_ct, out, head_only=False, status=200):
+        self.send_response(int(status or 200))
         self.send_header("Content-Type", out_ct)
         self.send_header("Content-Length", str(len(out)))
         self.send_header("Cache-Control", "no-store")
@@ -786,35 +915,48 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
         if not raw_path.startswith(token_prefix):
             self._send_simple(404, "not found", head_only)
             return
-        # 虚拟清单：已捕获的一次性签名/响应复用清单，不再回源请求清单本身
+        # 虚拟清单：已捕获的一次性签名/响应复用清单，不再回源请求清单本身；
+        # 直播清单首次虚拟响应已交付后，后续刷新请求回源 refresh_url 获取新分片。
         m_prefix = "/%s/m/" % state.token
         if raw_path.startswith(m_prefix):
             mid = raw_path[len(m_prefix):].split("?", 1)[0]
-            item = state.lookup_manifest(mid)
+            item = state.claim_manifest(mid)
             if not item:
                 self._send_simple(404, "manifest not found", head_only)
                 return
-            text, base_url, kind = item
-            try:
-                if kind == "hls":
-                    out_text = state.rewrite_hls(text, base_url)
-                    out_ct = "application/vnd.apple.mpegurl"
-                else:
-                    out_text = state.rewrite_dash(text, base_url)
-                    out_ct = "application/dash+xml"
-                self._send_manifest(out_ct, out_text.encode("utf-8"), head_only)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                pass
-            except Exception:
+            if item.get("serve_virtual"):
+                text = item.get("text") or ""
+                base_url = item.get("base_url") or ""
+                kind = item.get("kind") or ""
                 try:
-                    self._send_simple(502, "manifest rewrite failed", head_only)
-                except Exception:
+                    if kind == "hls":
+                        out_text = state.rewrite_hls(text, base_url)
+                        out_ct = "application/vnd.apple.mpegurl"
+                    else:
+                        out_text = state.rewrite_dash(text, base_url)
+                        out_ct = "application/dash+xml"
+                    self._send_manifest(out_ct, out_text.encode("utf-8"), head_only)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
+                except Exception:
+                    try:
+                        self._send_simple(502, "manifest rewrite failed", head_only)
+                    except Exception:
+                        pass
+                return
+            refresh_url = item.get("refresh_url") or ""
+            if not refresh_url:
+                self._send_simple(404, "manifest refresh unavailable", head_only)
+                return
+            self._serve_remote(state, refresh_url, head_only)
             return
         target = state.parse_local_path(self.path)
         if not target:
             self._send_simple(400, "bad gateway path", head_only)
             return
+        self._serve_remote(state, target, head_only)
+
+    def _serve_remote(self, state, target, head_only=False):
         incoming_range = ""
         try:
             incoming_range = self.headers.get("Range") or ""
@@ -838,10 +980,7 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
                 # HEAD 原样转发给上游，不读取正文，避免预读 64KB 造成流量/阻塞
                 try:
                     self.send_response(status)
-                    for name in _FORWARD_RESPONSE_HEADERS:
-                        val = resp.headers.get(name)
-                        if val:
-                            self.send_header(name, val)
+                    self._forward_upstream_headers(resp)
                     self.end_headers()
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
@@ -852,30 +991,62 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 enc = ""
             final_url = resp.geturl() or target
+            declared_clen = None
             try:
-                first = resp.read(65536)
+                raw_cl = resp.headers.get("Content-Length")
+                if raw_cl is not None and str(raw_cl).strip().isdigit():
+                    declared_clen = int(str(raw_cl).strip())
             except Exception:
-                first = b""
-            kind = _GatewayState.manifest_kind(target, final_url, ctype, first)
+                declared_clen = None
+            first = b""
+            kind = ""
+            # M4：只有 2xx 响应才可能是清单；错误状态码（401/403/404/500）必须原样透传，
+            # 不能因为 URL 后缀或 Content-Type 被改写成 200 清单/触发整段读取。
+            if 200 <= status < 300:
+                try:
+                    first = resp.read(65536)
+                except Exception:
+                    first = b""
+                kind = _GatewayState.manifest_kind(target, final_url, ctype, first)
             if kind:
+                if declared_clen is not None and declared_clen > _MAX_MANIFEST_BYTES:
+                    self._send_simple(502, "manifest too large", head_only)
+                    return
                 chunks = [first]
                 total = len(first)
+                too_large = False
+                read_error = False
                 while total < _MAX_MANIFEST_BYTES:
                     try:
                         chunk = resp.read(min(65536, _MAX_MANIFEST_BYTES - total))
                     except Exception:
-                        chunk = b""
+                        read_error = True
+                        break
                     if not chunk:
                         break
                     chunks.append(chunk)
                     total += len(chunk)
+                if total >= _MAX_MANIFEST_BYTES:
+                    try:
+                        if resp.read(1):
+                            too_large = True
+                    except Exception:
+                        read_error = True
+                if too_large or read_error or (declared_clen is not None and total < declared_clen):
+                    self._send_simple(502, "manifest incomplete or too large", head_only)
+                    return
                 raw_body = b"".join(chunks)
                 if enc == "gzip":
                     try:
                         raw_body = gzip.decompress(raw_body)
                     except Exception:
-                        pass
+                        self._send_simple(502, "invalid gzip manifest", head_only)
+                        return
                 text = _decode_manifest_text(raw_body)
+                # 深度复核正文：解码后仍必须是真清单，避免被误认为清单的损坏内容被改写。
+                if not state.manifest_kind(final_url, final_url, "", text.encode("utf-8", "replace")[:8192]):
+                    self._send_simple(502, "invalid manifest body", head_only)
+                    return
                 if kind == "hls":
                     out_text = state.rewrite_hls(text, final_url)
                     out_ct = "application/vnd.apple.mpegurl"
@@ -883,22 +1054,16 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
                     out_text = state.rewrite_dash(text, final_url)
                     out_ct = "application/dash+xml"
                 out = out_text.encode("utf-8")
-                self._send_manifest(out_ct, out, head_only=False)
-            else:
-                clen = None
                 try:
-                    raw_cl = resp.headers.get("Content-Length")
-                    if raw_cl is not None and str(raw_cl).strip().isdigit():
-                        clen = int(str(raw_cl).strip())
-                except Exception:
-                    clen = None
+                    self._send_manifest(out_ct, out, head_only=False, status=status)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+            else:
+                clen = declared_clen
                 no_body = status in (204, 304)
                 try:
                     self.send_response(status)
-                    for name in _FORWARD_RESPONSE_HEADERS:
-                        val = resp.headers.get(name)
-                        if val:
-                            self.send_header(name, val)
+                    self._forward_upstream_headers(resp)
                     if no_body:
                         pass
                     elif clen is None:
@@ -956,9 +1121,10 @@ class SafeStreamGateway:
     """N_m3u8DL-RE 本地安全转发网关（上下文管理器）。"""
 
     def __init__(self, original_url, headers=None, proxy="", timeout=30.0, cookies=None,
-                 cookie_origin=""):
+                 cookie_origin="", entry_url=""):
         self._state = _GatewayState(original_url, headers=headers, proxy=proxy, timeout=timeout,
-                                    cookies=cookies, cookie_origin=cookie_origin)
+                                    cookies=cookies, cookie_origin=cookie_origin,
+                                    entry_url=entry_url)
         self._server = None
         self._thread = None
         self.local_url = ""
@@ -974,14 +1140,14 @@ class SafeStreamGateway:
             target=server.serve_forever, kwargs={"poll_interval": 0.05},
             name="vcg-safe-gateway", daemon=True)
         self._thread.start()
-        self.local_url = self._state.local_url(self._state.original_url)
+        self.local_url = self._state.local_url(self._state.entry_url)
         return self.local_url
 
     def local_url_for(self, target_url):
         return self._state.local_url(target_url)
 
-    def register_manifest(self, text, base_url, kind=""):
-        return self._state.register_manifest(text, base_url, kind=kind)
+    def register_manifest(self, text, base_url, kind="", **kwargs):
+        return self._state.register_manifest(text, base_url, kind=kind, **kwargs)
 
     def stop(self):
         server, thread = self._server, self._thread

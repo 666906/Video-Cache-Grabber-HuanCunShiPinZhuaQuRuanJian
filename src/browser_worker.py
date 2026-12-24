@@ -1070,7 +1070,16 @@ def _redact_url(u):
         s = str(u or "")
         p = urllib.parse.urlsplit(s)
         if p.scheme and p.netloc:
-            return "%s://%s%s%s" % (p.scheme, p.netloc, p.path, "?***" if p.query else "")
+            host = p.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = "[%s]" % host
+            try:
+                port = p.port
+            except Exception:
+                port = None
+            if port:
+                host = "%s:%d" % (host, port)
+            return "%s://%s%s%s" % (p.scheme, host, p.path, "?***" if p.query else "")
         return s
     except Exception:
         return str(u or "")
@@ -1270,6 +1279,8 @@ def _unregister_proc(proc):
 
 
 def _popen_tracked(args, **kwargs):
+    if kwargs.get("env") is None:
+        kwargs["env"] = _strip_proxy_env(os.environ)
     proc = subprocess.Popen(args, **kwargs)
     _register_proc(proc)
     return proc
@@ -3231,7 +3242,10 @@ def _unique_path(path):
 
 def _strip_proxy_env(env):
     e = dict(env)
-    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"):
+    # F-09：辅助子进程（ffmpeg/ffprobe/yt-dlp 等）不继承含凭据的上游配置与代理模式；
+    # 真正需要代理的子进程均由命令行 --proxy/--custom-proxy/本程序 opener 显式传入。
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
+              "NO_PROXY", "no_proxy", "DY_UPSTREAM_PROXY", "DY_PROXY_MODE"):
         e.pop(k, None)
     e["PYTHONIOENCODING"] = "utf-8"
     e["PYTHONUTF8"] = "1"
@@ -5101,7 +5115,7 @@ def _finalize_live_ts(temp_ts, safe, tag, fields=None, suffix=""):
             r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                text=True, encoding="utf-8", errors="replace",
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                               timeout=300)
+                               env=_strip_proxy_env(os.environ), timeout=300)
             if r.returncode == 0 and _mp4_structure_ok(mp4_path):
                 return mp4_path
         except Exception:
@@ -6611,7 +6625,8 @@ def _run_ytstreams_job(job):
         def _run_ffmpeg(c):
             try:
                 return subprocess.run(c, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=600), ""
+                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                                      env=_strip_proxy_env(os.environ), timeout=600), ""
             except subprocess.TimeoutExpired:
                 return None, "ffmpeg 合并超时"
 

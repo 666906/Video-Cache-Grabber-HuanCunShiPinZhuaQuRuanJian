@@ -17,7 +17,6 @@ import hmac
 import ipaddress
 import json
 import os
-import socket
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import app_core as core
 import async_tasks
 import format_policy as fmtp
+import ssrf_guard
 
 _MAX_BODY = 1024 * 1024
 _DOWNLOAD_SLOTS = async_tasks.DOWNLOAD_SLOTS
@@ -61,49 +61,12 @@ def _is_loopback_host(host):
 
 
 def _ip_blocked(ip):
-    return bool(ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
-                or ip.is_reserved or ip.is_unspecified)
+    return ssrf_guard._ip_blocked(ip)
 
 
 def _target_url_error(url, allow_private=False):
-    """B1 SSRF 防护：拒绝回环/内网/链路本地/保留地址及常见内网域名。"""
-    try:
-        p = urllib.parse.urlparse(str(url or "").strip())
-    except Exception:
-        return "invalid url"
-    if p.scheme.lower() not in ("http", "https") or not p.netloc:
-        return "invalid url"
-    host = (p.hostname or "").strip().lower().rstrip(".")
-    if not host:
-        return "invalid url"
-    if host in ("localhost", "localhost.localdomain") or host.endswith(
-            (".localhost", ".local", ".internal", ".lan", ".home.arpa")):
-        if not allow_private:
-            return "url target is not allowed (local/private host)"
-        return ""
-    if allow_private:
-        return ""
-    try:
-        ip = ipaddress.ip_address(host)
-        if _ip_blocked(ip):
-            return "url target is not allowed (private/loopback address)"
-        return ""
-    except ValueError:
-        pass
-    try:
-        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    except Exception:
-        # 离线/无法解析时不能额外阻断正常公网域名；请求阶段仍会失败
-        return ""
-    for info in infos:
-        try:
-            addr = str((info or [None, None, None, None, None])[4][0]).split("%", 1)[0]
-            ip = ipaddress.ip_address(addr)
-            if _ip_blocked(ip):
-                return "url target is not allowed (resolves to private/loopback address)"
-        except Exception:
-            continue
-    return ""
+    """统一 SSRF 防护：拒绝回环/内网/链路本地/保留地址、内网域名与解析失败（含重定向）。"""
+    return ssrf_guard.url_error(url, allow_private=bool(allow_private), strict_dns=True)
 
 
 def _safe_out_dir_value(payload, cfg, allow_any=False):
@@ -220,6 +183,59 @@ class _Handler(BaseHTTPRequestHandler):
         # 静默默认访问日志里的 URL query，避免把带签名的媒体链接写到控制台
         return
 
+    def _request_origin_ok(self):
+        """Host / Origin / Referer / Sec-Fetch-Site 校验，防止 DNS rebinding 与跨站表单 CSRF。"""
+        host_hdr = str(self.headers.get("Host") or "").strip()
+        bind_host = getattr(self.server, "vcg_bind_host", "") or (
+            str(self.server.server_address[0]) if getattr(self.server, "server_address", None) else "")
+        if not ssrf_guard.host_header_ok(host_hdr, bind_host):
+            return False
+        sfs = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs and sfs not in ("same-origin", "none"):
+            return False
+        origin = str(self.headers.get("Origin") or "").strip()
+        referer = str(self.headers.get("Referer") or "").strip()
+        if origin:
+            if origin.lower() == "null":
+                return False
+            if not self._same_origin_as_host(origin, host_hdr):
+                return False
+        elif referer:
+            if not self._same_origin_as_host(referer, host_hdr):
+                return False
+        return True
+
+    @staticmethod
+    def _same_origin_as_host(url, host_hdr):
+        try:
+            u = urllib.parse.urlsplit(str(url or "").strip())
+            if u.scheme.lower() != "http" or not u.hostname:
+                return False
+            oh = str(u.hostname or "").strip().lower().rstrip(".")
+            op = u.port or 80
+            hp = urllib.parse.urlsplit("//" + str(host_hdr or "").strip())
+            hh = str(hp.hostname or "").strip().lower().rstrip(".")
+            hport = hp.port or 80
+            return bool(oh and hh and oh == hh and int(op) == int(hport))
+        except Exception:
+            return False
+
+    def _json_content_type(self):
+        ct = str(self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        return ct == "application/json"
+
+    def _writes_allowed(self):
+        """默认令牌存在（_authorized 已校验）或服务端显式 vcg_allow_writes=True 才允许写操作。"""
+        if getattr(self.server, "vcg_allow_writes", False):
+            return True
+        return bool(str(getattr(self.server, "vcg_token", "") or "").strip())
+
+    def _reject_if_origin_bad(self):
+        if not self._request_origin_ok():
+            self._send(403, {"ok": False, "error": "forbidden request origin/host"})
+            return True
+        return False
+
     def _send(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
@@ -266,317 +282,376 @@ class _Handler(BaseHTTPRequestHandler):
         return bool(self._client_is_loopback() or getattr(self.server, "vcg_token", ""))
 
     def do_GET(self):
+        if self._reject_if_origin_bad():
+            return
         if not self._authorized():
             self._send(401, {"ok": False, "error": "unauthorized"})
             return
         try:
-            p = urllib.parse.urlparse(self.path)
-            path = p.path.rstrip("/") or "/"
-            q = urllib.parse.parse_qs(p.query)
-            if path.startswith("/v1/tasks/"):
-                tid = urllib.parse.unquote(path[len("/v1/tasks/"):]).strip("/")
-                task = async_tasks.get_task(tid, reveal=self._allow_reveal(q))
-                if task is None:
-                    self._send(404, {"ok": False, "error": "task not found"})
-                else:
-                    self._send(200, {"ok": True, "task": task})
-                return
-            if path in ("/", "/health"):
-                self._send(200, {"ok": True, "name": "Video Cache Grabber API",
-                                 "version": core.APP_VERSION})
-            elif path == "/v1/config":
-                cfg = core.load_config()
-                try:
-                    import postprocess as pp
-                    _pp_cfg = _sanitize_pp_cfg(pp.config_from_options(pp.options_from_config(cfg)))
-                except Exception:
-                    _pp_cfg = _sanitize_pp_cfg({k: cfg.get(k) for k in cfg.keys() if k.startswith("post_") or k in (
-                        "burn_subtitles", "embed_subtitles", "embed_cover", "embed_metadata",
-                        "bili_danmaku", "remove_source")})
-                self._send(200, {"ok": True, "data": {
-                    "version": core.APP_VERSION,
-                    "link_format": cfg.get("link_format"),
-                    "video_quality": cfg.get("video_quality"),
-                    "video_codec": cfg.get("video_codec"),
-                    "custom_format": cfg.get("custom_format"),
-                    "quality_choices": list(fmtp.QUALITY_CHOICES),
-                    "codec_choices": list(fmtp.CODEC_CHOICES),
-                    "feature_flags": core.normalize_feature_flags(cfg.get("feature_flags")),
-                    "global_rate_limit_kb": cfg.get("global_rate_limit_kb", 0),
-                    "max_concurrent_tasks": cfg.get("max_concurrent_tasks", 1),
-                    "proxy_mode": cfg.get("proxy_mode", "smart"),
-                    "postprocess": _pp_cfg,
-                    "post_preset": cfg.get("post_preset", ""),
-                    "live_merge_segments": bool(cfg.get("live_merge_segments", True)),
-                    "live_record_chat": bool(cfg.get("live_record_chat", True)),
-                    "live_replay_fallback": bool(cfg.get("live_replay_fallback", True)),
-                    "auto_resume_failed": bool(cfg.get("auto_resume_failed")),
-                    "auto_resume_max": cfg.get("auto_resume_max", 3),
-                }})
-            elif path == "/v1/post-presets":
-                import postprocess as pp
-                raw = pp.list_presets()
-                items = []
-                for k, v in raw.items():
-                    opts = v.get("options") if isinstance(v, dict) else v
-                    q_show = (q.get("verbose") or [""])[0] in ("1", "true", "yes")
-                    item = {"name": k, "builtin": bool(v.get("builtin")) if isinstance(v, dict) else False}
-                    if q_show:
-                        item["options"] = opts
-                    items.append(item)
-                self._send(200, {"ok": True, "data": {"presets": items, "total": len(items)}})
-            elif path == "/v1/accounts":
-                import auth_profiles as ap
-                items = [ap.redact_profile(p) for p in ap.load_profiles()]
-                self._send(200, {"ok": True, "data": {"profiles": items, "total": len(items)}})
-            elif path == "/v1/schedules":
-                import automation as auto
-                items = auto.load_schedules()
-                self._send(200, {"ok": True, "data": {"schedules": items, "total": len(items)}})
-            elif path == "/v1/queue":
-                import automation as auto
-                items = auto.load_queue()
-                self._send(200, {"ok": True, "data": {"items": items, "total": len(items)}})
-            elif path == "/v1/formats":
-                url = (q.get("url") or [""])[0]
-                if not _valid_url(url):
-                    self._send(400, {"ok": False, "error": "invalid url"})
-                    return
-                _t_err = _target_url_error(url, allow_private=bool(getattr(self.server, "vcg_allow_private", False)))
-                if _t_err:
-                    self._send(403, {"ok": False, "error": _t_err})
-                    return
-                import vc_cli
-                cfg = _safe_cfg({})
-                data, err = vc_cli._probe_url(url, cfg)
-                if err:
-                    self._send(200, {"ok": False, "error": err})
-                    return
-                fmts = []
-                for f in (data.get("formats") or []):
-                    if not isinstance(f, dict):
-                        continue
-                    fmts.append({"format_id": f.get("format_id"), "ext": f.get("ext"),
-                                 "width": f.get("width"), "height": f.get("height"),
-                                 "vcodec": f.get("vcodec"), "acodec": f.get("acodec"),
-                                 "tbr": f.get("tbr"), "filesize": f.get("filesize") or f.get("filesize_approx")})
-                fmts.sort(key=lambda x: ((x.get("height") or 0), (x.get("tbr") or 0)), reverse=True)
-                self._send(200, {"ok": True, "data": {"title": data.get("title") or "",
-                                                      "duration": data.get("duration"),
-                                                      "site": data.get("extractor_key") or "",
-                                                      "formats": fmts}})
-            elif path == "/v1/tasks":
-                try:
-                    limit = max(1, min(500, int((q.get("limit") or ["50"])[0])))
-                except Exception:
-                    limit = 50
-                status = (q.get("status") or [""])[0]
-                import task_store
-                _reveal = self._allow_reveal(q)
-                tasks = task_store.load_tasks(limit=limit, status=status)
-                tasks = [async_tasks.redact_task_record(t, _reveal) for t in tasks]
-                self._send(200, {"ok": True, "data": {"tasks": tasks, "counts": task_store.task_counts(
-                    task_store.load_tasks(limit=1000))}})
-            else:
-                self._send(404, {"ok": False, "error": "not found"})
+            with ssrf_guard.scope(allow_private=bool(getattr(self.server, "vcg_allow_private", False))):
+                self._handle_get()
         except Exception as e:
             self._send(500, {"ok": False, "error": repr(e)[:200]})
 
-    def do_POST(self):
-        if not self._authorized():
-            self._send(401, {"ok": False, "error": "unauthorized"})
+    def _handle_get(self):
+        p = urllib.parse.urlparse(self.path)
+        path = p.path.rstrip("/") or "/"
+        q = urllib.parse.parse_qs(p.query)
+        if path.startswith("/v1/tasks/"):
+            tid = urllib.parse.unquote(path[len("/v1/tasks/"):]).strip("/")
+            task = async_tasks.get_task(tid, reveal=self._allow_reveal(q))
+            if task is None:
+                self._send(404, {"ok": False, "error": "task not found"})
+            else:
+                self._send(200, {"ok": True, "task": task})
             return
-        try:
-            p = urllib.parse.urlparse(self.path)
-            path = p.path.rstrip("/") or "/"
-            _is_task_cancel = path.startswith("/v1/tasks/") and path.endswith("/cancel")
-            if path not in ("/v1/download", "/v1/config", "/v1/accounts", "/v1/schedules", "/v1/queue",
-                            "/v1/queue/pop", "/v1/post-presets") and not _is_task_cancel:
-                self._send(404, {"ok": False, "error": "not found"})
-                return
-            if _is_task_cancel:
-                tid = urllib.parse.unquote(path[len("/v1/tasks/"):-len("/cancel")]).strip("/")
-                task = async_tasks.cancel_task(tid)
-                if task is None:
-                    self._send(404, {"ok": False, "error": "task not found"})
-                else:
-                    self._send(200, {"ok": True, "task_id": tid, "status": task.get("status"),
-                                     "task": task})
-                return
+        if path in ("/", "/health"):
+            self._send(200, {"ok": True, "name": "Video Cache Grabber API",
+                             "version": core.APP_VERSION})
+        elif path == "/v1/config":
+            cfg = core.load_config()
             try:
-                length = int(self.headers.get("Content-Length") or "0")
-            except Exception:
-                length = 0
-            if length <= 0 or length > _MAX_BODY:
-                self._send(413 if length > _MAX_BODY else 400,
-                           {"ok": False, "error": "invalid body size"})
-                return
-            raw = self.rfile.read(length)
-            try:
-                payload = json.loads(raw.decode("utf-8", "replace"))
-            except Exception:
-                self._send(400, {"ok": False, "error": "invalid json"})
-                return
-            if not isinstance(payload, dict):
-                self._send(400, {"ok": False, "error": "invalid payload"})
-                return
-            if path == "/v1/post-presets":
                 import postprocess as pp
-                act = str(payload.get("action") or "save").strip().lower()
-                name = str(payload.get("name") or "").strip()
-                if act == "delete":
-                    try:
-                        ok = pp.delete_preset(name)
-                    except Exception as e:
-                        self._send(400, {"ok": False, "error": str(e)[:300]})
-                        return
-                    self._send(200 if ok else 404, {"ok": bool(ok), "name": name})
-                    return
-                opts_in = payload.get("options") if isinstance(payload.get("options"), dict) else {}
-                # 允许直接传选项字段（不带 options 包裹）
-                if not opts_in:
-                    opts_in = {k: v for k, v in payload.items()
-                               if k in pp.DEFAULT_POST_OPTIONS or k in pp.CFG_TO_OPTION}
-                try:
-                    cur = {}
-                    bad = []
-                    for k, v in opts_in.items():
-                        opt = pp.option_key_for(k)
-                        if not opt:
-                            bad.append(str(k))
-                            continue
-                        cur[opt] = v
-                    if bad:
-                        self._send(400, {"ok": False, "error": "未知后处理选项：" + "、".join(bad[:6])})
-                        return
-                    errs = pp.validate_options(cur)
-                    if errs:
-                        self._send(400, {"ok": False, "error": "；".join(errs[:6])})
-                        return
-                    fp = pp.save_preset(name, cur)
-                except Exception as e:
-                    self._send(400, {"ok": False, "error": str(e)[:300]})
-                    return
-                self._send(200, {"ok": True, "data": {"name": name, "file": fp}})
-                return
-            if path == "/v1/config":
-                # v5.1.0+：把 GUI 的轻量运行设置暴露给自动化（仅白名单字段，保存前校验）
-                import postprocess as pp
-                _ = None
-                allowed = {"global_rate_limit_kb", "max_concurrent_tasks", "link_format", "video_quality",
-                           "video_codec", "custom_format", "proxy_mode", "post_preset",
-                           "live_merge_segments", "live_record_chat", "live_replay_fallback",
-                           "auto_resume_failed", "auto_resume_max", "active_account_profile"}
-                allowed |= set(pp.CFG_TO_OPTION.keys()) | {"post_remove_source"}
-                def _apply_cfg(cfg):
-                    if str(payload.get("post_preset") or "").strip():
-                        _pn = str(payload.get("post_preset")).strip()
-                        out = pp.apply_preset_to_config(cfg, _pn)
-                        if out is None:
-                            raise ValueError("post preset not found")
-                        cfg = out
-                        cfg["post_preset"] = _pn
-                    for k in list(payload.keys()):
-                        if k in allowed and k != "post_preset":
-                            cfg[k] = payload[k]
-                            if k in ("remove_source", "post_remove_source"):
-                                cfg["remove_source"] = payload[k]
-                                cfg["post_remove_source"] = payload[k]
-                    errs = core.validate_config(cfg)
-                    if errs:
-                        raise ValueError("; ".join(str(x) for x in errs)[:500])
-                    return cfg
-                try:
-                    cfg = core.update_config(_apply_cfg)
-                except ValueError as e:
-                    self._send(400, {"ok": False, "error": str(e)[:500]})
-                    return
-                try:
-                    core.save_runtime_settings(cfg)
-                except Exception:
-                    pass
-                self._send(200, {"ok": True, "data": {"saved": sorted(k for k in payload if k in allowed)}})
-                return
-            if path == "/v1/accounts":
-                import auth_profiles as ap
-                prof = ap.add_profile(payload)
-                self._send(200, {"ok": True, "data": ap.redact_profile(prof)})
-                return
-            if path == "/v1/schedules":
-                import automation as auto
-                s = auto.add_schedule(payload)
-                self._send(200, {"ok": True, "data": s})
-                return
-            if path == "/v1/queue":
-                import automation as auto
-                items, item = auto.queue_add_item(payload)
-                if not item:
-                    self._send(400, {"ok": False, "error": "invalid url"})
-                    return
-                self._send(200, {"ok": True, "data": {"item": item, "total": len(items)}})
-                return
-            if path == "/v1/queue/pop":
-                import automation as auto
-                items, item = auto.queue_pop_item()
-                self._send(200, {"ok": bool(item), "data": {"item": item, "remaining": len(items)}})
-                return
-            if not isinstance(payload, dict) or not _valid_url(payload.get("url")):
+                _pp_cfg = _sanitize_pp_cfg(pp.config_from_options(pp.options_from_config(cfg)))
+            except Exception:
+                _pp_cfg = _sanitize_pp_cfg({k: cfg.get(k) for k in cfg.keys() if k.startswith("post_") or k in (
+                    "burn_subtitles", "embed_subtitles", "embed_cover", "embed_metadata",
+                    "bili_danmaku", "remove_source")})
+            self._send(200, {"ok": True, "data": {
+                "version": core.APP_VERSION,
+                "link_format": cfg.get("link_format"),
+                "video_quality": cfg.get("video_quality"),
+                "video_codec": cfg.get("video_codec"),
+                "custom_format": cfg.get("custom_format"),
+                "quality_choices": list(fmtp.QUALITY_CHOICES),
+                "codec_choices": list(fmtp.CODEC_CHOICES),
+                "feature_flags": core.normalize_feature_flags(cfg.get("feature_flags")),
+                "global_rate_limit_kb": cfg.get("global_rate_limit_kb", 0),
+                "max_concurrent_tasks": cfg.get("max_concurrent_tasks", 1),
+                "proxy_mode": cfg.get("proxy_mode", "smart"),
+                "postprocess": _pp_cfg,
+                "post_preset": cfg.get("post_preset", ""),
+                "live_merge_segments": bool(cfg.get("live_merge_segments", True)),
+                "live_record_chat": bool(cfg.get("live_record_chat", True)),
+                "live_replay_fallback": bool(cfg.get("live_replay_fallback", True)),
+                "auto_resume_failed": bool(cfg.get("auto_resume_failed")),
+                "auto_resume_max": cfg.get("auto_resume_max", 3),
+            }})
+        elif path == "/v1/post-presets":
+            import postprocess as pp
+            raw = pp.list_presets()
+            items = []
+            for k, v in raw.items():
+                opts = v.get("options") if isinstance(v, dict) else v
+                q_show = (q.get("verbose") or [""])[0] in ("1", "true", "yes")
+                item = {"name": k, "builtin": bool(v.get("builtin")) if isinstance(v, dict) else False}
+                if q_show:
+                    item["options"] = opts
+                items.append(item)
+            self._send(200, {"ok": True, "data": {"presets": items, "total": len(items)}})
+        elif path == "/v1/accounts":
+            import auth_profiles as ap
+            items = [ap.redact_profile(p) for p in ap.load_profiles()]
+            self._send(200, {"ok": True, "data": {"profiles": items, "total": len(items)}})
+        elif path == "/v1/schedules":
+            import automation as auto
+            _reveal = self._allow_reveal(q)
+            items = [async_tasks.redact_task_record(x, _reveal) for x in auto.load_schedules()]
+            self._send(200, {"ok": True, "data": {"schedules": items, "total": len(items)}})
+        elif path == "/v1/queue":
+            import automation as auto
+            _reveal = self._allow_reveal(q)
+            items = [async_tasks.redact_task_record(x, _reveal) for x in auto.load_queue()]
+            self._send(200, {"ok": True, "data": {"items": items, "total": len(items)}})
+        elif path == "/v1/formats":
+            url = (q.get("url") or [""])[0]
+            if not _valid_url(url):
                 self._send(400, {"ok": False, "error": "invalid url"})
                 return
-            _t_err = _target_url_error(payload.get("url"),
-                                       allow_private=bool(getattr(self.server, "vcg_allow_private", False)))
+            _t_err = _target_url_error(url, allow_private=bool(getattr(self.server, "vcg_allow_private", False)))
             if _t_err:
                 self._send(403, {"ok": False, "error": _t_err})
                 return
+            import vc_cli
+            cfg = _safe_cfg({})
+            data, err = vc_cli._probe_url(url, cfg)
+            if err:
+                self._send(200, {"ok": False, "error": err})
+                return
+            fmts = []
+            for f in (data.get("formats") or []):
+                if not isinstance(f, dict):
+                    continue
+                fmts.append({"format_id": f.get("format_id"), "ext": f.get("ext"),
+                             "width": f.get("width"), "height": f.get("height"),
+                             "vcodec": f.get("vcodec"), "acodec": f.get("acodec"),
+                             "tbr": f.get("tbr"), "filesize": f.get("filesize") or f.get("filesize_approx")})
+            fmts.sort(key=lambda x: ((x.get("height") or 0), (x.get("tbr") or 0)), reverse=True)
+            self._send(200, {"ok": True, "data": {"title": data.get("title") or "",
+                                                  "duration": data.get("duration"),
+                                                  "site": data.get("extractor_key") or "",
+                                                  "formats": fmts}})
+        elif path == "/v1/tasks":
             try:
-                cfg = _safe_cfg(payload, allow_any_out_dir=bool(getattr(self.server, "vcg_allow_any_out_dir", False)))
-            except ValueError as e:
-                self._send(400, {"ok": False, "error": str(e)})
-                return
-            os.makedirs(cfg["link_dir"], exist_ok=True)
-            _wait_v = payload.get("wait", None)
-            _async = bool(payload.get("async") or payload.get("background"))
-            if _wait_v is not None and (str(_wait_v).strip().lower() in ("0", "false", "no", "off")):
-                _async = True
-            if _async:
-                try:
-                    task = async_tasks.start_download_task(payload["url"], cfg)
-                except RuntimeError as e:
-                    self._send(429, {"ok": False, "error": str(e)[:200]})
-                    return
-                self._send(202, {"ok": True, "async": True, "task_id": task["task_id"],
-                                 "status": task["status"], "task": task})
-                return
-            if not _DOWNLOAD_SLOTS.acquire(blocking=False):
-                self._send(429, {"ok": False, "error": "too many concurrent downloads (max 2)"})
-                return
-            t0 = time.time()
-            try:
-                ok, msg, fp = core.run_link_download(payload["url"], cfg)
-            finally:
-                _DOWNLOAD_SLOTS.release()
-            self._send(200, {"ok": bool(ok), "message": str(msg or "")[:500],
-                             "file": str(fp or ""), "elapsed": round(time.time() - t0, 2)})
-        except Exception as e:
-            self._send(500, {"ok": False, "error": repr(e)[:200]})
+                limit = max(1, min(500, int((q.get("limit") or ["50"])[0])))
+            except Exception:
+                limit = 50
+            status = (q.get("status") or [""])[0]
+            import task_store
+            _reveal = self._allow_reveal(q)
+            tasks = task_store.load_tasks(limit=limit, status=status)
+            tasks = [async_tasks.redact_task_record(t, _reveal) for t in tasks]
+            self._send(200, {"ok": True, "data": {"tasks": tasks, "counts": task_store.task_counts(
+                task_store.load_tasks(limit=1000))}})
+        else:
+            self._send(404, {"ok": False, "error": "not found"})
 
-    def do_DELETE(self):
+    def _validate_payload_urls(self, payload):
+        """校验 schedules/queue 中所有可能执行的 URL（含 media_item.url）通过 SSRF 防护。"""
+        allow_p = bool(getattr(self.server, "vcg_allow_private", False))
+        urls = []
+        for key in ("url", "link", "链接"):
+            if isinstance(payload.get(key), str) and payload.get(key).strip():
+                urls.append(payload[key].strip())
+        mi = payload.get("media_item")
+        if isinstance(mi, dict) and isinstance(mi.get("url"), str) and mi.get("url").strip():
+            urls.append(mi["url"].strip())
+        for u in urls:
+            if not _valid_url(u):
+                return "invalid url"
+            err = _target_url_error(u, allow_private=allow_p)
+            if err:
+                return err
+        return ""
+
+    def do_POST(self):
+        if self._reject_if_origin_bad():
+            return
         if not self._authorized():
             self._send(401, {"ok": False, "error": "unauthorized"})
             return
+        if not self._writes_allowed():
+            self._send(403, {"ok": False, "error": "write API disabled: start the API with --token"})
+            return
+        if not self._json_content_type():
+            self._send(415, {"ok": False, "error": "Content-Type must be application/json"})
+            return
         try:
-            p = urllib.parse.urlparse(self.path)
-            path = p.path.rstrip("/") or "/"
-            q = urllib.parse.parse_qs(p.query)
-            ident = (q.get("id") or [""])[0]
-            if path == "/v1/accounts":
-                import auth_profiles as ap
-                self._send(200, {"ok": bool(ap.delete_profile(ident))})
-            elif path == "/v1/schedules":
-                import automation as auto
-                self._send(200, {"ok": bool(auto.delete_schedule(ident))})
+            with ssrf_guard.scope(allow_private=bool(getattr(self.server, "vcg_allow_private", False))):
+                self._handle_post()
+        except Exception as e:
+            self._send(500, {"ok": False, "error": repr(e)[:200]})
+
+    def _handle_post(self):
+        p = urllib.parse.urlparse(self.path)
+        path = p.path.rstrip("/") or "/"
+        q_params = urllib.parse.parse_qs(p.query)
+        _reveal = self._allow_reveal(q_params)
+        _is_task_cancel = path.startswith("/v1/tasks/") and path.endswith("/cancel")
+        if path not in ("/v1/download", "/v1/config", "/v1/accounts", "/v1/schedules", "/v1/queue",
+                        "/v1/queue/pop", "/v1/post-presets") and not _is_task_cancel:
+            self._send(404, {"ok": False, "error": "not found"})
+            return
+        if _is_task_cancel:
+            tid = urllib.parse.unquote(path[len("/v1/tasks/"):-len("/cancel")]).strip("/")
+            task = async_tasks.cancel_task(tid, reveal=_reveal)
+            if task is None:
+                self._send(404, {"ok": False, "error": "task not found"})
             else:
-                self._send(404, {"ok": False, "error": "not found"})
+                self._send(200, {"ok": True, "task_id": tid, "status": task.get("status"),
+                                 "task": task})
+            return
+        # 取消接口允许空 body；其余 POST 必须提供 JSON body
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except Exception:
+            length = 0
+        if length <= 0 or length > _MAX_BODY:
+            self._send(413 if length > _MAX_BODY else 400,
+                       {"ok": False, "error": "invalid body size"})
+            return
+        raw = self.rfile.read(length)
+        try:
+            payload = json.loads(raw.decode("utf-8", "replace"))
+        except Exception:
+            self._send(400, {"ok": False, "error": "invalid json"})
+            return
+        if not isinstance(payload, dict):
+            self._send(400, {"ok": False, "error": "invalid payload"})
+            return
+        if path == "/v1/post-presets":
+            import postprocess as pp
+            act = str(payload.get("action") or "save").strip().lower()
+            name = str(payload.get("name") or "").strip()
+            if act == "delete":
+                try:
+                    ok = pp.delete_preset(name)
+                except Exception as e:
+                    self._send(400, {"ok": False, "error": str(e)[:300]})
+                    return
+                self._send(200 if ok else 404, {"ok": bool(ok), "name": name})
+                return
+            opts_in = payload.get("options") if isinstance(payload.get("options"), dict) else {}
+            if not opts_in:
+                opts_in = {k: v for k, v in payload.items()
+                           if k in pp.DEFAULT_POST_OPTIONS or k in pp.CFG_TO_OPTION}
+            try:
+                cur = {}
+                bad = []
+                for k, v in opts_in.items():
+                    opt = pp.option_key_for(k)
+                    if not opt:
+                        bad.append(str(k))
+                        continue
+                    cur[opt] = v
+                if bad:
+                    self._send(400, {"ok": False, "error": "未知后处理选项：" + "、".join(bad[:6])})
+                    return
+                errs = pp.validate_options(cur)
+                if errs:
+                    self._send(400, {"ok": False, "error": "；".join(errs[:6])})
+                    return
+                fp = pp.save_preset(name, cur)
+            except Exception as e:
+                self._send(400, {"ok": False, "error": str(e)[:300]})
+                return
+            self._send(200, {"ok": True, "data": {"name": name, "file": fp}})
+            return
+        if path == "/v1/config":
+            import postprocess as pp
+            allowed = {"global_rate_limit_kb", "max_concurrent_tasks", "link_format", "video_quality",
+                       "video_codec", "custom_format", "proxy_mode", "post_preset",
+                       "live_merge_segments", "live_record_chat", "live_replay_fallback",
+                       "auto_resume_failed", "auto_resume_max", "active_account_profile"}
+            allowed |= set(pp.CFG_TO_OPTION.keys()) | {"post_remove_source"}
+            def _apply_cfg(cfg):
+                if str(payload.get("post_preset") or "").strip():
+                    _pn = str(payload.get("post_preset")).strip()
+                    out = pp.apply_preset_to_config(cfg, _pn)
+                    if out is None:
+                        raise ValueError("post preset not found")
+                    cfg = out
+                    cfg["post_preset"] = _pn
+                for k in list(payload.keys()):
+                    if k in allowed and k != "post_preset":
+                        cfg[k] = payload[k]
+                        if k in ("remove_source", "post_remove_source"):
+                            cfg["remove_source"] = payload[k]
+                            cfg["post_remove_source"] = payload[k]
+                errs = core.validate_config(cfg)
+                if errs:
+                    raise ValueError("; ".join(str(x) for x in errs)[:500])
+                return cfg
+            try:
+                cfg = core.update_config(_apply_cfg)
+            except ValueError as e:
+                self._send(400, {"ok": False, "error": str(e)[:500]})
+                return
+            try:
+                core.save_runtime_settings(cfg)
+            except Exception:
+                pass
+            self._send(200, {"ok": True, "data": {"saved": sorted(k for k in payload if k in allowed)}})
+            return
+        if path == "/v1/accounts":
+            import auth_profiles as ap
+            prof = ap.add_profile(payload)
+            self._send(200, {"ok": True, "data": ap.redact_profile(prof)})
+            return
+        if path in ("/v1/schedules", "/v1/queue"):
+            _uerr = self._validate_payload_urls(payload)
+            if _uerr:
+                code = 400 if _uerr == "invalid url" else 403
+                self._send(code, {"ok": False, "error": _uerr})
+                return
+            import automation as auto
+            if path == "/v1/schedules":
+                try:
+                    s = auto.add_schedule(payload, strict_ssrf=True)
+                except ValueError as e:
+                    self._send(400, {"ok": False, "error": str(e)[:300]})
+                    return
+                self._send(200, {"ok": True, "data": async_tasks.redact_task_record(s, _reveal)})
+                return
+            items, item = auto.queue_add_item(payload, strict_ssrf=True)
+            if not item:
+                self._send(400, {"ok": False, "error": "invalid url"})
+                return
+            self._send(200, {"ok": True, "data": {"item": async_tasks.redact_task_record(item, _reveal),
+                                                  "total": len(items)}})
+            return
+        if path == "/v1/queue/pop":
+            import automation as auto
+            items, item = auto.queue_pop_item()
+            _item_out = async_tasks.redact_task_record(item, _reveal) if item else None
+            self._send(200, {"ok": bool(item), "data": {"item": _item_out, "remaining": len(items)}})
+            return
+        if not isinstance(payload, dict) or not _valid_url(payload.get("url")):
+            self._send(400, {"ok": False, "error": "invalid url"})
+            return
+        _t_err = _target_url_error(payload.get("url"),
+                                   allow_private=bool(getattr(self.server, "vcg_allow_private", False)))
+        if _t_err:
+            self._send(403, {"ok": False, "error": _t_err})
+            return
+        try:
+            cfg = _safe_cfg(payload, allow_any_out_dir=bool(getattr(self.server, "vcg_allow_any_out_dir", False)))
+        except ValueError as e:
+            self._send(400, {"ok": False, "error": str(e)})
+            return
+        os.makedirs(cfg["link_dir"], exist_ok=True)
+        _wait_v = payload.get("wait", None)
+        _async = bool(payload.get("async") or payload.get("background"))
+        if _wait_v is not None and (str(_wait_v).strip().lower() in ("0", "false", "no", "off")):
+            _async = True
+        if _async:
+            try:
+                task = async_tasks.start_download_task(payload["url"], cfg, reveal=_reveal)
+            except RuntimeError as e:
+                self._send(429, {"ok": False, "error": str(e)[:200]})
+                return
+            self._send(202, {"ok": True, "async": True, "task_id": task["task_id"],
+                             "status": task["status"], "task": task})
+            return
+        if not _DOWNLOAD_SLOTS.acquire(blocking=False):
+            self._send(429, {"ok": False, "error": "too many concurrent downloads (max 2)"})
+            return
+        t0 = time.time()
+        try:
+            ok, msg, fp = core.run_link_download(payload["url"], cfg)
+        finally:
+            _DOWNLOAD_SLOTS.release()
+        msg_s = str(msg or "")[:500]
+        fp_s = str(fp or "")
+        if not _reveal:
+            msg_s = async_tasks.redact_text(msg_s)
+            fp_s = async_tasks.redact_path(fp_s)
+        self._send(200, {"ok": bool(ok), "message": msg_s,
+                         "file": fp_s, "elapsed": round(time.time() - t0, 2)})
+
+    def do_DELETE(self):
+        if self._reject_if_origin_bad():
+            return
+        if not self._authorized():
+            self._send(401, {"ok": False, "error": "unauthorized"})
+            return
+        if not self._writes_allowed():
+            self._send(403, {"ok": False, "error": "write API disabled: start the API with --token"})
+            return
+        try:
+            with ssrf_guard.scope(allow_private=bool(getattr(self.server, "vcg_allow_private", False))):
+                p = urllib.parse.urlparse(self.path)
+                path = p.path.rstrip("/") or "/"
+                q = urllib.parse.parse_qs(p.query)
+                ident = (q.get("id") or [""])[0]
+                if path == "/v1/accounts":
+                    import auth_profiles as ap
+                    self._send(200, {"ok": bool(ap.delete_profile(ident))})
+                elif path == "/v1/schedules":
+                    import automation as auto
+                    self._send(200, {"ok": bool(auto.delete_schedule(ident))})
+                else:
+                    self._send(404, {"ok": False, "error": "not found"})
         except Exception as e:
             self._send(500, {"ok": False, "error": repr(e)[:200]})
 
@@ -590,6 +665,9 @@ def serve(host="127.0.0.1", port=8765, token=""):
                          "请改用 127.0.0.1 或显式设置访问令牌")
     srv = ThreadingHTTPServer((host_s, int(port)), _Handler)
     srv.vcg_token = token_s
+    srv.vcg_bind_host = host_s
+    # 回环无令牌时默认关闭所有写接口；显式 --token 后才允许写（读接口仍可无令牌访问）。
+    srv.vcg_allow_writes = bool(token_s.strip())
     srv.daemon_threads = True
     print("Video Cache Grabber API v%s listening on http://%s:%d (token: %s)"
           % (core.APP_VERSION, host, int(port), "ON" if token else "OFF"), flush=True)

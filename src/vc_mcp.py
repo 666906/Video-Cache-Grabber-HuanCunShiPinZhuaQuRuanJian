@@ -21,6 +21,7 @@ if HERE not in sys.path:
 import app_core as core  # noqa: E402
 import async_tasks  # noqa: E402
 import format_policy as fmtp  # noqa: E402
+import ssrf_guard  # noqa: E402
 
 PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
@@ -63,6 +64,7 @@ _TOOLS = [
                 "post_preset": {"type": "string", "description": "v5.2.0 后处理预设名（lossless/mp4-compatible/mobile-720p/audio-mp3/archive-mkv/hevc-compact 或自定义）"},
                 "postprocess": {"type": "object", "description": "v5.2.0 后处理选项覆盖（如 {resolution:'720p', video_codec:'h265', video_crf:'24', subtitle_lang:'zh', loudnorm:true}）"},
                 "background": {"type": "boolean", "description": "true 时立即返回 task_id，不阻塞 MCP 会话；用 vcg_task 查询进度或取消"},
+                "reveal": {"type": "boolean", "description": "默认脱敏签名 URL/路径/错误文本；显式 true 才返回原文"},
             },
             "required": ["url"],
             "additionalProperties": False,
@@ -143,6 +145,7 @@ _TOOLS = [
                 "priority": {"type": "string", "enum": ["high", "normal", "low"]},
                 "title": {"type": "string"},
                 "profile": {"type": "string"},
+                "reveal": {"type": "boolean", "description": "默认脱敏 URL/标题；显式 true 才返回原文"},
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -158,6 +161,7 @@ _TOOLS = [
                 "url": {"type": "string"},
                 "priority": {"type": "string", "enum": ["high", "normal", "low"]},
                 "title": {"type": "string"},
+                "reveal": {"type": "boolean", "description": "默认脱敏 URL/标题；显式 true 才返回原文"},
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -253,7 +257,16 @@ def _cfg_from_args(args):
     return cfg
 
 
+def _url_error(url):
+    return ssrf_guard.url_error(str(url or "").strip(), allow_private=False, strict_dns=True)
+
+
 def call_tool(name, args):
+    with ssrf_guard.scope(allow_private=False):
+        return _call_tool_impl(name, args)
+
+
+def _call_tool_impl(name, args):
     import vc_cli
     args = args if isinstance(args, dict) else {}
     if name == "vcg_version":
@@ -266,6 +279,9 @@ def call_tool(name, args):
         url = str(args.get("url") or "").strip()
         if not url.startswith(("http://", "https://")):
             return _text_result("invalid url", True)
+        _ue = _url_error(url)
+        if _ue:
+            return _text_result(json.dumps({"ok": False, "error": _ue}, ensure_ascii=False), True)
         try:
             cfg = _cfg_from_args(args)
         except ValueError as e:
@@ -285,6 +301,10 @@ def call_tool(name, args):
         url = str(args.get("url") or "").strip()
         if not url.startswith(("http://", "https://")):
             return _text_result("invalid url", True)
+        _ue = _url_error(url)
+        if _ue:
+            return _text_result(json.dumps({"ok": False, "error": _ue}, ensure_ascii=False), True)
+        reveal = bool(args.get("reveal"))
         try:
             cfg = _cfg_from_args(args)
         except ValueError as e:
@@ -292,18 +312,33 @@ def call_tool(name, args):
         os.makedirs(cfg["link_dir"], exist_ok=True)
         if args.get("background"):
             try:
-                task = async_tasks.start_download_task(url, cfg)
+                task = async_tasks.start_download_task(url, cfg, reveal=reveal)
             except RuntimeError as e:
                 return _text_result(json.dumps({"ok": False, "error": str(e)[:200]}, ensure_ascii=False), True)
             return _text_result(json.dumps({"ok": True, "async": True, "task_id": task["task_id"],
                                             "status": task["status"], "task": task}, ensure_ascii=False))
+        # R6：MCP 同步下载与 API/异步任务共享全局下载并发槽，避免绕过上限。
+        if not async_tasks.DOWNLOAD_SLOTS.acquire(blocking=False):
+            return _text_result(json.dumps({"ok": False,
+                                            "error": "too many concurrent downloads (max 2)"},
+                                           ensure_ascii=False), True)
         t0 = time.time()
         try:
             ok, msg, fp = core.run_link_download(url, cfg)
         except Exception as e:
-            return _text_result(json.dumps({"ok": False, "error": repr(e)[:300]}, ensure_ascii=False), True)
-        return _text_result(json.dumps({"ok": bool(ok), "message": str(msg or "")[:500],
-                                        "file": str(fp or ""), "elapsed": round(time.time() - t0, 2)},
+            err_s = repr(e)[:300]
+            if not reveal:
+                err_s = async_tasks.redact_text(err_s)
+            return _text_result(json.dumps({"ok": False, "error": err_s}, ensure_ascii=False), True)
+        finally:
+            async_tasks.DOWNLOAD_SLOTS.release()
+        msg_s = str(msg or "")[:500]
+        fp_s = str(fp or "")
+        if not reveal:
+            msg_s = async_tasks.redact_text(msg_s)
+            fp_s = async_tasks.redact_path(fp_s)
+        return _text_result(json.dumps({"ok": bool(ok), "message": msg_s,
+                                        "file": fp_s, "elapsed": round(time.time() - t0, 2)},
                                        ensure_ascii=False), not bool(ok))
     if name == "vcg_task":
         tid = str(args.get("task_id") or "").strip()
@@ -312,11 +347,7 @@ def call_tool(name, args):
         act = str(args.get("action") or "").strip().lower()
         reveal = bool(args.get("reveal"))
         if args.get("cancel") or act == "cancel":
-            task = async_tasks.cancel_task(tid)
-            if task is not None and not reveal:
-                task = dict(task)
-                task["source_url"] = async_tasks.redact_url(task.get("source_url"))
-                task["file"] = async_tasks.redact_path(task.get("file"))
+            task = async_tasks.cancel_task(tid, reveal=reveal)
         else:
             task = async_tasks.get_task(tid, reveal=reveal)
         if task is None:
@@ -340,14 +371,20 @@ def call_tool(name, args):
     if name == "vcg_schedules":
         import automation as auto
         act = str(args.get("action") or "list")
+        reveal = bool(args.get("reveal"))
         if act == "list":
-            return _text_result(json.dumps({"ok": True, "schedules": auto.load_schedules()}, ensure_ascii=False))
+            items = [async_tasks.redact_task_record(x, reveal) for x in auto.load_schedules()]
+            return _text_result(json.dumps({"ok": True, "schedules": items}, ensure_ascii=False))
         if act == "add":
+            _ue = _url_error(args.get("url") or "")
+            if _ue:
+                return _text_result(json.dumps({"ok": False, "error": _ue}, ensure_ascii=False), True)
             raw = {k: args.get(k) for k in ("url", "at", "repeat", "priority", "title", "profile") if k in args}
             if args.get("weekday") is not None:
                 raw["weekday"] = args["weekday"]
-            s = auto.add_schedule(raw)
-            return _text_result(json.dumps({"ok": True, "schedule": s}, ensure_ascii=False))
+            s = auto.add_schedule(raw, strict_ssrf=True)
+            return _text_result(json.dumps({"ok": True, "schedule": async_tasks.redact_task_record(s, reveal)},
+                                           ensure_ascii=False))
         if act == "delete":
             ok = auto.delete_schedule(str(args.get("id") or ""))
             return _text_result(json.dumps({"ok": bool(ok)}, ensure_ascii=False), not ok)
@@ -355,19 +392,26 @@ def call_tool(name, args):
     if name == "vcg_queue":
         import automation as auto
         act = str(args.get("action") or "list")
+        reveal = bool(args.get("reveal"))
         if act == "list":
-            items = auto.load_queue()
+            items = [async_tasks.redact_task_record(x, reveal) for x in auto.load_queue()]
             return _text_result(json.dumps({"ok": True, "items": items}, ensure_ascii=False))
         if act == "add":
+            _ue = _url_error(args.get("url") or "")
+            if _ue:
+                return _text_result(json.dumps({"ok": False, "error": _ue}, ensure_ascii=False), True)
             items, item = auto.queue_add_item({"url": args.get("url", ""),
                                                "priority": args.get("priority", "normal"),
-                                               "title": args.get("title", "")})
+                                               "title": args.get("title", "")},
+                                              strict_ssrf=True)
             if not item:
                 return _text_result(json.dumps({"ok": False, "error": "invalid url"}, ensure_ascii=False), True)
-            return _text_result(json.dumps({"ok": True, "item": item}, ensure_ascii=False))
+            return _text_result(json.dumps({"ok": True, "item": async_tasks.redact_task_record(item, reveal)},
+                                           ensure_ascii=False))
         if act == "pop":
             items, item = auto.queue_pop_item()
-            return _text_result(json.dumps({"ok": bool(item), "item": item}, ensure_ascii=False), not bool(item))
+            out_item = async_tasks.redact_task_record(item, reveal) if item else None
+            return _text_result(json.dumps({"ok": bool(item), "item": out_item}, ensure_ascii=False), not bool(item))
         return _text_result(json.dumps({"ok": False, "error": "unknown action"}, ensure_ascii=False), True)
     if name == "vcg_post_presets":
         import postprocess as pp

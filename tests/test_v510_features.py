@@ -581,6 +581,7 @@ def test_v510_api_endpoints(tmp_path, monkeypatch):
     import urllib.request
     srv = ThreadingHTTPServer(("127.0.0.1", 0), vc_api._Handler)
     srv.vcg_token = ""
+    srv.vcg_allow_writes = True  # F-07：无 token 默认关闭写接口；本用例显式开启以覆盖全部端点
     srv.daemon_threads = True
     port = srv.server_address[1]
     th = threading.Thread(target=srv.serve_forever, daemon=True)

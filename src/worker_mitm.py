@@ -18,7 +18,9 @@ v5.0.1 起按 DY_PROXY_MODE 选择网络路径：
 """
 import json
 import os
+import re
 import sys
+import threading
 import time
 
 os.environ.setdefault("PYTHONUTF8", "1")
@@ -45,7 +47,7 @@ def _write_route_state(mode, upstream, router_port=0, port=0, router_stats=None)
             shown = redact_proxy_url(upstream)
             up_hash = proxy_url_hash(upstream)
         except Exception:
-            shown = str(upstream or "").strip()
+            shown = re.sub(r"(?<=://)[^/@\s]+@", "", str(upstream or "")).strip()
             up_hash = ""
         os.makedirs(os.path.dirname(path), exist_ok=True)
         data = {
@@ -65,6 +67,35 @@ def _write_route_state(mode, upstream, router_port=0, port=0, router_stats=None)
         os.replace(tmp, path)
     except Exception:
         pass
+
+
+def _start_route_heartbeat(mode, upstream, router, listen_port, interval=5.0):
+    """R4：周期刷新 mitm_route.json 的 router_stats，供主程序/诊断读取实时分流统计。"""
+    stop_ev = threading.Event()
+
+    def _run():
+        while not stop_ev.wait(float(interval)):
+            stats = None
+            if router is not None and hasattr(router, "stats"):
+                try:
+                    stats = router.stats()
+                except Exception:
+                    stats = None
+            _write_route_state(mode, upstream,
+                               router_port=int(getattr(router, "port", 0) or 0),
+                               port=listen_port, router_stats=stats)
+
+    t = threading.Thread(target=_run, name="vcg-route-heartbeat", daemon=True)
+    t.start()
+
+    def _stop():
+        stop_ev.set()
+        try:
+            t.join(timeout=2.0)
+        except Exception:
+            pass
+
+    return _stop
 
 
 def _remove_route_state():
@@ -176,8 +207,10 @@ def main():
     if mode == "direct":
         upstream = ""
     router = None
+    stop_heartbeat = None
     try:
         args, effective_upstream, router = prepare_mitm_args(raw_args, mode, upstream)
+        _port = _listen_port_from_args(args)
         _stats = None
         if router is not None and hasattr(router, "stats"):
             try:
@@ -186,8 +219,8 @@ def main():
                 _stats = None
         _write_route_state(mode, effective_upstream,
                            router_port=int(getattr(router, "port", 0) or 0),
-                           port=_listen_port_from_args(args),
-                           router_stats=_stats)
+                           port=_port, router_stats=_stats)
+        stop_heartbeat = _start_route_heartbeat(mode, effective_upstream, router, _port)
         from mitmproxy.tools.main import mitmdump
         return mitmdump(args)
     except ValueError as e:
@@ -198,6 +231,8 @@ def main():
             pass
         return 2
     finally:
+        if stop_heartbeat is not None:
+            stop_heartbeat()
         if router is not None:
             try:
                 router.close()

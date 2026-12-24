@@ -16,6 +16,8 @@
 
 支持 --silent / --target / --data-dir / --delete-data / --cleanup-legacy-certs /
 --result-file 等参数供自动化验证；普通用户不需要传任何参数。
+--data-dir 仅作为候选数据目录：只有通过强数据标记、白名单与工作目录保护校验后才会被清理。
+证书清理失败时会中止删除软件/数据目录并提示以管理员身份重试。
 """
 from __future__ import annotations
 
@@ -58,6 +60,7 @@ def _parse_args(argv):
         "target": "",
         "data_dir": "",
         "temp_dir": "",
+        "start_cwd": "",
         "wait_pid": 0,
         "result_file": "",
     }
@@ -73,7 +76,7 @@ def _parse_args(argv):
             opts["delete_data"] = True
         elif a == "--cleanup-legacy-certs":
             opts["cleanup_legacy_certs"] = True
-        elif a in ("--target", "--data-dir", "--temp-dir", "--wait-pid", "--result-file"):
+        elif a in ("--target", "--data-dir", "--temp-dir", "--wait-pid", "--result-file", "--start-cwd"):
             if i + 1 >= len(args):
                 break
             i += 1
@@ -91,6 +94,8 @@ def _parse_args(argv):
                     opts["wait_pid"] = 0
             elif a == "--result-file":
                 opts["result_file"] = val
+            elif a == "--start-cwd":
+                opts["start_cwd"] = val
         i += 1
     return opts
 
@@ -336,7 +341,10 @@ def _apply_mode(opts):
             delete_data=bool(opts["delete_data"]),
             cleanup_legacy=bool(opts["cleanup_legacy_certs"]),
             parent_pid=wait_pid or None,
-            allow_custom_data_dir=bool(opts.get("data_dir")),
+            # H1/R7：--data-dir 只是候选路径，绝不自动授予自定义目录删除权限；
+            # 只有默认数据根，或环境变量 DY_DATA_DIR 精确指向且通过强标记/白名单校验的目录才可清理。
+            allow_custom_data_dir=None,
+            start_cwd=(opts.get("start_cwd") or old_cwd or None),
         )
     finally:
         if old_cwd:
@@ -352,7 +360,8 @@ def _apply_mode(opts):
 
     if not silent:
         _show_result(result, lang)
-    if temp_dir:
+    # 证书清理失败时保留临时副本（卸载器自身）以便用户以管理员身份重试，不自动清理。
+    if temp_dir and not result.get("aborted_for_cert"):
         uc.schedule_self_cleanup(temp_dir)
     return 0 if result.get("ok") else 1
 
@@ -417,6 +426,10 @@ def _launcher_mode(opts):
                 "--temp-dir", temp_dir,
                 "--wait-pid", str(os.getpid()),
             ]
+            try:
+                cmd += ["--start-cwd", os.getcwd()]
+            except Exception:
+                pass
             if delete_data:
                 cmd.append("--delete-data")
             if cleanup_legacy:

@@ -336,6 +336,7 @@ def _start_api(tmp_path, monkeypatch, token="", allow_private=False, allow_any_o
     srv = ThreadingHTTPServer(("127.0.0.1", 0), vc_api._Handler)
     srv.daemon_threads = True
     srv.vcg_token = token
+    srv.vcg_allow_writes = True  # F-07：本组用例覆盖写接口；无 token 默认关闭另有回归
     srv.vcg_allow_private = allow_private
     srv.vcg_allow_any_out_dir = allow_any_out_dir
     th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
@@ -452,7 +453,7 @@ def test_v532_api_ssrf_out_dir_and_async_task(tmp_path, monkeypatch):
         assert "?<redacted>" in task.get("source_url", "")
         st, rec_full = _http_json(base + "/v1/tasks/" + tid + "?reveal=1")
         assert st == 200 and "SECRET" in json.dumps(rec_full, ensure_ascii=False)
-        st, can = _http_json(base + "/v1/tasks/" + tid + "/cancel", "POST", None)
+        st, can = _http_json(base + "/v1/tasks/" + tid + "/cancel", "POST", {})
         assert st == 200 and can.get("ok") is True
         deadline = time.time() + 4
         final = None
@@ -708,13 +709,27 @@ def test_v532_find_probe_binary_pairs_ffprobe_and_three_state(tmp_path, monkeypa
     fp = tmp_path / "ffprobe.exe"
     ff.write_bytes(b"x")
     fp.write_bytes(b"x")
+    # F-10/L3：find_probe_binary 必须先执行 -version 确认真实身份（假文件不再被误认）
+    assert mv._probe_binary_identity(str(fp)) == ""
+    assert mv.find_probe_binary(str(fp)) == ("", "")
+
+    # 用身份桩覆盖配对逻辑（避免在 Windows 上执行文本伪 exe）；真实身份解析另测
+    def fake_ident(p):
+        b = os.path.basename(str(p))
+        if b == "ffmpeg.exe":
+            return "ffmpeg"
+        if b == "ffprobe.exe":
+            return "ffprobe"
+        return ""
+
+    monkeypatch.setattr(mv, "_probe_binary_identity", fake_ident)
     got_ff, got_fp = mv.find_probe_binary(str(fp))
     assert got_ff == str(ff) and got_fp == str(fp)
     only_fp = tmp_path / "only" / "ffprobe"
     only_fp.parent.mkdir()
     only_fp.write_bytes(b"x")
     got_ff2, got_fp2 = mv.find_probe_binary(str(only_fp))
-    assert got_ff2 == "" and got_fp2 == str(only_fp)
+    assert got_ff2 == "" and got_fp2 == ""  # 非标准文件名且无身份识别，不猜测
     assert mv.find_probe_binary(str(tmp_path / "missing-ffmpeg")) == ("", "")
     assert mv.probe_media_with_ffmpeg(str(ff), "") is None
 
@@ -722,7 +737,34 @@ def test_v532_find_probe_binary_pairs_ffprobe_and_three_state(tmp_path, monkeypa
         raise subprocess.TimeoutExpired("ffmpeg", 1)
 
     monkeypatch.setattr(mv.subprocess, "run", _timeout)
-    assert mv.probe_media_with_ffmpeg(str(ff), str(ff)) is False
+    assert mv.probe_media_with_ffmpeg(str(ff), str(fp)) is False
+
+
+def test_v532_probe_binary_identity_uses_version_output(tmp_path, monkeypatch):
+    tool = tmp_path / "avtool"
+    probe = tmp_path / "avprobe"
+    tool.write_bytes(b"renamed-ffmpeg")
+    probe.write_bytes(b"renamed-ffprobe")
+
+    class R:
+        def __init__(self, out):
+            self.stdout = out
+            self.returncode = 0
+
+    def fake_run(cmd, **kw):
+        name = os.path.basename(str(cmd[0]))
+        if name == "avtool":
+            return R("ffmpeg version 7.0 Copyright (c) 2000-2025\n")
+        if name == "avprobe":
+            return R("ffprobe version 7.0 Copyright (c) 2007-2025\n")
+        return R("not a media tool\n")
+
+    monkeypatch.setattr(mv.subprocess, "run", fake_run)
+    assert mv._probe_binary_identity(str(tool)) == "ffmpeg"
+    assert mv._probe_binary_identity(str(probe)) == "ffprobe"
+    assert mv.find_probe_binary(str(tool)) == (str(tool), str(probe))
+    assert mv.find_probe_binary(str(probe)) == (str(tool), str(probe))
+    assert mv._probe_binary_identity(str(tmp_path / "missing")) == ""
 
 
 def test_v532_browser_quick_file_rejects_corrupt_mdat():

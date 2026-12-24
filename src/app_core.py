@@ -1272,6 +1272,14 @@ def _save_config_under_lock(cfg, path):
 
 def _save_config_body(cfg, path=None):
     path = path or CONFIG
+    old_proxy_mode = None
+    try:
+        with open(path, "r", encoding="utf-8") as _f:
+            _old = json.load(_f)
+        if isinstance(_old, dict):
+            old_proxy_mode = _norm_proxy_mode(_old.get("proxy_mode", "smart"))
+    except Exception:
+        old_proxy_mode = None
     data = {k: cfg.get(k, DEFAULT_CONFIG[k]) for k in DEFAULT_CONFIG}
     data["feature_flags"] = normalize_feature_flags(data.get("feature_flags"))
     data["capture_mode"] = _norm_capture_mode(data.get("capture_mode"))
@@ -1379,6 +1387,14 @@ def _save_config_body(cfg, path=None):
         try:
             import resource_filter as _rf
             _rf.write_rules_file(data if _adv_on else {}, path=RESOURCE_FILTER_FILE)
+        except Exception:
+            pass
+    # F-09/R5：代理模式（直连/智能/全部上游）变化后清掉空闲本地桥，避免长驻进程
+    # 继续保留旧代理的监听端口/线程；仍被网关等持有引用的桥延迟到释放时关闭。
+    if old_proxy_mode is None or old_proxy_mode != data["proxy_mode"]:
+        try:
+            import proxy_transport as _pt
+            _pt.close_idle_bridges()
         except Exception:
             pass
 
@@ -4579,7 +4595,22 @@ def _worker_env(out_dir, upstream="", cfg=None):
     env["DY_TOOL_DIR"] = APP_DIR
     _pmode = _norm_proxy_mode((cfg or {}).get("proxy_mode", "smart"))
     env["DY_PROXY_MODE"] = _pmode
-    env["DY_UPSTREAM_PROXY"] = "" if _pmode == "direct" else (upstream or "").strip()
+    _up_for_worker = "" if _pmode == "direct" else (upstream or "").strip()
+    # F-09：带凭据/HTTPS/SOCKS 上游不把包含密码的 URL 放进子进程环境变量；
+    # 主程序先起本地无凭据桥，worker 只看到 http://127.0.0.1:<port>。无认证 http 保持原样兼容旧测试。
+    if _up_for_worker:
+        try:
+            import proxy_transport as _pt_env
+            _canon = _pt_env.validated_proxy_url(_up_for_worker)
+            _scheme = _canon.split("://", 1)[0].lower()
+            _authpart = _canon.split("://", 1)[1] if "://" in _canon else ""
+            if _scheme != "http" or "@" in _authpart:
+                _up_for_worker = _pt_env.child_proxy_url(_canon)
+        except ValueError:
+            pass
+        except Exception:
+            pass
+    env["DY_UPSTREAM_PROXY"] = _up_for_worker
     if out_dir:
         env["DY_OUT_DIR"] = out_dir
     if os.path.isfile(FFMPEG):
@@ -5881,6 +5912,14 @@ def stop_capture(cfg, log=None, restart_douyin_plain=True, restore_browsers=True
         if berrs:
             errs.extend(berrs)
     remaining, busy_ports = cleanup_background_processes(cfg, log)
+    try:
+        import proxy_transport as _pt
+        if close_douyin_on_exit:
+            _pt.close_all_bridges()
+        else:
+            _pt.close_idle_bridges()
+    except Exception:
+        pass
     cleanup_err = ""
     if remaining or busy_ports:
         bits = []
@@ -6019,6 +6058,11 @@ def emergency_restore(cfg, log=None):
     if berrs:
         errs.extend(berrs)
     remaining, busy_ports = cleanup_background_processes(cfg, log)
+    try:
+        import proxy_transport as _pt
+        _pt.close_idle_bridges()
+    except Exception:
+        pass
     if remaining or busy_ports:
         bits = []
         if remaining:
@@ -9804,7 +9848,8 @@ def _record_native_live_link(stream_url, headers, out_dir, title, max_sec, proxy
         cmd += ["-t", str(int(max_sec))]
     cmd += ["-c", "copy", "-flush_packets", "1", "-f", "mpegts", ts]
     env = dict(os.environ)
-    for _k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"):
+    for _k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
+               "NO_PROXY", "no_proxy", "DY_UPSTREAM_PROXY", "DY_PROXY_MODE"):
         env.pop(_k, None)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
@@ -9895,10 +9940,16 @@ def _record_native_live_link(stream_url, headers, out_dir, title, max_sec, proxy
     base = "%s_%d" % (_safe_live_title(title), int(time.time()))
     mp4 = os.path.join(out_dir, base + ".mp4")
     try:
+        try:
+            from child_env import clean_child_env as _clean_child_env
+            _remux_env = _clean_child_env()
+        except Exception:
+            _remux_env = None
         rr = subprocess.run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
                              "-i", ts, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", mp4],
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                            encoding="utf-8", errors="replace", creationflags=_no_win, timeout=300)
+                            encoding="utf-8", errors="replace", creationflags=_no_win, timeout=300,
+                            env=_remux_env)
         if rr.returncode == 0 and os.path.isfile(mp4) and os.path.getsize(mp4) > 0:
             try:
                 os.remove(ts)
@@ -10094,6 +10145,10 @@ def _run_link_download_impl(url, cfg, on_line=None, on_progress=None, cancel_eve
     if _overseas_fallback:
         _plans.append("__overseas_fallback__")
     env = _worker_env("", link_proxy, cfg)
+    # F-09：yt-dlp 等辅助子进程已通过 --proxy 参数获得代理，不需要也不应继承
+    # DY_UPSTREAM_PROXY / DY_PROXY_MODE（避免凭据或内部配置经环境泄露）。
+    env.pop("DY_UPSTREAM_PROXY", None)
+    env.pop("DY_PROXY_MODE", None)
     pct_re = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
     rc = None
     _last_err = ""

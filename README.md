@@ -6,15 +6,15 @@
 
 **抖音、B 站、网页视频、复制出来的链接、直播一个软件全包。面对同类工具，最大优势就一句：抓国外网站的视频更稳——别家漏抓、断流、卡证书，我们照样把完整视频带回来。想存哪个开哪个，新手小白打开就能用。**
 
-**当前版本：v5.2.9 增强版 修订 6（全面审查修复，2026-12-24）**
+**当前版本：v5.2.9 增强版 修订 7（二轮全面审查修复，2026-12-24）**
 
-[![Version](https://img.shields.io/badge/version-v5.2.9-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced6)
-[![Release](https://img.shields.io/badge/release-%E5%A2%9E%E5%BC%BA%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced6)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced6)
-[![Tests](https://img.shields.io/badge/tests-Windows%201354%20passed%20%2F%20Linux%201342%20passed-success)](tests/)
+[![Version](https://img.shields.io/badge/version-v5.2.9-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced7)
+[![Release](https://img.shields.io/badge/release-%E5%A2%9E%E5%BC%BA%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced7)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/tag/v5.2.9-enhanced7)
+[![Tests](https://img.shields.io/badge/tests-Windows%201367%20passed%20%2F%20Linux%201357%20passed-success)](tests/)
 [![License](https://img.shields.io/badge/license-Non--Commercial-red)](LICENSE)
 
-**[⬇ 立即下载 v5.2.9 增强版 修订 6 便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9-enhanced6/Video-Cache-Grabber-v5.2.9-Portable-Enhanced.zip)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9-enhanced6/video-cache-grabber-v5.2.9-enhanced-source.zip) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
+**[⬇ 立即下载 v5.2.9 增强版 修订 7 便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9-enhanced7/Video-Cache-Grabber-v5.2.9-Portable-Enhanced.zip)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/download/v5.2.9-enhanced7/video-cache-grabber-v5.2.9-enhanced-source.zip) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
 
 > **你负责看视频，剩下的交给它。** 不用学，不用配，不用折腾。
 >
@@ -37,12 +37,12 @@
 - **中文平台链接更全**：内置移植自开源 media-parser 的 50 个平台解析器，常见短视频、音频、图集链接多一层兜底。
 - **登录态不乱给**：内置 N_m3u8DL-RE、HLS/DASH 修复器和平台解析器全部接入本地安全网关与逐目标裁剪：跨 CDN、302 跳转、跨端口、HTTPS→HTTP 只保留 UA、Referer 等必要头，Cookie、Authorization、自定义认证头一律不出站。
 - **代理密码不进命令行**：带账号密码或 SOCKS5 的上游代理统一经本机环回桥转发，任务命令行里看不到账号密码；系统代理 `socks=` 保留 SOCKS5 协议，开启 PAC 自动配置时会明确提示不会自动解析；「全部走上游」下 B站媒体与探测快速通道仍保持直连，避免共享节点被风控（普通链接下载仍按所选模式走上游）。
-- **接口更安全也更顺手**：HTTP API 监听非本机地址必须带访问令牌；默认拒绝回环/内网下载目标和越界输出目录；`/v1/download` 与 MCP `vcg_download` 支持后台任务返回 `task_id`，可随时查询进度或取消，任务记录默认脱敏；命令行 `--proxy-mode` 支持 `smart / upstream / direct` 及 `智能 / global` 等别名。
+- **接口更安全也更顺手**：HTTP API 监听非本机地址必须带访问令牌；无令牌时默认只读，写接口必须带令牌（`serve --token ...`）；所有 POST 强制 JSON + 同源校验并校验 Host，防网页 CSRF 与 DNS 重绑定；下载地址解析后固定公网 IP 并逐跳校验重定向，定时任务/队列由 API 写入时在执行前再次严格校验；默认拒绝回环/内网下载目标和越界输出目录；`/v1/download` 与 MCP `vcg_download` 支持后台任务返回 `task_id`，可随时查询进度或取消，任务记录默认脱敏，仅显式 `reveal=1` 才返回原文；命令行 `--proxy-mode` 支持 `smart / upstream / direct` 及 `智能 / global` 等别名。
 - **坏片不放行、冷门音频也能修**：浏览器/客户端保存主链路接入 ffmpeg 探流，超时、缺组件或解码报错一律按失败处理；HLS 纯 ADTS AAC 与 ID3 包装 AAC 分片能正确识别并封装为 `.m4a`；安全网关并发分片不再互相排队、支持 HTTP/1.1 连接复用与 `EXT-X-DEFINE` 变量。
 - **中文、空格路径真能跑**：签名器依赖在中文便携目录下自动切到纯英文临时缓存加载，不再 V8 崩溃；短小但合法的 MP4 / TS / FLV 成品也不再被体积门槛误拒。
 - **视频 / 音频 / 背景音乐 / 图片分开下**：粘贴链接点「解析媒体列表」，视频、音频、背景音乐、图片各自成列，想下哪个下哪个；短视频没有独立音轨时，「视频原声」自动从视频里抽出完整人声，绝不用背景音乐冒充；图文帖默认下载全部图片，不再只下配乐；同页条目可分别排队、暂停、取消，重启不丢。
 - **YouTube 等站点更稳**：便携包自带 QuickJS-ng、yt-dlp-ejs 与 curl-cffi，自动处理 JS 挑战与浏览器 TLS 指纹。
-- **真测过再发**：Windows 实机全量 **1354 项通过、342 项子测试通过**（0 失败、0 跳过），Linux **1342 项通过、12 项按平台跳过、342 项子测试通过**；9 套离屏 GUI 虚拟桌面检查在 Linux 与 Windows 均全量通过；独立「卸载软件.exe」交互确认框与静默端到端实测通过（自动点掉根证书确认框、按指纹精确删净测试证书且 4 个现有 mitmproxy 证书零误删、停止目录内进程、恢复联网、删除软件目录、保留数据目录、临时副本自清理）；真实 Windows 便携包端到端实测覆盖真实 ffmpeg 资产的有效 MP4、全零/中段损坏 mdat、伪 HLS/DASH 拒绝、Set-Cookie HLS、跨端口 Cookie 隔离、慢速 chunked 清单、一次性签名直链与清单、中文路径签名器；便携 exe `--smoke`、真实窗口启动/正常退出也重新实测通过。
+- **真测过再发**：Windows 实机全量 **1367 项通过、2 项按环境跳过、342 项子测试通过**（0 失败），Linux **1357 项通过、12 项按平台跳过、342 项子测试通过**；9 套离屏 GUI 虚拟桌面检查在 Linux 与 Windows 均全量通过；独立「卸载软件.exe」交互确认框与静默端到端实测通过（自动点掉根证书确认框、按指纹精确删净测试证书且 4 个现有 mitmproxy 证书零误删、停止目录内进程、恢复联网、删除软件目录、保留数据目录、临时副本自清理）；真实 Windows 便携包端到端实测覆盖真实 ffmpeg 资产的有效 MP4、全零/中段损坏 mdat、伪 HLS/DASH 拒绝、Set-Cookie HLS、跨端口 Cookie 隔离、慢速 chunked 清单、一次性签名直链与清单、中文路径签名器；便携 exe `--smoke`、真实窗口启动/正常退出也重新实测通过。
 
 ## 三步上手
 
@@ -56,6 +56,16 @@
 
 <details>
 <summary><b>更新日志（v5.2.9 增强版及历史版本）</b></summary>
+
+### v5.2.9 增强版 修订 7（二轮全面审查修复，2026-12-24）
+
+> 针对两份 `v5.2.9-enhanced6` 二轮审查报告（`全面审查报告_v5.2.9-enhanced6.md`、`再次审查报告_v5.2.9-enhanced6.md` 与同名 DOCX，H1–H3 / M1–M5 / L1–L3 / R1–R9 / F-01–F-10）逐项真修到底；不改操作方式，不违背既有设计（B站媒体/探测直连继续保留）。
+
+- **卸载器不再误删**：删除数据目录前先做安全预检（配置的保存/下载目录、当前工作目录、软链接、默认/自定义数据目录、根目录与目录包含关系），不安全则整个卸载直接中止并保留证书、软件和数据；证书删除失败（如未提权）也中止并保留全部文件，不会“证书没删掉先把软件删了”；卸载程序已请求管理员权限。
+- **媒体校验不误杀也不放行**：AVI / WMV / FLAC / AIFF / MPEG-PS 兼容最小头修正；WAV/AIFF 全静音、前导 1 秒静音、ID3-FLAC 全部通过真实 ffmpeg 样本验证；ID3 前缀剥离后按真实音频类型分发；ADTS/MPEG 帧链必须完整到 EOF，合法 AAC 后追加垃圾尾巴直接拒绝。
+- **API / MCP / 任务安全闭环**：无令牌回环 API 默认关闭写接口（只读），写操作必须 `--token`；POST 强制 `application/json` + Host/Origin/Referer/Sec-Fetch-Site 校验；schedules/queue 拒绝私网目标并持久化 `ssrf_strict` 标记，执行/出队前再次严格校验（桌面用户手工添加的本地/内网流媒体计划仍按原设计放行）；DNS 解析结果在连接前固定公网 IP，重定向逐跳校验；任务 URL、消息、错误和本地路径默认脱敏，仅显式 `reveal=1` / `reveal:true` 还原；取消竞态加锁修正，终态不再被翻成已完成。
+- **网关、清单、代理与直播修复**：上游 403/404/5xx 及自定义响应头原样透传（不再改写成 200 假清单，Cookie 仍不外露）；主清单 302 + Set-Cookie 捕获后带给变体，下载阶段复用虚拟主/变体清单不再回源；HLS 纯 ADTS 修复输出 `.aac`/`.m4a` 且绝不覆盖已有成品；TLS 上游非阻塞转发正确处理 `SSLWantRead/Write`，不主动对 TLS 半关闭，尾包不截断；辅助 ffmpeg/HLS/DASH 子进程统一剥离代理环境变量；空闲本地桥按引用计数与活跃连接回收，不打断正在下载的连接；代理凭据在错误信息/日志中全面脱敏。
+- **回归与实机验证**：新增 `tests/test_v529_enhanced6_fixes.py` 13 项定向回归（真实 ffmpeg 样本、TLS 半关闭、DNS pin、CSRF、取消竞态、302 Cookie 虚拟清单、网关错误透传、卸载器安全）；Linux 全量 **1357 passed, 12 skipped, 342 subtests passed**（0 failed）；Windows 实机全量 **1367 passed, 2 skipped, 342 subtests passed**（0 failed）；9 套离屏 GUI 检查全部通过；`pyflakes` 零告警。
 
 ### v5.2.9 增强版 修订 5（独立卸载程序，2026-12-24）
 

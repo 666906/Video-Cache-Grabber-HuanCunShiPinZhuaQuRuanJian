@@ -186,6 +186,7 @@ def api_server():
     from http.server import ThreadingHTTPServer
     srv = ThreadingHTTPServer(("127.0.0.1", 0), vc_api._Handler)
     srv.vcg_token = ""
+    srv.vcg_allow_writes = True  # F-07：测试显式开启无 token 写接口
     srv.vcg_allow_any_out_dir = True  # 测试显式使用 pytest tmp_path 作为下载目录
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()

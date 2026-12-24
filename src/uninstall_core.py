@@ -40,6 +40,31 @@ CERT_REL_PATHS = (
     os.path.join("mitmproxy", "mitmproxy-ca-cert.cer"),
     os.path.join("mitmproxy", "mitmproxy-ca-cert.pem"),
 )
+# 数据目录“强标记”：必须真实存在本软件产生的数据才允许清理，绝不只凭目录名或 --data-dir。
+CONFIG_MARKER_KEYS = {
+    "language", "save_dir", "link_dir", "port", "proxy_mode", "upstream_proxy",
+    "video_quality", "auto_save", "capture_ports", "ui_language", "first_run",
+    "notify", "proxy_port", "auto_start", "download_dir", "theme",
+}
+CAPTURE_MARKER_NAMES = (
+    "schedules.json", "link_queue.json", "queue.json", "watch_state.json",
+    "task_store.db", "resource_filter.json", "download_history.jsonl",
+    "browser_commands.jsonl", "task_events.jsonl", "browser_cookies.json",
+)
+DATA_MARKER_FILES = (
+    ".vcg_data_marker", "vcg_data_marker.json", "vcg_install.json",
+    "schedules.json", "link_queue.json", "queue.json",
+)
+DATA_TOP_WHITELIST = {
+    "config.json", "mitmproxy", "capture", "logs", "proxy_backup.json",
+    "schedules.json", "link_queue.json", "queue.json", "watch_state.json",
+    "accounts.json", "account.json", "presets.json", "preset.json",
+    "cookies.json", "browser_cookies.json", "history.json", "history.jsonl",
+    "download_history.jsonl", "smoke_result.txt", "tasks.json",
+    "task_store.db", "task_store.db-wal", "task_store.db-shm",
+    "resource_filter.json", "browser_commands.jsonl", "browser_commands_state.json",
+    "task_events.jsonl", ".vcg_data_marker", "vcg_data_marker.json", "vcg_install.json",
+}
 LEGACY_SUBJECT = "mitmproxy"
 CREATE_NO_WINDOW = 0x08000000
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -59,6 +84,7 @@ def local_appdata(env=None):
 
 
 def default_data_dir(env=None):
+    """返回默认数据目录候选；DY_DATA_DIR 只是候选路径，是否可清理必须再经强标记校验。"""
     env = os.environ if env is None else env
     raw = env.get("DY_DATA_DIR") or os.path.join(local_appdata(env), DATA_DIR_NAME)
     return os.path.abspath(raw)
@@ -92,8 +118,60 @@ def is_path_under(path, root):
         return False
 
 
+def _has_symlink_component(path):
+    """原始路径中任意已存在的目录分量是符号链接/目录联接时返回 True。"""
+    try:
+        raw = os.path.abspath(os.fspath(path))
+    except Exception:
+        return True
+    drive, tail = os.path.splitdrive(raw)
+    cur = drive + os.sep if drive else os.sep
+    parts = [x for x in tail.replace("\\", os.sep).replace("/", os.sep).split(os.sep) if x]
+    for part in parts:
+        cur = os.path.join(cur, part)
+        try:
+            if not os.path.lexists(cur):
+                break
+            if os.path.islink(cur):
+                return True
+            isjunction = getattr(os.path, "isjunction", None)
+            if callable(isjunction) and isjunction(cur):
+                return True
+        except Exception:
+            return True
+    return False
+
+
+def _protected_system_dirs():
+    out = set()
+    cands = [
+        os.path.expanduser("~"),
+        tempfile.gettempdir(),
+        sys.prefix,
+        getattr(sys, "base_prefix", ""),
+        local_appdata(),
+        os.environ.get("USERPROFILE") or "",
+        os.environ.get("SystemRoot") or os.environ.get("WINDIR") or "",
+        os.environ.get("ProgramFiles") or "",
+        os.environ.get("ProgramFiles(x86)") or "",
+        os.environ.get("ProgramData") or "",
+    ]
+    if os.name != "nt":
+        cands += ["/", "/home", "/Users", "/tmp", "/var", "/usr", "/etc", "/opt", "/root", "/bin", "/sbin"]
+    else:
+        cands += ["C:\\Users", "C:\\Windows", "C:\\Program Files", "C:\\Program Files (x86)", "C:\\ProgramData"]
+    for c in cands:
+        if not c:
+            continue
+        try:
+            out.add(os.path.normcase(_norm_path(c)))
+        except Exception:
+            continue
+    return out
+
+
 def _safe_abs_dir(path):
-    """拒绝空路径、根目录与明显过短的路径。"""
+    """拒绝空路径、根目录、过短路径、符号链接父目录与系统关键目录。"""
     if not isinstance(path, (str, os.PathLike)):
         return ""
     try:
@@ -101,6 +179,8 @@ def _safe_abs_dir(path):
     except Exception:
         return ""
     if not str(raw).strip():
+        return ""
+    if _has_symlink_component(raw):
         return ""
     try:
         p = _norm_path(raw)
@@ -115,6 +195,11 @@ def _safe_abs_dir(path):
     if drive and not tail.strip("\\/"):
         return ""
     if len(stripped) < 4:
+        return ""
+    try:
+        if os.path.normcase(p) in _protected_system_dirs():
+            return ""
+    except Exception:
         return ""
     return p
 
@@ -136,16 +221,119 @@ def is_app_dir(path):
         return False
 
 
-def is_safe_data_dir(path, allow_custom=None):
-    """数据目录只允许默认的 DouyinVideoHelper 或显式 DY_DATA_DIR 指定的目录。"""
-    p = _safe_abs_dir(path)
-    if not p:
+def _read_json_limited(path, limit=1024 * 1024):
+    try:
+        if not os.path.isfile(path):
+            return None
+        if os.path.getsize(path) > limit:
+            return None
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _has_strong_data_marker(data_dir):
+    """目录内必须存在本软件真实产生过的数据标记（证书/配置/计划/队列/任务库/安装标记）。"""
+    d = _safe_abs_dir(data_dir)
+    if not d or not os.path.isdir(d):
         return False
-    base = os.path.basename(p.rstrip("\\/"))
-    if base.casefold() == DATA_DIR_NAME.casefold():
+    # 1) mitmproxy 证书
+    for rel in CERT_REL_PATHS:
+        try:
+            if os.path.isfile(os.path.join(d, rel)):
+                return True
+        except Exception:
+            pass
+    # 2) config.json：必须是含本软件字段的 JSON 对象
+    cfg = _read_json_limited(os.path.join(d, "config.json"))
+    if isinstance(cfg, dict) and any(k in cfg for k in CONFIG_MARKER_KEYS):
+        return True
+    # 3) schedules / queue / watch_state 等 JSON 文件
+    for name in ("schedules.json", "link_queue.json", "queue.json", "watch_state.json"):
+        obj = _read_json_limited(os.path.join(d, name))
+        if isinstance(obj, list):
+            return True
+        if isinstance(obj, dict):
+            if name == "watch_state.json":
+                return True
+            if any(k in obj for k in ("schedules", "items", "queue", "entries", "version")):
+                return True
+    # 4) capture 子目录中的任务/筛选/历史数据
+    cap = os.path.join(d, "capture")
+    if os.path.isdir(cap):
+        for name in CAPTURE_MARKER_NAMES:
+            try:
+                if os.path.isfile(os.path.join(cap, name)) and os.path.getsize(os.path.join(cap, name)) >= 0:
+                    return True
+            except Exception:
+                pass
+    # 5) 明确的安装/数据标记文件
+    for name in DATA_MARKER_FILES:
+        p = os.path.join(d, name)
+        try:
+            if not os.path.isfile(p):
+                continue
+            if os.path.splitext(name)[1].lower() == ".json":
+                obj = _read_json_limited(p)
+                if not isinstance(obj, dict):
+                    continue
+                blob = json.dumps(obj, ensure_ascii=False).lower()
+            else:
+                with open(p, "r", encoding="utf-8", errors="replace") as f:
+                    blob = f.read(4096).lower()
+            if "douyinvideohelper" in blob or "video-cache-grabber" in blob or "缓存视频抓取软件" in blob:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def unknown_data_entries(data_dir):
+    """返回数据目录顶层不在白名单内的条目（用于发现未知文件时保留整个目录并告警）。"""
+    d = _safe_abs_dir(data_dir)
+    if not d or not os.path.isdir(d):
+        return []
+    out = []
+    try:
+        names = os.listdir(d)
+    except Exception:
+        return ["<目录无法读取>"]
+    for name in names:
+        low = str(name).casefold()
+        if low in DATA_TOP_WHITELIST:
+            continue
+        if low.startswith(".tmp") or ".tmp-" in low or low.endswith(".tmp"):
+            continue
+        if low.startswith("vcg_"):
+            continue
+        out.append(str(name))
+    return sorted(out)
+
+
+def is_safe_data_dir(path, allow_custom=None):
+    """数据目录安全校验。
+
+    必须同时满足：
+      1. 路径本身安全（非根/非系统目录/无符号链接父目录）；
+      2. 目录内存在本软件强数据标记（不看目录名，不只看是否存在）；
+      3. 位于默认数据根，或属于用户显式确认/配置过的自定义根（allow_custom / DY_DATA_DIR）。
+    """
+    p = _safe_abs_dir(path)
+    if not p or not os.path.isdir(p):
+        return False
+    if not _has_strong_data_marker(p):
+        return False
+    try:
+        default_root = _norm_path(os.path.join(local_appdata(), DATA_DIR_NAME))
+    except Exception:
+        default_root = ""
+    if default_root and os.path.normcase(p) == os.path.normcase(default_root):
         return True
     if allow_custom is None:
-        allow_custom = bool(os.environ.get("DY_DATA_DIR"))
+        env_val = os.environ.get("DY_DATA_DIR")
+        env_norm = _norm_path(env_val) if env_val and str(env_val).strip() else ""
+        allow_custom = bool(env_norm and os.path.normcase(env_norm) == os.path.normcase(p))
     return bool(allow_custom)
 
 
@@ -877,8 +1065,25 @@ def _make_writable_tree(path):
                 pass
 
 
-def remove_directory(path, retries=10, delay=0.4):
-    """删除目录，Windows 文件短暂占用时重试；返回 (ok, error)。"""
+def _self_paths_for_protection():
+    out = []
+    for cand in (sys.executable, globals().get("__file__", ""), sys.argv[0] if sys.argv else ""):
+        if not cand:
+            continue
+        try:
+            c = os.fspath(cand)
+            if c and not c.startswith("-"):
+                out.append(os.path.abspath(c))
+        except Exception:
+            pass
+    return out
+
+
+def remove_directory(path, retries=10, delay=0.4, protected_paths=None):
+    """删除目录，Windows 文件短暂占用时重试；返回 (ok, error)。
+
+    protected_paths 用于保护调用前的工作目录（例如卸载器已 chdir 到 TEMP 后仍需保护启动时 cwd）。
+    """
     p = _safe_abs_dir(path)
     if not p:
         return False, "拒绝删除不安全的目录"
@@ -889,6 +1094,19 @@ def remove_directory(path, retries=10, delay=0.4):
             return False, "拒绝删除当前工作目录所在目录"
     except Exception:
         pass
+    for prot in (protected_paths or ()):
+        try:
+            if prot and is_path_under(prot, p):
+                return False, "拒绝删除启动时工作目录或其父目录"
+        except Exception:
+            continue
+    # 拒绝删除卸载器自身/正在运行的 Python 所在目录及其祖先目录
+    for self_path in _self_paths_for_protection():
+        try:
+            if self_path and is_path_under(self_path, p):
+                return False, "拒绝删除卸载程序自身所在目录"
+        except Exception:
+            continue
     if not os.path.exists(p):
         return True, ""
     last = ""
@@ -969,7 +1187,7 @@ def _configured_save_dirs(data_dir):
 
 def perform_uninstall(target_dir, data_dir=None, delete_data=False, cleanup_legacy=False,
                       parent_pid=None, engine_timeout=25.0, log=None,
-                      allow_custom_data_dir=None):
+                      allow_custom_data_dir=None, start_cwd=None):
     """执行完整卸载并返回结构化结果。
 
     - target_dir: 本软件便携目录（必须含软件 exe 或 runtime\\engine\\app_core.py 标记）；
@@ -977,11 +1195,24 @@ def perform_uninstall(target_dir, data_dir=None, delete_data=False, cleanup_lega
     - delete_data: 是否删除配置/记录/证书文件等本地数据（不影响已保存视频）；
     - cleanup_legacy: 是否一并移除历史遗留的 mitmproxy 根证书；
     - parent_pid: 由父进程转交临时 exe 时，等待父进程退出后再删除原目录；
-    - allow_custom_data_dir: 非默认数据目录是否允许删除；默认仅认 DY_DATA_DIR 环境变量。
+    - allow_custom_data_dir: 非默认数据目录是否允许删除（仍必须通过强数据标记校验）；
+    - start_cwd: 调用方启动时的工作目录，删除数据目录时保护它不被当作数据目录删掉。
     """
     log = log or (lambda s: None)
     target = _safe_abs_dir(target_dir)
-    data_dir = os.path.abspath(data_dir or default_data_dir())
+    try:
+        old_cwd = os.path.abspath(start_cwd) if start_cwd else os.path.abspath(os.getcwd())
+    except Exception:
+        old_cwd = ""
+    data_dir_raw = data_dir or default_data_dir()
+    try:
+        data_dir_input = os.path.abspath(os.fspath(data_dir_raw))
+    except Exception:
+        data_dir_input = ""
+    try:
+        data_dir = _norm_path(data_dir_raw)
+    except Exception:
+        data_dir = os.path.abspath(str(data_dir_raw))
     result = {
         "ok": False,
         "target_dir": target,
@@ -999,6 +1230,7 @@ def perform_uninstall(target_dir, data_dir=None, delete_data=False, cleanup_lega
         "network_restore": {},
         "app_dir_removed": False,
         "data_dir_removed": False,
+        "aborted_for_cert": False,
         "errors": [],
         "warnings": [],
     }
@@ -1008,6 +1240,30 @@ def perform_uninstall(target_dir, data_dir=None, delete_data=False, cleanup_lega
     if not target or not is_app_dir(target):
         errors.append("目标目录不像本软件目录，已停止卸载")
         return result
+
+    # H1：删除数据目录前先做安全预检；不安全时整个卸载在动手前中止，不删证书/软件/数据。
+    save_inside = _configured_save_dirs(data_dir_input or data_dir) if delete_data else []
+    data_exists = bool(data_dir_input) and os.path.lexists(data_dir_input)
+    if delete_data and data_exists:
+        if save_inside:
+            where = "、".join(f"{k}={v}" for k, v in save_inside[:2])
+            warnings.append(f"检测到已保存视频目录位于数据目录内（{where}），为避免误删视频，已保留整个数据目录")
+        elif not is_safe_data_dir(data_dir_input, allow_custom=allow_custom_data_dir):
+            errors.append("数据目录不在允许清理的范围，已停止卸载并保留全部文件：" + (data_dir_input or data_dir))
+            return result
+        elif os.path.normcase(data_dir) == os.path.normcase(target or "") or is_path_under(target or "", data_dir):
+            errors.append("数据目录包含软件目录，已停止卸载并保留全部文件：" + data_dir)
+            return result
+        elif old_cwd and is_path_under(old_cwd, data_dir):
+            errors.append("数据目录包含启动时工作目录，已停止卸载并保留全部文件：" + data_dir)
+            return result
+    elif delete_data and data_dir_input:
+        if os.path.normcase(data_dir) == os.path.normcase(target or "") or is_path_under(target or "", data_dir):
+            errors.append("数据目录包含软件目录，已停止卸载并保留全部文件：" + data_dir)
+            return result
+        if old_cwd and is_path_under(old_cwd, data_dir):
+            errors.append("数据目录包含启动时工作目录，已停止卸载并保留全部文件：" + data_dir)
+            return result
 
     # 注意：必须在删除数据目录前读取证书指纹；parent 是正在运行的卸载器副本时先等它退出
     if parent_pid:
@@ -1062,11 +1318,20 @@ def perform_uninstall(target_dir, data_dir=None, delete_data=False, cleanup_lega
     elif not cert_path:
         warnings.append("未找到本软件证书文件（可能尚未生成或已清理），未执行证书移除")
 
-    # 再校验一次当前证书是否还残留
+    # 再校验一次当前证书是否还残留；只要有一项证书删除失败或仍残留，必须中止删除
+    # 软件目录和数据目录，保留卸载器/证书以便用户以管理员身份重试，避免留下受信任根证书。
     for thumb in thumbs:
         if is_cert_installed_anywhere(thumb) and not any(
                 f.get("thumbprint") == thumb for f in result["cert_failures"]):
             errors.append(f"证书仍在受信任根存储中（SHA1 {thumb[:16]}…）")
+
+    cert_abort = bool(result["cert_failures"]) or any(
+        is_cert_installed_anywhere(thumb) for thumb in thumbs)
+    if cert_abort:
+        result["aborted_for_cert"] = True
+        errors.append("证书清理未完成：已中止删除软件目录与数据目录；请右键「卸载软件.exe」选择“以管理员身份运行”后重试")
+        result["ok"] = False
+        return result
 
     # 4) 删除软件目录
     app_ok, app_err = remove_directory(target)
@@ -1076,18 +1341,19 @@ def perform_uninstall(target_dir, data_dir=None, delete_data=False, cleanup_lega
 
     # 5) 按用户选择清理配置/记录/缓存（绝不递归删除已保存视频目录）
     if delete_data:
-        save_inside = _configured_save_dirs(data_dir)
         if save_inside:
-            where = "、".join(f"{k}={v}" for k, v in save_inside[:2])
-            warnings.append(f"检测到已保存视频目录位于数据目录内（{where}），为避免误删视频，已保留整个数据目录")
-        elif not is_safe_data_dir(data_dir, allow_custom=allow_custom_data_dir):
-            errors.append("数据目录不在允许清理的范围，已跳过删除：" + data_dir)
-        elif os.path.exists(data_dir):
-            data_ok, data_err = remove_directory(data_dir)
-            result["data_dir_removed"] = bool(data_ok)
-            if not data_ok:
-                errors.append("软件数据目录删除失败：" + str(data_err))
-        else:
+            pass  # 预检已提示并保留整个数据目录
+        elif data_dir_input and os.path.exists(data_dir_input):
+            unknown = unknown_data_entries(data_dir_input)
+            if unknown:
+                shown = "、".join(unknown[:5]) + ("…" if len(unknown) > 5 else "")
+                warnings.append(f"数据目录包含未知顶层条目（{shown}），为避免误删已保留整个数据目录")
+            else:
+                data_ok, data_err = remove_directory(data_dir_input, protected_paths=(old_cwd,) if old_cwd else None)
+                result["data_dir_removed"] = bool(data_ok)
+                if not data_ok:
+                    errors.append("软件数据目录删除失败：" + str(data_err))
+        elif not data_exists:
             result["data_dir_removed"] = True
 
     result["ok"] = not errors

@@ -31,6 +31,15 @@ import time
 import urllib.parse
 import ipaddress
 
+import proxy_policy
+
+
+def _redact_upstream(value):
+    try:
+        return proxy_policy.redact_proxy_url(value)
+    except Exception:
+        return "<proxy>"
+
 _IO_TIMEOUT = 20.0
 _RELAY_IDLE = 300.0
 _MAX_HEAD = 64 * 1024
@@ -48,12 +57,12 @@ def _parse_upstream(upstream_url):
         raise ValueError("不支持的代理协议：%s（仅支持 http/https/socks5/socks5h）" % scheme)
     host = (u.hostname or "").strip()
     if not host:
-        raise ValueError("上游代理地址无效：%s" % upstream_url)
+        raise ValueError("上游代理地址无效：%s" % _redact_upstream(upstream_url))
     default_port = 443 if scheme == "https" else (1080 if scheme.startswith("socks") else 80)
     try:
         port = int(u.port or default_port)
     except Exception:
-        raise ValueError("上游代理端口无效：%s" % upstream_url)
+        raise ValueError("上游代理端口无效：%s" % _redact_upstream(upstream_url))
     user = urllib.parse.unquote(u.username or "")
     pwd = urllib.parse.unquote(u.password or "")
     auth = ""
@@ -173,7 +182,15 @@ def _rebuild_head(first_line, headers, extra_headers=None, drop=()):
 
 def _relay(a, b, initial_a_to_b=b"", initial_b_to_a=b"", idle_timeout=_RELAY_IDLE,
            close_on_any_eof=False):
-    """双向转发 TCP 字节；任一方 EOF 时默认半关闭另一方向，避免截断响应。"""
+    """双向转发 TCP/TLS 字节；正确处理非阻塞 SSLSocket 的 WantRead/WantWrite。
+
+    F-08：TLS 记录不完整/重协商时非阻塞 SSLSocket.recv() 可能抛 SSLWantWriteError，
+    send() 可能抛 SSLWantReadError，两者都只是“暂时不能继续”而不是断流。本实现：
+      · 任一方向遇到 WantRead/WantWrite 时只登记重试意图，不关闭隧道；
+      · 发送遇到 SSLWantRead 时继续监听可读事件并在下次可读时重试发送；
+      · 接收遇到 SSLWantWrite 时监听可写事件并重试接收；
+      · 待写缓冲未清空前延迟对端 SHUT_WR，避免客户端提前收到 FIN 丢响应。
+    """
     try:
         if initial_a_to_b:
             b.sendall(initial_a_to_b)
@@ -184,39 +201,133 @@ def _relay(a, b, initial_a_to_b=b"", initial_b_to_a=b"", idle_timeout=_RELAY_IDL
     except OSError:
         return
     peers = {a: b, b: a}
-    while peers:
+    eof = set()
+    pending = {a: bytearray(), b: bytearray()}
+    deferred_shutdown = set()
+    force_write = set()   # recv 遇到 SSLWantWriteError：需要可写事件重试 recv
+    _MAX_PENDING = 4 * 1024 * 1024
+
+    def _shutdown_write(sock):
+        # F-08：SSLSocket 直接 shutdown(SHUT_WR) 只发 TCP FIN、不发 TLS close_notify，
+        # 部分 TLS 服务端会把它当作截断连接并放弃未发完的响应。TLS 方向不主动半关闭，
+        # 等对端正常收完/EOF 后由调用方关闭连接；明文 TCP 仍按原语义转发半关闭。
+        if isinstance(sock, ssl.SSLSocket):
+            return
         try:
-            readable, _, _ = select.select(list(peers.keys()), [], [], idle_timeout)
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    def _flush_shutdown(sock):
+        if sock in deferred_shutdown and not pending.get(sock):
+            deferred_shutdown.discard(sock)
+            _shutdown_write(sock)
+
+    def _mark_eof(s):
+        peer = peers.get(s)
+        if peer is None:
+            return True
+        if close_on_any_eof:
+            return False
+        force_write.discard(s)
+        eof.add(s)
+        if pending[peer]:
+            deferred_shutdown.add(peer)
+        else:
+            _shutdown_write(peer)
+        return True
+
+    def _do_read(s):
+        """返回 True 表示可继续循环；False 表示应结束整个 relay。"""
+        peer = peers.get(s)
+        if peer is None or s in eof:
+            return True
+        try:
+            data = s.recv(65536)
+        except (ssl.SSLWantReadError, BlockingIOError, InterruptedError):
+            return True
+        except ssl.SSLWantWriteError:
+            force_write.add(s)
+            return True
+        except OSError:
+            # F-08：TLS 对端可能未发 close_notify 即断开；按 EOF 处理并先冲刷
+            # 另一方向已缓冲的待写数据，不能因 recv 异常把响应尾包直接丢掉。
+            return _mark_eof(s)
+        if not data:
+            return _mark_eof(s)
+        pending[peer].extend(data)
+        return True
+
+    def _attempt_read(s):
+        force_write.discard(s)
+        return _do_read(s)
+
+    def _do_write(s):
+        """返回 True 表示可继续循环；False 表示应结束整个 relay。"""
+        buf = pending.get(s)
+        if not buf:
+            _flush_shutdown(s)
+            return True
+        try:
+            sent = s.send(bytes(buf))
+        except (ssl.SSLWantWriteError, BlockingIOError, InterruptedError):
+            return True
+        except ssl.SSLWantReadError:
+            # 发送需要先读取 TLS 控制数据；s 会被放入 read_list，下次可读时重试
+            return True
+        except OSError:
+            return False
+        if sent <= 0:
+            return False
+        del buf[:sent]
+        if not buf:
+            _flush_shutdown(s)
+        return True
+
+    while peers:
+        # 排空 SSLSocket 已解密但仍在 OpenSSL 缓冲区里的数据（select 不会报告它可读）
+        for s in list(peers):
+            if s in eof:
+                continue
+            try:
+                if isinstance(s, ssl.SSLSocket) and s.pending() > 0 and not pending[s]:
+                    if not _attempt_read(s):
+                        return
+            except Exception:
+                pass
+        if eof and not any(pending.values()):
+            if all(s in eof for s in peers):
+                return
+        read_list = [s for s in peers
+                     if s not in eof and (not pending[s] or len(pending[s]) < _MAX_PENDING)]
+        write_list = [s for s in peers if pending[s] or s in force_write]
+        if not read_list and not write_list:
+            return
+        try:
+            readable, writable, _ = select.select(read_list, write_list, [], idle_timeout)
         except (OSError, ValueError):
             return
-        if not readable:
+        if not readable and not writable:
             return
         for s in readable:
-            peer = peers.get(s)
-            if peer is None:
-                continue
-            try:
-                data = s.recv(65536)
-            except (BlockingIOError, InterruptedError):
-                continue
-            except OSError:
+            # 发送曾遇 SSLWantRead：可读事件同时用来重试待写缓冲
+            if pending[s] and not _do_write(s):
                 return
-            if not data:
-                if close_on_any_eof:
+            if s not in eof:
+                if not _attempt_read(s):
                     return
-                try:
-                    peer.shutdown(socket.SHUT_WR)
-                except OSError:
-                    pass
-                peers.pop(s, None)
-                continue
-            try:
-                peer.setblocking(True)
-                peer.settimeout(60.0)
-                peer.sendall(data)
-                peer.setblocking(False)
-            except OSError:
+        for s in writable:
+            if s in force_write:
+                force_write.discard(s)
+                if s not in eof and not _attempt_read(s):
+                    return
+            if pending[s] and not _do_write(s):
                 return
+        for s in list(peers):
+            if s in eof:
+                _flush_shutdown(peers[s])
+        if all(s in eof for s in peers) and not any(pending.values()):
+            return
 
 
 class _RouterServer(socketserver.ThreadingTCPServer):
@@ -250,6 +361,8 @@ class ProxyRouter:
         self._route_lock = threading.Lock()
         self._route_stats = {"direct": 0, "upstream": 0, "fallback_direct": 0,
                              "upstream_error": 0, "last_error": ""}
+        self._active_lock = threading.Lock()
+        self._active_conns = 0
         self._closed = False
         self._server = _RouterServer((host, int(port)), _RouterHandler, self)
         self._thread = threading.Thread(target=self._server.serve_forever,
@@ -285,6 +398,24 @@ class ProxyRouter:
                 self._route_stats[key] = int(self._route_stats.get(key) or 0) + 1
             if error:
                 self._route_stats["last_error"] = str(error)[:200]
+
+    def _rollback_route(self, kind):
+        key = str(kind or "")
+        with self._route_lock:
+            if key in self._route_stats:
+                self._route_stats[key] = max(0, int(self._route_stats.get(key) or 0) - 1)
+
+    def conn_begin(self):
+        with self._active_lock:
+            self._active_conns += 1
+
+    def conn_end(self):
+        with self._active_lock:
+            self._active_conns = max(0, self._active_conns - 1)
+
+    def active_connections(self):
+        with self._active_lock:
+            return int(self._active_conns)
 
     def stats(self):
         """返回分流统计（direct / upstream / fallback_direct / upstream_error）与当前临时直连主机数。"""
@@ -442,6 +573,9 @@ class ProxyRouter:
 class _RouterHandler(socketserver.BaseRequestHandler):
     def handle(self):
         client = self.request
+        router = getattr(self.server, "router", None)
+        if router is not None:
+            router.conn_begin()
         try:
             head, rest = _read_head(client, timeout=_IO_TIMEOUT)
             if not head:
@@ -464,6 +598,8 @@ class _RouterHandler(socketserver.BaseRequestHandler):
                 client.close()
             except Exception:
                 pass
+            if router is not None:
+                router.conn_end()
 
     def _send_error(self, code, reason):
         body = ("%d %s" % (code, reason)).encode("ascii", "replace")
@@ -478,7 +614,6 @@ class _RouterHandler(socketserver.BaseRequestHandler):
             return
         router = self.server.router
         if router.should_use_upstream(host):
-            router._note_route("upstream")
             self._connect_via_upstream(client, host, int(port), rest)
         else:
             router._note_route("direct")
@@ -512,10 +647,13 @@ class _RouterHandler(socketserver.BaseRequestHandler):
                 out = router.open_upstream_tunnel(host, port)
             except Exception:
                 if router.fallback_direct:
+                    router._note_route("fallback_direct")
                     self._connect_direct(client, host, port, rest, remember=True)
                     return
+                router._note_route("upstream_error", "SOCKS5 upstream unreachable")
                 self._send_error(502, "Upstream proxy unreachable")
                 return
+            router._note_route("upstream")
             try:
                 client.sendall(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: VCG-Router\r\n\r\n")
                 if rest:
@@ -540,8 +678,10 @@ class _RouterHandler(socketserver.BaseRequestHandler):
             out = router._connect_upstream()
         except Exception:
             if router.fallback_direct:
+                router._note_route("fallback_direct")
                 self._connect_direct(client, host, port, rest, remember=True)
                 return
+            router._note_route("upstream_error", "upstream proxy unreachable")
             self._send_error(502, "Upstream proxy unreachable")
             return
         try:
@@ -554,8 +694,10 @@ class _RouterHandler(socketserver.BaseRequestHandler):
                     except Exception:
                         pass
                     out = None
+                    router._note_route("fallback_direct")
                     self._connect_direct(client, host, port, rest, remember=True)
                     return
+                router._note_route("upstream_error", "upstream proxy closed connection")
                 self._send_error(502, "Upstream proxy closed connection")
                 return
             first = resp_head.split(b"\r\n", 1)[0].decode("latin-1", "replace").strip()
@@ -570,6 +712,7 @@ class _RouterHandler(socketserver.BaseRequestHandler):
                 router._note_route("upstream_error", "upstream CONNECT rejected: HTTP %d" % code)
                 client.sendall(resp_head + b"\r\n\r\n" + (resp_rest or b""))
                 return
+            router._note_route("upstream")
             client.sendall(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: VCG-Router\r\n\r\n")
             if rest:
                 out.sendall(rest)
@@ -647,6 +790,8 @@ class _RouterHandler(socketserver.BaseRequestHandler):
                     self._send_error(502, "Upstream proxy unreachable")
                     return
                 # 智能分流：未收录域名走上游失败时回退直连一次，并记住该域名
+                # R4：回滚先前记在 upstream 上的计数，避免一次回退同时落两个桶。
+                router._rollback_route("upstream")
                 use_up = False
                 fallback_tried = True
         if not use_up:

@@ -22,6 +22,13 @@ import json
 import os
 import re
 import shutil
+try:
+    from child_env import clean_child_env
+    def _aux_env():
+        return clean_child_env()
+except Exception:
+    def _aux_env():
+        return None
 import subprocess
 import tempfile
 import time
@@ -690,6 +697,20 @@ class _SegmentFetcher:
         return self._decode_maybe_encrypted(data, key_info, seq, validate=True)
 
 
+def _unique_dest(path):
+    """M5：实际输出扩展名统一查重，已有同名文件时追加 _1/_2...，绝不静默覆盖。"""
+    path = str(path or "")
+    if not path or not os.path.exists(path):
+        return path
+    root, ext = os.path.splitext(path)
+    i = 1
+    while True:
+        cand = "%s_%d%s" % (root, i, ext)
+        if not os.path.exists(cand):
+            return cand
+        i += 1
+
+
 def _remux_ts_to_mp4(ffmpeg_path, ts_path, mp4_path):
     if not ffmpeg_path or not os.path.isfile(ffmpeg_path):
         return False
@@ -698,7 +719,8 @@ def _remux_ts_to_mp4(ffmpeg_path, ts_path, mp4_path):
     try:
         r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                            text=True, encoding="utf-8", errors="replace",
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=900)
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=900,
+                           env=_aux_env())
         if (r.returncode == 0 and os.path.isfile(mp4_path) and _mp4_container_ok(mp4_path)
                 and _media_fully_usable(mp4_path, ffmpeg_path)):
             return True
@@ -856,14 +878,15 @@ def repair_hls_to_file(url, dest_mp4, dest_ts="", headers=None, proxy="", custom
         if media_kind == "aac":
             _base_out = os.path.splitext(dest_mp4)[0]
             if ffmpeg_path and os.path.isfile(ffmpeg_path):
-                dest_m4a = _base_out + ".m4a"
+                dest_m4a = _unique_dest(_base_out + ".m4a")
                 tmp_m4a = os.path.join(work, "audio_remux.m4a")
                 cmd = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
                        "-i", raw_path, "-c", "copy", "-movflags", "+faststart", "-f", "ipod", tmp_m4a]
                 try:
                     r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                        text=True, encoding="utf-8", errors="replace",
-                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=900)
+                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=900,
+                           env=_aux_env())
                 except Exception:
                     r = None
                 if (r is None or r.returncode != 0 or not os.path.isfile(tmp_m4a)
@@ -872,10 +895,11 @@ def repair_hls_to_file(url, dest_mp4, dest_ts="", headers=None, proxy="", custom
                     raise HlsRepairError("ADTS AAC 重新封装或解码校验失败（分片可能损坏或伪造）")
                 shutil.move(tmp_m4a, dest_m4a)
                 return dest_m4a, ""
-            dest_aac = _base_out + ".aac"
+            dest_aac = _unique_dest(_base_out + ".aac")
             shutil.move(raw_path, dest_aac)
             return dest_aac, ""
         if media_kind == "fmp4":
+            dest_mp4 = _unique_dest(dest_mp4)
             # 已是 fMP4 容器：有 ffmpeg 时必须成功重新封装并通过真实解码校验，失败不得 raw 回退
             if ffmpeg_path and os.path.isfile(ffmpeg_path):
                 tmp_mp4 = os.path.join(work, "remux.mp4")
@@ -884,7 +908,8 @@ def repair_hls_to_file(url, dest_mp4, dest_ts="", headers=None, proxy="", custom
                 try:
                     r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                                        text=True, encoding="utf-8", errors="replace",
-                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=900)
+                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=900,
+                           env=_aux_env())
                 except Exception:
                     r = None
                 if (r is None or r.returncode != 0 or not os.path.isfile(tmp_mp4)
@@ -899,13 +924,14 @@ def repair_hls_to_file(url, dest_mp4, dest_ts="", headers=None, proxy="", custom
             return dest_mp4, ""
         # MPEG-TS：结构校验已在上方完成；有 ffmpeg 时封装失败必须确认 TS 本身可解码才能保留
         if ffmpeg_path and os.path.isfile(ffmpeg_path):
-            if _remux_ts_to_mp4(ffmpeg_path, raw_path, dest_mp4):
-                return dest_mp4, ""
+            _mp4_out = _unique_dest(dest_mp4)
+            if _remux_ts_to_mp4(ffmpeg_path, raw_path, _mp4_out):
+                return _mp4_out, ""
             if not _media_fully_usable(raw_path, ffmpeg_path):
                 raise HlsRepairError("TS 封装失败且原 TS 媒体校验未通过（分片可能损坏或伪造）")
         elif not _media_fully_usable(raw_path, ffmpeg_path):
             raise HlsRepairError("TS 产物结构校验未通过")
-        ts_out = dest_ts or (os.path.splitext(dest_mp4)[0] + ".ts")
+        ts_out = _unique_dest(dest_ts or (os.path.splitext(dest_mp4)[0] + ".ts"))
         os.makedirs(os.path.dirname(ts_out) or ".", exist_ok=True)
         shutil.move(raw_path, ts_out)
         return ts_out, ""

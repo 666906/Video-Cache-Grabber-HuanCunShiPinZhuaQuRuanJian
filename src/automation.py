@@ -183,6 +183,10 @@ def sanitize_schedule(raw):
         "last_run": _safe_float(raw.get("last_run"), 0.0),
         "created": _safe_float(raw.get("created"), 0.0) or _now(),
     }
+    # M1：由 API/MCP 等非本机用户入口写入的计划，执行前必须继续按不可信 URL 严格校验；
+    # 桌面端用户手工添加的本地/局域网流媒体计划不受影响（保持原有设计）。
+    if raw.get("ssrf_strict"):
+        s["ssrf_strict"] = True
     if repeat == "weekly":
         wd = raw.get("weekday")
         if wd is not None and str(wd).strip() != "":
@@ -207,8 +211,11 @@ def sanitize_schedule(raw):
     return s
 
 
-def add_schedule(raw, root=""):
-    s = sanitize_schedule(raw)
+def add_schedule(raw, root="", strict_ssrf=False):
+    raw2 = dict(raw) if isinstance(raw, dict) else raw
+    if isinstance(raw2, dict) and strict_ssrf:
+        raw2["ssrf_strict"] = True
+    s = sanitize_schedule(raw2)
     if not s:
         raise ValueError("定时任务格式无效（需要 http(s) 链接与 at 时间）")
     with FileLock(schedules_path(root)):
@@ -400,6 +407,8 @@ def _norm_item(raw, default_title=""):
         "format": str(raw.get("format") or raw.get("格式") or "").strip()[:32],
         "profile": str(raw.get("profile") or raw.get("account") or raw.get("账号") or "").strip()[:64],
     }
+    if raw.get("ssrf_strict"):
+        item["ssrf_strict"] = True
     mi = raw.get("media_item")
     if isinstance(mi, dict):
         lk = str(mi.get("list_key") or "").strip()
@@ -640,8 +649,12 @@ def update_queue(mutator, root=""):
         return saved, extra
 
 
-def queue_add_item(raw, root="", limit=None):
+def queue_add_item(raw, root="", limit=None, strict_ssrf=False):
     """原子入队（并发 API/MCP/CLI/GUI 不丢更新）；返回 (items, item)。"""
+    if isinstance(raw, dict) and strict_ssrf:
+        raw = dict(raw)
+        raw["ssrf_strict"] = True
+
     def _mut(items):
         out, item = queue_add(items, raw)
         if limit:
