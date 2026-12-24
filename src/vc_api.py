@@ -40,6 +40,23 @@ def _sanitize_pp_cfg(pp_cfg):
     return out
 
 
+def _as_bool(value, default=False):
+    """严格布尔解析：避免 JSON 中字符串 "false" 被 bool() 误判为 True。"""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if s in ("1", "true", "yes", "on", "是", "开启"):
+            return True
+        if s in ("0", "false", "no", "off", "", "否", "关闭"):
+            return False
+    return default
+
+
 def _valid_url(u):
     try:
         p = urllib.parse.urlparse(str(u or "").strip())
@@ -108,7 +125,7 @@ def _safe_cfg(payload, allow_any_out_dir=False):
         cfg["custom_format"] = cf
     if payload.get("format") in ("h264", "best"):
         cfg["link_format"] = payload["format"]
-    if payload.get("playlist"):
+    if _as_bool(payload.get("playlist")):
         cfg["link_playlist"] = True
     if payload.get("live_minutes") is not None:
         try:
@@ -601,7 +618,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         os.makedirs(cfg["link_dir"], exist_ok=True)
         _wait_v = payload.get("wait", None)
-        _async = bool(payload.get("async") or payload.get("background"))
+        _async = _as_bool(payload.get("async")) or _as_bool(payload.get("background"))
         if _wait_v is not None and (str(_wait_v).strip().lower() in ("0", "false", "no", "off")):
             _async = True
         if _async:

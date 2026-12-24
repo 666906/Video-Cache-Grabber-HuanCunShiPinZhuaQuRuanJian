@@ -141,7 +141,7 @@ class DouyinParser(BaseParser):
             )
             headers['Referer'] = 'https://www.douyin.com/?is_from_mobile_home=1&recommend=1'
         try:
-            resp = self.session.get(target_url, headers=headers, timeout=5, verify=False)
+            resp = self.session.get(target_url, headers=headers, timeout=5, verify=True)
             if resp.status_code == 200:
                 self.html_content = resp.text
             else:
@@ -380,7 +380,7 @@ class DouyinParser(BaseParser):
                 api_url = self._sign_secsdk(api_url, uifid)
 
             try:
-                response = self.session.get(api_url, headers=headers, verify=False, timeout=8)
+                response = self.session.get(api_url, headers=headers, verify=True, timeout=8)
                 last_status = response.status_code
                 if last_status == 200 and response.text:
                     data = response.json()
@@ -443,7 +443,7 @@ class DouyinParser(BaseParser):
 
         for endpoint in MOBILE_FEED_ENDPOINTS:
             try:
-                resp = self.session.get(endpoint, params=params, headers=headers, timeout=4, verify=False)
+                resp = self.session.get(endpoint, params=params, headers=headers, timeout=4, verify=True)
                 if resp.status_code == 200 and resp.text:
                     data = resp.json()
                     aweme_list = data.get('aweme_list') or []

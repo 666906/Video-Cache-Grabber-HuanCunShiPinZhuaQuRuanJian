@@ -179,10 +179,30 @@ def _strip_host(host):
     return h
 
 
+# IPv6 过渡/映射前缀：低 32 位内嵌 IPv4，必须先解包再判定，不能只看 is_global
+# （CPython 3.13 对 64:ff9b::/96、::/96、::ffff:0:0:0/96 会返回 is_global=True）。
+_IPV6_EMBEDDED_V4_NETS = (
+    ipaddress.ip_network("64:ff9b::/96"),      # NAT64 well-known prefix (RFC 6052)
+    ipaddress.ip_network("::/96"),             # IPv4-compatible (deprecated, RFC 4291)
+    ipaddress.ip_network("::ffff:0:0:0/96"),   # IPv4-translated (RFC 2765)
+)
+# NAT64 local-use prefix (RFC 8215)：仅用于本地网络内部映射，严格模式一律禁止。
+_IPV6_NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
+
+
 def _ip_blocked(ip):
     try:
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-            ip = ip.ipv4_mapped
+        if isinstance(ip, ipaddress.IPv6Address):
+            if ip.ipv4_mapped is not None:
+                ip = ip.ipv4_mapped
+            elif ip in _IPV6_NAT64_LOCAL:
+                return True
+            else:
+                for _net in _IPV6_EMBEDDED_V4_NETS:
+                    if ip in _net:
+                        # 内嵌 IPv4 为内网/回环/元数据等则拒绝；为公网则按公网放行，
+                        # 避免在 IPv6-only NAT64 网络下误伤正常站点。
+                        return _ip_blocked(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
         if ip.is_multicast or ip.is_loopback or ip.is_link_local or ip.is_unspecified:
             return True
         if getattr(ip, "is_site_local", False):
@@ -331,6 +351,12 @@ def validate_target(url, allow_private=False, strict_dns=True, dns_timeout=DNS_T
         return "invalid url", info
     scheme = p.scheme.lower()
     if scheme not in ("http", "https") or not p.netloc:
+        return "invalid url", info
+    # authority 中出现反斜杠/空白/原始百分号主机名时，urlsplit 与 requests/浏览器
+    # 可能解析出不同主机（如 http://127.0.0.1:80\@example.com/ 被 urlsplit 当成
+    # example.com，requests 却连接 127.0.0.1）。直接按非法 URL 拒绝。
+    _hostport = p.netloc.rsplit("@", 1)[-1]
+    if "\\" in p.netloc or "%" in _hostport or any(ch.isspace() for ch in p.netloc):
         return "invalid url", info
     try:
         port = p.port

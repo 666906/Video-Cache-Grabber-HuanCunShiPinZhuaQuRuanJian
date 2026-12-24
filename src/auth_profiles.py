@@ -8,15 +8,36 @@
   · 严格过滤请求头中的 CR/LF 与 hop-by-hop 字段，避免请求头注入；
   · 为 yt-dlp 导出临时 Netscape Cookie 文件，任务结束由调用方清理（安全模式立即删）。
 """
+import atexit
 import json
 import os
 import re
 import tempfile
+import threading
 import time
 import urllib.parse
 import uuid
 
 from task_store import _default_root as default_root
+
+# 本进程创建的临时 Cookie 文件登记表：异常退出时由 atexit 尽力清理，避免明文残留。
+_TEMP_COOKIE_FILES = set()
+_TEMP_COOKIE_FILES_LOCK = threading.Lock()
+
+
+def _cleanup_all_temp_cookie_files():
+    with _TEMP_COOKIE_FILES_LOCK:
+        paths = list(_TEMP_COOKIE_FILES)
+        _TEMP_COOKIE_FILES.clear()
+    for p in paths:
+        try:
+            if p and os.path.isfile(p):
+                os.remove(p)
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_all_temp_cookie_files)
 
 PROFILES_FILE_NAME = "accounts.json"
 _FORBIDDEN_HEADERS = {
@@ -484,6 +505,8 @@ def cookie_file_for(profile, url=""):
         except Exception:
             pass
         return ""
+    with _TEMP_COOKIE_FILES_LOCK:
+        _TEMP_COOKIE_FILES.add(fp)
     return fp
 
 
@@ -508,6 +531,8 @@ def ytdlp_auth_args(profile, url=""):
 
 def cleanup_cookie_file(path):
     if path:
+        with _TEMP_COOKIE_FILES_LOCK:
+            _TEMP_COOKIE_FILES.discard(path)
         try:
             os.remove(path)
         except Exception:

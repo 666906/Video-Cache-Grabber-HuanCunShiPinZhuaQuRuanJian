@@ -880,6 +880,10 @@ def restore_network_via_engine(app_dir, data_dir, timeout=25.0):
         return {"ok": None, "skipped": True, "message": "未找到便携 runtime，跳过自动恢复联网"}
     env = os.environ.copy()
     env["DY_DATA_DIR"] = os.path.abspath(data_dir)
+    # 清理 Python 注入类环境变量；配合 -I 隔离模式防止 cwd/用户 site/PYTHONPATH 劫持。
+    for _k in list(env.keys()):
+        if str(_k).upper().startswith("PYTHON"):
+            env.pop(_k, None)
     try:
         env["DY_TOOL_DIR"] = os.path.abspath(app_dir)
         runtime_dir = os.path.dirname(py)
@@ -888,9 +892,12 @@ def restore_network_via_engine(app_dir, data_dir, timeout=25.0):
     except Exception:
         pass
     try:
+        # enhanced11（P2-3 缓解）：以隔离模式、无 __pycache__ 写入、临时目录为 cwd 运行，
+        # 避免从 app_dir 自动加载 sitecustomize / 当前目录模块；脚本通过 sys.argv[1]
+        # 显式加入 engine 目录（保留原有 stop_capture 恢复联网功能）。
         cp = subprocess.run(
-            [py, "-c", _restore_script(), engine],
-            cwd=app_dir,
+            [py, "-I", "-B", "-c", _restore_script(), engine],
+            cwd=tempfile.gettempdir(),
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,

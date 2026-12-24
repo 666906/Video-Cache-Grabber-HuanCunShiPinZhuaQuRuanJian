@@ -2809,6 +2809,31 @@ def _decode_http_body(data, encoding=""):
 
 def _http_get_bytes(url, timeout=15, headers=None):
     req = urllib.request.Request(url, headers=headers or _bili_headers())
+    # P3-3：严格出口作用域内（持久化计划/API/MCP 等）弹幕辅助请求必须同样走
+    # 固定 DNS + 跳转复验的严格代理并先做 SSRF 校验，不能退回裸 urlopen 直连。
+    _strict_url = ""
+    try:
+        import proxy_transport as _pt_dm
+        _strict_url = _pt_dm.current_strict_egress_url()
+    except Exception:
+        _strict_url = ""
+    if _strict_url:
+        try:
+            import ssrf_guard as _sg_dm
+            if _sg_dm.is_active():
+                _sg_dm.assert_url_allowed(url)
+        except ImportError:
+            pass
+        import proxy_transport as _pt_dm2
+        opener = _pt_dm2.build_opener(_strict_url, strict=True, use_bridge=False)
+        with opener.open(req, timeout=timeout) as resp:
+            data = resp.read()
+            enc = ""
+            try:
+                enc = resp.headers.get("Content-Encoding") or ""
+            except Exception:
+                enc = ""
+        return _decode_http_body(data, enc)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = resp.read()
         enc = ""

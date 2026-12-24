@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import base64
 import email.message
-import gzip
 import html
 import http.cookiejar
 import http.server
@@ -30,6 +29,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 try:
     import urllib3
@@ -99,6 +99,72 @@ def _sniff_manifest_head(first_bytes):
         return _decode_manifest_text(first_bytes)[:8192]
     except Exception:
         return ""
+
+
+_XML_DECL_RE = re.compile(r"^\s*<\?xml\b[^>]*\?>", re.IGNORECASE)
+_XML_ENC_RE = re.compile(r"""(\bencoding\s*=\s*)(["'])[^"']*\2""", re.IGNORECASE)
+_GZIP_SNIFF_LIMIT = 256 * 1024
+
+
+def _normalize_manifest_encoding(text):
+    """清单统一以 UTF-8 字节下发，这里把开头 XML 声明里的 encoding 同步改为 UTF-8。
+
+    UTF-16 清单经 _decode_manifest_text 转成 str 后若仍保留 encoding="UTF-16"，
+    严格 XML 解析器会按 UTF-16 解读 UTF-8 字节导致失败或乱码。
+    """
+    s = str(text or "")
+    m = _XML_DECL_RE.match(s)
+    if not m:
+        return s
+    decl = m.group(0)
+    if _XML_ENC_RE.search(decl):
+        new_decl = _XML_ENC_RE.sub(lambda mm: mm.group(1) + '"UTF-8"', decl, count=1)
+    else:
+        new_decl = re.sub(r"\?>\s*$", ' encoding="UTF-8"?>', decl, count=1)
+    if new_decl != decl:
+        s = new_decl + s[m.end():]
+    return s
+
+
+def _gzip_decompress_limited(data, limit=_MAX_MANIFEST_BYTES):
+    """有上限地解压 gzip，返回 (bytes, err)。err 为空串表示成功。"""
+    d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    out = bytearray()
+    buf = bytes(data or b"")
+    try:
+        while True:
+            room = int(limit) - len(out)
+            piece = d.decompress(buf, max(1, room + 1))
+            out += piece
+            if len(out) > limit:
+                return b"", "manifest too large"
+            if d.eof:
+                break
+            new_buf = d.unconsumed_tail
+            if not new_buf:
+                break
+            if new_buf == buf and not piece:
+                return b"", "invalid gzip manifest"
+            buf = new_buf
+        tail = d.flush(max(1, int(limit) - len(out) + 1))
+        out += tail
+        if len(out) > limit:
+            return b"", "manifest too large"
+    except Exception:
+        return b"", "invalid gzip manifest"
+    if not d.eof:
+        if len(out) >= limit and d.unconsumed_tail:
+            return b"", "manifest too large"
+        return b"", "invalid gzip manifest"
+    return bytes(out), ""
+
+
+def _gzip_sniff_manifest_kind(target_url, final_url, content_type, first_bytes):
+    """对 gzip 响应的前若干字节做有上限解压后嗅探清单类型；解压失败按非清单处理。"""
+    out, err = _gzip_decompress_limited(first_bytes, limit=_GZIP_SNIFF_LIMIT)
+    if err or not out:
+        return ""
+    return _GatewayState.manifest_kind(target_url, final_url, content_type, out[:8192])
 
 
 class _GatewayRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -935,7 +1001,7 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
                     else:
                         out_text = state.rewrite_dash(text, base_url)
                         out_ct = "application/dash+xml"
-                    self._send_manifest(out_ct, out_text.encode("utf-8"), head_only)
+                    self._send_manifest(out_ct, _normalize_manifest_encoding(out_text).encode("utf-8"), head_only)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
                 except Exception:
@@ -986,10 +1052,6 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
                     pass
                 return
             ctype = str(resp.headers.get("Content-Type") or "")
-            try:
-                enc = str(resp.headers.get("Content-Encoding") or "").lower()
-            except Exception:
-                enc = ""
             final_url = resp.geturl() or target
             declared_clen = None
             try:
@@ -1000,6 +1062,11 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
                 declared_clen = None
             first = b""
             kind = ""
+            try:
+                _enc = str(resp.headers.get("Content-Encoding") or "").strip().lower()
+            except Exception:
+                _enc = ""
+            _is_gzip = _enc in ("gzip", "x-gzip")
             # M4：只有 2xx 响应才可能是清单；错误状态码（401/403/404/500）必须原样透传，
             # 不能因为 URL 后缀或 Content-Type 被改写成 200 清单/触发整段读取。
             if 200 <= status < 300:
@@ -1008,6 +1075,11 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
                 except Exception:
                     first = b""
                 kind = _GatewayState.manifest_kind(target, final_url, ctype, first)
+                # enhanced11：gzip 清单在 decode_content=False 下是压缩字节，必须先按
+                # Content-Encoding 有上限解压再嗅探，否则永远识别不出 #EXTM3U/<mpd>，
+                # 会原样透传并绕过清单改写与逐 URL 校验。
+                if not kind and _is_gzip and first:
+                    kind = _gzip_sniff_manifest_kind(target, final_url, ctype, first)
             if kind:
                 if declared_clen is not None and declared_clen > _MAX_MANIFEST_BYTES:
                     self._send_simple(502, "manifest too large", head_only)
@@ -1036,11 +1108,10 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
                     self._send_simple(502, "manifest incomplete or too large", head_only)
                     return
                 raw_body = b"".join(chunks)
-                if enc == "gzip":
-                    try:
-                        raw_body = gzip.decompress(raw_body)
-                    except Exception:
-                        self._send_simple(502, "invalid gzip manifest", head_only)
+                if _is_gzip:
+                    raw_body, _gz_err = _gzip_decompress_limited(raw_body, _MAX_MANIFEST_BYTES)
+                    if _gz_err:
+                        self._send_simple(502, _gz_err, head_only)
                         return
                 text = _decode_manifest_text(raw_body)
                 # 深度复核正文：解码后仍必须是真清单，避免被误认为清单的损坏内容被改写。
@@ -1053,6 +1124,7 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
                 else:
                     out_text = state.rewrite_dash(text, final_url)
                     out_ct = "application/dash+xml"
+                out_text = _normalize_manifest_encoding(out_text)
                 out = out_text.encode("utf-8")
                 try:
                     self._send_manifest(out_ct, out, head_only=False, status=status)

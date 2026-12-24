@@ -1,5 +1,23 @@
 # Changelog
 
+## v5.2.9 增强版 修订 11（六审问题修复，2026-12-24）
+
+> 基于 `v5.2.9-enhanced10`（commit `10457b2`）逐项修复第六轮代码审查报告发现的问题；界面版本号仍为 `v5.2.9`（下载引擎 5.3.0），不改变原有操作方式与既有功能。B 站媒体/探测直连、MCP `out_dir` 任意目录、`--add-header` 经 argv 等既有设计按原设计保留。
+
+- **P1-1 IPv6 过渡前缀 SSRF**：`ssrf_guard._ip_blocked()` 对 IPv6 先解包 `ipv4_mapped`，命中 NAT64 well-known `64:ff9b::/96`、IPv4-compatible `::/96`、IPv4-translated `::ffff:0:0:0/96` 时按低 32 位内嵌 IPv4 递归判定（内嵌内网/回环/元数据拒绝，内嵌公网放行避免误伤正常站点），NAT64 local-use `64:ff9b:1::/48` 一律拒绝。
+- **P1-2 gzip 清单绕过安全网关**：`safe_stream_gateway.py` 在 `decode_content=False` 下按 `Content-Encoding: gzip/x-gzip` 先以最多 256KB 有界解压首块嗅探 `#EXTM3U`/`<mpd>`，命中清单后整段有界解压（上限 `_MAX_MANIFEST_BYTES`），超限/损坏返回 502，再走原有校验、改写与逐 URL 网关化；同时移除原未生效的 `gzip.decompress` 调用与未使用导入，避免压缩清单原样透传绕过改写。
+- **P2-1 UTF-16 DASH 清单声明编码**：新增 `_normalize_manifest_encoding()`，把改写后清单开头的 XML 声明 `encoding=` 统一改为 `UTF-8`（无 encoding 时补全），虚拟清单与实际回源清单一律以 UTF-8 字节下发，修复 UTF-16 解码后仍声明 UTF-16 导致严格 XML 解析失败/乱码。
+- **P2-2 MCP 布尔参数混淆**：`vc_mcp.py` 新增 `_as_bool()`/`_arg_bool()` 严格布尔解析（`"false"/"0"/"off"` 等为假，仅显式真值或非零数值为真），替换 `playlist`、`reveal`、`background`、`cancel` 的全部 `bool(args.get(...))` 隐式转真，避免 LLM 传入字符串 `"false"` 被误判为开启敏感输出/后台任务。
+- **P2-3 卸载器提权执行目标目录代码（缓解）**：`uninstall_core.restore_network_via_engine()` 调用随包 Python 时改为 `-I -B -c` 隔离模式（忽略 `PYTHON*` 环境变量与用户 site、不加载 cwd、不写 `__pycache__`），工作目录改为系统临时目录，并清理子进程环境中的 `PYTHON*` 注入变量；仍显式通过 `sys.argv[1]` 导入随包 `app_core` 以保留恢复联网功能。彻底架构隔离（不执行软件目录内更新后的代码）需重建 `卸载软件.exe`，属已知残余风险。
+- **P2-4 抖音解析器关闭 TLS 校验**：`media_parsers/parsers/douyin_parser.py` 三处 `requests` 调用 `verify=False` 全部改为 `verify=True`，恢复服务端证书校验。
+- **P2-5 反斜杠/百分号 authority 解析差异**：`ssrf_guard.validate_target()` 在协议检查后拒绝 authority 含反斜杠、空白、或主机端口段含原始 `%` 的 URL（返回 `invalid url`），消除 `urlsplit` 与浏览器/`requests` 解析出不同主机的 SSRF 绕过。
+- **P3-1 API 布尔参数混淆**：`vc_api.py` 新增同款 `_as_bool()`，`playlist` 与 `async/background` 不再被字符串 `"false"` 误开启。
+- **P3-2 CSV 导出公式注入**：`automation.py` 新增 `_csv_cell_safe()`，`export_links_csv`/`export_records_csv` 单元格文本以 `= + - @`、制表符或回车开头时前置单引号，防止表格软件执行远程可控公式。
+- **P3-3 弹幕辅助请求绕过严格出口**：`postprocess._http_get_bytes()` 在 `proxy_transport.current_strict_egress_url()` 非空时改走严格代理 `build_opener(strict=True, use_bridge=False)` 并在 SSRF 作用域激活时先做 `assert_url_allowed()`；非严格 GUI 场景保持原 `urlopen` 行为。
+- **P3-4 大文件确认 fail-open 与请求路径校验**：`download_confirm.py` 确认目录不可用/请求写入失败由 `True` 改为 `False`（失败关闭）；`write_answer()` 对请求 `id` 仅接受 `[A-Za-z0-9_-]{1,80}` 并校验应答路径父目录仍为确认根目录，阻断 `..`/路径分隔符穿越。
+- **P3-5 临时 Cookie 文件退出清理**：`auth_profiles.py` 登记 `cookie_file_for()` 创建的明文临时 Cookie 文件，进程正常/异常退出通过 `atexit` 尽力删除，`cleanup_cookie_file()` 同步移除登记；保留现有明文 Netscape 格式与 `--add-header` argv 以兼容 yt-dlp 及既有测试。
+- **测试与文档**：新增 `tests/test_v529_enhanced11_review_fixes.py` 覆盖上述 IPv6 过渡前缀/authority、gzip 清单解压与上限、XML 声明归一、MCP/API 布尔、CSV 转义、download_confirm 失败关闭与 rid 校验、临时 Cookie 清理、卸载器隔离参数、弹幕严格出口；CHANGELOG 同步记录本次修复与保留项。本地随包 Python 3.13 已完成全引擎 `compileall`、模块导入与定向校验；最终结果以仓库 CI 流程（`compileall`、`pyflakes`、`pytest`）为准。
+
 ## v5.2.9 增强版 修订 10（五审问题闭环修复，2026-12-24）
 
 > 基于 `v5.2.9-enhanced9`（commit `678b17b`）逐项闭环 `缓存视频抓取软件_v5.2.9-enhanced9_全面审查报告.docx` 的 P2-01、P3-01、P3-02、P3-03；界面版本号仍为 `v5.2.9`（下载引擎 5.3.0），不改变操作方式；既有设计保持不变（桌面手工本地/局域网 IPTV 计划继续允许，保存目录为上级目录/未删除数据时的卸载行为与提示保留）。

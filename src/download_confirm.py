@@ -116,7 +116,8 @@ def request_confirmation(size_bytes, title="", site="", kind="", timeout=None, c
     try:
         root = confirm_dir()
     except Exception:
-        return True, "unavailable"
+        # 确认目录不可用时失败关闭：超过阈值的大文件下载不再静默放行。
+        return False, "unavailable"
     rid = "%d_%s" % (os.getpid(), uuid.uuid4().hex[:12])
     req_path = os.path.join(root, "req-%s.json" % rid)
     ans_path = os.path.join(root, "ans-%s.json" % rid)
@@ -136,7 +137,7 @@ def request_confirmation(size_bytes, title="", site="", kind="", timeout=None, c
             json.dump(payload, f, ensure_ascii=False)
         os.replace(tmp, req_path)
     except Exception:
-        return True, "unavailable"
+        return False, "unavailable"
     if timeout is None:
         try:
             timeout = float(os.environ.get("DY_CONFIRM_TIMEOUT") or DEFAULT_CONFIRM_TIMEOUT)
@@ -260,9 +261,13 @@ def write_answer(root, req_path, allow):
         with open(req_path, "r", encoding="utf-8") as f:
             req = json.load(f)
         rid = str(req.get("id") or "")
-        if not rid:
+        # 请求文件内容可能来自同机其它进程：只接受安全字符，禁止路径分隔符/..
+        if not rid or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", rid):
             return False
-        ans_path = os.path.join(root, "ans-%s.json" % rid)
+        root_abs = os.path.abspath(root or ".")
+        ans_path = os.path.join(root_abs, "ans-%s.json" % rid)
+        if os.path.dirname(os.path.abspath(ans_path)) != root_abs:
+            return False
         tmp = ans_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"id": rid, "allow": bool(allow), "ts": time.time()}, f)

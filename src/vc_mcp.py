@@ -187,6 +187,31 @@ def _text_result(text, is_error=False):
     return {"content": [{"type": "text", "text": str(text)}], "isError": bool(is_error)}
 
 
+def _as_bool(value, default=False):
+    """严格布尔解析：避免 LLM/客户端把 "false" 字符串传给 bool() 被误判为 True。
+
+    与 task_store 的严格布尔归一保持一致：布尔/0-1/常见中英文真值字符串之外
+    一律按默认值（脱敏等安全默认取 False）处理，不接受其它类型隐式转真。
+    """
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if s in ("1", "true", "yes", "on", "是", "开启"):
+            return True
+        if s in ("0", "false", "no", "off", "", "否", "关闭"):
+            return False
+    return default
+
+
+def _arg_bool(args, key, default=False):
+    return _as_bool((args or {}).get(key), default)
+
+
 def _cfg_from_args(args):
     cfg = dict(core.load_config())
     args = args if isinstance(args, dict) else {}
@@ -201,7 +226,7 @@ def _cfg_from_args(args):
         if not cf:
             raise ValueError("自定义格式表达式非法")
         cfg["custom_format"] = cf
-    if args.get("playlist"):
+    if _arg_bool(args, "playlist"):
         cfg["link_playlist"] = True
     if args.get("live_minutes") is not None:
         try:
@@ -304,13 +329,13 @@ def _call_tool_impl(name, args):
         _ue = _url_error(url)
         if _ue:
             return _text_result(json.dumps({"ok": False, "error": _ue}, ensure_ascii=False), True)
-        reveal = bool(args.get("reveal"))
+        reveal = _arg_bool(args, "reveal")
         try:
             cfg = _cfg_from_args(args)
         except ValueError as e:
             return _text_result(str(e), True)
         os.makedirs(cfg["link_dir"], exist_ok=True)
-        if args.get("background"):
+        if _arg_bool(args, "background"):
             try:
                 task = async_tasks.start_download_task(url, cfg, reveal=reveal)
             except RuntimeError as e:
@@ -345,8 +370,8 @@ def _call_tool_impl(name, args):
         if not tid:
             return _text_result(json.dumps({"ok": False, "error": "task_id required"}, ensure_ascii=False), True)
         act = str(args.get("action") or "").strip().lower()
-        reveal = bool(args.get("reveal"))
-        if args.get("cancel") or act == "cancel":
+        reveal = _arg_bool(args, "reveal")
+        if _arg_bool(args, "cancel") or act == "cancel":
             task = async_tasks.cancel_task(tid, reveal=reveal)
         else:
             task = async_tasks.get_task(tid, reveal=reveal)
@@ -371,7 +396,7 @@ def _call_tool_impl(name, args):
     if name == "vcg_schedules":
         import automation as auto
         act = str(args.get("action") or "list")
-        reveal = bool(args.get("reveal"))
+        reveal = _arg_bool(args, "reveal")
         if act == "list":
             items = [async_tasks.redact_task_record(x, reveal) for x in auto.load_schedules()]
             return _text_result(json.dumps({"ok": True, "schedules": items}, ensure_ascii=False))
@@ -392,7 +417,7 @@ def _call_tool_impl(name, args):
     if name == "vcg_queue":
         import automation as auto
         act = str(args.get("action") or "list")
-        reveal = bool(args.get("reveal"))
+        reveal = _arg_bool(args, "reveal")
         if act == "list":
             items = [async_tasks.redact_task_record(x, reveal) for x in auto.load_queue()]
             return _text_result(json.dumps({"ok": True, "items": items}, ensure_ascii=False))
@@ -512,7 +537,7 @@ def _call_tool_impl(name, args):
         except Exception:
             limit = 30
         import task_store
-        reveal = bool(args.get("reveal"))
+        reveal = _arg_bool(args, "reveal")
         tasks = task_store.load_tasks(limit=limit, status=str(args.get("status") or ""))
         tasks = [async_tasks.redact_task_record(t, reveal) for t in tasks]
         return _text_result(json.dumps({"ok": True, "tasks": tasks}, ensure_ascii=False))

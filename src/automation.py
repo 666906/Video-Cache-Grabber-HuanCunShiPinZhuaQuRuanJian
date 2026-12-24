@@ -630,13 +630,25 @@ def import_links_file(path, limit=10000):
     return out
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_cell_safe(value):
+    """防 CSV 公式注入：远程可控文本以 = + - @ 或制表符/回车开头时前置单引号。"""
+    if value is None:
+        return ""
+    if isinstance(value, str) and value and value[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + value
+    return value
+
+
 def export_links_csv(path, items, fields=None):
     fields = fields or ["url", "title", "priority", "save_dir", "format", "profile"]
     rows = []
     for it in items or []:
         if not isinstance(it, dict):
             continue
-        rows.append({k: it.get(k, "") for k in fields})
+        rows.append({k: _csv_cell_safe(it.get(k, "")) for k in fields})
     os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
     with open(path, "w", encoding="utf-8-sig", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fields)
@@ -660,7 +672,7 @@ def export_records_csv(path, records, fields=None):
                     v = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(v)))
                 except Exception:
                     v = str(v or "")
-            row[k] = v
+            row[k] = _csv_cell_safe(v)
         rows.append(row)
     os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
     with open(path, "w", encoding="utf-8-sig", newline="") as f:
