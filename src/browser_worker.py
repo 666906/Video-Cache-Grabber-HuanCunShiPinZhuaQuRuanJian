@@ -34,15 +34,15 @@ import urllib.parse
 import urllib.request
 import zlib
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
 import safe_headers
 try:
     import media_validation as _mv
 except Exception:  # pragma: no cover
     _mv = None
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-if HERE not in sys.path:
-    sys.path.insert(0, HERE)
 
 try:
     import douyin_share

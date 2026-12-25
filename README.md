@@ -11,7 +11,7 @@
 [![Version](https://img.shields.io/badge/version-v6.0.2-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
 [![Release](https://img.shields.io/badge/release-%E6%AD%A3%E5%BC%8F%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
-[![Tests](https://img.shields.io/badge/tests-Windows%201455%20passed%20%2F%206%20skipped-success)](tests/)
+[![Tests](https://img.shields.io/badge/tests-Windows%201456%20passed%20%2F%206%20skipped-success)](tests/)
 [![License](https://img.shields.io/badge/license-Non--Commercial-red)](LICENSE)
 
 **[⬇ 立即下载 v6.0.2 正式版便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
@@ -42,7 +42,7 @@
 - **中文、空格路径真能跑**：签名器依赖在中文便携目录下自动切到纯英文临时缓存加载，不再 V8 崩溃；短小但合法的 MP4 / TS / FLV 成品也不再被体积门槛误拒。
 - **视频 / 音频 / 背景音乐 / 图片分开下**：粘贴链接点「解析媒体列表」，视频、音频、背景音乐、图片各自成列，想下哪个下哪个；短视频没有独立音轨时，「视频原声」自动从视频里抽出完整人声，绝不用背景音乐冒充；图文帖默认下载全部图片，不再只下配乐；同页条目可分别排队、暂停、取消，重启不丢。
 - **YouTube 等站点更稳**：便携包自带 QuickJS-ng、yt-dlp-ejs 与 curl-cffi，自动处理 JS 挑战与浏览器 TLS 指纹。
-- **真测过再发**：Windows 实机全量 **1455 项通过、6 项按平台跳过、342 项子测试通过**（0 失败），9 套离屏 GUI 虚拟桌面检查全量通过；`compileall` 零错误；独立「卸载软件.exe」交互确认框与静默端到端实测通过（自动点掉根证书确认框、按指纹精确删净测试证书且 4 个现有 mitmproxy 证书零误删、停止目录内进程、恢复联网、删除软件目录、保留数据目录、临时副本自清理）；真实 Windows 便携包端到端实测覆盖真实 ffmpeg 资产的有效 MP4、全零/中段损坏 mdat、伪 HLS/DASH 拒绝、Set-Cookie HLS、跨端口 Cookie 隔离、慢速 chunked 清单、一次性签名直链与清单、中文路径签名器；便携 exe `--smoke`、真实窗口启动/正常退出也重新实测通过。
+- **真测过再发**：Windows 实机全量 **1456 项通过、6 项按平台跳过、342 项子测试通过**（0 失败），9 套离屏 GUI 虚拟桌面检查全量通过；`compileall` 零错误；独立「卸载软件.exe」交互确认框与静默端到端实测通过（自动点掉根证书确认框、按指纹精确删净测试证书且 4 个现有 mitmproxy 证书零误删、停止目录内进程、恢复联网、删除软件目录、保留数据目录、临时副本自清理）；真实 Windows 便携包端到端实测覆盖真实 ffmpeg 资产的有效 MP4、全零/中段损坏 mdat、伪 HLS/DASH 拒绝、Set-Cookie HLS、跨端口 Cookie 隔离、慢速 chunked 清单、一次性签名直链与清单、中文路径签名器；便携 exe `--smoke`、真实窗口启动/正常退出也重新实测通过。
 
 ## 三步上手
 
@@ -66,7 +66,8 @@
 - **停止与恢复更稳**：停止自动保存成功后把失去 worker 的在途任务对账为可重试失败，已暂挂、链接队列与终态任务不动；停止/切换设置与后台自动恢复互斥，恢复结果按代际作废，旧成功不会误报或误补发。
 - **按钮与提示不糊弄**：移除/清空失败不假报成功、不错误抑制本地文件；无内容时清空按钮禁用且不弹确认框；混合选择明确提示跳过数量；自动保存开关关闭时提示具体哪个开关没开；点击已清空选择后自动刷新不会偷偷选回旧行。
 - **链接任务更顺手**：重复重试已在队列的链接不再删除用户点击的行，标为已合并且保留提示；原任务定义丢失时第二次重试知情改用链接下载；拉取/重试/继续跳过不支持的状态并提示；保存队列暂停时明确提醒先点「继续保存队列」；取消/清空/失败后释放剪贴板链接抑制；继续链接按先来后到排队不插队；忙碌操作结束立即推动链接队列。
-- **验证**：新增 20 项定向回归 `tests/test_v602_experience_audit_fixes.py`；Windows 实机全量 **1455 passed, 6 skipped, 342 subtests passed**（0 failed），9 套离屏 GUI 检查全部通过，`compileall` 无错误；重新构建 Windows 便携单文件主程序，启动窗口确认显示 **v6.0.2**，`--smoke` 与真实窗口正常启动/正常退出均通过。
+- **修复便携版后台保存进程启动失败**：`browser_worker.py` 原先把本地模块 `safe_headers` 的导入放在 `sys.path` 引导之前，便携内置 Python 的 `._pth` 隔离模式不会自动加入脚本目录，导致后台保存进程启动即报 `ModuleNotFoundError: No module named 'safe_headers'`，自动重启失败、暂挂后继续也失败；现已把自身目录引导移到所有本地 import 之前，并用便携 `runtime/python.exe` 实测后台保存进程正常常驻、无导入错误。
+- **验证**：新增 21 项定向回归 `tests/test_v602_experience_audit_fixes.py`（含 `browser_worker` 导入顺序守卫）；Windows 实机全量 **1456 passed, 6 skipped, 342 subtests passed**（0 failed），9 套离屏 GUI 检查全部通过，`compileall` 无错误；重新构建 Windows 便携单文件主程序，启动窗口确认显示 **v6.0.2**，`--smoke` 与真实窗口正常启动/正常退出均通过。
 
 ### v6.0.1 正式版（排队任务控制闭环修复，2026-12-25）
 
@@ -765,7 +766,8 @@ One app for Douyin, Bilibili, Edge/Chrome web videos, video links, and live stre
 - Stopping auto-save reconciles interrupted worker tasks into retryable failures without touching paused, link-queue or finished tasks; worker start/stop/recovery are serialized and stale recovery results are discarded by capture epoch.
 - Remove/clear failures no longer fake success or wrongly suppress local files; empty clear disables the button without a confirmation dialog; mixed selections report skipped counts; switch-off messages name the exact switch; cleared selections no longer snap back to an old row on refresh.
 - Link queue: duplicate retries keep the clicked row and mark it merged; definition-lost worker tasks fall back to link download on an informed second retry; unsupported statuses are skipped with visible counts; paused save queue is called out; clipboard suppression is released on cancel/clear/failure; resumed links append in FIFO order; idle busy operations push the queue immediately.
-- Verification: 20 new targeted regressions in `tests/test_v602_experience_audit_fixes.py`; Windows native full pytest **1455 passed, 6 skipped, 342 subtests passed** (0 failed); all 9 offscreen GUI checks passed; `compileall` clean; rebuilt the Windows portable one-file launcher and confirmed the live window shows **v6.0.2**, with `--smoke` and real window launch/graceful-exit passing.
+- Verification: 21 new targeted regressions in `tests/test_v602_experience_audit_fixes.py`; Windows native full pytest **1456 passed, 6 skipped, 342 subtests passed** (0 failed); all 9 offscreen GUI checks passed; `compileall` clean; rebuilt the Windows portable one-file launcher and confirmed the live window shows **v6.0.2**, with `--smoke` and real window launch/graceful-exit passing.
+- Portable worker import fix: `browser_worker.py` imported the local `safe_headers` module before bootstrapping its own directory into `sys.path`; the portable Python's `._pth` isolated layout does not add the script directory automatically, so the background save process exited with `ModuleNotFoundError` and recovery/resume failed. The bootstrap now runs before every local import, verified under the real portable `runtime/python.exe` (worker stays alive with no import errors).
 
 <details>
 <summary><b>Changelog (v5.2.8 official and earlier)</b></summary>

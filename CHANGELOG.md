@@ -12,7 +12,8 @@
 - **选择行为与列表刷新**：`_hub_selected_rows()` 默认不再回退 `currentItem`，用户主动清空选择后自动刷新不会偷偷选回旧行；首次渲染或原选中行消失时仍默认选中当前恢复行，保证按钮与详情有可操作对象。
 - **链接队列体验闭环**：重复重试已在队列的链接不再 `delete_tasks` 删除用户点击的行，改为标为已合并的终态并保留真实提示；`_hub_link_fallback_from_task()` 在任务标记“原任务定义已丢失”且仍保留来源链接时，重试/开始/继续知情改用链接下载（合并已有队列项时不重复排队、不删行）；重试/开始/继续/取消统计并提示被跳过的不支持状态；保存队列暂停时汇总文案明确提醒点「继续保存队列」后开始；取消/清空/失败时通过 `_clip_forget_url()` 释放剪贴板链接抑制；`_resume_link_task()` 追加到等待队列末尾保持 FIFO，不再反复插队。
 - **Windows 主程序重建**：发现旧便携包中的单文件主程序（PyInstaller onefile）仍把 `douyin_helper`/`app_core`/`task_store`/`download_center` 等冻结在 exe 内部，导致仅替换 `runtime/engine` 时界面与任务库修复不生效；本版按相同配置从最新源码重新构建主程序，启动窗口标题实测为 `v6.0.2`，`--smoke` 与真实窗口启动/正常退出通过，避免“源码修了、exe 没修”的假修复。
-- **测试与验证**：新增 `tests/test_v602_experience_audit_fixes.py` 20 项定向回归（抑制账本、停止对账、暂挂确认/失败/超时、开关文案、移除清空失败保护、FIFO/剪贴板、定义丢失降级与不删行合并、跳过提示、恢复代际作废）；适配 `v525` 忙碌桩与 `v528` 合并行保留断言；版本断言同步 `6.0.2`。Windows 实机全量 pytest **1455 passed, 6 skipped, 342 subtests passed**（0 failed），9 套离屏 GUI 检查全部通过，`compileall`/`pyflakes` 零错误。
+- **修复便携版后台保存进程 `safe_headers` 导入失败**：`browser_worker.py` 原先在 `sys.path` 引导前就 `import safe_headers`；便携内置 `runtime/python.exe` 使用 `python313._pth` 隔离模式，不会自动把脚本所在 `runtime/engine` 加入 `sys.path`，导致 worker 启动即 `ModuleNotFoundError: No module named 'safe_headers'`，界面报“后台保存进程自动重启失败 / 继续失败”。现将 `HERE` 与 `sys.path.insert(0, HERE)` 移到所有本地模块导入之前，并用真实便携 `runtime/python.exe` 验证 `browser_worker.py` 正常启动常驻、无导入错误；同时新增导入顺序回归测试。
+- **测试与验证**：新增 `tests/test_v602_experience_audit_fixes.py` 21 项定向回归（抑制账本、停止对账、暂挂确认/失败/超时、开关文案、移除清空失败保护、FIFO/剪贴板、定义丢失降级与不删行合并、跳过提示、恢复代际作废、worker 导入顺序守卫）；适配 `v525` 忙碌桩与 `v528` 合并行保留断言；版本断言同步 `6.0.2`。Windows 实机全量 pytest **1456 passed, 6 skipped, 342 subtests passed**（0 failed），9 套离屏 GUI 检查全部通过，`compileall`/`pyflakes` 零错误。
 
 ## v6.0.1 正式版（排队任务控制闭环修复，2026-12-25）
 

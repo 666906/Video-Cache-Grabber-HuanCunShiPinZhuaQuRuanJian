@@ -507,3 +507,35 @@ def test_worker_recover_done_aborted_does_not_report_failure_or_success():
     assert win._worker_recover_notice is False
     assert win._worker_recover_last == 0.0
     assert not win.banners
+
+
+def test_browser_worker_bootstraps_own_dir_before_local_imports():
+    """便携版 runtime/python.exe 带 ._pth 隔离模式，脚本目录不会自动进 sys.path；
+    browser_worker 必须在任何本地模块 import 之前把自身目录放进 sys.path。"""
+    import ast
+    src_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+    path = os.path.join(src_dir, "browser_worker.py")
+    tree = ast.parse(open(path, encoding="utf-8").read())
+    local_roots = {f[:-3] for f in os.listdir(src_dir) if f.endswith(".py")}
+    local_roots |= {d for d in os.listdir(src_dir)
+                    if os.path.isdir(os.path.join(src_dir, d)) and not d.startswith("__")}
+    bootstrap_line = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                and node.func.attr == "insert" and isinstance(node.func.value, ast.Attribute) \
+                and node.func.value.attr == "path":
+            bootstrap_line = node.lineno
+            break
+    assert bootstrap_line is not None, "browser_worker 缺少 sys.path.insert 引导"
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            names = [a.name.split(".")[0] for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names = [node.module.split(".")[0]]
+        else:
+            continue
+        early = [n for n in names if n in local_roots]
+        assert not early or node.lineno > bootstrap_line, \
+            f"browser_worker 在第 {node.lineno} 行先 import 了本地模块 {early}，早于 sys.path 引导"
+        if "safe_headers" in names:
+            assert node.lineno > bootstrap_line
