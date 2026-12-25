@@ -1562,8 +1562,8 @@ class MainWindow(QMainWindow):
         self._sync_queue_pause_btn()
         self._hub_mark_queue_toggle_feedback(new_state)
         if new_state:
-            self.set_msg(T("⏸ 已暂停保存队列：正在进行的任务会先完成，之后的新任务会留在队列里，点「继续保存队列」后按顺序继续。",
-                           "⏸ Save queue paused: the task in progress finishes first; new tasks stay queued until you click Resume."), ok=True)
+            self.set_msg(T("⏸ 已暂停保存队列：正在进行的任务会先完成；新的自动保存、链接下载与重试任务不会开始，点「继续保存队列」后按顺序继续。",
+                           "⏸ Save queue paused: the task in progress finishes first; new auto-save, link and retry tasks will not start until you click Resume."), ok=True)
         else:
             self.set_msg(T("▶ 已继续保存队列：排队中的任务会按原顺序继续保存。",
                            "▶ Save queue resumed: queued tasks continue in order."), ok=True)
@@ -5756,6 +5756,8 @@ class MainWindow(QMainWindow):
         tid = str(task.get("id") or "").strip()
         if not tid or _task_store is None:
             return "failed", "缺少任务 ID 或任务库不可用"
+        if action == "resume_task" and core.queue_paused():
+            return "failed", "保存队列已暂停，请先点击「继续保存队列」后再继续暂挂任务"
         if MainWindow._task_queue_backend(self, task) == "link":
             return "failed", "该任务属于链接队列，请使用链接队列操作"
         pend = getattr(self, "_hub_worker_pending", None)
@@ -6228,6 +6230,11 @@ class MainWindow(QMainWindow):
     def resume_selected_tasks(self):
         sel = self._selected_task_objs()
         if not sel:
+            return
+        if core.queue_paused():
+            # 全局暂停时不能把暂挂任务恢复成下载：UI 曾提示“等待队列”却会被 worker 直接续跑。
+            self.set_msg(T("⏸ 保存队列已暂停：请先点击「继续保存队列」，再继续暂挂的任务。",
+                           "⏸ Save queue is paused: click \"Resume queue\" first, then resume paused tasks."), ok=False)
             return
         rows_map = self._hub_selected_task_row_map()
         resumed = failed = pending_cmd = recovering = skipped = linked_dup = 0

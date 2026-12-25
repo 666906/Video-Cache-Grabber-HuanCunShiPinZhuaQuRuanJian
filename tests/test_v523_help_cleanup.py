@@ -62,4 +62,4 @@ def test_dead_ui_and_helper_code_removed():
 
 
 def test_version_bumped_to_v525():
-    assert core.APP_VERSION == "6.0.2"
+    assert core.APP_VERSION == "6.0.3"

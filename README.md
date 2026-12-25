@@ -6,15 +6,15 @@
 
 **抖音、B 站、网页视频、复制出来的链接、直播一个软件全包。面对同类工具，最大优势就一句：抓国外网站的视频更稳——别家漏抓、断流、卡证书，我们照样把完整视频带回来。想存哪个开哪个，新手小白打开就能用。**
 
-**当前版本：v6.0.2 正式版（下载记录与保存队列体验补强，2026-12-25）**
+**当前版本：v6.0.3 正式版（保存队列暂停彻底生效，2026-12-25）**
 
-[![Version](https://img.shields.io/badge/version-v6.0.2-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
+[![Version](https://img.shields.io/badge/version-v6.0.3-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
 [![Release](https://img.shields.io/badge/release-%E6%AD%A3%E5%BC%8F%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
-[![Tests](https://img.shields.io/badge/tests-Windows%201456%20passed%20%2F%206%20skipped-success)](tests/)
+[![Tests](https://img.shields.io/badge/tests-Windows%201469%20passed%20%2F%206%20skipped-success)](tests/)
 [![License](https://img.shields.io/badge/license-Non--Commercial-red)](LICENSE)
 
-**[⬇ 立即下载 v6.0.2 正式版便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
+**[⬇ 立即下载 v6.0.3 正式版便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
 
 > **你负责看视频，剩下的交给它。** 不用学，不用配，不用折腾。
 >
@@ -42,7 +42,7 @@
 - **中文、空格路径真能跑**：签名器依赖在中文便携目录下自动切到纯英文临时缓存加载，不再 V8 崩溃；短小但合法的 MP4 / TS / FLV 成品也不再被体积门槛误拒。
 - **视频 / 音频 / 背景音乐 / 图片分开下**：粘贴链接点「解析媒体列表」，视频、音频、背景音乐、图片各自成列，想下哪个下哪个；短视频没有独立音轨时，「视频原声」自动从视频里抽出完整人声，绝不用背景音乐冒充；图文帖默认下载全部图片，不再只下配乐；同页条目可分别排队、暂停、取消，重启不丢。
 - **YouTube 等站点更稳**：便携包自带 QuickJS-ng、yt-dlp-ejs 与 curl-cffi，自动处理 JS 挑战与浏览器 TLS 指纹。
-- **真测过再发**：Windows 实机全量 **1456 项通过、6 项按平台跳过、342 项子测试通过**（0 失败），9 套离屏 GUI 虚拟桌面检查全量通过；`compileall` 零错误；独立「卸载软件.exe」交互确认框与静默端到端实测通过（自动点掉根证书确认框、按指纹精确删净测试证书且 4 个现有 mitmproxy 证书零误删、停止目录内进程、恢复联网、删除软件目录、保留数据目录、临时副本自清理）；真实 Windows 便携包端到端实测覆盖真实 ffmpeg 资产的有效 MP4、全零/中段损坏 mdat、伪 HLS/DASH 拒绝、Set-Cookie HLS、跨端口 Cookie 隔离、慢速 chunked 清单、一次性签名直链与清单、中文路径签名器；便携 exe `--smoke`、真实窗口启动/正常退出也重新实测通过。
+- **真测过再发**：Windows 实机全量 **1469 项通过、6 项按平台跳过、342 项子测试通过**（0 失败），9 套离屏 GUI 虚拟桌面检查全量通过；`compileall` 零错误；独立「卸载软件.exe」交互确认框与静默端到端实测通过（自动点掉根证书确认框、按指纹精确删净测试证书且 4 个现有 mitmproxy 证书零误删、停止目录内进程、恢复联网、删除软件目录、保留数据目录、临时副本自清理）；真实 Windows 便携包端到端实测覆盖真实 ffmpeg 资产的有效 MP4、全零/中段损坏 mdat、伪 HLS/DASH 拒绝、Set-Cookie HLS、跨端口 Cookie 隔离、慢速 chunked 清单、一次性签名直链与清单、中文路径签名器；便携 exe `--smoke`、真实窗口启动/正常退出也重新实测通过。
 
 ## 三步上手
 
@@ -55,7 +55,16 @@
 ## 中文文档
 
 <details>
-<summary><b>更新日志（v6.0.2 正式版及历史版本）</b></summary>
+<summary><b>更新日志（v6.0.3 正式版及历史版本）</b></summary>
+
+### v6.0.3 正式版（保存队列暂停彻底生效，2026-12-25）
+
+> 修复“点暂停保存队列后不久又自动开始下载”的根因：抖音客户端抓流插件没有读取全局暂停开关，后台 worker 的直播分类/监控线程与主派发存在暂停竞态，全局暂停时对单个暂挂任务点“继续”仍会直接恢复下载。现在暂停期间新任务一律等待，恢复后按顺序继续；正在进行的任务按既有设计先完成，操作方式与按钮布局不变。
+
+- **抖音客户端自动保存真正暂停**：`capture_addon.py` 接入同一个 `queue_pause.json`；暂停时新匹配到的 H.264 直链或 bvc2 视频不再探测、不再起下载线程，登记到 `capture_pending.json`（最多 60 条、超过 6 小时自动过期）；暂停中途换候选地址也会再次检查，不会因前一个地址失败而偷偷开始下载；点「继续保存队列」后后台线程按先来后到顺序补保存，不丢任务、不重复保存。
+- **后台 worker 暂停闸门补漏**：`resume_task` 在全局暂停时拒绝恢复运行中的暂挂线程，保持 `paused` 并提示先继续保存队列；主循环只在未暂停时消费控制命令/分类队列/磁盘任务，`_task_main_dispatch` 增加最终暂停闸门，暂停瞬间读到的任务原样放回队列；直播分类完成时若已暂停则交回主队列，不启动直播录制；开播监控轮询与后台录制线程均检查暂停。
+- **界面反馈与实际行为一致**：全局暂停时点击单个任务的「继续」直接提示“请先点击「继续保存队列」”，不再假称已加入等待队列后立即开始下载；暂停提示明确覆盖客户端自动保存、链接下载与重试任务；暂停期间「重试 / 开始所选」仍可安全排队，恢复后按顺序开始。
+- **验证**：新增 `tests/test_v603_queue_pause_fixes.py` 13 项定向回归（客户端插件暂停落盘/恢复补跑/候选地址中途暂停/钩子不起线程、worker 主派发/直播分类/开播监控/拒绝恢复暂挂、GUI 拒绝继续与提示）；Windows 实机全量 **1469 passed, 6 skipped, 342 subtests passed**（0 failed），9 套离屏 GUI 检查全部通过，`compileall`/`pyflakes` 零错误；重新构建便携单文件主程序并实测窗口版本为 **v6.0.3**、`--smoke` 与真实窗口启动/正常退出通过，便携 `runtime/python.exe` 实测后台 worker 正常启动常驻。
 
 ### v6.0.2 正式版（下载记录与保存队列体验补强，2026-12-25）
 
@@ -757,7 +766,14 @@ One app for Douyin, Bilibili, Edge/Chrome web videos, video links, and live stre
 
 **You watch. It saves.**
 
-**Current official release: v6.0.2 (2026-12-25)** — [Portable ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest) · [Source ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
+**Current official release: v6.0.3 (2026-12-25)** — [Portable ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest) · [Source ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
+
+### What's New in v6.0.3 Official (Save-queue pause now holds reliably)
+
+- Fixed "pausing the save queue still auto-starts downloads shortly after": the Douyin client capture addon (`capture_addon.py`) never read `queue_pause.json` and started downloads in background threads as soon as new videos arrived. It now defers new H.264/bvc2 jobs to `capture_pending.json` (max 60, 6-hour TTL) without probing or downloading, rechecks pause between candidate URLs, and drains deferred jobs in FIFO order after you click Resume queue.
+- Closed worker pause races: `resume_task` is rejected for running paused threads while the global queue is paused (status stays paused with a clear hint); the main loop only drains control/classified/job queues when unpaused; `_task_main_dispatch` has a final pause gate that re-queues jobs; live classification/monitor/worker threads no longer start live recordings after pause.
+- UI feedback matches reality: single-task Resume is refused while the global save queue is paused with a clear message, instead of claiming it is waiting and then downloading; the pause banner explicitly covers client auto-save, link downloads and retried tasks; Retry/Start-selected can still be queued safely while paused and start in order after resume.
+- Verification: 13 new targeted regressions in `tests/test_v603_queue_pause_fixes.py`; Windows native full pytest **1469 passed, 6 skipped, 342 subtests passed** (0 failed); all 9 offscreen GUI checks passed; `compileall`/`pyflakes` clean; rebuilt portable one-file launcher shows **v6.0.3** in the live window with `--smoke` and real-window launch/normal exit passing; portable `runtime/python.exe` verified to keep the fixed background worker alive.
 
 ### What's New in v6.0.2 Official (Downloads & save-queue experience fixes)
 

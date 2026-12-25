@@ -1873,6 +1873,14 @@ def _handle_control_command(cmd, state, processed):
         if cur_status != "paused":
             # 只恢复确实处于暂停态的任务；重复/迟到 resume 不能把已恢复运行的 downloading 改回 queued
             return
+        if _queue_is_paused():
+            # 全局“暂停保存队列”期间禁止把运行中暂挂任务直接恢复下载：
+            # 否则界面提示“等待继续保存队列”却会立刻开始下载，暂停形同虚设。
+            if _task_store is not None:
+                _task_store.update_task(
+                    task_id, updated=now,
+                    detail="保存队列已暂停，点「继续保存队列」后再继续")
+            return
         rid = cur_rid or _run_id_for_job(keys[0] if keys else task_id, task_id)
         # 判断是否有真正在跑的线程（普通任务主线程或直播线程）在等待恢复
         active_thread = False
@@ -1984,12 +1992,18 @@ def _handle_control_command(cmd, state, processed):
 
 def _drain_collided_jobs(state, processed):
     """把同 key 暂存的新 run 任务在旧直播探测/录制释放后重新派发（主循环每轮调用）。"""
+    if _queue_is_paused():
+        return
     with _CTL_LOCK:
         keys = list(_COLLIDED_JOBS.keys())
     for k in keys:
+        if _queue_is_paused():
+            break
         with _LIVE_LOCK:
             if k in _LIVE_ACTIVE or k in _LIVE_CLASSIFY_PENDING:
                 continue
+        if _queue_is_paused():
+            break
         with _CTL_LOCK:
             item = _COLLIDED_JOBS.pop(k, None)
         if not item:
@@ -2005,6 +2019,11 @@ def _drain_collided_jobs(state, processed):
 def _task_main_dispatch(job, key, state, processed, task_id="", force_normal=False):
     """主线程统一派发：处理手动等待/暂挂/取消，再分流直播候选或普通任务。"""
     if not isinstance(job, dict) or not key:
+        return
+    if _queue_is_paused():
+        # 暂停闸门最终防线：无论来自控制命令、直播分类完成、碰撞队列还是磁盘新行，
+        # 暂停期间一律不启动新任务，原样放回主队列等恢复后按序处理。
+        _MAIN_QUEUE.put((dict(job), key, task_id, bool(force_normal)))
         return
     j_tid = str(job.get("task_id") or "").strip()
     tid = task_id or j_tid or _task_id_for(key)
@@ -5981,6 +6000,15 @@ def _live_classify_thread_inner(job, key, state, processed):
                     _LIVE_CLASSIFY_PENDING.discard(key)
                     _live_fp_release_locked(key, _live_stream_fp(job))
                 return
+            if _queue_is_paused():
+                # 后台探测期间用户暂停了保存队列：不得在暂停后启动直播录制；
+                # 交回主队列（主循环暂停期间不消费），恢复后重新探测再录。
+                with _LIVE_LOCK:
+                    _LIVE_CLASSIFY_PENDING.discard(key)
+                    _live_fp_release_locked(key, _live_stream_fp(job))
+                job.pop("_live_classified", None)
+                _MAIN_QUEUE.put((dict(job), key, _cls_tid, False))
+                return
             with _LIVE_LOCK:
                 _LIVE_ACTIVE.add(key)
                 _LIVE_CLASSIFY_PENDING.discard(key)
@@ -8061,6 +8089,10 @@ def _live_monitor_worker(job, live_info, wk):
     """开播监控命中的直播：后台线程录制，结束后释放占位并进入冷却。"""
     _begin_task_flags()
     try:
+        if _queue_is_paused():
+            _log({"t": _now_t(), "event": "live-watch-deferred", "key": wk,
+                  "why": "保存队列已暂停"})
+            return
         try:
             res = _process_live_job(job, live_info)
         except Exception as e:
@@ -8083,12 +8115,16 @@ def _live_monitor_tick(now=None):
     """开播监控：轮询 live_watch.json 里的直播间/直播页，正在直播就派发一次直播录制。返回本次派发数量。"""
     if not _flag("advanced_features"):
         return 0
+    if _queue_is_paused():
+        return 0
     now = time.time() if now is None else float(now)
     items = _load_live_watch()
     if not items:
         return 0
     started = 0
     for it in items:
+        if _queue_is_paused():
+            break
         wk = it["key"]
         with _LIVE_MONITOR_LOCK:
             if wk in _LIVE_MONITOR_ACTIVE:
@@ -8103,6 +8139,8 @@ def _live_monitor_tick(now=None):
             live_info = None
         if not live_info:
             continue
+        if _queue_is_paused():
+            break
         with _LIVE_MONITOR_LOCK:
             if wk in _LIVE_MONITOR_ACTIVE:
                 continue
@@ -8187,7 +8225,7 @@ def main():
             continue
         try:
             # 0) 控制命令投递：重试/手动开始/继续任务
-            while True:
+            while not _queue_is_paused():
                 try:
                     mjob, mkey, mtid, mforce = _MAIN_QUEUE.get_nowait()
                 except queue.Empty:
@@ -8197,12 +8235,15 @@ def main():
                         _task_main_dispatch(mjob, mkey, state, processed, task_id=mtid, force_normal=mforce)
                 except Exception as e:
                     _event("worker-error", err="main queue dispatch: " + repr(e)[:160])
+            if _queue_is_paused():
+                time.sleep(0.25)
+                continue
             try:
                 _drain_collided_jobs(state, processed)
             except Exception as e:
                 _event("worker-error", err="drain collided: " + repr(e)[:160])
             # 1) 先处理后台分类完成、确认是普通点播的任务（仍在主线程里顺序下载）
-            while True:
+            while not _queue_is_paused():
                 try:
                     qjob, qkey = _LIVE_NORMAL_QUEUE.get_nowait()
                 except queue.Empty:
@@ -8213,6 +8254,9 @@ def main():
                 finally:
                     with _LIVE_LOCK:
                         _LIVE_CLASSIFY_PENDING.discard(qkey)
+            if _queue_is_paused():
+                time.sleep(0.25)
+                continue
             if not os.path.isfile(JOBS):
                 time.sleep(0.15)
                 continue
@@ -8225,6 +8269,8 @@ def main():
             with open(JOBS, "r", encoding="utf-8", errors="replace") as f:
                 f.seek(offset)
                 while True:
+                    if _queue_is_paused():
+                        break
                     line = f.readline()
                     if not line:
                         break
