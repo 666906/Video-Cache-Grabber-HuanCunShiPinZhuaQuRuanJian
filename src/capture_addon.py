@@ -320,6 +320,10 @@ def _defer_job(key, job, event="deferred-paused", **meta):
         return
     job = copy.deepcopy(dict(job or {}))
     job.setdefault("ts", time.time())
+    # 关闭抖音客户端自动保存时，本进程仍在为浏览器抓流；新登记的待办只能来自网页侧，
+    # 标记 web_only 让后台线程在门控关闭时仍能补存，旧客户端待办（无此标记）继续保留等待。
+    if not _DOUYIN_CAPTURE_ENABLED:
+        job.setdefault("web_only", True)
     with _lock:
         prev = _pending.get(key)
         if isinstance(prev, dict):
@@ -354,8 +358,9 @@ def _pending_job_ts(job):
         return 0.0
 
 
-def _pop_pending_job(ready_only=False, now=None):
-    """取出最早登记的一条待办；ready_only=True 时跳过退避等待/待刷新条目。"""
+def _pop_pending_job(ready_only=False, now=None, web_only_only=False):
+    """取出最早登记的一条待办；ready_only=True 时跳过退避等待/待刷新条目；
+    web_only_only=True（关闭抖音客户端自动保存）时只取网页侧登记的 web_only 待办。"""
     now = time.time() if now is None else float(now)
     job, key = None, ""
     changed = False
@@ -366,6 +371,8 @@ def _pop_pending_job(ready_only=False, now=None):
             if not isinstance(ent, dict):
                 _pending.pop(k, None)
                 changed = True
+                continue
+            if web_only_only and not ent.get("web_only"):
                 continue
             if ready_only:
                 if ent.get("needs_refresh"):
@@ -392,6 +399,56 @@ def _finish_pending_job(key):
         if key in _pending:
             _pending.pop(key, None)
             removed = True
+    if removed:
+        _persist_pending()
+
+
+def _pending_job_aweme_id(job):
+    if not isinstance(job, dict):
+        return ""
+    aid = str(job.get("aweme_id") or "")
+    if not aid:
+        snap = job.get("aweme")
+        if isinstance(snap, dict):
+            aid = str(snap.get("aweme_id") or "")
+    return aid
+
+
+def _finish_pending_for_aweme(aweme_id):
+    """同一视频已保存/已跳过后，清理它对应的 h264 待办与所有同 aweme_id 的 bvc2 待办。"""
+    aid = str(aweme_id or "")
+    if not aid:
+        return
+    removed = False
+    with _lock:
+        hk = "h264:" + aid
+        if hk in _pending:
+            _pending.pop(hk, None)
+            removed = True
+        for k in list(_pending.keys()):
+            if not str(k).startswith("video:"):
+                continue
+            if _pending_job_aweme_id(_pending.get(k)) == aid:
+                _pending.pop(k, None)
+                removed = True
+    if removed:
+        _persist_pending()
+
+
+def _cleanup_superseded_video_pending(aweme_id, keep_fid=""):
+    """新播放的 bvc2 流已匹配到同一视频时，清掉同 aweme_id 的旧 video 待办，避免重播换路径后残留。"""
+    aid = str(aweme_id or "")
+    if not aid:
+        return
+    keep_key = ("video:" + str(keep_fid or "")) if keep_fid else ""
+    removed = False
+    with _lock:
+        for k in list(_pending.keys()):
+            if not str(k).startswith("video:") or k == keep_key:
+                continue
+            if _pending_job_aweme_id(_pending.get(k)) == aid:
+                _pending.pop(k, None)
+                removed = True
     if removed:
         _persist_pending()
 
@@ -445,7 +502,7 @@ def _run_pending_job(job):
     kind = job.get("kind")
     if kind == "video":
         return _handle_video(job.get("url") or "", job.get("fid") or "", job.get("headers"),
-                             _from_pending=True, _pending_ts=job.get("ts"))
+                             _from_pending=True, _pending_ts=job.get("ts"), _pending_job=job)
     if kind == "h264":
         aid = str(job.get("aweme_id") or "")
         with _lock:
@@ -473,9 +530,9 @@ def _run_pending_job(job):
 def _pending_worker_main():
     while True:
         try:
-            if (_PENDING_WORKER_ENABLED and _DOUYIN_CAPTURE_ENABLED
-                    and not _queue_is_paused()):
-                job, key = _pop_pending_job(ready_only=True)
+            if _PENDING_WORKER_ENABLED and not _queue_is_paused():
+                # 关闭抖音客户端自动保存时，旧客户端待办保持保留；仅消费本进程为网页侧登记的 web_only 待办
+                job, key = _pop_pending_job(ready_only=True, web_only_only=not _DOUYIN_CAPTURE_ENABLED)
                 if job:
                     try:
                         res = _run_pending_job(job)
@@ -492,7 +549,9 @@ def _pending_worker_main():
                     elif res == "declined":
                         _requeue_pending_failure(key, job, "declined", permanent=True)
                     elif res == "no_space":
-                        _requeue_pending_failure(key, job, "no_space", delay=_PENDING_DISK_RETRY_DELAY)
+                        # 磁盘空间不足只延迟重试，不消耗普通失败额度，避免 4 次后被误判 needs_refresh
+                        _requeue_pending_failure(key, job, "no_space",
+                                                 delay=_PENDING_DISK_RETRY_DELAY, count_attempt=False)
                     elif res == "missing":
                         _requeue_pending_failure(key, job, "missing", permanent=True)
                     else:
@@ -808,7 +867,7 @@ def _download_h264(aweme, dur_ms, fid, why, live_url=None, _pending_ts=None):
         _persist_saved()
     if skip_file is not None:
         _log({"t": time.strftime("%H:%M:%S"), "event": "skip-saved", "aweme_id": aweme_id, "file": skip_file})
-        _finish_pending_job("h264:" + aweme_id)
+        _finish_pending_for_aweme(aweme_id)
         return "saved"
     # 全局保存队列暂停：新匹配到的客户端视频绝不启动下载，登记后待恢复再保存
     if _queue_is_paused():
@@ -907,7 +966,7 @@ def _download_h264(aweme, dur_ms, fid, why, live_url=None, _pending_ts=None):
                       "file": final_dest, "fid": fid})
                 ok = True
                 status = "saved"
-                _finish_pending_job("h264:" + aweme_id)
+                _finish_pending_for_aweme(aweme_id)
                 return "saved"
             except _DownloadDeclined as e:
                 last_err = str(e)
@@ -954,8 +1013,9 @@ def _forget_seen(fid):
         _seen_aid.pop(fid, None)
 
 
-def _handle_video(url, fid, req_headers, _from_pending=False, _pending_ts=None):
+def _handle_video(url, fid, req_headers, _from_pending=False, _pending_ts=None, _pending_job=None):
     try:
+        hint = _pending_job if isinstance(_pending_job, dict) else None
         if _queue_is_paused():
             job = {"kind": "video", "url": url, "fid": fid, "headers": req_headers or {}}
             if _pending_ts is not None:
@@ -963,8 +1023,38 @@ def _handle_video(url, fid, req_headers, _from_pending=False, _pending_ts=None):
                     job["ts"] = float(_pending_ts)
                 except Exception:
                     pass
+            if hint:
+                for fld in ("aweme_id", "dur_ms", "aweme", "web_only"):
+                    if fld in hint and hint.get(fld) not in (None, "", {}, []):
+                        job[fld] = copy.deepcopy(hint[fld])
             _defer_job("video:" + fid, job, "deferred-video", fid=fid)
             return "deferred"
+        # 首次匹配成功后写入的 aweme 快照：重启/目录裁剪/旧流地址失效后仍可直接续下，不再依赖旧 URL 探测
+        if hint:
+            hint_aid = str(hint.get("aweme_id") or "")
+            if hint_aid:
+                aweme = None
+                with _lock:
+                    aw = _catalog.get(hint_aid)
+                    if isinstance(aw, dict) and aw:
+                        aweme = copy.deepcopy(aw)
+                if aweme is None:
+                    snap = hint.get("aweme")
+                    if isinstance(snap, dict) and snap:
+                        aweme = copy.deepcopy(snap)
+                if aweme is not None:
+                    aweme["aweme_id"] = str(aweme.get("aweme_id") or hint_aid)
+                    try:
+                        dur_hint = float(hint.get("dur_ms") or aweme.get("duration") or 0)
+                    except Exception:
+                        dur_hint = 0.0
+                    with _lock:
+                        _seen_aid[fid] = aweme["aweme_id"]
+                    _cleanup_superseded_video_pending(aweme["aweme_id"], keep_fid=fid)
+                    _log({"t": time.strftime("%H:%M:%S"), "event": "matched", "fid": fid,
+                          "aweme_id": aweme["aweme_id"], "why": "pending-snapshot",
+                          "title": (aweme.get("desc") or "")[:40]})
+                    return _download_h264(aweme, dur_hint, fid, "pending-snapshot", _pending_ts=_pending_ts)
         _log({"t": time.strftime("%H:%M:%S"), "event": "video-seen", "fid": fid, "url": url[:160]})
         dur = None
         for _ in range(3):
@@ -989,6 +1079,14 @@ def _handle_video(url, fid, req_headers, _from_pending=False, _pending_ts=None):
             return "failed"
         with _lock:
             _seen_aid[fid] = aweme["aweme_id"]
+        if hint is not None:
+            try:
+                hint["aweme_id"] = aweme["aweme_id"]
+                hint["dur_ms"] = dur
+                hint["aweme"] = copy.deepcopy(aweme)
+            except Exception:
+                pass
+        _cleanup_superseded_video_pending(aweme["aweme_id"], keep_fid=fid)
         _log({"t": time.strftime("%H:%M:%S"), "event": "matched", "fid": fid, "aweme_id": aweme["aweme_id"],
               "why": why, "title": (aweme.get("desc") or "")[:40]})
         return _download_h264(aweme, dur, fid, why, _pending_ts=_pending_ts)

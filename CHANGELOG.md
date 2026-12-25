@@ -1,5 +1,15 @@
 # Changelog
 
+## v6.0.5 正式版（暂停补存边界修复，2026-12-25）
+
+> 复审核查 v6.0.4 后修复 3 个边界问题：磁盘不足重试被误耗普通失败额度、关闭抖音客户端自动保存时网页侧待办也被拦或提示不实、bvc2 视频待办缺少匹配后快照与重播残留；不改变既有按钮布局、操作方式与已确认设计。
+
+- **磁盘不足重试不消耗失败额度**：`capture_addon._pending_worker_main()` 的 `no_space` 分支调用 `_requeue_pending_failure(..., delay=_PENDING_DISK_RETRY_DELAY, count_attempt=False)`；连续磁盘不足 6 次以上仍保持原 `attempts`、不置 `needs_refresh`，腾出空间后继续补存；恢复正常失败时才按原 4 次规则等待刷新。
+- **关闭抖音客户端自动保存时的网页侧待办与提示**：`_defer_job()` 在 `_DOUYIN_CAPTURE_ENABLED=False` 时给新待办加 `web_only=True`；`_pop_pending_job(web_only_only=...)` 与 `_pending_worker_main()` 使门控关闭时只消费网页侧待办，旧客户端待办继续保留；`app_core.capture_pending_summary(path, cfg)` 增加 `eligible` / `eligible_needs_refresh` / `blocked_client`；`douyin_helper.queue_resume_pending_hint()` 区分三类数量并用于继续队列提示条。
+- **bvc2 video 待办快照与清理**：`_handle_video(..., _pending_job=job)` 首次匹配成功后把 `aweme_id` / `dur_ms` / `aweme` 写回待办对象（`_run_pending_job` 传回以便失败重试持久化），已有快照的待办直接按快照续下、不再依赖旧流 URL 探测；暂停重入保留快照与 `web_only`；`_cleanup_superseded_video_pending()` 在同视频重播匹配时清理旧路径待办，`_finish_pending_for_aweme()` 在保存/跳过时清理同 `aweme_id` 的 h264 与 video 待办。
+- **文档校准**：README、使用说明与英文指南将“每条待办保存视频信息快照”改为准确表述（H.264 待办 + 首次匹配后的 bvc2 待办），并补充 v6.0.5 摘要。
+- **测试与验证**：新增 `tests/test_v605_review_fixes.py` 11 项回归（no_space 不计数/连续 6 次仍可重试、web_only 标记与门控消费、客户端待办保留、提示条三类文案、video 快照免探测、暂停保留快照、匹配写回与重播清理、失败重试落盘快照、保存清理）；更新 `test_v604_pending_hardening.py` 待办统计断言；版本断言同步 `6.0.5`。Windows 实机全量 pytest **1496 passed, 6 skipped, 342 subtests passed**（0 failed），9 套离屏 GUI 检查全部通过，`compileall`/`pyflakes src tests` 零错误；重新构建便携单文件主程序并实测窗口标题为 `v6.0.5`、`--smoke` 与真实窗口启动/正常退出通过。
+
 ## v6.0.4 正式版（保存队列暂停与待办补存加固，2026-12-25）
 
 > 在 `v6.0.3` 基础上加固暂停期间暂存的抖音客户端视频待办：修掉并发写盘竞争、6 小时/60 条静默丢弃、重启或目录裁剪后链接失效无法补存、关闭抖音自动保存后旧待办仍可能被补存、待办恢复绕过暂停检查、开播监控暂停误冷却、暂停回插队列顺序变化等问题；不改变既有按钮布局、操作方式与已确认设计。

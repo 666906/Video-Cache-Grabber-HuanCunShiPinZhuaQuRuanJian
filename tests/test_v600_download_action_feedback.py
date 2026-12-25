@@ -18,7 +18,7 @@ def _helper():
 
 def test_v600_version_and_queue_button_in_action_row():
     core = open(os.path.join(ROOT, "src", "app_core.py"), encoding="utf-8").read()
-    assert 'APP_VERSION = "6.0.4"' in core
+    assert 'APP_VERSION = "6.0.5"' in core
     src, methods = _helper()
     b = methods["_build_downloads"]
     assert "self.btn_queue_pause = QPushButton(" in b

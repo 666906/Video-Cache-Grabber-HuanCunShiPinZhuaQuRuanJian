@@ -418,6 +418,35 @@ class DiagDialog(QDialog):
 # ======================================================================
 # 主窗口
 # ======================================================================
+def queue_resume_pending_hint(ps):
+    """把待办统计转成「继续保存队列」提示后缀，区分可立即补存与需先开客户端自动保存的待办。"""
+    try:
+        ps = ps if isinstance(ps, dict) else {}
+        total = int(ps.get("total") or 0)
+        eligible = int(ps.get("eligible", total) or 0)
+        blocked = int(ps.get("blocked_client", max(0, total - eligible)) or 0)
+        er = int(ps.get("eligible_needs_refresh", ps.get("needs_refresh", 0)) or 0)
+    except Exception:
+        return "", ""
+    if total <= 0:
+        return "", ""
+    cn_parts, en_parts = [], []
+    if eligible > 0:
+        cn = "另有 %d 条暂停期间识别的视频待补存" % eligible
+        en = "%d capture(s) deferred while paused will be saved" % eligible
+        if er > 0:
+            cn += "（其中 %d 条链接已失效，重新播放对应视频即可补存）" % er
+            en += " (%d need playback again to refresh expired links)" % er
+        cn_parts.append(cn)
+        en_parts.append(en)
+    if blocked > 0:
+        cn_parts.append("另有 %d 条抖音客户端待办已保留，需开启抖音客户端自动保存后再补存" % blocked)
+        en_parts.append("%d Douyin app capture(s) are kept until Douyin app auto-save is enabled" % blocked)
+    if not cn_parts:
+        return "", ""
+    return "；" + "；".join(cn_parts), "; " + "; ".join(en_parts)
+
+
 def _kick_link_pump(win):
     """安全推动队列：完整窗口走带暂停/忙碌检查的入口，测试桩只提供 _link_pump 时回退。"""
     try:
@@ -1568,15 +1597,8 @@ class MainWindow(QMainWindow):
             _pend_txt_cn = ""
             _pend_txt_en = ""
             try:
-                _ps = core.capture_pending_summary()
-                _pt = int(_ps.get("total") or 0)
-                _pr = int(_ps.get("needs_refresh") or 0)
-                if _pt > 0:
-                    _pend_txt_cn = "；另有 %d 条暂停期间识别的抖音客户端视频待补存" % _pt
-                    _pend_txt_en = "; %d Douyin client capture(s) deferred while paused will be saved" % _pt
-                    if _pr > 0:
-                        _pend_txt_cn += "（其中 %d 条链接已失效，重新播放对应视频即可补存）" % _pr
-                        _pend_txt_en += " (%d need playback again to refresh expired links)" % _pr
+                _ps = core.capture_pending_summary(cfg=self.cfg)
+                _pend_txt_cn, _pend_txt_en = queue_resume_pending_hint(_ps)
             except Exception:
                 pass
             self.set_msg(T("▶ 已继续保存队列：排队中的任务会按原顺序继续保存" + _pend_txt_cn + "。",

@@ -122,7 +122,7 @@ def _entry_urls(r):
 # 1. 注册表 / 引擎 / 直播识别
 # ----------------------------------------------------------------------
 def test_v44_registry_counts_adapters_and_engine_map():
-    assert core.APP_VERSION == "6.0.4"
+    assert core.APP_VERSION == "6.0.5"
     assert sr.count_sites() == 160
     assert len(sr.OVERSEAS_SITE_IDS) == 91
     sites = {s["id"]: s for s in sr.all_sites()}

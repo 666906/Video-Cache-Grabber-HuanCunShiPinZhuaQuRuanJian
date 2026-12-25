@@ -71,10 +71,10 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "6.0.4"
-# v6.0.4 正式版：加固保存队列暂停与抖音客户端待办补存（待办并发原子落盘、移除静默过期/上限丢弃、
-# 失败退避重试与过期链接刷新、aweme 快照兼容、关闭抖音自动保存时暂停补存、恢复不绕过暂停、
-# 开播监控暂停不冷却、主队列保序与继续队列待办数提示）；下载引擎 5.3.0 标注保持不变。
+APP_VERSION = "6.0.5"
+# v6.0.5 正式版：修复 v6.0.4 复审发现的 3 个暂停补存边界问题（磁盘不足重试不消耗普通失败额度、
+# 关闭抖音客户端自动保存时仅消费网页侧 web_only 待办并如实提示旧客户端待办、bvc2 video 待办首次匹配后
+# 保存 aweme/dur 快照并按 aweme_id 清理重播/保存后的陈旧待办）；下载引擎 5.3.0 标注保持不变。
 APP_EDITION_ZH = "正式版（下载引擎 5.3.0）"
 APP_EDITION_EN = "Official (download engine 5.3.0)"
 APP_AUTHOR = "Glum Ghost (666906)"
@@ -7465,10 +7465,22 @@ def queue_paused(path=None):
         return False
 
 
-def capture_pending_summary(path=None):
-    """统计保存队列暂停期间暂存的抖音客户端待办（供界面提示，不修改任何任务状态）。"""
+def capture_pending_summary(path=None, cfg=None):
+    """统计保存队列暂停期间暂存的抓取待办（供界面提示，不修改任何任务状态）。
+
+    返回 total / needs_refresh / eligible / eligible_needs_refresh / blocked_client。
+    传入 cfg 且抖音客户端自动保存关闭时：只有网页侧登记的 web_only 待办计入 eligible，
+    其余旧客户端待办计入 blocked_client（仍保留，开启客户端自动保存后补存）。
+    """
     path = path or os.path.join(CAPTURE_ROOT, "capture_pending.json")
-    out = {"total": 0, "needs_refresh": 0}
+    out = {"total": 0, "needs_refresh": 0,
+           "eligible": 0, "eligible_needs_refresh": 0, "blocked_client": 0}
+    client_ok = True
+    if cfg is not None:
+        try:
+            client_ok = bool(douyin_capture_enabled(cfg))
+        except Exception:
+            client_ok = True
     try:
         if not os.path.isfile(path):
             return out
@@ -7479,8 +7491,15 @@ def capture_pending_summary(path=None):
         for v in data.values():
             if isinstance(v, dict) and v.get("kind") in ("h264", "video"):
                 out["total"] += 1
-                if v.get("needs_refresh"):
+                nr = bool(v.get("needs_refresh"))
+                if nr:
                     out["needs_refresh"] += 1
+                if client_ok or v.get("web_only"):
+                    out["eligible"] += 1
+                    if nr:
+                        out["eligible_needs_refresh"] += 1
+                else:
+                    out["blocked_client"] += 1
     except Exception:
         pass
     return out

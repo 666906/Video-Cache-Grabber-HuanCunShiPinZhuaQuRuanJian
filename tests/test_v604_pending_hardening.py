@@ -467,8 +467,11 @@ def test_capture_pending_summary_counts_waiting_and_refresh():
     with open(ca.PENDING_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f)
     s = dh.core.capture_pending_summary(ca.PENDING_FILE)
-    assert s == {"total": 2, "needs_refresh": 1}
-    assert dh.core.capture_pending_summary(str(ca.PENDING_FILE) + ".missing") == {"total": 0, "needs_refresh": 0}
+    assert s == {"total": 2, "needs_refresh": 1,
+                 "eligible": 2, "eligible_needs_refresh": 1, "blocked_client": 0}
+    assert dh.core.capture_pending_summary(str(ca.PENDING_FILE) + ".missing") == {
+        "total": 0, "needs_refresh": 0,
+        "eligible": 0, "eligible_needs_refresh": 0, "blocked_client": 0}
 
 
 def test_worker_task_dispatch_paused_requeues_to_front_preserving_order():
