@@ -63,7 +63,7 @@ for row in core.FEATURE_FLAG_HELP:
     assert row[1].lower() in texts or row[2].lower() in texts, row[0]
 # 旧隐藏提示函数不再存在
 assert not hasattr(win, "_adv_hint")
-assert "v6.0.1" in win.lbl_help_foot.text()
+assert "v6.0.2" in win.lbl_help_foot.text()
 
 for t in ("timer_status", "timer_clip", "timer_auto"):
     try:

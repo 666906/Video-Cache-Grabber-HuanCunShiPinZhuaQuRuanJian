@@ -1916,7 +1916,13 @@ def _handle_control_command(cmd, state, processed):
                 _PAUSED_RUN_BY_KEY.pop(jk, None)
                 job = _DEFERRED_JOBS.pop(jk, None)
                 if job is not None:
-                    jobs_to_run.append((jk, dict(job)))
+                    # 手动等待任务即使跨软件重启（经 _DEFERRED_JOBS 恢复）也不能被“继续”偷偷开始下载，
+                    # 必须回到 _HELD_JOBS 继续等待用户点“开始”。
+                    if bool(job.get("manual_hold")):
+                        _HELD_JOBS[jk] = dict(job)
+                        still_held = True
+                    else:
+                        jobs_to_run.append((jk, dict(job)))
                 elif jk in _HELD_JOBS:
                     still_held = True
         if not jobs_to_run and not still_held:
@@ -1933,7 +1939,6 @@ def _handle_control_command(cmd, state, processed):
                 _rjob["ts"] = now
                 _rjob["task_id"] = task_id
                 _rjob["run_id"] = rid
-                _rjob.pop("manual_hold", None)
                 _rjob.pop("_live_classified", None)
                 with _CTL_LOCK:
                     _JOB_SPECS[_rk] = dict(_rjob)
@@ -1943,7 +1948,12 @@ def _handle_control_command(cmd, state, processed):
                     _PAUSED_RUN_BY_KEY.pop(_rk, None)
                     _JOB_CANCEL.pop(_rk, None)
                     _JOB_CANCEL_RID.pop(_rk, None)
-                jobs_to_run.append((_rk, _rjob))
+                    if bool(_rjob.get("manual_hold")):
+                        _HELD_JOBS[_rk] = dict(_rjob)
+                        still_held = True
+                    else:
+                        _rjob.pop("manual_hold", None)
+                        jobs_to_run.append((_rk, _rjob))
         _resume_failed = False
         for jk, job in jobs_to_run:
             job["task_id"] = task_id
@@ -1959,7 +1969,9 @@ def _handle_control_command(cmd, state, processed):
         if _resume_failed:
             raise RuntimeError("resume task update rejected: %s" % (_task_store.get_last_reject() or ""))
         if not jobs_to_run and still_held and _task_store is not None:
-            if not _task_store.update_task(task_id, status="waiting", updated=now, run_id=rid):
+            # 清空旧提示/错误：保持 waiting 语义，GUI watcher 能据此显示“已继续，等待开始”
+            if not _task_store.update_task(task_id, status="waiting", updated=now, run_id=rid,
+                                           detail="", err="", why=""):
                 raise RuntimeError("resume waiting task update rejected: %s" % (_task_store.get_last_reject() or ""))
         elif not jobs_to_run and _task_store is not None:
             # 没有任何可恢复的 job 定义（_DEFERRED_JOBS/_HELD_JOBS/JOBS 磁盘日志都没有）：
@@ -2129,6 +2141,11 @@ def _task_main_dispatch(job, key, state, processed, task_id="", force_normal=Fal
     if _should_skip_by_task(tid, job, legacy_no_rid=not had_rid):
         with _CTL_LOCK:
             _APPROVED_KEYS.discard(key)
+        # 真正跳过时同步写 processed：即使 tombstone/任务库状态被清理，重复重启回放也不会一遍遍撞库。
+        _mark_processed_safe(state, processed, key, {
+            "status": "skipped", "err": "任务已结束、已取消或记录已移除",
+            "ts": time.time(), "job_ts": job.get("ts") or 0,
+        })
         return
     if hold:
         with _CTL_LOCK:
@@ -7478,8 +7495,25 @@ def _save_state(state):
 
 
 def _should_skip_by_task(tid, job, legacy_no_rid=False):
-    """任务库侧的防重放：processed 丢失/重启时，已保存/已失败的旧 job 仍不会重新下载。"""
-    if _task_store is None or not tid or not _task_flags_on():
+    """任务库/删除账本侧的防重放：processed 丢失或重启时，已结束/已移除的旧 job 不会重新下载。"""
+    if _task_store is None or not tid:
+        return False
+    try:
+        jts = float(job.get("ts") or 0)
+    except Exception:
+        jts = 0.0
+    # 持久抑制账本不受 processed 裁剪影响；按 job.ts <= 删除/取消时间 判定，
+    # 因此删除后用户立即重播产生的新 job（ts 更新）不会被误杀。
+    try:
+        _keys = [str(tid or "").strip(), str(job.get("key") or "").strip(),
+                 str(job.get("task_id") or "").strip()]
+        _keys = [k for k in dict.fromkeys(_keys) if k]
+        _tomb = _task_store.tombstone_times(_keys) if _keys else {}
+        if _tomb and any(jts <= float(dt or 0.0) + 1e-3 for dt in _tomb.values()):
+            return True
+    except Exception:
+        pass
+    if not _task_flags_on():
         return False
     try:
         t = _task_store.get_task(tid) or {}
@@ -7488,10 +7522,6 @@ def _should_skip_by_task(tid, job, legacy_no_rid=False):
     if not t:
         return False
     st = str(t.get("status") or "")
-    try:
-        jts = float(job.get("ts") or 0)
-    except Exception:
-        jts = 0.0
     jrid = str(job.get("run_id") or "").strip()
     trid = str(t.get("run_id") or "").strip()
     if jrid and trid and jrid != trid:

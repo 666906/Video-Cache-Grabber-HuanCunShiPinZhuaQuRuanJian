@@ -336,7 +336,10 @@ try:
     app.processEvents()
     assert _enq_calls == [], _enq_calls
     assert len([it for it in win._link_queue if it.get("url") == "https://example.com/dup"]) == 1
-    assert task_store.get_task("t-fail-dup") is None, "old failed duplicate must be cleaned"
+    it_fail_dup = task_store.get_task("t-fail-dup")
+    assert it_fail_dup is not None, "clicked row must stay (no silent delete)"
+    assert it_fail_dup["status"] == "cancelled" and "已在下载队列" in (it_fail_dup.get("detail") or "")
+    assert item_by_title("重复链接失败") is not None
     assert task_store.get_task("t-live-dup")["status"] == "queued"
     assert not any("没有可重试" in t for _title, t in _info_calls), _info_calls
 finally:

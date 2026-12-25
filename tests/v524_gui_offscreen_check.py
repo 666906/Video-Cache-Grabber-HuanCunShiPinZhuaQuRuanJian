@@ -318,7 +318,7 @@ assert win.btn_queue_pause.text() == "⏸ 暂停保存队列", win.btn_queue_pau
 win.tabs.setCurrentWidget(win.page_info)
 app.processEvents()
 assert len(getattr(win, "_help_rows", [])) >= 100
-assert "v6.0.1" in win.lbl_help_foot.text()
+assert "v6.0.2" in win.lbl_help_foot.text()
 
 for t in ("timer_status", "timer_clip", "timer_auto"):
     try:

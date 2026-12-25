@@ -1,5 +1,19 @@
 # Changelog
 
+## v6.0.2 正式版（下载记录与保存队列体验补强，2026-12-25）
+
+> 在 `v6.0.1` 基础上按高规格修完下载记录、保存队列与后台 worker 体验审计缺陷；参考持久 tombstone 抑制账本、幂等状态令牌与显式状态确认等成熟工程做法，不改变既有操作方式、按钮布局与已确认设计（移除记录只删记录不删文件、保存队列暂停只挡新任务、自动保存任务继续由 `browser_worker` 单写者执行）。
+
+- **持久删除/取消抑制账本**：`task_store` 新增 `task_tombstones` 表与索引；删除任务、清空终态任务或任务落为 `cancelled` 时在同一事务写入抑制记录，任务成功重开（`restart`/新捕获）时解除，仅最终仍为 `cancelled` 时保留。`browser_worker._should_skip_by_task()` 先查抑制账本并按 `job.ts <= deleted` 判定：旧任务重放、重启或迟到事件不会复活已删除/已取消记录，新捕获/重试的新时间戳 job 不被误杀；跳过分支同步写入 `processed`，重复重启回放不再反复撞库。`clear_tasks` 仅清终态并写抑制，不动进行中任务。
+- **停止自动保存后的任务对账**：新增 `_reconcile_worker_tasks_after_stop()`，仅在自动保存服务与 worker 均确实停止时把失去执行体的 `waiting/queued/downloading/recording` 自动保存任务标为可重试 `failed`，已暂挂、链接队列与终态任务保持不变；停止/切换设置与后台自动恢复通过 `_CAPTURE_WORKER_LOCK` 互斥，`stop_capture()` 在锁内完成杀进程与清理心跳。
+- **恢复结果代际校验与自动补发**：`_run_busy` 每轮递增 `_capture_epoch` 并记录成功回调；`_hub_request_worker_recovery()` 记录 epoch 并在启动前后校验关闭状态与运行态，旧恢复结果 epoch 不匹配时作废，不误报成功、不错误补发；`aborted` 不误报失败并重置冷却；成功恢复后自动补发积压在途操作，忙碌操作结束立即推动链接队列。
+- **暂挂真实确认与明确反馈**：新增 `_hub_watch_worker_pause()`，发送 `pause_task` 后轮询任务库直到真正落为 `paused` 才显示“✔ 已暂挂”；任务先完成/结束、命令发送失败、超时未响应分别给出准确结果；后台离线时本地暂挂并提示“启动后生效”；手动等待任务（`manual_hold`）暂挂后继续仍回到等待开始，不会被偷偷下载，`resume_task` watcher 接受 `waiting` 并提示手动模式需点「开始」；`_hub_send_worker_action()` 在开关关闭时准确提示“网页视频自动保存已关闭 / B站客户端自动保存已关闭 / 均已关闭”。
+- **移除/清空不假报、按钮状态准确**：`remove_selected_hub_rows()` 校验 `delete_tasks` 与 `delete_capture_records` 返回值，失败/部分失败弹警告且不错误抑制本地文件，成功才调用 `hub_mark_files_suppressed`；`clear_hub_records()` 按实际可清空的历史与终态任务启用按钮，无内容时不弹确认框，失败不调用 `hub_mark_cleared`；新增 `_hub_clearable_counts()` / `_hub_sync_clear_button()` 并同步按钮 tooltip；混合选择明确提示跳过数量。
+- **选择行为与列表刷新**：`_hub_selected_rows()` 默认不再回退 `currentItem`，用户主动清空选择后自动刷新不会偷偷选回旧行；首次渲染或原选中行消失时仍默认选中当前恢复行，保证按钮与详情有可操作对象。
+- **链接队列体验闭环**：重复重试已在队列的链接不再 `delete_tasks` 删除用户点击的行，改为标为已合并的终态并保留真实提示；`_hub_link_fallback_from_task()` 在任务标记“原任务定义已丢失”且仍保留来源链接时，重试/开始/继续知情改用链接下载（合并已有队列项时不重复排队、不删行）；重试/开始/继续/取消统计并提示被跳过的不支持状态；保存队列暂停时汇总文案明确提醒点「继续保存队列」后开始；取消/清空/失败时通过 `_clip_forget_url()` 释放剪贴板链接抑制；`_resume_link_task()` 追加到等待队列末尾保持 FIFO，不再反复插队。
+- **Windows 主程序重建**：发现旧便携包中的单文件主程序（PyInstaller onefile）仍把 `douyin_helper`/`app_core`/`task_store`/`download_center` 等冻结在 exe 内部，导致仅替换 `runtime/engine` 时界面与任务库修复不生效；本版按相同配置从最新源码重新构建主程序，启动窗口标题实测为 `v6.0.2`，`--smoke` 与真实窗口启动/正常退出通过，避免“源码修了、exe 没修”的假修复。
+- **测试与验证**：新增 `tests/test_v602_experience_audit_fixes.py` 20 项定向回归（抑制账本、停止对账、暂挂确认/失败/超时、开关文案、移除清空失败保护、FIFO/剪贴板、定义丢失降级与不删行合并、跳过提示、恢复代际作废）；适配 `v525` 忙碌桩与 `v528` 合并行保留断言；版本断言同步 `6.0.2`。Windows 实机全量 pytest **1455 passed, 6 skipped, 342 subtests passed**（0 failed），9 套离屏 GUI 检查全部通过，`compileall`/`pyflakes` 零错误。
+
 ## v6.0.1 正式版（排队任务控制闭环修复，2026-12-25）
 
 > 基于 `v6.0.0` 正式版修复下载记录页“排队任务暂挂无反馈/取消无反应/重试没反应/开始所选不生效/暂停保存队列仍继续/后台保存进程失联卡死”，撤回 v6.0.0 将自动保存/深度嗅探任务误送入 GUI 链接队列的做法，恢复由 `browser_worker` 单写者执行；既有自动保存、链接下载、代理、卸载器与证书清理、首页与下载队列按钮布局、保存队列暂停按钮位置全部保持不变。

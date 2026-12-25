@@ -6,15 +6,15 @@
 
 **抖音、B 站、网页视频、复制出来的链接、直播一个软件全包。面对同类工具，最大优势就一句：抓国外网站的视频更稳——别家漏抓、断流、卡证书，我们照样把完整视频带回来。想存哪个开哪个，新手小白打开就能用。**
 
-**当前版本：v6.0.1 正式版（排队任务控制闭环修复，2026-12-25）**
+**当前版本：v6.0.2 正式版（下载记录与保存队列体验补强，2026-12-25）**
 
-[![Version](https://img.shields.io/badge/version-v6.0.1-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
+[![Version](https://img.shields.io/badge/version-v6.0.2-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
 [![Release](https://img.shields.io/badge/release-%E6%AD%A3%E5%BC%8F%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
-[![Tests](https://img.shields.io/badge/tests-Linux%201429%20passed%20%2F%2012%20skipped-success)](tests/)
+[![Tests](https://img.shields.io/badge/tests-Windows%201455%20passed%20%2F%206%20skipped-success)](tests/)
 [![License](https://img.shields.io/badge/license-Non--Commercial-red)](LICENSE)
 
-**[⬇ 立即下载 v6.0.1 正式版便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
+**[⬇ 立即下载 v6.0.2 正式版便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
 
 > **你负责看视频，剩下的交给它。** 不用学，不用配，不用折腾。
 >
@@ -42,7 +42,7 @@
 - **中文、空格路径真能跑**：签名器依赖在中文便携目录下自动切到纯英文临时缓存加载，不再 V8 崩溃；短小但合法的 MP4 / TS / FLV 成品也不再被体积门槛误拒。
 - **视频 / 音频 / 背景音乐 / 图片分开下**：粘贴链接点「解析媒体列表」，视频、音频、背景音乐、图片各自成列，想下哪个下哪个；短视频没有独立音轨时，「视频原声」自动从视频里抽出完整人声，绝不用背景音乐冒充；图文帖默认下载全部图片，不再只下配乐；同页条目可分别排队、暂停、取消，重启不丢。
 - **YouTube 等站点更稳**：便携包自带 QuickJS-ng、yt-dlp-ejs 与 curl-cffi，自动处理 JS 挑战与浏览器 TLS 指纹。
-- **真测过再发**：Linux 全量 **1429 项通过、12 项按平台跳过、342 项子测试通过**（0 失败），9 套离屏 GUI 虚拟桌面检查全量通过；Windows 实机运行与便携 exe 复测需用户在本机确认（v6.0.0 Windows 基线为 1411 项通过、2 项跳过）；独立「卸载软件.exe」交互确认框与静默端到端实测通过（自动点掉根证书确认框、按指纹精确删净测试证书且 4 个现有 mitmproxy 证书零误删、停止目录内进程、恢复联网、删除软件目录、保留数据目录、临时副本自清理）；真实 Windows 便携包端到端实测覆盖真实 ffmpeg 资产的有效 MP4、全零/中段损坏 mdat、伪 HLS/DASH 拒绝、Set-Cookie HLS、跨端口 Cookie 隔离、慢速 chunked 清单、一次性签名直链与清单、中文路径签名器；便携 exe `--smoke`、真实窗口启动/正常退出也重新实测通过。
+- **真测过再发**：Windows 实机全量 **1455 项通过、6 项按平台跳过、342 项子测试通过**（0 失败），9 套离屏 GUI 虚拟桌面检查全量通过；`compileall` 零错误；独立「卸载软件.exe」交互确认框与静默端到端实测通过（自动点掉根证书确认框、按指纹精确删净测试证书且 4 个现有 mitmproxy 证书零误删、停止目录内进程、恢复联网、删除软件目录、保留数据目录、临时副本自清理）；真实 Windows 便携包端到端实测覆盖真实 ffmpeg 资产的有效 MP4、全零/中段损坏 mdat、伪 HLS/DASH 拒绝、Set-Cookie HLS、跨端口 Cookie 隔离、慢速 chunked 清单、一次性签名直链与清单、中文路径签名器；便携 exe `--smoke`、真实窗口启动/正常退出也重新实测通过。
 
 ## 三步上手
 
@@ -55,7 +55,18 @@
 ## 中文文档
 
 <details>
-<summary><b>更新日志（v6.0.1 正式版及历史版本）</b></summary>
+<summary><b>更新日志（v6.0.2 正式版及历史版本）</b></summary>
+
+### v6.0.2 正式版（下载记录与保存队列体验补强，2026-12-25）
+
+> 在 v6.0.1 基础上按高规格修完下载记录、保存队列与后台 worker 的体验审计缺陷，参考持久 tombstone 账本、幂等状态令牌与显式状态确认等成熟做法；不改变既有操作方式、按钮布局与已确认的设计（移除记录只删记录不删文件、保存队列暂停只挡新任务、自动保存任务继续由 worker 单写者执行）。
+
+- **不再幽灵复活**：新增持久删除/取消抑制账本；已移除或已取消记录不会被旧任务重放、重启或迟到事件复活，新捕获/重试正常放行；清空记录只作用于终态任务，不误伤进行中任务。
+- **暂挂真正有反馈**：暂挂发送后等待后台真正落为 `paused` 才报成功；后台无响应/任务先结束/命令发送失败都给出明确结果；后台离线时本地暂挂并明确提示“启动后生效”；手动等待任务暂挂后继续仍保持“等待开始”，不会被偷偷下载。
+- **停止与恢复更稳**：停止自动保存成功后把失去 worker 的在途任务对账为可重试失败，已暂挂、链接队列与终态任务不动；停止/切换设置与后台自动恢复互斥，恢复结果按代际作废，旧成功不会误报或误补发。
+- **按钮与提示不糊弄**：移除/清空失败不假报成功、不错误抑制本地文件；无内容时清空按钮禁用且不弹确认框；混合选择明确提示跳过数量；自动保存开关关闭时提示具体哪个开关没开；点击已清空选择后自动刷新不会偷偷选回旧行。
+- **链接任务更顺手**：重复重试已在队列的链接不再删除用户点击的行，标为已合并且保留提示；原任务定义丢失时第二次重试知情改用链接下载；拉取/重试/继续跳过不支持的状态并提示；保存队列暂停时明确提醒先点「继续保存队列」；取消/清空/失败后释放剪贴板链接抑制；继续链接按先来后到排队不插队；忙碌操作结束立即推动链接队列。
+- **验证**：新增 20 项定向回归 `tests/test_v602_experience_audit_fixes.py`；Windows 实机全量 **1455 passed, 6 skipped, 342 subtests passed**（0 failed），9 套离屏 GUI 检查全部通过，`compileall` 无错误；重新构建 Windows 便携单文件主程序，启动窗口确认显示 **v6.0.2**，`--smoke` 与真实窗口正常启动/正常退出均通过。
 
 ### v6.0.1 正式版（排队任务控制闭环修复，2026-12-25）
 
@@ -745,15 +756,16 @@ One app for Douyin, Bilibili, Edge/Chrome web videos, video links, and live stre
 
 **You watch. It saves.**
 
-**Current official release: v6.0.1 (2026-12-25)** — [Portable ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest) · [Source ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
+**Current official release: v6.0.2 (2026-12-25)** — [Portable ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest) · [Source ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
 
-### What's New in v6.0.1 Official (queue control fixes)
+### What's New in v6.0.2 Official (Downloads & save-queue experience fixes)
 
-- Auto-save/deep-sniff/client/live retries, resume and "Start selected" go back to `browser_worker` (preserving save folder, browser headers, cached manifests, quality and naming rules); link tasks stay in the GUI link queue.
-- Pause/cancel/resume/retry now persist immediately with visible row feedback and a persistent banner; active cancels use the worker's old `run_id` before marking cancelled; global "Pause queue" blocks every link-queue path and resumes immediately in order.
-- A missing background worker is detected within 2 seconds, restarted once under control, and pending actions replay automatically; if recovery fails, orphaned queued/downloading/recording tasks become retryable failures instead of hanging forever.
-- Startup migration clears v6.0.0 auto-save jobs wrongly persisted into `link_queue.json`: unfinished ones fail loudly for retry with full context, finished ones never restart.
-- Linux full pytest: 1429 passed, 12 skipped, 342 subtests; all 9 offscreen GUI checks passed; compileall/pyflakes clean. Windows native re-check is still required in this environment.
+- Persistent delete/cancel suppression ledger: removed or cancelled tasks never come back as ghosts after old-job replay or restart, while new captures and explicit retries still pass; clearing only touches finished tasks.
+- Pause now waits for the worker to actually persist `paused` before reporting success; send failures, early finishes and timeouts report clear errors; offline workers pause locally with an explicit "takes effect after start" notice; manual-hold tasks stay waiting after resume instead of silently downloading.
+- Stopping auto-save reconciles interrupted worker tasks into retryable failures without touching paused, link-queue or finished tasks; worker start/stop/recovery are serialized and stale recovery results are discarded by capture epoch.
+- Remove/clear failures no longer fake success or wrongly suppress local files; empty clear disables the button without a confirmation dialog; mixed selections report skipped counts; switch-off messages name the exact switch; cleared selections no longer snap back to an old row on refresh.
+- Link queue: duplicate retries keep the clicked row and mark it merged; definition-lost worker tasks fall back to link download on an informed second retry; unsupported statuses are skipped with visible counts; paused save queue is called out; clipboard suppression is released on cancel/clear/failure; resumed links append in FIFO order; idle busy operations push the queue immediately.
+- Verification: 20 new targeted regressions in `tests/test_v602_experience_audit_fixes.py`; Windows native full pytest **1455 passed, 6 skipped, 342 subtests passed** (0 failed); all 9 offscreen GUI checks passed; `compileall` clean; rebuilt the Windows portable one-file launcher and confirmed the live window shows **v6.0.2**, with `--smoke` and real window launch/graceful-exit passing.
 
 <details>
 <summary><b>Changelog (v5.2.8 official and earlier)</b></summary>

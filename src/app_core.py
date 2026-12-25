@@ -71,9 +71,10 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "6.0.1"
-# v6.0.1 正式版：在 v6.0.0 基础上修复下载记录页排队任务控制（暂挂/取消/重试/开始所选/
-# 全局保存队列暂停/后台 worker 失联恢复/旧 v6.0.0 跨队列残留迁移）；下载引擎 5.3.0 标注保持不变。
+APP_VERSION = "6.0.2"
+# v6.0.2 正式版：在 v6.0.1 基础上按高规格修复下载记录/保存队列/后台 worker 体验审计缺陷
+# （删除与取消持久抑制账本、停止后任务对账、暂挂真实确认与反馈、移除/清空失败保护、
+# 选择不回退旧当前行、恢复代际竞态、链接任务知情降级与 FIFO 恢复）；下载引擎 5.3.0 标注保持不变。
 APP_EDITION_ZH = "正式版（下载引擎 5.3.0）"
 APP_EDITION_EN = "Official (download engine 5.3.0)"
 APP_AUTHOR = "Glum Ghost (666906)"
@@ -85,6 +86,9 @@ PROXY_HOST = "127.0.0.1"
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 _SHUTDOWN_LOCK = threading.RLock()
 _SHUTDOWN_STATE = {"requested": False}
+# 串行化 browser_worker 的启动（含自动恢复）与停止：防止“手动停止自动保存/切换设置”和
+# 后台自动恢复线程同时操作，出现停止后又被旧恢复线程拉起 worker 的竞态。
+_CAPTURE_WORKER_LOCK = threading.RLock()
 _REAL_POPEN = subprocess.Popen
 _TRACKED_LOCK = threading.RLock()
 _TRACKED_PROCS = {}  # pid -> (Popen, kind)  kind: background / download / transient（不含用户客户端）
@@ -4774,8 +4778,7 @@ def _clear_bili_hb():
         pass
 
 
-def start_browser_worker(cfg, upstream=None, log=None):
-    """启动视频保存任务（浏览器网页视频 + 哔哩哔哩客户端日志监听；独立子进程，失败不影响抖音/代理服务）。"""
+def _start_browser_worker_locked(cfg, upstream=None, log=None):
     log = log or (lambda s: None)
     save_runtime_settings(cfg)
     if not os.path.isfile(WORKER_BROWSER):
@@ -4817,14 +4820,37 @@ def start_browser_worker(cfg, upstream=None, log=None):
     return False, "视频保存任务没有成功启动"
 
 
-def ensure_browser_worker(cfg, upstream=None, log=None):
-    try:
-        snap = snapshot(cfg)
-        if snap.get("browser_worker"):
-            return True, ""
-    except Exception:
-        pass
-    return start_browser_worker(cfg, upstream, log)
+def start_browser_worker(cfg, upstream=None, log=None, guard=None):
+    """启动视频保存任务（浏览器网页视频 + 哔哩哔哩客户端日志监听；独立子进程，失败不影响抖音/代理服务）。"""
+    with _CAPTURE_WORKER_LOCK:
+        if guard is not None:
+            try:
+                if not guard():
+                    return False, "自动保存已停止，已取消启动后台保存任务"
+            except Exception as e:
+                return False, f"已取消启动后台保存任务：{e}"
+        if shutdown_requested():
+            return False, "软件正在退出，已取消启动视频保存任务"
+        return _start_browser_worker_locked(cfg, upstream, log)
+
+
+def ensure_browser_worker(cfg, upstream=None, log=None, guard=None):
+    with _CAPTURE_WORKER_LOCK:
+        if guard is not None:
+            try:
+                if not guard():
+                    return False, "自动保存已停止，已取消后台恢复"
+            except Exception as e:
+                return False, f"已取消后台恢复：{e}"
+        if shutdown_requested():
+            return False, "软件正在退出，已取消后台恢复"
+        try:
+            snap = snapshot(cfg)
+            if snap.get("browser_worker"):
+                return True, ""
+        except Exception:
+            pass
+        return _start_browser_worker_locked(cfg, upstream, log)
 
 
 def ensure_bili_watcher(cfg, upstream=None, log=None):
@@ -5886,16 +5912,19 @@ def stop_capture(cfg, log=None, restart_douyin_plain=True, restore_browsers=True
     close_douyin_on_exit=True 时（关闭软件退出）直接关闭抖音，不再以普通模式重新打开。
     """
     log = log or (lambda s: None)
-    clear_upstream_fallback()
-    kill_aux(True, include_browser_worker=True, cfg=cfg)
-    snap = _snapshot_for_cleanup(cfg)
-    if snap.get("mitm_pids"):
-        log("正在停止视频保存服务…")
-        _kill_pids(snap["mitm_pids"], timeout=4.5)
-    if snap.get("browser_worker_pids"):
-        log("正在停止网页视频/哔哩哔哩保存任务…")
-        _kill_pids(snap["browser_worker_pids"], timeout=3.5)
-    _clear_bili_hb()
+    with _CAPTURE_WORKER_LOCK:
+        # 与 start_browser_worker/ensure_browser_worker 同一把锁：保证停止动作完成后，
+        # 并发中的旧自动恢复线程不可能再在锁外把 worker 拉起。
+        clear_upstream_fallback()
+        kill_aux(True, include_browser_worker=True, cfg=cfg)
+        snap = _snapshot_for_cleanup(cfg)
+        if snap.get("mitm_pids"):
+            log("正在停止视频保存服务…")
+            _kill_pids(snap["mitm_pids"], timeout=4.5)
+        if snap.get("browser_worker_pids"):
+            log("正在停止网页视频/哔哩哔哩保存任务…")
+            _kill_pids(snap["browser_worker_pids"], timeout=3.5)
+        _clear_bili_hb()
     try:
         port = int(cfg.get("port", 8080))
     except Exception:

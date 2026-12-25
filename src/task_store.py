@@ -376,6 +376,12 @@ def _ensure_db():
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_updated ON tasks(updated)")
                 conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+                # 持久删除/取消账本（类似 yt-dlp download-archive）：记录被移除或取消的任务 ID 与时间，
+                # 不受 browser_worker processed 状态条数裁剪/丢失影响，防止已删除记录被旧 browser_jobs 重新下载。
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS task_tombstones ("
+                    "id TEXT PRIMARY KEY, deleted REAL NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT '')")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_task_tombstones_deleted ON task_tombstones(deleted)")
                 _migrate_legacy_locked(conn)
                 conn.execute("COMMIT")
             except Exception:
@@ -638,6 +644,10 @@ def update_task(task_id, **fields):
             out.setdefault("updated", now)
             out["version"] = 1
             _upsert_task_locked(conn, out)
+            conn.execute("DELETE FROM task_tombstones WHERE id=?", (tid,))
+            if final_status == "cancelled":
+                conn.execute("INSERT OR IGNORE INTO task_tombstones(id, deleted, status) VALUES(?,?,?)",
+                             (tid, now, "cancelled"))
             return (True, "")
 
         if explicit_rid and cur_rid and explicit_rid != cur_rid and not restart and not takeover:
@@ -693,6 +703,11 @@ def update_task(task_id, **fields):
         out.setdefault("ts", now)
         out.setdefault("updated", now)
         _upsert_task_locked(conn, out)
+        # 任何成功写入（新捕获接管/重试 restart）都会解除旧抑制；仅当最终状态仍为 cancelled 时保留抑制。
+        conn.execute("DELETE FROM task_tombstones WHERE id=?", (tid,))
+        if str(out.get("status") or "") == "cancelled":
+            conn.execute("INSERT OR IGNORE INTO task_tombstones(id, deleted, status) VALUES(?,?,?)",
+                         (tid, now, "cancelled"))
         return (True, "")
 
     try:
@@ -714,10 +729,22 @@ def get_last_reject():
 
 
 def delete_tasks(task_ids):
-    ids = [str(x).strip()[:160] for x in (task_ids or []) if str(x or "").strip()]
+    ids = []
+    seen = set()
+    for x in (task_ids or []):
+        xs = str(x or "").strip()[:160]
+        if xs and xs not in seen:
+            seen.add(xs)
+            ids.append(xs)
     if not ids:
         return False
     def _tx(conn):
+        now = time.time()
+        marks = ",".join("?" for _ in ids)
+        rows = conn.execute("SELECT id, status FROM tasks WHERE id IN (%s)" % marks, tuple(ids)).fetchall()
+        for r in rows or []:
+            conn.execute("INSERT OR REPLACE INTO task_tombstones(id, deleted, status) VALUES(?,?,?)",
+                         (str(r[0]), now, str(r[1] or "")))
         conn.executemany("DELETE FROM tasks WHERE id=?", [(tid,) for tid in ids])
         return True
     try:
@@ -732,6 +759,15 @@ def delete_tasks(task_ids):
 def clear_tasks(statuses=None):
     clean = [str(s).lower() for s in (statuses or []) if str(s or "").strip()] or None
     def _tx(conn):
+        now = time.time()
+        if clean:
+            marks = ",".join("?" for _ in clean)
+            rows = conn.execute("SELECT id, status FROM tasks WHERE status IN (%s)" % marks, tuple(clean)).fetchall()
+        else:
+            rows = conn.execute("SELECT id, status FROM tasks").fetchall()
+        for r in rows or []:
+            conn.execute("INSERT OR REPLACE INTO task_tombstones(id, deleted, status) VALUES(?,?,?)",
+                         (str(r[0]), now, str(r[1] or "")))
         if clean:
             marks = ",".join("?" for _ in clean)
             conn.execute("DELETE FROM tasks WHERE status IN (%s)" % marks, tuple(clean))
@@ -745,6 +781,49 @@ def clear_tasks(statuses=None):
         return bool(ok)
     except Exception:
         return False
+
+
+def tombstone_times(task_ids=None):
+    """返回 {task_id: deleted_ts}。task_ids=None 时返回全部抑制/删除记录。"""
+    ids = None
+    if task_ids is not None:
+        ids = []
+        seen = set()
+        for x in task_ids:
+            xs = str(x or "").strip()[:160]
+            if xs and xs not in seen:
+                seen.add(xs)
+                ids.append(xs)
+        if not ids:
+            return {}
+    try:
+        def _read(conn):
+            out = {}
+            if ids is None:
+                rows = conn.execute("SELECT id, deleted FROM task_tombstones").fetchall()
+                for r in rows or []:
+                    out[str(r[0])] = _as_float(r[1], 0.0)
+            else:
+                for start in range(0, len(ids), 400):
+                    chunk = ids[start:start + 400]
+                    marks = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        "SELECT id, deleted FROM task_tombstones WHERE id IN (%s)" % marks,
+                        tuple(chunk)).fetchall()
+                    for r in rows or []:
+                        out[str(r[0])] = _as_float(r[1], 0.0)
+            return out
+        res = _with_read(_read)
+        return res if isinstance(res, dict) else {}
+    except Exception:
+        return {}
+
+
+def is_tombstoned(task_id):
+    tid = str(task_id or "").strip()
+    if not tid:
+        return False
+    return tid in tombstone_times([tid])
 
 
 def task_counts(tasks):

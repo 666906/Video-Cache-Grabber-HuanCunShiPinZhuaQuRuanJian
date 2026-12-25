@@ -167,7 +167,7 @@ def fake_running_snapshot(c):
     return snap
 
 
-def fake_run_busy(title, job):
+def fake_run_busy(title, job, quiet=False, after_ok=None):
     busy_calls.append((title, job(lambda s: None)))
 
 
@@ -304,7 +304,7 @@ app.processEvents()
 keys = [k for _row, k in win._help_rows]
 assert any("客户端自动保存开关" in k for k in keys)
 assert any("抖音客户端自动保存" in k for k in keys)
-assert "v6.0.1" in win.lbl_help_foot.text()
+assert "v6.0.2" in win.lbl_help_foot.text()
 win.edt_help_search.setText("抖音客户端自动保存")
 app.processEvents()
 assert any(row.isVisible() for row, key in win._help_rows if "抖音客户端自动保存" in key)

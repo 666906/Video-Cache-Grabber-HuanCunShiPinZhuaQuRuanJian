@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""v6.0.1：下载记录页按钮位置、行反馈与真实任务执行的静态回归。"""
+"""v6.0.2：下载记录页按钮位置、行反馈与真实任务执行的静态回归。"""
 import ast
 import os
 
@@ -18,7 +18,7 @@ def _helper():
 
 def test_v600_version_and_queue_button_in_action_row():
     core = open(os.path.join(ROOT, "src", "app_core.py"), encoding="utf-8").read()
-    assert 'APP_VERSION = "6.0.1"' in core
+    assert 'APP_VERSION = "6.0.2"' in core
     src, methods = _helper()
     b = methods["_build_downloads"]
     assert "self.btn_queue_pause = QPushButton(" in b

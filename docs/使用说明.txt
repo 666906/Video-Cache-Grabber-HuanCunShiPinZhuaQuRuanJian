@@ -1,5 +1,5 @@
-缓存视频抓取软件 v6.0.1 正式版（下载引擎 5.3.0）（便携版）使用说明
-Cache Video Capture v6.0.1 Official (download engine 5.3.0) (Portable) — Bilingual User Guide
+缓存视频抓取软件 v6.0.2 正式版（下载引擎 5.3.0）（便携版）使用说明
+Cache Video Capture v6.0.2 Official (download engine 5.3.0) (Portable) — Bilingual User Guide
 ============================================================
 
 【作者水印 / Author Watermark】作者：Glum Ghost (666906) · GitHub：https://github.com/666906（欢迎关注 / Follow） · 邮箱：1909572420@qq.com
