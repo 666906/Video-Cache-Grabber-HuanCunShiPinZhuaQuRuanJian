@@ -2016,14 +2016,26 @@ def _drain_collided_jobs(state, processed):
             _event("worker-error", err="collided dispatch: " + repr(e)[:160])
 
 
+def _main_queue_put_front(item):
+    """暂停时把已派发/已分类的任务放回主队列队首，保持用户排队顺序不变。"""
+    try:
+        with _MAIN_QUEUE.mutex:
+            _MAIN_QUEUE.queue.appendleft(item)
+            _MAIN_QUEUE.not_empty.notify()
+        return
+    except Exception:
+        pass
+    _MAIN_QUEUE.put(item)
+
+
 def _task_main_dispatch(job, key, state, processed, task_id="", force_normal=False):
     """主线程统一派发：处理手动等待/暂挂/取消，再分流直播候选或普通任务。"""
     if not isinstance(job, dict) or not key:
         return
     if _queue_is_paused():
         # 暂停闸门最终防线：无论来自控制命令、直播分类完成、碰撞队列还是磁盘新行，
-        # 暂停期间一律不启动新任务，原样放回主队列等恢复后按序处理。
-        _MAIN_QUEUE.put((dict(job), key, task_id, bool(force_normal)))
+        # 暂停期间一律不启动新任务，放回主队列队首保持原顺序等恢复后继续。
+        _main_queue_put_front((dict(job), key, task_id, bool(force_normal)))
         return
     j_tid = str(job.get("task_id") or "").strip()
     tid = task_id or j_tid or _task_id_for(key)
@@ -6007,7 +6019,7 @@ def _live_classify_thread_inner(job, key, state, processed):
                     _LIVE_CLASSIFY_PENDING.discard(key)
                     _live_fp_release_locked(key, _live_stream_fp(job))
                 job.pop("_live_classified", None)
-                _MAIN_QUEUE.put((dict(job), key, _cls_tid, False))
+                _main_queue_put_front((dict(job), key, _cls_tid, False))
                 return
             with _LIVE_LOCK:
                 _LIVE_ACTIVE.add(key)
@@ -8088,8 +8100,10 @@ def _live_watch_job(it, now=None):
 def _live_monitor_worker(job, live_info, wk):
     """开播监控命中的直播：后台线程录制，结束后释放占位并进入冷却。"""
     _begin_task_flags()
+    deferred_paused = False
     try:
         if _queue_is_paused():
+            deferred_paused = True
             _log({"t": _now_t(), "event": "live-watch-deferred", "key": wk,
                   "why": "保存队列已暂停"})
             return
@@ -8108,7 +8122,8 @@ def _live_monitor_worker(job, live_info, wk):
         _end_task_flags()
         with _LIVE_MONITOR_LOCK:
             _LIVE_MONITOR_ACTIVE.pop(wk, None)
-            _LIVE_MONITOR_ENDED[wk] = time.time()
+            if not deferred_paused:
+                _LIVE_MONITOR_ENDED[wk] = time.time()
 
 
 def _live_monitor_tick(now=None):
@@ -8152,7 +8167,8 @@ def _live_monitor_tick(now=None):
         except Exception as e:
             with _LIVE_MONITOR_LOCK:
                 _LIVE_MONITOR_ACTIVE.pop(wk, None)
-                _LIVE_MONITOR_ENDED[wk] = time.time()
+                if not _queue_is_paused():
+                    _LIVE_MONITOR_ENDED[wk] = time.time()
             _event("worker-error", err="live monitor thread: " + repr(e)[:160])
     return started
 

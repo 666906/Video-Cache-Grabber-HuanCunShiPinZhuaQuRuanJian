@@ -1,5 +1,15 @@
 # Changelog
 
+## v6.0.4 正式版（保存队列暂停与待办补存加固，2026-12-25）
+
+> 在 `v6.0.3` 基础上加固暂停期间暂存的抖音客户端视频待办：修掉并发写盘竞争、6 小时/60 条静默丢弃、重启或目录裁剪后链接失效无法补存、关闭抖音自动保存后旧待办仍可能被补存、待办恢复绕过暂停检查、开播监控暂停误冷却、暂停回插队列顺序变化等问题；不改变既有按钮布局、操作方式与已确认设计。
+
+- **待办不再静默丢失**：`capture_addon.py` 移除 `PENDING_MAX/TTL`；`capture_pending.json` 读写不再过期/截断，损坏时记录 `pending-load-error`；每条 H.264 待办保存 `aweme` 快照，catalog 被裁剪或重启后仍能续跑，旧版无快照条目仍回退读取 catalog；保存成功、跳过已保存或未暂停重新播放时同步清理陈旧待办，避免幽灵待办和重复下载。
+- **原子并发落盘**：新增 `_pending_io_lock`，`_persist_pending()` 在锁内取快照，写 `PENDING_FILE.pid.tid.tmp`、`flush` + `fsync` 后 `os.replace`，`finally` 清理临时文件，失败记录 `pending-persist-error`；修复暂停钩子线程与后台待办线程同时写同一 `.tmp` 导致的快照覆盖、替换异常和 JSON 损坏。
+- **失败重试与链接刷新状态机**：`_download_h264` / `_handle_video` / `_run_pending_job` 返回明确状态（`saved`/`deferred`/`busy`/`declined`/`no_space`/`failed`/`missing`）；后台 worker 弹出待办后执行：暂停延后不记失败；失败按 30s/120s/600s 退避重试（最多 4 次），之后保留为 `needs_refresh` 等待新地址；重新播放或 `_ingest_aweme` 发现新 H.264 地址时自动刷新快照并解除等待；超过 1GB 被用户拒绝、原任务定义丢失保留待刷新；磁盘不足 30 分钟后重试；同视频正在下载 5 秒后再试；`_defer_job` 对同 key 刷新保留原 `ts` 清重试状态，避免丢掉队列顺序。
+- **暂停边界与顺序补漏**：`_handle_video(..., _from_pending=True)` 同样先检查全局暂停，暂停时立即延后且不发起探测；`browser_worker._main_queue_put_front()` 在暂停回插时放回主队列队首保持 FIFO；`_live_monitor_worker` 在暂停延后与线程创建失败分支不再写入 `_LIVE_MONITOR_ENDED`，恢复后不会白等 5 分钟冷却；`_pending_worker_main` 读取 `DY_DOUYIN_CAPTURE` 门控，关闭抖音客户端自动保存时插件线程不会偷跑旧抖音待办，重新开启并恢复队列后再补存；`app_core.capture_pending_summary()` 为「继续保存队列」提示条提供待补存/待刷新数量，不新增界面控件。
+- **测试与验证**：新增 `tests/test_v604_pending_hardening.py` 16 项回归（并发落盘、超量与旧条目保留、损坏日志、快照/目录回退、刷新与退避、暂停不探测、关闭抖音门控、状态码、开播冷却、队首保序、陈旧待办清理、待办统计），既有 `test_v603_queue_pause_fixes.py` 13 项继续通过；版本断言同步 `6.0.4`。Windows 实机全量 pytest **1485 passed, 6 skipped, 342 subtests passed**（0 failed），9 套离屏 GUI 检查全部通过，`compileall`/`pyflakes src tests` 零错误；重新构建便携单文件主程序并实测窗口标题为 `v6.0.4`、`--smoke` 与真实窗口启动/正常退出通过。
+
 ## v6.0.3 正式版（保存队列暂停彻底生效，2026-12-25）
 
 > 修复“点暂停保存队列后不久又自动开始下载”：抖音客户端抓流插件未读取全局暂停开关；后台 worker 直播分类/监控线程与主派发存在暂停竞态；全局暂停时对单个暂挂任务点“继续”仍会直接恢复下载。既有按钮布局、操作方式与“正在进行的任务先完成”设计不变，暂停期间新任务一律等待，恢复后按序继续。

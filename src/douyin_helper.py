@@ -1565,8 +1565,22 @@ class MainWindow(QMainWindow):
             self.set_msg(T("⏸ 已暂停保存队列：正在进行的任务会先完成；新的自动保存、链接下载与重试任务不会开始，点「继续保存队列」后按顺序继续。",
                            "⏸ Save queue paused: the task in progress finishes first; new auto-save, link and retry tasks will not start until you click Resume."), ok=True)
         else:
-            self.set_msg(T("▶ 已继续保存队列：排队中的任务会按原顺序继续保存。",
-                           "▶ Save queue resumed: queued tasks continue in order."), ok=True)
+            _pend_txt_cn = ""
+            _pend_txt_en = ""
+            try:
+                _ps = core.capture_pending_summary()
+                _pt = int(_ps.get("total") or 0)
+                _pr = int(_ps.get("needs_refresh") or 0)
+                if _pt > 0:
+                    _pend_txt_cn = "；另有 %d 条暂停期间识别的抖音客户端视频待补存" % _pt
+                    _pend_txt_en = "; %d Douyin client capture(s) deferred while paused will be saved" % _pt
+                    if _pr > 0:
+                        _pend_txt_cn += "（其中 %d 条链接已失效，重新播放对应视频即可补存）" % _pr
+                        _pend_txt_en += " (%d need playback again to refresh expired links)" % _pr
+            except Exception:
+                pass
+            self.set_msg(T("▶ 已继续保存队列：排队中的任务会按原顺序继续保存" + _pend_txt_cn + "。",
+                           "▶ Save queue resumed: queued tasks continue in order" + _pend_txt_en + "."), ok=True)
             # 点击“继续保存队列”后立即启动下一个排队任务，不再等 15 秒定时器
             _kick_link_pump(self)
         try:

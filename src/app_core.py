@@ -71,10 +71,10 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "6.0.3"
-# v6.0.3 正式版：修复保存队列暂停期间仍自动开始下载（抖音客户端抓流插件绕过暂停、
-# 直播分类/监控线程竞态、全局暂停时单任务“继续”直接恢复），暂停期间新任务一律等待，
-# 恢复后继续；下载引擎 5.3.0 标注保持不变。
+APP_VERSION = "6.0.4"
+# v6.0.4 正式版：加固保存队列暂停与抖音客户端待办补存（待办并发原子落盘、移除静默过期/上限丢弃、
+# 失败退避重试与过期链接刷新、aweme 快照兼容、关闭抖音自动保存时暂停补存、恢复不绕过暂停、
+# 开播监控暂停不冷却、主队列保序与继续队列待办数提示）；下载引擎 5.3.0 标注保持不变。
 APP_EDITION_ZH = "正式版（下载引擎 5.3.0）"
 APP_EDITION_EN = "Official (download engine 5.3.0)"
 APP_AUTHOR = "Glum Ghost (666906)"
@@ -7463,6 +7463,27 @@ def queue_paused(path=None):
         return False
     except Exception:
         return False
+
+
+def capture_pending_summary(path=None):
+    """统计保存队列暂停期间暂存的抖音客户端待办（供界面提示，不修改任何任务状态）。"""
+    path = path or os.path.join(CAPTURE_ROOT, "capture_pending.json")
+    out = {"total": 0, "needs_refresh": 0}
+    try:
+        if not os.path.isfile(path):
+            return out
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return out
+        for v in data.values():
+            if isinstance(v, dict) and v.get("kind") in ("h264", "video"):
+                out["total"] += 1
+                if v.get("needs_refresh"):
+                    out["needs_refresh"] += 1
+    except Exception:
+        pass
+    return out
 
 
 def _live_watch_key(url):

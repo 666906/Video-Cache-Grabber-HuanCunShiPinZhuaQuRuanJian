@@ -6,15 +6,15 @@
 
 **抖音、B 站、网页视频、复制出来的链接、直播一个软件全包。面对同类工具，最大优势就一句：抓国外网站的视频更稳——别家漏抓、断流、卡证书，我们照样把完整视频带回来。想存哪个开哪个，新手小白打开就能用。**
 
-**当前版本：v6.0.3 正式版（保存队列暂停彻底生效，2026-12-25）**
+**当前版本：v6.0.4 正式版（保存队列暂停与待办补存加固，2026-12-25）**
 
-[![Version](https://img.shields.io/badge/version-v6.0.3-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
+[![Version](https://img.shields.io/badge/version-v6.0.4-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
 [![Release](https://img.shields.io/badge/release-%E6%AD%A3%E5%BC%8F%E7%89%88-brightgreen)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
-[![Tests](https://img.shields.io/badge/tests-Windows%201469%20passed%20%2F%206%20skipped-success)](tests/)
+[![Tests](https://img.shields.io/badge/tests-Windows%201485%20passed%20%2F%206%20skipped-success)](tests/)
 [![License](https://img.shields.io/badge/license-Non--Commercial-red)](LICENSE)
 
-**[⬇ 立即下载 v6.0.3 正式版便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
+**[⬇ 立即下载 v6.0.4 正式版便携版](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)** · [源码包](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest) · [全部版本](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases) · [使用说明](docs/使用说明.txt) · [English Guide](<docs/User Guide (EN).txt>)
 
 > **你负责看视频，剩下的交给它。** 不用学，不用配，不用折腾。
 >
@@ -42,7 +42,8 @@
 - **中文、空格路径真能跑**：签名器依赖在中文便携目录下自动切到纯英文临时缓存加载，不再 V8 崩溃；短小但合法的 MP4 / TS / FLV 成品也不再被体积门槛误拒。
 - **视频 / 音频 / 背景音乐 / 图片分开下**：粘贴链接点「解析媒体列表」，视频、音频、背景音乐、图片各自成列，想下哪个下哪个；短视频没有独立音轨时，「视频原声」自动从视频里抽出完整人声，绝不用背景音乐冒充；图文帖默认下载全部图片，不再只下配乐；同页条目可分别排队、暂停、取消，重启不丢。
 - **YouTube 等站点更稳**：便携包自带 QuickJS-ng、yt-dlp-ejs 与 curl-cffi，自动处理 JS 挑战与浏览器 TLS 指纹。
-- **真测过再发**：Windows 实机全量 **1469 项通过、6 项按平台跳过、342 项子测试通过**（0 失败），9 套离屏 GUI 虚拟桌面检查全量通过；`compileall` 零错误；独立「卸载软件.exe」交互确认框与静默端到端实测通过（自动点掉根证书确认框、按指纹精确删净测试证书且 4 个现有 mitmproxy 证书零误删、停止目录内进程、恢复联网、删除软件目录、保留数据目录、临时副本自清理）；真实 Windows 便携包端到端实测覆盖真实 ffmpeg 资产的有效 MP4、全零/中段损坏 mdat、伪 HLS/DASH 拒绝、Set-Cookie HLS、跨端口 Cookie 隔离、慢速 chunked 清单、一次性签名直链与清单、中文路径签名器；便携 exe `--smoke`、真实窗口启动/正常退出也重新实测通过。
+- **暂停补存更抗造**：暂停期间暂存的抖音客户端视频不再 6 小时过期或被 60 条上限悄悄丢掉；待办并发写盘不会覆盖或写坏，重启、目录裁剪后也能用随任务保存的视频信息补下载；链接过期会自动退避重试并保留，重新播放对应视频立即刷新续跑；只开网页/B站自动保存时不会偷跑旧抖音待办。
+- **真测过再发**：Windows 实机全量 **1485 项通过、6 项按平台跳过、342 项子测试通过**（0 失败），9 套离屏 GUI 虚拟桌面检查全量通过；`compileall` 零错误；独立「卸载软件.exe」交互确认框与静默端到端实测通过（自动点掉根证书确认框、按指纹精确删净测试证书且 4 个现有 mitmproxy 证书零误删、停止目录内进程、恢复联网、删除软件目录、保留数据目录、临时副本自清理）；真实 Windows 便携包端到端实测覆盖真实 ffmpeg 资产的有效 MP4、全零/中段损坏 mdat、伪 HLS/DASH 拒绝、Set-Cookie HLS、跨端口 Cookie 隔离、慢速 chunked 清单、一次性签名直链与清单、中文路径签名器；便携 exe `--smoke`、真实窗口启动/正常退出也重新实测通过。
 
 ## 三步上手
 
@@ -55,7 +56,17 @@
 ## 中文文档
 
 <details>
-<summary><b>更新日志（v6.0.3 正式版及历史版本）</b></summary>
+<summary><b>更新日志（v6.0.4 正式版及历史版本）</b></summary>
+
+### v6.0.4 正式版（保存队列暂停与待办补存加固，2026-12-25）
+
+> 在 v6.0.3 基础上把暂停期间暂存的客户端视频待办彻底加固：修掉并发写盘竞争、6 小时/60 条静默丢弃、重启后链接失效无重试、关闭抖音自动保存后旧待办仍可能被补存、待办恢复绕过暂停检查、开播监控暂停误触发冷却等问题；不改变既有按钮布局与操作方式。
+
+- **待办不再悄悄丢**：移除 `capture_pending.json` 的 6 小时过期与 60 条上限；每条待办随任务保存视频信息快照，重启或被目录裁剪后仍可补存；保存成功或重新播放时同步清理陈旧待办，不再留下幽灵计数；读盘损坏会写 `pending-load-error` 日志。
+- **并发写盘安全**：待办落盘改为进程内串行 + 独立临时文件 + `fsync` 后原子替换，写完清理临时文件，失败写 `pending-persist-error` 日志，不再互相覆盖或写坏 JSON。
+- **失败重试与链接刷新**：补存失败按 30 秒 / 120 秒 / 600 秒退避重试，4 次后保留为待刷新；重新播放、抓到新地址时自动刷新并立即续跑；超过 1GB 被用户拒绝或原任务定义缺失的待办保留待刷新，磁盘不足 30 分钟后重试，同视频正在下载时 5 秒后再试；暂停中途再次延后保持原顺序。
+- **暂停边界与顺序**：待办恢复入口无条件服从全局暂停，暂停时绝不探测网络；主队列暂停回插队首保持原排队顺序；开播监控暂停期间不写 5 分钟冷却；关闭抖音客户端自动保存（仅网页/B站）时，插件待办线程不会偷跑旧抖音待办；继续保存队列提示条会显示暂停期间待补存数量与需重新播放刷新链接的数量。
+- **验证**：新增 `tests/test_v604_pending_hardening.py` 16 项定向回归（并发落盘、旧条目/超量不丢、快照与目录回退、失败退避与刷新、暂停恢复不探测、关闭抖音门控、状态码、开播冷却、主队列保序、陈旧待办清理、待办统计），并保持 v6.0.3 的 13 项回归通过；Windows 实机全量 **1485 passed, 6 skipped, 342 subtests passed**（0 failed），9 套离屏 GUI 检查全部通过，`compileall`/`pyflakes` 零错误；重新构建便携单文件主程序并实测窗口版本为 **v6.0.4**、`--smoke` 与真实窗口启动/正常退出通过，便携 `runtime/python.exe` 实测后台 worker 正常启动常驻。
 
 ### v6.0.3 正式版（保存队列暂停彻底生效，2026-12-25）
 
@@ -766,7 +777,15 @@ One app for Douyin, Bilibili, Edge/Chrome web videos, video links, and live stre
 
 **You watch. It saves.**
 
-**Current official release: v6.0.3 (2026-12-25)** — [Portable ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest) · [Source ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
+**Current official release: v6.0.4 (2026-12-25)** — [Portable ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest) · [Source ZIP](https://github.com/666906/Video-Cache-Grabber-HuanCunShiPinZhuaQuRuanJian/releases/latest)
+
+### What's New in v6.0.4 Official (Save-queue pause & deferred-capture hardening)
+
+- Deferred Douyin client captures are no longer silently dropped: removed the 6-hour TTL and 60-item cap from `capture_pending.json`; each pending job carries an aweme snapshot so it survives restarts and catalog trimming; stale pending entries are cleared on save/replay; corrupt pending files log `pending-load-error`.
+- Concurrent persistence is safe: writes are serialized in-process, use a unique temp file, flush/fsync and atomic replace, clean up temp files, and report failures as `pending-persist-error` instead of swallowing them.
+- Failures keep the job: backoff retries at 30s / 120s / 600s then remain waiting for refresh; replaying a video or receiving fresh URLs refreshes pending jobs immediately; user-declined >1GB downloads and lost job definitions stay waiting for refresh; low disk retries in 30 minutes, busy duplicates in 5 seconds; pause in the middle keeps original order.
+- Pause boundaries and ordering: deferred-job resume always respects the global pause without probing; paused main-queue jobs return to the front preserving FIFO order; the live monitor no longer records a 5-minute cooldown while paused (including thread-start failure); disabling Douyin client auto-save gates the addon pending worker so it cannot drain old Douyin jobs under browser-only capture; the Resume queue message reports deferred counts and links needing replay.
+- Verification: 16 new targeted regressions in `tests/test_v604_pending_hardening.py` plus the 13 v6.0.3 regressions; Windows native full pytest **1485 passed, 6 skipped, 342 subtests passed** (0 failed); all 9 offscreen GUI checks passed; `compileall`/`pyflakes` clean; rebuilt portable one-file launcher shows **v6.0.4** in the live window with `--smoke` and real-window launch/normal exit passing; portable `runtime/python.exe` verified to keep the fixed background worker alive.
 
 ### What's New in v6.0.3 Official (Save-queue pause now holds reliably)
 

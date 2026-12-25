@@ -32,6 +32,7 @@ def _isolated(tmp_path, monkeypatch):
     out.mkdir()
     monkeypatch.setattr(ca, "OUT", str(out))
     monkeypatch.setattr(ca, "_PENDING_WORKER_ENABLED", False)
+    monkeypatch.setattr(ca, "_DOUYIN_CAPTURE_ENABLED", True)
     with bw._CTL_LOCK:
         for name in ("_JOB_CANCEL", "_JOB_CANCEL_RID", "_ACTIVE_PROCS",
                      "_PAUSED_TASKS", "_APPROVED_KEYS", "_DEFERRED_JOBS",

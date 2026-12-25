@@ -21,6 +21,7 @@
   - 只读取 JSON 响应体，视频流不碰 response.content，避免 mitmproxy 缓冲大视频；
   - 所有路径均来自环境变量，不写死用户名或目录。
 """
+import copy
 import json
 import mmap
 import os
@@ -82,9 +83,12 @@ _saved = {}         # 已保存的 aweme_id -> filename
 _workers = {}       # 正在下载的 aweme_id
 _h264_tokens = {}   # h264 URL 路径里的长对象 id(小写) -> aweme_id
 _pending = {}       # 保存队列暂停时暂存的抓取任务（key -> job），恢复后由后台线程续跑
-_PENDING_MAX = 60
-_PENDING_TTL = 6 * 3600
+_PENDING_MAX_ATTEMPTS = 4
+_PENDING_RETRY_DELAYS = (30.0, 120.0, 600.0)
+_PENDING_DISK_RETRY_DELAY = 1800.0
 _PENDING_WORKER_STARTED = False
+_pending_io_lock = threading.Lock()
+_DOUYIN_CAPTURE_ENABLED = os.environ.get("DY_DOUYIN_CAPTURE", "1").strip() != "0"
 
 
 def _log(obj):
@@ -228,6 +232,7 @@ _PENDING_WORKER_ENABLED = True
 
 
 def _load_pending():
+    """加载暂停期间登记的待办任务（不设 TTL/条数上限，不再静默淘汰用户视频）。"""
     try:
         if not os.path.isfile(PENDING_FILE):
             return {}
@@ -236,113 +241,264 @@ def _load_pending():
         if not isinstance(rd, dict):
             return {}
         out = {}
-        now = time.time()
-        for k, v in list(rd.items())[-_PENDING_MAX:]:
+        for k, v in rd.items():
             if isinstance(k, str) and isinstance(v, dict) and v.get("kind") in ("h264", "video"):
-                try:
-                    if now - float(v.get("ts") or 0) > _PENDING_TTL:
-                        continue
-                except Exception:
-                    pass
                 out[k] = v
         return out
-    except Exception:
+    except Exception as e:
+        _log({"t": time.strftime("%H:%M:%S"), "event": "pending-load-error", "err": repr(e)[:200]})
         return {}
 
 
 def _persist_pending():
+    """原子落盘待办队列：进程内串行化 + 每次唯一临时文件，避免并发写覆盖或写坏 JSON。"""
     try:
+        with _pending_io_lock:
+            with _lock:
+                snap = copy.deepcopy(_pending)
+            tmp = "%s.%d.%d.tmp" % (PENDING_FILE, os.getpid(), threading.get_ident())
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(snap, f, ensure_ascii=False)
+                    f.flush()
+                    try:
+                        os.fsync(f.fileno())
+                    except Exception:
+                        pass
+                os.replace(tmp, PENDING_FILE)
+            finally:
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                except Exception:
+                    pass
+    except Exception as e:
+        _log({"t": time.strftime("%H:%M:%S"), "event": "pending-persist-error", "err": repr(e)[:200]})
+
+
+def _make_h264_pending_job(aweme, dur_ms, fid, why, live_url="", ts=None):
+    job = {"kind": "h264", "aweme_id": str((aweme or {}).get("aweme_id") or ""),
+           "aweme": copy.deepcopy(dict(aweme or {})), "dur_ms": dur_ms, "fid": fid,
+           "why": why, "live_url": live_url or ""}
+    if ts is not None:
+        try:
+            job["ts"] = float(ts)
+        except Exception:
+            pass
+    return job
+
+
+def _refresh_pending_h264(info):
+    """目录里出现同一视频的新 H.264 地址时刷新待办，解除 needs_refresh/重试等待并立即续跑。"""
+    try:
+        aid = str((info or {}).get("aweme_id") or "")
+        new_urls = (info or {}).get("h264") or []
+        if not aid or not new_urls:
+            return
+        changed = False
         with _lock:
-            snap = dict(_pending)
-        tmp = PENDING_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(snap, f, ensure_ascii=False)
-        os.replace(tmp, PENDING_FILE)
+            job = _pending.get("h264:" + aid)
+            if isinstance(job, dict):
+                old = job.get("aweme") if isinstance(job.get("aweme"), dict) else {}
+                old_urls = old.get("h264") or []
+                if old_urls != new_urls:
+                    job["aweme"] = copy.deepcopy(info)
+                    job["live_url"] = ""
+                    for fld in ("attempts", "next_ts", "needs_refresh", "last_err"):
+                        job.pop(fld, None)
+                    changed = True
+        if changed:
+            _persist_pending()
+            _pending_wake.set()
     except Exception:
         pass
 
 
 def _defer_job(key, job, event="deferred-paused", **meta):
-    """保存队列暂停：只登记待抓任务，绝不启动下载；恢复后由后台线程顺序续跑。"""
+    """保存队列暂停：只登记待抓任务，绝不启动下载；恢复后由后台线程按原顺序续跑。"""
     if not key:
         return
-    job = dict(job or {})
+    job = copy.deepcopy(dict(job or {}))
     job.setdefault("ts", time.time())
-    dropped = None
     with _lock:
-        if key in _pending:
-            return
-        _pending[key] = job
-        while len(_pending) > _PENDING_MAX:
-            oldest = min(_pending.keys(), key=lambda k: float((_pending.get(k) or {}).get("ts") or 0))
-            dropped = oldest
-            _pending.pop(oldest, None)
+        prev = _pending.get(key)
+        if isinstance(prev, dict):
+            merged = copy.deepcopy(prev)
+            old_ts = prev.get("ts")
+            for fld, val in job.items():
+                if fld == "ts":
+                    continue
+                if val is None or val == "" or val == [] or val == {}:
+                    continue
+                merged[fld] = val
+            if old_ts:
+                merged["ts"] = old_ts
+            for fld in ("attempts", "next_ts", "needs_refresh", "last_err"):
+                merged.pop(fld, None)
+            _pending[key] = merged
+        else:
+            for fld in ("attempts", "next_ts", "needs_refresh", "last_err"):
+                job.pop(fld, None)
+            _pending[key] = job
     _persist_pending()
     rec = {"t": time.strftime("%H:%M:%S"), "event": event, "key": key}
     rec.update(meta)
     _log(rec)
-    if dropped:
-        _log({"t": time.strftime("%H:%M:%S"), "event": "pending-dropped", "key": dropped,
-              "why": "pending queue full"})
     _pending_wake.set()
 
 
-def _pop_pending_job():
-    now = time.time()
+def _pending_job_ts(job):
+    try:
+        return float((job or {}).get("ts") or 0)
+    except Exception:
+        return 0.0
+
+
+def _pop_pending_job(ready_only=False, now=None):
+    """取出最早登记的一条待办；ready_only=True 时跳过退避等待/待刷新条目。"""
+    now = time.time() if now is None else float(now)
+    job, key = None, ""
+    changed = False
     with _lock:
-        while _pending:
-            key = min(_pending.keys(), key=lambda k: float((_pending.get(k) or {}).get("ts") or 0))
-            job = _pending.pop(key, None)
-            try:
-                if job and now - float(job.get("ts") or 0) > _PENDING_TTL:
-                    _log({"t": time.strftime("%H:%M:%S"), "event": "pending-expired", "key": key})
+        keys = sorted(_pending.keys(), key=lambda k: _pending_job_ts(_pending.get(k)))
+        for k in keys:
+            ent = _pending.get(k)
+            if not isinstance(ent, dict):
+                _pending.pop(k, None)
+                changed = True
+                continue
+            if ready_only:
+                if ent.get("needs_refresh"):
                     continue
-            except Exception:
-                pass
+                try:
+                    if float(ent.get("next_ts") or 0) > now:
+                        continue
+                except Exception:
+                    pass
+            job = _pending.pop(k, None)
+            key = k
+            changed = True
             break
-        else:
-            job, key = None, ""
-    _persist_pending()
+    if changed:
+        _persist_pending()
     return job, key
 
 
-def _run_pending_job(job):
-    """按登记时的类型续跑一条暂存任务（保存队列恢复后调用）。"""
-    if not isinstance(job, dict):
+def _finish_pending_job(key):
+    if not key:
         return
+    removed = False
+    with _lock:
+        if key in _pending:
+            _pending.pop(key, None)
+            removed = True
+    if removed:
+        _persist_pending()
+
+
+def _requeue_pending_failure(key, job, err="", permanent=False, delay=None, count_attempt=True):
+    """失败不丢待办：保留原顺序，按退避重试；多次失败或需重新抓地址时保留并等待播放刷新。"""
+    if not key:
+        return
+    now = time.time()
+    job = copy.deepcopy(dict(job or {}))
+    try:
+        attempts = int(job.get("attempts") or 0)
+    except Exception:
+        attempts = 0
+    if count_attempt:
+        attempts += 1
+    job["attempts"] = attempts
+    job["last_err"] = str(err or "")[:200]
+    wait = 0.0
+    if permanent:
+        job["needs_refresh"] = True
+        job["next_ts"] = 0.0
+    else:
+        if delay is not None:
+            wait = float(delay)
+        else:
+            delays = _PENDING_RETRY_DELAYS
+            wait = float(delays[min(max(attempts - 1, 0), len(delays) - 1)]) if delays else 60.0
+        if count_attempt and attempts >= _PENDING_MAX_ATTEMPTS:
+            job["needs_refresh"] = True
+            job["next_ts"] = 0.0
+        else:
+            job.pop("needs_refresh", None)
+            job["next_ts"] = now + max(0.1, wait)
+    with _lock:
+        if key in _pending:
+            # 已经有新的播放事件刷新了同一条待办，不用旧状态覆盖
+            return
+        _pending[key] = job
+    _persist_pending()
+    _pending_wake.set()
+    _log({"t": time.strftime("%H:%M:%S"),
+          "event": ("pending-needs-refresh" if job.get("needs_refresh") else "pending-retry"),
+          "key": key, "attempts": attempts, "err": job["last_err"], "wait": round(wait, 1)})
+
+
+def _run_pending_job(job):
+    """按登记时的类型续跑一条暂存任务（保存队列恢复后调用），返回处理状态字符串。"""
+    if not isinstance(job, dict):
+        return "failed"
     kind = job.get("kind")
     if kind == "video":
-        _handle_video(job.get("url") or "", job.get("fid") or "", job.get("headers"), _from_pending=True)
-        return
+        return _handle_video(job.get("url") or "", job.get("fid") or "", job.get("headers"),
+                             _from_pending=True, _pending_ts=job.get("ts"))
     if kind == "h264":
         aid = str(job.get("aweme_id") or "")
         with _lock:
             aweme = _catalog.get(aid)
-        if not aweme:
+            if isinstance(aweme, dict):
+                aweme = copy.deepcopy(aweme)
+            else:
+                snap = job.get("aweme")
+                aweme = copy.deepcopy(snap) if isinstance(snap, dict) else None
+        if not isinstance(aweme, dict) or not aweme:
             _log({"t": time.strftime("%H:%M:%S"), "event": "pending-missing", "aweme_id": aid})
-            return
-        _download_h264(dict(aweme), float(job.get("dur_ms") or 0),
-                       str(job.get("fid") or ("h264:" + aid)),
-                       str(job.get("why") or "direct"),
-                       job.get("live_url") or None)
+            return "missing"
+        aweme["aweme_id"] = str(aweme.get("aweme_id") or aid)
+        if not (job.get("live_url") or aweme.get("h264")):
+            _log({"t": time.strftime("%H:%M:%S"), "event": "pending-missing", "aweme_id": aid})
+            return "missing"
+        return _download_h264(aweme, float(job.get("dur_ms") or 0),
+                              str(job.get("fid") or ("h264:" + aid)),
+                              str(job.get("why") or "direct"),
+                              job.get("live_url") or None,
+                              _pending_ts=job.get("ts"))
+    return "failed"
 
 
 def _pending_worker_main():
     while True:
         try:
-            if _PENDING_WORKER_ENABLED and not _queue_is_paused():
-                with _lock:
-                    has_pending = bool(_pending)
-                if has_pending:
-                    job, key = _pop_pending_job()
-                    if job:
-                        try:
-                            _run_pending_job(job)
-                        except Exception as e:
-                            _log({"t": time.strftime("%H:%M:%S"), "event": "pending-error",
-                                  "key": key, "err": repr(e)[:200]})
-                        time.sleep(0.3)
-                        continue
+            if (_PENDING_WORKER_ENABLED and _DOUYIN_CAPTURE_ENABLED
+                    and not _queue_is_paused()):
+                job, key = _pop_pending_job(ready_only=True)
+                if job:
+                    try:
+                        res = _run_pending_job(job)
+                    except Exception as e:
+                        res = "failed"
+                        _log({"t": time.strftime("%H:%M:%S"), "event": "pending-error",
+                              "key": key, "err": repr(e)[:200]})
+                    if res == "deferred":
+                        pass
+                    elif res in ("saved", True, None):
+                        _finish_pending_job(key)
+                    elif res == "busy":
+                        _requeue_pending_failure(key, job, "busy", delay=5.0, count_attempt=False)
+                    elif res == "declined":
+                        _requeue_pending_failure(key, job, "declined", permanent=True)
+                    elif res == "no_space":
+                        _requeue_pending_failure(key, job, "no_space", delay=_PENDING_DISK_RETRY_DELAY)
+                    elif res == "missing":
+                        _requeue_pending_failure(key, job, "missing", permanent=True)
+                    else:
+                        _requeue_pending_failure(key, job, str(res or "failed"))
+                    time.sleep(0.3)
+                    continue
         except Exception:
             pass
         _pending_wake.wait(0.35)
@@ -401,6 +557,7 @@ def _ingest_aweme(a):
     with _lock:
         _catalog[aweme_id] = info
         _register_tokens(urls, aweme_id)
+    _refresh_pending_h264(info)
 
 
 def _ingest_feed_body(body):
@@ -633,7 +790,7 @@ class _DiskSpaceStop(Exception):
     """磁盘空间不足；换候选地址也无法解决，直接停止重试。"""
 
 
-def _download_h264(aweme, dur_ms, fid, why, live_url=None):
+def _download_h264(aweme, dur_ms, fid, why, live_url=None, _pending_ts=None):
     aweme_id = aweme["aweme_id"]
     skip_file = None
     stale_cache = False
@@ -646,22 +803,22 @@ def _download_h264(aweme, dur_ms, fid, why, live_url=None):
                 _saved.pop(aweme_id, None)
                 stale_cache = True
         if skip_file is None and aweme_id in _workers:
-            return
+            return "busy"
     if stale_cache:
         _persist_saved()
     if skip_file is not None:
         _log({"t": time.strftime("%H:%M:%S"), "event": "skip-saved", "aweme_id": aweme_id, "file": skip_file})
-        return
+        _finish_pending_job("h264:" + aweme_id)
+        return "saved"
     # 全局保存队列暂停：新匹配到的客户端视频绝不启动下载，登记后待恢复再保存
     if _queue_is_paused():
         _defer_job("h264:" + aweme_id,
-                   {"kind": "h264", "aweme_id": aweme_id, "dur_ms": dur_ms,
-                    "fid": fid, "why": why, "live_url": live_url or ""},
+                   _make_h264_pending_job(aweme, dur_ms, fid, why, live_url, _pending_ts),
                    "deferred-h264", aweme_id=aweme_id, fid=fid)
-        return
+        return "deferred"
     with _lock:
         if aweme_id in _workers:
-            return
+            return "busy"
         _workers[aweme_id] = True
 
     desc = _sanitize(aweme.get("desc") or "")
@@ -679,16 +836,16 @@ def _download_h264(aweme, dur_ms, fid, why, live_url=None):
     ok = False
     deferred = False
     confirm_checked = False
+    status = "failed"
     try:
         for u in urls[:5]:
             # 换候选地址前再检查一次暂停：暂停期间不能因为前一个地址失败而悄悄开始新下载
             if _queue_is_paused():
                 deferred = True
                 _defer_job("h264:" + aweme_id,
-                           {"kind": "h264", "aweme_id": aweme_id, "dur_ms": dur_ms,
-                            "fid": fid, "why": why, "live_url": live_url or ""},
+                           _make_h264_pending_job(aweme, dur_ms, fid, why, live_url, _pending_ts),
                            "deferred-h264", aweme_id=aweme_id, fid=fid)
-                return
+                return "deferred"
             try:
                 t0 = time.time()
                 total = 0
@@ -749,17 +906,22 @@ def _download_h264(aweme, dur_ms, fid, why, live_url=None):
                       "why": why, "dur_ms": dur_ms, "bytes": total, "secs": round(secs, 1),
                       "file": final_dest, "fid": fid})
                 ok = True
-                return
+                status = "saved"
+                _finish_pending_job("h264:" + aweme_id)
+                return "saved"
             except _DownloadDeclined as e:
                 last_err = str(e)
                 skipped_large = last_err
+                status = "declined"
                 break
             except _DiskSpaceStop as e:
                 last_err = str(e)
+                status = "no_space"
                 break
             except Exception as e:
                 if getattr(e, "errno", None) == 28:  # ENOSPC
                     last_err = "磁盘空间不足：写入失败（磁盘已满）"
+                    status = "no_space"
                     break
                 last_err = repr(e)[:200]
                 continue
@@ -782,6 +944,7 @@ def _download_h264(aweme, dur_ms, fid, why, live_url=None):
             else:
                 _log({"t": time.strftime("%H:%M:%S"), "event": "failed", "aweme_id": aweme_id,
                       "err": last_err, "fid": fid})
+    return status
 
 
 # Made by Glum Ghost (666906) · GitHub: https://github.com/666906 · Follow for updates
@@ -791,13 +954,17 @@ def _forget_seen(fid):
         _seen_aid.pop(fid, None)
 
 
-def _handle_video(url, fid, req_headers, _from_pending=False):
+def _handle_video(url, fid, req_headers, _from_pending=False, _pending_ts=None):
     try:
-        if not _from_pending and _queue_is_paused():
-            _defer_job("video:" + fid,
-                       {"kind": "video", "url": url, "fid": fid, "headers": req_headers or {}},
-                       "deferred-video", fid=fid)
-            return
+        if _queue_is_paused():
+            job = {"kind": "video", "url": url, "fid": fid, "headers": req_headers or {}}
+            if _pending_ts is not None:
+                try:
+                    job["ts"] = float(_pending_ts)
+                except Exception:
+                    pass
+            _defer_job("video:" + fid, job, "deferred-video", fid=fid)
+            return "deferred"
         _log({"t": time.strftime("%H:%M:%S"), "event": "video-seen", "fid": fid, "url": url[:160]})
         dur = None
         for _ in range(3):
@@ -808,7 +975,7 @@ def _handle_video(url, fid, req_headers, _from_pending=False):
         _log({"t": time.strftime("%H:%M:%S"), "event": "probe", "fid": fid, "dur_ms": dur})
         if not dur:
             _forget_seen(fid)
-            return
+            return "failed"
         aweme, why = _match_catalog(dur, 0, 0)
         if aweme is None:
             for _ in range(10):
@@ -819,15 +986,16 @@ def _handle_video(url, fid, req_headers, _from_pending=False):
         if aweme is None:
             _forget_seen(fid)
             _log({"t": time.strftime("%H:%M:%S"), "event": "unmatched", "fid": fid, "dur_ms": dur, "why": why})
-            return
+            return "failed"
         with _lock:
             _seen_aid[fid] = aweme["aweme_id"]
         _log({"t": time.strftime("%H:%M:%S"), "event": "matched", "fid": fid, "aweme_id": aweme["aweme_id"],
               "why": why, "title": (aweme.get("desc") or "")[:40]})
-        _download_h264(aweme, dur, fid, why)
+        return _download_h264(aweme, dur, fid, why, _pending_ts=_pending_ts)
     except Exception as e:
         _forget_seen(fid)
         _log({"t": time.strftime("%H:%M:%S"), "event": "worker-error", "err": repr(e)[:300]})
+        return "failed"
 
 
 # ---------- mitmproxy 钩子 ----------
@@ -898,10 +1066,10 @@ class Capture:
                                   "aweme_id": aid, "title": (aweme.get("desc") or "")[:30]})
                             if _queue_is_paused():
                                 _defer_job("h264:" + aid,
-                                           {"kind": "h264", "aweme_id": aid, "dur_ms": 0,
-                                            "fid": fkey, "why": "direct", "live_url": url},
+                                           _make_h264_pending_job(aweme, 0, fkey, "direct", url),
                                            "deferred-h264", aweme_id=aid, fid=fkey)
                             else:
+                                _finish_pending_job("h264:" + aid)
                                 threading.Thread(target=_download_h264,
                                                  args=(aweme, 0, fkey, "direct", url), daemon=True).start()
 
@@ -917,6 +1085,7 @@ class Capture:
                                        {"kind": "video", "url": url, "fid": vkey, "headers": {}},
                                        "deferred-video", fid=vkey)
                         else:
+                            _finish_pending_job("video:" + vkey)
                             threading.Thread(target=_handle_video, args=(url, vkey, None), daemon=True).start()
         except Exception as e:
             _log({"t": time.strftime("%H:%M:%S"), "event": "addon-error", "err": repr(e)[:300]})
