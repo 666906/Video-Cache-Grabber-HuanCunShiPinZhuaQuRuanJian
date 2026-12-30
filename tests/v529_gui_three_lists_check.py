@@ -29,6 +29,8 @@ SRC = os.path.join(os.path.dirname(HERE), "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
+from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtGui import QPixmap  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 import app_core as core  # noqa: E402
@@ -81,8 +83,10 @@ assert titles == ["视频 (0)", "音频 (0)", "背景音乐 (0)", "图片 (0)"],
 # ---- 2. 后台解析三列表 ----
 fake_lists = {
     "ok": True, "platform": "抖音", "title": "三列表测试视频", "error": "",
+    "cover_url": "https://v.example/cover.jpg",
     "video": [{"url": "https://v.example/v.mp4", "kind": "video", "role": "video",
-               "extract_audio": False, "list_key": "video", "index": 0, "label": "视频 1"}],
+               "extract_audio": False, "list_key": "video", "index": 0, "label": "三列表测试视频",
+               "title": "三列表测试视频", "cover_url": "https://v.example/cover.jpg"}],
     "audio": [{"url": "https://v.example/v.mp4", "kind": "video", "role": "audio",
                "extract_audio": True, "list_key": "audio", "index": 0, "label": "视频原声（提取音频）"}],
     "bgm": [{"url": "https://v.example/bgm.mp3", "kind": "audio", "role": "bgm",
@@ -92,6 +96,16 @@ fake_lists = {
 }
 parse_calls = []
 _orig_preview = core.preview_link_media_lists
+_orig_fetch_cover = core.fetch_link_cover
+_cover_calls = []
+def fake_fetch_cover(url, cfg=None, **kw):
+    _cover_calls.append((url, dict(cfg or {}), dict(kw)))
+    cp = os.path.join(ROOT, "cover_preview.png")
+    pm = QPixmap(96, 48)
+    pm.fill(Qt.red)
+    pm.save(cp, "PNG")
+    return cp
+core.fetch_link_cover = fake_fetch_cover
 def fake_preview(url, cfg_arg=None):
     parse_calls.append((url, dict(cfg_arg or {})))
     return json.loads(json.dumps(fake_lists, ensure_ascii=False))
@@ -107,11 +121,23 @@ try:
     assert win.lbl_link_media_head["bgm"].text() == "背景音乐 (1)"
     assert win.lbl_link_media_head["image"].text() == "图片 (1)"
     assert [win.lst_link_media[k].item(0).text() for k in ("video", "audio", "bgm", "image")] == [
-        "视频 1", "视频原声（提取音频）", "背景音乐", "图片 1"]
+        "三列表测试视频", "视频原声（提取音频）", "背景音乐", "图片 1"]
     hint = win.lbl_link_lists_hint.text()
     assert "抖音" in hint and "三列表测试视频" in hint and "视频 1 / 音频 1 / 背景音乐 1 / 图片 1" in hint, hint
+    # v6.0.9：媒体列表为复选框模式，默认全部未勾选、不自动下载；未勾选时「下载所选」禁用，
+    # 「全选」按钮只负责勾选整列（此时文案为“全选”），不会自动入队
+    assert win._link_queue == [] and win._link_active is None
+    assert win.lst_link_media["video"].selectionMode() == ui.QAbstractItemView.NoSelection
     for lk in ("video", "audio", "bgm", "image"):
-        assert win.btn_link_media_all[lk].isEnabled() and win.btn_link_media_sel[lk].isEnabled()
+        row0 = win.lst_link_media[lk].item(0)
+        assert row0.flags() & Qt.ItemIsUserCheckable
+        assert row0.checkState() == Qt.Unchecked
+        assert win.btn_link_media_all[lk].isEnabled() and not win.btn_link_media_sel[lk].isEnabled()
+        assert win.btn_link_media_all[lk].text() == "全选"
+    assert pump_until(lambda: win.lbl_link_cover.pixmap() is not None
+                      and not win.lbl_link_cover.pixmap().isNull(), timeout=3.0)
+    assert _cover_calls and _cover_calls[0][0] == "https://v.example/cover.jpg"
+    assert "视频封面（已缓存）" in win.lbl_link_cover_info.text()
 
     # ---- 3. 单独下载背景音乐（选中后点“下载所选”）----
     win._link_pump = lambda: None  # 入队阶段不启动真实下载
@@ -119,7 +145,10 @@ try:
     win._link_paused.clear()
     win._link_active = None
     auto.save_queue([])
-    win.lst_link_media["bgm"].item(0).setSelected(True)
+    win.lst_link_media["bgm"].item(0).setCheckState(Qt.Checked)
+    app.processEvents()
+    assert win.btn_link_media_sel["bgm"].isEnabled()
+    assert len(win._link_queue) == 0 and auto.load_queue() == [], "勾选复选框不应自动开始下载"
     win._download_link_list("bgm", False)
     assert len(win._link_queue) == 1, win._link_queue
     q0 = win._link_queue[0]
@@ -133,26 +162,41 @@ try:
     assert json.loads(t_bgm["media_sel"])["list_key"] == "bgm"
     persisted = auto.load_queue()
     assert len(persisted) == 1 and persisted[0]["media_item"]["list_key"] == "bgm"
-    # 重复点同一条目不会重复入队
-    win.lst_link_media["bgm"].clearSelection()
-    win.lst_link_media["bgm"].item(0).setSelected(True)
+    # 重复点同一条目不会重复入队（复选框仍为勾选状态）
     win._download_link_list("bgm", False)
     assert len(win._link_queue) == 1
     # 同一页面的音频原声可以另加入队，不被背景音乐条目阻塞
-    win.lst_link_media["audio"].item(0).setSelected(True)
+    win.lst_link_media["audio"].item(0).setCheckState(Qt.Checked)
+    app.processEvents()
     win._download_link_list("audio", False)
     assert len(win._link_queue) == 2, win._link_queue
     q1 = [x for x in win._link_queue if x["media_item"]["list_key"] == "audio"][0]
     assert q1["media_item"]["extract_audio"] is True
     persisted = auto.load_queue()
     assert len(persisted) == 2 and {x["media_item"]["list_key"] for x in persisted} == {"bgm", "audio"}
-    # “下载全部”：视频列整列一键入队
-    win._download_link_list("video", True)
+    # “全选”只勾选整列，绝不自动下载；仍需手动点“下载所选”
+    win._toggle_link_list_checks("video")
+    app.processEvents()
+    assert win.lst_link_media["video"].item(0).checkState() == Qt.Checked
+    assert win.btn_link_media_all["video"].text() == "取消全选"
+    assert win.btn_link_media_sel["video"].isEnabled()
+    assert len(win._link_queue) == 2, "全选按钮不能自动入队"
+    win._download_link_list("video", False)
     assert len(win._link_queue) == 3
     q2 = [x for x in win._link_queue if x["media_item"]["list_key"] == "video"][0]
     assert q2["media_item"]["kind"] == "video" and q2["media_item"]["url"] == "https://v.example/v.mp4"
-    # 图片列同样可单独入队，不混入视频/音频
-    win._download_link_list("image", True)
+    # 再点一次“取消全选”只清除勾选框，不动已入队任务
+    win._toggle_link_list_checks("video")
+    app.processEvents()
+    assert win.lst_link_media["video"].item(0).checkState() == Qt.Unchecked
+    assert win.btn_link_media_all["video"].text() == "全选"
+    assert not win.btn_link_media_sel["video"].isEnabled()
+    assert len(win._link_queue) == 3
+    # 图片列同样先勾选再手动下载，不混入视频/音频
+    win._toggle_link_list_checks("image")
+    app.processEvents()
+    assert len(win._link_queue) == 3, "全选图片也不能自动下载"
+    win._download_link_list("image", False)
     assert len(win._link_queue) == 4
     q_img = [x for x in win._link_queue if x["media_item"]["list_key"] == "image"][0]
     assert q_img["media_item"]["kind"] == "image" and q_img["media_item"]["url"] == "https://v.example/i1.jpg"
@@ -247,13 +291,14 @@ try:
     assert [win.lbl_link_media_head[k].text() for k in ("video", "audio", "bgm", "image")] == [
         "Video (1)", "Audio (1)", "Background music (1)", "Images (1)"]
     assert [win.lst_link_media[k].item(0).text() for k in ("video", "audio", "bgm", "image")] == [
-        "Video 1", "Original audio (extracted)", "Background music", "Image 1"]
+        "三列表测试视频", "Original audio (extracted)", "Background music", "Image 1"]
     ui.set_language("zh")
     win._rebuild_ui_for_language()
     app.processEvents()
     assert win.lbl_link_media_head["bgm"].text() == "背景音乐 (1)"
 finally:
     core.preview_link_media_lists = _orig_preview
+    core.fetch_link_cover = _orig_fetch_cover
     for t in ("timer_status", "timer_clip", "timer_auto"):
         try:
             getattr(win, t).stop()

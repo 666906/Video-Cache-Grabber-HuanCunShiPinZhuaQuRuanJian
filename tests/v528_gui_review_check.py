@@ -123,7 +123,7 @@ def items():
 
 def item_by_title(part):
     for it in items():
-        if part in it.text(5):
+        if part in it.text(6):
             return it
     return None
 
@@ -180,7 +180,7 @@ assert set(rs["task_ids"]) == {"t-same-1", "t-same-2"}, rs["task_ids"]
 assert rs["err"] == "" and "超时" not in (rs.get("detail") or ""), rs
 assert sum(1 for r in win._hub_all_rows if r.get("file") == f_same) == 1
 it_same = item_by_title("同文件任务一")
-assert it_same is not None and it_same.text(2) == "已保存"
+assert it_same is not None and it_same.text(3) == "已保存"
 select_only(it_same)
 assert win.btn_hub_remove.isEnabled(), "saved task with existing file should be removable"
 assert not win.btn_hub_retry.isEnabled()
@@ -192,7 +192,7 @@ assert ro["status"] == "saved" and ro["exists"] and ro["title"] == "已保存的
 assert ro["has_task"] and ro["has_record"] and ro["task_id"] == "t-fail-over", ro
 assert ro["err"] == "" and "403" not in (ro.get("detail") or ""), ro
 it_over = item_by_title("已保存的历史记录")
-assert it_over is not None and it_over.text(2) == "已保存"
+assert it_over is not None and it_over.text(3) == "已保存"
 select_only(it_over)
 assert win.btn_hub_remove.isEnabled() and not win.btn_hub_retry.isEnabled()
 win.remove_selected_hub_rows()

@@ -211,7 +211,7 @@ def test_four_lists_image_bucket_and_gallery_plan():
         "image_list": ["https://v.example/i.jpg"],
     }
     en = mpb.media_lists(mixed, lang="en")
-    assert en["video"][0]["label"] == "Video 1"
+    assert en["video"][0]["label"] == "mix"  # v6.0.9: 视频优先显示原标题
     assert en["audio"][0]["label"] == "Original audio (extracted)"
     assert en["bgm"][0]["label"] == "Background music"
     assert en["image"][0]["label"] == "Image 1"

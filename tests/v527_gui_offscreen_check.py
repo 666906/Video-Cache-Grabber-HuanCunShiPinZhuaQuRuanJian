@@ -127,7 +127,7 @@ def items():
 
 def item_by_title(part):
     for it in items():
-        if part in it.text(5):
+        if part in it.text(6):
             return it
     return None
 
@@ -177,16 +177,16 @@ assert win.page_downloads.isAncestorOf(win.txt_browser_log)
 win.cmb_hub_method.setCurrentIndex(win.cmb_hub_method.findData(dc.METHOD_LINK)); app.processEvents()
 assert win.tree_hub.topLevelItemCount() == 4, win.tree_hub.topLevelItemCount()
 win.cmb_hub_status.setCurrentIndex(win.cmb_hub_status.findData("saved")); app.processEvents()
-assert win.tree_hub.topLevelItemCount() == 1 and "【官方 MV】" in items()[0].text(5)
+assert win.tree_hub.topLevelItemCount() == 1 and "【官方 MV】" in items()[0].text(6)
 reset_filters()
 win.cmb_hub_site.setCurrentIndex(win.cmb_hub_site.findData("微博")); app.processEvents()
-assert {it.text(5) for it in items()} == {"深度视频", "待移除历史"}, [it.text(5) for it in items()]
+assert {it.text(6) for it in items()} == {"深度视频", "待移除历史"}, [it.text(6) for it in items()]
 reset_filters()
 win.cmb_hub_days.setCurrentIndex(win.cmb_hub_days.findData(1)); app.processEvents()
 assert win.tree_hub.topLevelItemCount() == 11, win.tree_hub.topLevelItemCount()  # 10 天前的历史被过滤
 reset_filters()
 win.edt_hub_query.setText("极寒"); app.processEvents()
-assert win.tree_hub.topLevelItemCount() == 1 and "极寒" in items()[0].text(5)
+assert win.tree_hub.topLevelItemCount() == 1 and "极寒" in items()[0].text(6)
 reset_filters()
 win.cmb_hub_status.setCurrentIndex(win.cmb_hub_status.findData("failed")); app.processEvents()
 assert win.tree_hub.topLevelItemCount() == 3
@@ -196,7 +196,7 @@ assert win.tree_hub.topLevelItemCount() == 12
 # ---- 3. 单选/多选预览与按钮联动 ----
 it_client = item_by_title("德爷挑战极寒荒野")
 assert it_client is not None
-assert it_client.text(1) == "客户端自动保存"
+assert it_client.text(2) == "客户端自动保存"
 select_only(it_client)
 detail_txt = win.txt_hub_detail.toPlainText()
 assert "德爷挑战极寒荒野" in detail_txt
@@ -207,7 +207,7 @@ assert not win.btn_hub_remove.isEnabled() and not win.btn_hub_retry.isEnabled()
 assert win.txt_hub_detail.geometry().top() > win.lbl_hub_thumb.geometry().bottom(), "preview detail must sit below thumbnail"
 
 it_link_fail = item_by_title("失败链接视频")
-assert it_link_fail is not None and it_link_fail.text(1) == "链接下载" and it_link_fail.text(2) == "失败"
+assert it_link_fail is not None and it_link_fail.text(2) == "链接下载" and it_link_fail.text(3) == "失败"
 select_only(it_link_fail)
 detail_txt2 = win.txt_hub_detail.toPlainText()
 assert "说明" in detail_txt2 and "403" in detail_txt2

@@ -548,11 +548,22 @@ def media_lists(parsed, lang="zh"):
     imgs = _norm_image_list(parsed.get("image_list"))
     role = infer_audio_role(parsed.get("platform", ""), parsed.get("audio_role"),
                             bool(vids or imgs))
-    video_items = [
-        {"url": u, "kind": "video", "role": "video", "list_key": "video", "index": i,
-         "label": ("Video %d" if en else "视频 %d") % (i + 1)}
-        for i, u in enumerate(vids)
-    ]
+    # 视频条目优先展示平台返回的视频原标题（空白折叠为单空格）；无标题时才回退为
+    # “视频 N / Video N”。同一条链接返回多条视频流时，第 2 条起在标题后加序号
+    # 区分，避免列表里出现多条同名条目；同时保留 title 字段供界面切换语言时重建。
+    _vtitle = _first_str(parsed.get("title")) or _first_str(parsed.get("desc"))
+    _vtitle = re.sub(r"\s+", " ", _vtitle).strip()
+    video_items = []
+    for i, u in enumerate(vids):
+        if _vtitle:
+            label = _vtitle if i == 0 else "%s (%d)" % (_vtitle, i + 1)
+        else:
+            label = ("Video %d" if en else "视频 %d") % (i + 1)
+        video_items.append({
+            "url": u, "kind": "video", "role": "video", "list_key": "video", "index": i,
+            "title": _vtitle, "label": label,
+            "cover_url": str(parsed.get("cover_url") or "").strip(),
+        })
     audio_items = []
     bgm_items = []
     if audio:

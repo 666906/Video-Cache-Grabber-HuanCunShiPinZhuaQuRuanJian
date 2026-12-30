@@ -435,6 +435,7 @@ def _new_row(key, primary_kind, **kw):
         "file": "",
         "url": "",
         "page_url": "",
+        "cover_url": "",
         "ts": 0.0,
         "updated": 0.0,
         "started": 0.0,
@@ -460,6 +461,24 @@ def _task_sort_ts(task, status, finished):
         return finished
     return (_safe_float(task.get("ts")) or _safe_float(task.get("started"))
             or finished or _safe_float(task.get("updated")))
+
+
+def _cover_url_from(obj):
+    """从任务/历史或其 media_sel JSON 中取封面地址（用于记录详情预览缓存封面）。"""
+    if not isinstance(obj, dict):
+        return ""
+    cu = str(obj.get("cover_url") or "").strip()
+    if cu:
+        return cu[:1024]
+    raw = str(obj.get("media_sel") or "").strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return str(data.get("cover_url") or "").strip()[:1024]
+        except Exception:
+            pass
+    return ""
 
 
 def _row_from_task(task, client_files, browser_files, aweme_files):
@@ -520,6 +539,7 @@ def _row_from_task(task, client_files, browser_files, aweme_files):
         file=fp,
         url=url,
         page_url=page_url,
+        cover_url=_cover_url_from(task),
         ts=ts,
         updated=_safe_float(task.get("updated")),
         started=_safe_float(task.get("started")),
@@ -587,6 +607,7 @@ def _row_from_record(rec, hkey, client_files, browser_files, aweme_files):
         file=fp,
         url=url,
         page_url=page_url,
+        cover_url=_cover_url_from(rec),
         ts=ts,
         updated=ts,
         err=str(rec.get("err") or ""),
@@ -868,7 +889,7 @@ def _merge_bucket(cands):
             out["method"] = best.get("method") or out.get("method")
     # 补全缺失元数据（不改主行的状态/进度/错误信息）
     for c in [primary] + [x for x in cands if x is not primary]:
-        for k in ("url", "page_url", "source", "kind_task"):
+        for k in ("url", "page_url", "source", "kind_task", "cover_url"):
             if not out.get(k) and c.get(k):
                 out[k] = c.get(k)
         if not out.get("file") and c.get("file"):

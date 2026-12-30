@@ -53,7 +53,7 @@ TASK_STATUSES = ("waiting", "queued", "paused", "downloading", "recording",
                  "saved", "failed", "skipped", "cancelled")
 TERMINAL_STATUSES = ("saved", "failed", "skipped", "cancelled")
 ACTIVE_STATUSES = ("downloading", "recording")
-CMD_ACTIONS = ("start", "cancel", "retry", "pause_task", "resume_task", "remove")
+CMD_ACTIONS = ("start", "cancel", "retry", "pause_task", "resume_task", "remove", "clear_all")
 
 # 普通更新允许的状态迁移；终态 -> 非终态只能通过显式 retry/restart=True 触发。
 _TRANSITIONS = {
@@ -73,7 +73,7 @@ _ALLOWED_FIELDS = {
     "bytes", "total", "speed", "file", "err", "why", "ts", "updated", "started",
     "finished", "live", "attempt", "parent", "via", "ext", "media_type", "key_clues",
     "cached_m3u8", "detail", "duration", "target", "headers_hint", "run_id",
-    "media_sel", "ssrf_strict",
+    "media_sel", "ssrf_strict", "cover_url",
 }
 _INT_FIELDS = ("bytes", "total", "attempt", "duration")
 _FLOAT_FIELDS = ("progress", "speed")
@@ -82,6 +82,7 @@ _STR_LIMITS = {
     "site": 64, "title": 240, "status": 24, "file": 1024, "err": 600, "why": 600,
     "via": 60, "ext": 16, "media_type": 24, "detail": 1200, "target": 40,
     "parent": 160, "cached_m3u8": 1024, "run_id": 80, "media_sel": 8000,
+    "cover_url": 1024,
 }
 _TRUE_TEXTS = ("1", "true", "yes", "on", "是", "开启")
 
@@ -603,6 +604,7 @@ def update_task(task_id, **fields):
         return False
     restart = bool(fields.pop("restart", False) or fields.pop("new_run", False))
     takeover = bool(fields.pop("takeover", False))
+    allow_resurrect = bool(fields.pop("allow_resurrect", True))
     bump_run = bool(fields.pop("bump_run", False))
     expected_run_id = fields.pop("expected_run_id", None)
     clean = clean_task_fields(fields)
@@ -631,6 +633,12 @@ def update_task(task_id, **fields):
                 clean["ssrf_strict"] = True
 
         if cur is None:
+            if not allow_resurrect:
+                # 迟到事件/旧回调/旧控制命令不允许把已移除、已清空（持久 tombstone 仍在）的任务复活成幽灵行；
+                # 新捕获/新入队使用全新 task_id（无 tombstone）仍可正常创建；restart/takeover 也不能绕过。
+                tomb = conn.execute("SELECT 1 FROM task_tombstones WHERE id=?", (tid,)).fetchone()
+                if tomb is not None:
+                    return (False, "tombstoned")
             final_status = (new_status or "queued") if (new_status or "queued") in TASK_STATUSES else "queued"
             out = dict(clean)
             out["id"] = tid
@@ -858,7 +866,11 @@ def send_command(action, task_id="", **kw):
     """向 browser_worker 写控制命令；返回命令对象，写失败返回 None。"""
     act = str(action or "").strip().lower()
     tid = str(task_id or "").strip()[:160]
-    if act not in CMD_ACTIONS or not tid:
+    if act not in CMD_ACTIONS:
+        return None
+    if act == "clear_all":
+        tid = tid or "*"
+    if not tid:
         return None
     cmd = {"id": new_task_id("c"), "action": act, "task_id": tid, "ts": _now()}
     for k in ("url", "title", "attempt"):

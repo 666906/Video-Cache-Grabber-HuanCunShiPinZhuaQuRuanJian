@@ -330,15 +330,30 @@ def test_cancel_active_auto_task_does_not_prebump_run_id_before_worker():
     cmds = [c for c in ts.read_commands(0)[1] if c.get("task_id") == tid]
     assert cmds and cmds[-1]["action"] == "cancel"
 
-    # worker 用旧 run_id 设置取消标记后再 bump_run
+    # worker 用旧 run_id 设置取消标记，并等待真实线程退出事件后落终态
     with bw._CTL_LOCK:
         bw._JOB_SPECS[tid] = dict(job)
         bw._TASK_ID_BY_JOBKEY[tid] = tid
         bw._RUN_ID_BY_JOBKEY[tid] = rid
-    bw._handle_control_command(cmds[-1], {}, {})
-    assert bw._JOB_CANCEL_RID.get(tid) == rid
-    cur2 = ts.get_task(tid)
-    assert cur2["status"] == "cancelled" and cur2["run_id"] != rid
+        bw._ACTIVE_NORMAL["key"] = tid
+        bw._ACTIVE_NORMAL["task_id"] = tid
+    old_obj = bw._CURRENT_JOB
+    bw._CURRENT_JOB = types.SimpleNamespace(key=tid, task_id=tid, run_id=rid)
+    try:
+        bw._handle_control_command(cmds[-1], {}, {})
+        assert bw._JOB_CANCEL_RID.get(tid) == rid
+        cur2 = ts.get_task(tid)
+        assert cur2["status"] == "downloading" and cur2["run_id"] == rid
+        assert "正在取消" in (cur2.get("detail") or "")
+        bw._task_sync_from_event("browser-cancelled", {
+            "key": tid, "task_id": tid, "run_id": rid, "why": "已取消下载"})
+        cur3 = ts.get_task(tid)
+        assert cur3["status"] == "cancelled" and cur3["run_id"] == rid
+    finally:
+        bw._CURRENT_JOB = old_obj
+        with bw._CTL_LOCK:
+            bw._ACTIVE_NORMAL["key"] = ""
+            bw._ACTIVE_NORMAL["task_id"] = ""
 
 
 def test_cancel_queued_auto_task_targets_old_run_if_worker_just_started_it():
@@ -410,8 +425,8 @@ def test_remove_button_tooltip_explains_active_and_local_only_rows():
     win = _make_win()
     win.btn_hub_remove = _Btn()
     dh.MainWindow._hub_sync_remove_button(win, [_row_for({"status": "queued"})])
-    assert win.btn_hub_remove.enabled is False
-    assert "先取消" in win.btn_hub_remove.tooltip
+    assert win.btn_hub_remove.enabled is True
+    assert "停止并取消" in win.btn_hub_remove.tooltip
     dh.MainWindow._hub_sync_remove_button(win, [_row_for({"status": "failed"})])
     assert win.btn_hub_remove.enabled is True
     assert "不删除视频文件" in win.btn_hub_remove.tooltip

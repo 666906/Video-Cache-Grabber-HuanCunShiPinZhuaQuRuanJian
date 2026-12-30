@@ -1,5 +1,65 @@
 # Changelog
 
+## v6.0.11 正式版（统一状态显示风格：去掉状态里的勾叉/沙漏/暂停符号，下载记录/媒体列表/链接队列/下载状态栏共用同一套语义色，2026-12-30）
+
+> 本轮只统一“状态显示”的视觉语言，不改变任何任务状态含义、按钮位置和队列逻辑。此前下载记录行反馈会把 `✔ 已暂挂`、`✖ 暂挂失败` 写进状态列，链接队列又用 `▶/⏳/⏸` 前缀，链接下载状态栏还混用 `✔/✖` 和不同的红/橙色号，造成同一页状态东一块西一块。现在所有状态一律纯文字，颜色统一按下表：进行中/下载中 `#2563eb`，等待/排队/已暂挂 `#d97706`，已保存/完成 `#00a870`，失败 `#dc2626`，已取消/已跳过/未开始 `#6b7280`。
+
+- **下载记录状态列与操作反馈条**：`_hub_row_view` 将行反馈文案（如 `✔ 已暂挂`、`✖ 暂挂失败`）在显示前经 `_strip_status_decor` 去掉开头的勾、叉、沙漏、暂停、播放等装饰符号；`_hub_set_action_banner` 同样清洗文案并改用统一语义色（原 pending 的 `#b45309` 与行状态 `#d97706` 不一致，现统一 `#d97706`）。状态列所有行不再对成功/失败额外加粗，字体粗细保持一致。
+- **链接媒体列表**：`_LinkMediaDelegate` 绘制状态/进度列时不再缩小字号，状态文字与列表主字体一致；状态色改由统一的 `_STATUS_COLORS` 提供（排队中从 `#b45309` 统一为 `#d97706`），列头与体例不变。
+- **链接队列与下载状态栏**：`lst_link_queue` 行文案去掉 `▶/⏳/⏸` 前缀，改为 `正在下载：…`、`等待 N：…`、`已暂挂：…`，并按状态给行文字上统一语义色；链接下载状态标签改用 `正在解析链接… / 正在下载… / 下载完成 / 已暂挂 / 已取消 / 下载失败` 纯文字，颜色统一为 `#2563eb / #00a870 / #d97706 / #6b7280 / #dc2626`；下载日志同步去掉 `✔/✖` 前缀。
+- **保持不动**：`暂停保存队列 / 继续保存队列` 按钮位置与文字未改；列表勾选框（选择下载条目用）保留；任务操作逻辑、队列、暂挂、移除、清空、防复活机制均未改。
+- **测试与验证**：新增 `tests/test_v6011_status_style_unified.py` 5 项回归（装饰符号清洗、下载记录行反馈与反馈条、各列表共用语义色、链接队列纯文字与颜色、链接下载状态栏无勾叉）；更新 1 条旧的源码色号断言以匹配统一调色板。Linux 全量 **1523 passed, 12 skipped, 342 subtests passed**（0 failed），11 套离屏 GUI 检查全部通过；Windows 实机全量 **1529 passed, 6 skipped, 342 subtests passed**（0 failed），11 套离屏 GUI 检查全部通过；`compileall`/`pyflakes src tests`/`git diff --check` 零告警；便携主程序以 **v6.0.11** 重新构建并实测通过。
+
+## v6.0.10 正式版（下载列表状态/移除/清空/暂挂真修复：启动即显示勾选框、媒体列表未开始+状态进度列、移除/清空真停止且不留幽灵，2026-12-30）
+
+> 参考 Qt 复选框绘制机制与开源下载器（AriaNg / qBittorrent / Motrix 等）的列表「标题 + 状态 + 进度」列与活动任务先停止再删除设计，修掉列表状态与队列清理中“看起来做了、实际没生效”的问题：启动后首次进入下载记录即可看到勾选框；媒体列表解析后直接显示「未开始」，下载后显示真实状态与进度；活动/排队/暂挂任务可移除，清空记录会先停掉并移除所有活动任务；worker 暂挂真正冻结子进程；tombstone 与清空时间水位阻止旧任务、旧命令、旧 job 行复活成幽灵。既有「暂停保存队列 / 继续保存队列」按钮位置与功能不变。
+
+- **启动勾选框修复**：`QTreeWidgetItem` 默认 flags 虽带 `ItemIsUserCheckable`，但 `CheckStateRole` 为空时 Qt 不绘制复选框；旧逻辑只在 `checkState()!=Unchecked` 时写状态，未勾选的新行永远不写角色。`_apply_hub_item_view` 现在检测 role 为空或状态不一致都显式写入 `Checked/Unchecked`，启动和刷新后每行都有方框。
+- **媒体列表状态/进度列**：新增 `_LinkMediaDelegate`，在保留勾选框+原标题+封面的同时，右侧绘制「状态/进度」列；解析完成尚未入队显示「未开始」，手动点「下载所选」后按真实运行时依次显示「排队中 / 下载中+百分比 / 已暂挂 / 已完成 / 失败 / 已取消 / 已跳过」；`_link_media_status_snapshot` 综合 `_link_active/_link_queue/_link_paused` 与任务库，`_refresh_link_media_statuses` 就地刷新数据角色不改勾选和封面；`dl_progress/dl_done` 尊重移除/暂挂标记，不再把已暂停或已移除任务写回下载中。
+- **移除/清空真停止不留幽灵**：活动/排队/暂挂任务也允许移除；新增 `_remove_link_tasks/_hard_remove_task_ids`，移除时取消事件、终止进程树、解除剪贴板抑制、逐项删除持久化队列项（清空时写空队列）、通知 worker remove、清重试 job 并写 tombstone，再删任务库和列表行；`clear_hub_records` 先发送 worker `clear_all`（含 `_clear_all_jobs_command` 清理 `_JOB_SPECS/_HELD_JOBS/_DEFERRED_JOBS/_COLLIDED_JOBS/_PAUSED_TASKS/_MAIN_QUEUE/_ACTIVE_PROCS` 等），再硬移除链接任务与任务库，最后清理 UI 勾选/反馈和下载历史。
+- **防复活/防旧命令**：`task_store.update_task` 的 `allow_resurrect=False` 不再被 `restart/takeover` 绕过，worker 所有任务更新统一经 `_update_task_existing` 禁止复活 tombstone 任务；`clear_all` 携带发出时间作为时间水位，延迟到 worker 下次启动才处理时只清理早于水位（任务 `ts` 或 job `ts`）的旧任务/旧队列项，绝不错杀清空后新建任务；水位持久化到 worker state，主循环回放 `browser_jobs.jsonl` 跳过旧行；`_task_sync_from_event` 对非入队事件要求任务已存在，迟到 progress/cancel/done 事件无法复活已移除/清空的任务。
+- **暂挂真冻结**：worker `_suspend_job_procs` 逐进程独立处理异常，挂起父进程与递归子进程并记录 `{pid: psutil.Process}` 防重复挂起叠加；`_register_proc` 在任务已暂停时立即冻结新派生 yt-dlp/ffmpeg；恢复逐个 resume 并兜底枚举进程树；`_clear_all_jobs_command` 取消、解挂、杀进程并释放活动进程表。
+- **测试与验证**：新增 `tests/test_v6010_list_state_fixes.py` 10 项回归（启动 CheckStateRole、状态转换与默认未开始、链接移除/清空持久化、清空记录停活动任务+防迟到复活、真实子进程暂挂冻结与恢复、worker clear_all、清空水位保留新任务、迟到/旧命令不复活）和 `tests/v6010_gui_list_state_check.py` 离屏 GUI 检查（真实界面启动复选框、媒体状态/进度列截图核对、清空活动任务与任务库/持久化队列清空）；更新 2 条旧断言（活动/排队行现在可移除）与版本断言。Linux 全量 **1518 passed, 12 skipped, 342 subtests passed**（0 failed），11 套离屏 GUI 检查全部通过；Windows 实机全量 **1524 passed, 6 skipped, 342 subtests passed**（0 failed），11 套离屏 GUI 检查全部通过；`compileall`/`pyflakes src tests`/`git diff --check` 零告警；便携主程序以 **v6.0.10** 重新构建并实测通过。
+
+## v6.0.9 正式版（链接列表默认不下载：勾选只做选择，全选只勾选，手动点「下载所选」才开始，2026-12-30）
+
+> 落实“默认不下载，只有勾选后手动点击下载才下载”：解析完成、勾选/取消勾选复选框、点击全选都不自动入队；原「下载全部」一键整列下载按钮改为「全选/取消全选」，只改复选框；所有下载只走手动「下载所选」且只下载已勾选条目。
+
+- **默认不下载、勾选不触发下载**：媒体列表解析后全部 `Unchecked`，不创建任务；`_on_link_media_check_changed` 仅更新 `_link_checked` 与按钮状态；新增 `_sync_link_list_check_buttons` 统一维护「下载所选」可用状态和全选按钮文案。
+- **「全选/取消全选」只勾选不下载**：原 `btn_link_media_all` 改为 `_toggle_link_list_checks`，只切换当前列所有复选框并在全选时把文案改为「取消全选」；空列表保持禁用；不会自动下载。
+- **取消未勾选绕过路径**：`_download_link_list` 不再按 `download_all` 整列直接入队，只取 `_selected_link_list_items` 中已勾选条目；未勾选提示先勾选；双击路径也要求条目已勾选；提示文案、帮助页、README/使用说明同步更新。
+- **测试与验证**：更新 `tests/v529_gui_three_lists_check.py` 断言默认队列为空、勾选不入队、全选不入队且按钮文案切换、取消全选不动队列、勾选后手动「下载所选」才入队；Linux 全量 **1508 passed, 12 skipped, 342 subtests passed**（0 failed），10 套离屏 GUI 检查全部通过；Windows 实机全量 **1514 passed, 6 skipped, 342 subtests passed**（0 failed），10 套离屏 GUI 检查全部通过；`compileall`/`pyflakes src tests`/`git diff --check` 零告警；便携主程序以 v6.0.9 重新构建并实测通过。
+
+## v6.0.8 正式版（全角度审计加固：封面/缩略图竞态修复 + 封面代理与缓存安全加固，2026-12-30）
+
+> 对 v6.0.7 做全角度 bug 审计并修复：下载记录预览封面/本地缩略图竞态、多选残留、失败提示残留、封面失败后自动刷新重复请求、链接页无封面点击被旧封面覆盖、封面代理静默直连、损坏缓存命中、队列置顶时间戳等；既有按钮位置与功能不变。
+
+- **下载记录预览竞态**：同一封面地址在途缓存线程被切换到共享该封面的另一条记录时保留 token，不再丢失结果卡死；同一本地视频缩略图生成中切换记录会重新启动新 token 的抽帧线程，不再卡住；多选时递增 `_hub_cover_token` 并清空封面状态，避免旧封面覆盖“已选择 N 条记录”；本地缩略图失败分支恢复失败文案；新增 `_hub_cover_failed_url` 记录同一行封面失败，自动刷新不重复请求封面，回退本地抽帧或失败占位；失败/成功/重置/重建/多选分支同步清理状态。
+- **链接页封面竞态**：`_on_link_media_item_clicked` 遇到无封面条目改走 `_reset_link_cover`，递增 token 并清空当前 URL/待处理状态，旧封面线程结果不会覆盖“该视频没有返回封面”。
+- **封面缓存安全/健壮性**：`fetch_link_cover` 的 `resolve_link_proxy` 返回错误或异常时直接返回空，不再静默回退直连；SSRF 校验异常失败关闭；`cached_link_cover_path` 校验图片魔数，损坏缓存会重新下载覆盖；别名缓存写失败清理临时文件；`preview_link_media_lists` 错误输出包含 `cover_url`。
+- **队列置顶**：worker `queued` 任务点“开始”的置顶副本刷新 `qjob["ts"] = now`，与普通 `start` 路径一致。
+- **测试与验证**：`tests/test_v607_video_title_list.py` 6 项回归，`tests/v607_gui_preview_check.py` 新增 6 项竞态 GUI 检查，`tests/test_v606_queue_overhaul.py` 增置顶时间戳断言；版本号同步 `6.0.8`。Linux 全量 pytest **1508 passed, 12 skipped, 342 subtests passed**（0 failed），10 套离屏 GUI 检查全部通过；Windows 实机全量 pytest **1514 passed, 6 skipped, 342 subtests passed**（0 failed），10 套离屏 GUI 检查全部通过；`compileall`/`pyflakes src tests`/`git diff --check` 零告警；便携主程序以 v6.0.8 重新构建并实测通过。
+
+## v6.0.7 正式版（链接列表勾选模式 + 视频原标题 + 封面预览缓存，2026-12-30）
+
+> 链接下载媒体列表改为逐行复选框勾选（默认全部不勾选、可隔一个点一个），视频条目优先显示平台原标题；视频封面优先缓存到本地，媒体列表与下载记录无需本地视频也能预览；既有下载队列与保存队列按钮位置、功能不变。
+
+- **复选框勾选模式**：四个媒体列表每行加独立复选框并默认 `Unchecked`；列表设为 `NoSelection` 禁用拖选，点方框勾选/取消（可隔一个点一个）；「下载所选」只在有勾选时启用，只下载勾选条目；「下载全部」仍一键整列；移除了双击直接下载连接，避免勾选或取消时误触发；`_link_checked` 保存勾选集，切换语言重建界面后自动恢复。
+- **视频原标题优先**：`media_parser_bridge.media_lists` 用解析结果的 `title`（空时回退 `desc`）生成视频条目 `label`/`title`，空白折叠为单空格；多条视频流第 2 条起追加 `(2)`、`(3)`；无标题才回退「视频 N / Video N」；`preview_link_media_lists` 公布 `title`/`cover_url`；`_link_item_media`、队列项、任务 `media_sel` 与标题持久化保留原名字。
+- **封面缓存与预览**：`core.fetch_link_cover` 后台下载并缓存平台封面到 `CAPTURE_ROOT/covers/`，同时写页面 URL 别名；8MB 上限、图片魔数校验（拒绝 HTML/文本/SVG）、SSRF 校验与重定向逐跳公网校验、跨源重定向剥离 Referer、缓存最多 300 个且清理 30 天前文件与残留临时文件；链接下载页新增 `lbl_link_cover` 直接显示已缓存或后台缓存的封面；下载记录详情优先显示缓存封面，封面缺失/失败才回退本地视频抽帧，排队/失败/取消/未下载任务也能看封面；`cover_url` 加入任务字段白名单、`_link_item_media`、`preview_link_media_lists` 与 `download_center` 行字段及合并补全。
+- **测试与验证**：新增 `tests/test_v607_video_title_list.py` 5 项回归与 `tests/v607_gui_preview_check.py` 离屏 GUI 检查；更新 `test_v530_review_fixes.py` 视频标签断言与 `tests/v529_gui_three_lists_check.py` 复选框/封面/真实点击断言；版本号同步 `6.0.7`。Linux 全量 pytest **1507 passed, 12 skipped, 342 subtests passed**（0 failed），10 套离屏 GUI 检查全部通过；Windows 实机全量 pytest **1513 passed, 6 skipped, 342 subtests passed**（0 failed），10 套离屏 GUI 检查全部通过；`compileall`/`pyflakes src tests`/`git diff --check` 零告警。
+
+## v6.0.6 正式版（下载列表与队列控制重构，2026-12-30）
+
+> 按开源下载器成熟的队列设计（持久化有序队列、active 集合、run_id 代次隔离、取消等待真实出口、tombstone 防重放）重构下载记录页与后台队列，解决“暂挂无反馈、排队/取消任务不能继续、重试没反应、取消/移除后幽灵下载、合并行只操作主任务”；保留既有保存队列按钮位置与功能。
+
+- **勾选列与合并行全任务操作**：下载记录树首列新增「勾选」列（8 列：勾选/时间/下载方式/状态/进度/站点/标题/大小），支持多行勾选、表头全选/取消全选当前可见行；勾选后操作按钮作用于所有勾选行，未勾选时回退选中行；`_selected_task_objs` / `_hub_selected_task_row_map` 展开合并行全部 `task_ids`，重试、开始/继续、暂挂、取消、移除覆盖同视频的失败/取消旧任务，已保存主任务不再屏蔽旧任务。
+- **暂挂真正生效且有反馈**：活动 worker 任务发送 `pause_task` 后由后台挂起子进程/协作暂停线程并写 `paused`，GUI 轮询确认后才显示“✔ 已暂挂”；排队/等待任务直接进入 `paused` 并保留定义；活动链接任务写入 `_pause_intent`、终止当前子进程，在 `dl_done` 中转入 `_link_paused` 并保留断点上下文，不再假取消；等待确认期间详情显示“暂停中…”。
+- **开始/继续/重试全状态支持与排队置顶**：开始所选支持 `waiting/queued/paused/failed/cancelled/skipped`；worker `paused` 走 `resume_task`（不从队尾重新排），`queued/waiting` 走 `start` 并插入主队列队首置顶（详情写明已置顶/等待当前任务/队列暂停）；链接 `queued/waiting/paused` 恢复同样支持置顶；重试按合并行内每个任务真实状态分别处理，纯历史行保留 URL 重试；worker 找不到任务定义时明确转 `failed` 并说明原因，不再假装排队成功。
+- **取消走真实出口，杜绝假取消与幽灵线程**：活动 worker 任务的 `cancel` 只设置取消事件、终止子进程、清理暂停并写“正在取消…”，不提前写 `cancelled`、不提前换 `run_id`，等待线程真正退出并发出 `browser-cancelled` 事件后再落终态；排队/等待/暂挂且无活动线程时立即落 `cancelled` 并换新 `run_id`；`_keys_for_task` 覆盖 `_JOB_SPECS`/`_HELD_JOBS`/`_DEFERRED_JOBS` 与活动键；GUI 取消按钮轮询到真实终态才显示“✔ 已取消”，超时仍在停止时明确提示“取消中…”而不是假报失败或成功。
+- **移除彻底清理后台任务**：新增 worker `remove` 命令，清理全部 job key、活动进程键、取消事件、暂停/延迟/暂挂/碰撞队列、重试 job 文件、直播活动/监控状态，并在删库前先由 GUI 发命令通知后台；后台同时写 tombstone 防重启回放，移除活动任务后不再继续下载（无幽灵任务）；已终态行移除仍保持原有行为。
+- **测试与验证**：新增 `tests/test_v606_queue_overhaul.py` 12 项回归（活动取消出口事件、排队取消、排队 start 置顶、remove 清理与 tombstone、勾选列 8 列与列偏移、合并行展开全部 task_ids 与完整可移除判断、移除先发 worker remove、start 处理四状态、活动暂挂不假落 paused、链接暂停意图与转 paused、链接恢复置顶、静态结构）；更新 v6.0.0 反馈/队列用例及离屏 GUI 列索引。Linux 全量 pytest **1502 passed, 12 skipped, 342 subtests passed**（0 failed），9 套离屏 GUI 检查全部通过，`compileall`/`pyflakes src tests`/`git diff --check` 零告警。Windows 实机全量 pytest **1508 passed, 6 skipped, 342 subtests passed**（0 failed），9 套离屏 GUI 检查全部通过；重新构建便携单文件主程序并实测窗口标题显示 **v6.0.6**、`--smoke` 与真实窗口启动/正常退出通过。
+
 ## v6.0.5 正式版（暂停补存边界修复，2026-12-25）
 
 > 复审核查 v6.0.4 后修复 3 个边界问题：磁盘不足重试被误耗普通失败额度、关闭抖音客户端自动保存时网页侧待办也被拦或提示不实、bvc2 视频待办缺少匹配后快照与重播残留；不改变既有按钮布局、操作方式与已确认设计。
@@ -27,7 +87,7 @@
 - **抖音客户端抓流插件暂停闸门**：`capture_addon.py` 读取同一 `queue_pause.json`；暂停时新的 H.264 直链与 bvc2 视频不探测、不起下载线程，登记到 `capture_pending.json`（最多 60 条，6 小时过期）；候选地址重试前重新检查暂停，避免前一个地址失败后偷偷开始下载；后台线程在恢复后按时间顺序补保存，暂停导致的延后不记失败也不丢去重标记。
 - **后台 worker 暂停竞态修复**：`resume_task` 在全局暂停时拒绝恢复运行中的暂挂线程（保持 `paused` 并提示先继续保存队列）；主循环仅在未暂停时消费控制命令、分类完成队列、碰撞队列和磁盘新任务；`_task_main_dispatch` 增加最终暂停闸门，暂停瞬间派发的任务原样放回 `_MAIN_QUEUE`；直播分类完成时若已暂停则交回主队列，开播监控轮询与后台录制线程启动前均检查暂停。
 - **GUI 继续操作不再假称等待**：全局暂停时 `resume_selected_tasks()` 直接提示先点「继续保存队列」，不再发送会把运行中暂挂任务直接续跑的 `resume_task`；`_hub_send_worker_action()` 增加防御性拒绝；暂停提示明确覆盖客户端自动保存、链接下载与重试任务；暂停期间「重试/开始所选」仍可入队等待，恢复后按序开始。
-- **测试与验证**：新增 `tests/test_v603_queue_pause_fixes.py` 13 项回归（客户端插件暂停/恢复/候选地址中途暂停/钩子不起线程/后台补跑、worker 主派发/直播分类/开播监控/暂挂继续拒绝、GUI 拒绝与提示）；版本断言同步 `6.0.3`。Windows 实机全量 pytest **1469 passed, 6 skipped, 342 subtests passed**（0 failed），9 套离屏 GUI 检查全部通过，`compileall`/`pyflakes src tests` 零错误；重新构建便携单文件主程序并实测窗口标题为 `v6.0.3`、`--smoke` 与真实窗口启动/正常退出通过。
+- **测试与验证**：新增 `tests/test_v603_queue_pause_fixes.py` 12 项回归（客户端插件暂停/恢复/候选地址中途暂停/钩子不起线程/后台补跑、worker 主派发/直播分类/开播监控/暂挂继续拒绝、GUI 拒绝与提示）；版本断言同步 `6.0.3`。Windows 实机全量 pytest **1469 passed, 6 skipped, 342 subtests passed**（0 failed），9 套离屏 GUI 检查全部通过，`compileall`/`pyflakes src tests` 零错误；重新构建便携单文件主程序并实测窗口标题为 `v6.0.3`、`--smoke` 与真实窗口启动/正常退出通过。
 
 ## v6.0.2 正式版（下载记录与保存队列体验补强，2026-12-25）
 
@@ -135,7 +195,7 @@
 - **API/MCP/异步任务安全（F-03/F-04/F-07/M1/M2/H3/R6/R9）**：无令牌回环 HTTP API 默认关闭写接口（只读），写操作必须 `--token`；所有 POST 强制 `Content-Type: application/json`，并校验 Host（含监听 0.0.0.0 时本机实际网卡 IP/主机名的合法放行）、Origin、Referer、Sec-Fetch-Site；`/v1/download`、`/v1/formats`、schedules/queue 与 MCP 全部复用严格 SSRF 校验（DNS 失败默认拒绝，调度/队列执行前复验）；API/MCP 写入的 schedules/queue 持久化 `ssrf_strict=True`，请求体不能关闭，GUI 用户手工添加的本地/内网流媒体计划继续按原设计允许；异步任务所有状态迁移在 `_TASKS_LOCK` 内完成，`cancel_task` 持锁比较并设置取消、`_run_task` 终态检查加锁，消除取消/完成竞态；任务 URL、消息、错误、本地路径（含 Windows/UNC/query）默认脱敏，仅显式 `reveal=1`/`reveal:true` 且通过 `_allow_reveal` 返回原文；下载并发槽位异常清理、已完成任务裁剪有界；MCP 后台任务复用 `DOWNLOAD_SLOTS` 并默认脱敏。
 - **网关与直播清单（M3/M4/F-05）**：NMRE 主清单 302 的最终 URL 与 Set-Cookie 票据正确传入变体请求并按 origin 携带 Cookie，探测缓存完整保存变体正文/最终 URL/Cookie，下载阶段登记虚拟主清单与虚拟变体清单，不再重复请求一次性主/变体地址；安全网关原样透传上游非 2xx 状态码、正文和所有端到端响应头（含 `WWW-Authenticate`/自定义头），仅过滤 hop-by-hop、Server/Date 与 Set-Cookie，不再把 403/404/500 改写成 200 假清单；gzip 清单解压后再嗅探；HLS 纯 ADTS/ID3-AAC 无 ffmpeg 时输出 `.aac`、有 ffmpeg 时封装 `.m4a`，且 `_unique_dest` 绝不覆盖已有成品。
 - **代理、TLS 转发、桥与子进程（R1–R5/R8/F-06/F-08/F-09/L1）**：`https://` 上游与带凭据/SOCKS 上游统一走本地桥；`http://user@host` 保留空密码冒号，`StrictProxyHandler` 以 `user is not None or password is not None` 判定认证；本地桥 LRU 上限 8、引用计数淘汰延迟关闭、活跃连接保护与配置切换空闲回收；`ProxyRouter._relay` 重写非阻塞 TLS 转发（`SSLWantReadError`/`SSLWantWriteError` 重试、pending 排空、待写缓冲清空后才半关闭；TLS 方向不再直接 `shutdown(SHUT_WR)` 发裸 FIN，避免尾包截断），真实 TLS 上游 2MB 压测及半关闭测试通过；`ssrf_guard` 新增线程上下文 DNS pin 表、urllib3 连接 hook 与 `pinned` urllib HTTP(S) handler，校验通过后建连只连固定公网 IP，重定向逐跳复验；`child_env.clean_child_env` 统一剥离 HTTP(S)/ALL/NO_PROXY 与 `DY_UPSTREAM_PROXY`/`DY_PROXY_MODE`，HLS/DASH 修复、直播 remux ffmpeg 等辅助子进程全部改用；代理凭据错误信息/日志脱敏，DASH 修复与浏览器 URL 脱敏去除 userinfo；`FileLock` 用 realpath、单 deadline、非阻塞与移除 stale 锁；`is_safe_data_dir` 不删除未知顶层条目。
-- **测试与文档**：新增 `tests/test_v529_enhanced6_fixes.py` 13 项回归（真实 ffmpeg 多格式/静音/ID3/坏尾、卸载器 H1/H2、API 写门禁/脱敏/reveal/CSRF/Host/SSRF strict、MCP/任务脱敏、确定性取消竞态、302 Cookie 虚拟清单单次回源、网关 4xx/5xx 头透传、DNS pin、TLS 半关闭、child_env/桥回收）；同步更新 `tests/test_uninstaller.py`、`test_v50_features.py`、`test_v510_features.py`、`test_v520_integration.py`、`test_v532_review_fixes.py` 对新安全契约的显式断言；README、CHANGELOG、中英文使用说明与帮助页同步修订；Linux 全量 pytest **1357 passed, 12 skipped, 342 subtests passed**（0 failed），Windows 实机全量 **1367 passed, 2 skipped, 342 subtests passed**（0 failed），`pyflakes src tests` 零告警。
+- **测试与文档**：新增 `tests/test_v529_enhanced6_fixes.py` 12 项回归（真实 ffmpeg 多格式/静音/ID3/坏尾、卸载器 H1/H2、API 写门禁/脱敏/reveal/CSRF/Host/SSRF strict、MCP/任务脱敏、确定性取消竞态、302 Cookie 虚拟清单单次回源、网关 4xx/5xx 头透传、DNS pin、TLS 半关闭、child_env/桥回收）；同步更新 `tests/test_uninstaller.py`、`test_v50_features.py`、`test_v510_features.py`、`test_v520_integration.py`、`test_v532_review_fixes.py` 对新安全契约的显式断言；README、CHANGELOG、中英文使用说明与帮助页同步修订；Linux 全量 pytest **1357 passed, 12 skipped, 342 subtests passed**（0 failed），Windows 实机全量 **1367 passed, 2 skipped, 342 subtests passed**（0 failed），`pyflakes src tests` 零告警。
 
 ## v5.2.9 增强版 修订 6（全面审查修复，2026-12-24）
 

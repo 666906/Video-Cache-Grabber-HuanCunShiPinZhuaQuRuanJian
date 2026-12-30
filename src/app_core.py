@@ -71,10 +71,12 @@ except Exception:  # pragma: no cover
     psutil = None
 
 APP_NAME = "缓存视频抓取软件"
-APP_VERSION = "6.0.5"
-# v6.0.5 正式版：修复 v6.0.4 复审发现的 3 个暂停补存边界问题（磁盘不足重试不消耗普通失败额度、
-# 关闭抖音客户端自动保存时仅消费网页侧 web_only 待办并如实提示旧客户端待办、bvc2 video 待办首次匹配后
-# 保存 aweme/dur 快照并按 aweme_id 清理重播/保存后的陈旧待办）；下载引擎 5.3.0 标注保持不变。
+APP_VERSION = "6.0.11"
+# v6.0.7 正式版：链接下载媒体列表的视频条目优先显示平台原标题，无标题回退“视频 N”，
+# 多条视频流自动加序号，中英文切换保留原标题；其余沿用 v6.0.6。
+# v6.0.6 正式版：下载列表/队列结构性重构（活动任务可暂挂、排队/暂挂任务可开始或置顶、活动取消等待真实线程退出、
+# worker 新增 remove 彻底清理取消/移除后的幽灵任务、合并行与新增勾选列按全部 task_id 批量操作、链接活动任务
+# 暂停/恢复/置顶）；保留既有保存队列按钮位置与操作方式，下载引擎 5.3.0 标注保持不变。
 APP_EDITION_ZH = "正式版（下载引擎 5.3.0）"
 APP_EDITION_EN = "Official (download engine 5.3.0)"
 APP_AUTHOR = "Glum Ghost (666906)"
@@ -7312,6 +7314,236 @@ def make_video_thumbnail(video_path, ffmpeg_path=None, cache_dir=None, timeout=1
 
 
 # ----------------------------------------------------------------------
+# v6.0.7 视频封面磁盘缓存：解析/入队时优先缓存平台封面，供媒体列表与下载记录预览
+# ----------------------------------------------------------------------
+COVER_CACHE_MAX_BYTES = 8 * 1024 * 1024
+
+
+def link_cover_cache_dir():
+    """封面缓存目录（位于数据/捕获目录的 covers 下，自动创建）。"""
+    d = os.path.join(CAPTURE_ROOT, "covers")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+
+def link_cover_cache_path(cover_url):
+    """按封面 URL 生成稳定缓存路径；非 http(s) 返回空串。"""
+    u = str(cover_url or "").strip()
+    if not re.match(r"^https?://", u, re.I):
+        return ""
+    key = hashlib.sha1(u.encode("utf-8", "replace")).hexdigest()[:24]
+    return os.path.join(link_cover_cache_dir(), key + ".img")
+
+
+def cached_link_cover_path(cover_url):
+    """返回已缓存的封面文件路径；不存在/损坏（过小或不是图片）返回空串，不访问网络。"""
+    p = link_cover_cache_path(cover_url)
+    try:
+        if p and os.path.isfile(p) and os.path.getsize(p) >= 64:
+            with open(p, "rb") as _f:
+                if _cover_image_ext(_f.read(16)):
+                    return p
+    except Exception:
+        pass
+    return ""
+
+
+def _cover_image_ext(data):
+    """按文件头识别常见位图格式，拒绝 HTML/JSON/文本等非图片响应。"""
+    b = bytes(data[:16] or b"")
+    if b.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if b.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if len(b) >= 12 and b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+        return "webp"
+    if b.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if b.startswith(b"BM"):
+        return "bmp"
+    return ""
+
+
+class _SafeCoverRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """封面下载重定向校验：每跳都必须是公网 http(s)，跨源跳转剥离 Referer。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            import ssrf_guard as _ssrf
+            if _ssrf.url_error(newurl, allow_private=False, strict_dns=False):
+                return None
+        except Exception:
+            return None
+        try:
+            if (req.headers.get("Referer")
+                    and _safe_headers.url_origin(req.full_url) != _safe_headers.url_origin(newurl)):
+                req.remove_header("Referer")
+        except Exception:
+            pass
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _cover_urlopen(req, proxy="", timeout=10.0):
+    """打开封面请求：统一走带重定向校验的 opener（有代理时经代理）。"""
+    handlers = [_SafeCoverRedirectHandler()]
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    else:
+        handlers.append(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers).open(req, timeout=float(timeout or 10.0))
+
+
+def _prune_link_cover_cache(max_files=300, max_age_days=30):
+    """封面缓存上限：最多保留 300 个文件，并清掉超过 30 天的旧文件/残留临时文件。"""
+    try:
+        d = link_cover_cache_dir()
+        now = time.time()
+        olds = []
+        for name in os.listdir(d):
+            p = os.path.join(d, name)
+            if not os.path.isfile(p):
+                continue
+            try:
+                mt = os.path.getmtime(p)
+            except Exception:
+                continue
+            if (name.endswith(".tmp") and now - mt > 3600) or (now - mt > max_age_days * 86400):
+                olds.append((mt, p))
+        for _mt, p in olds:
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+        files = []
+        for name in os.listdir(d):
+            p = os.path.join(d, name)
+            if os.path.isfile(p) and not name.endswith(".tmp"):
+                try:
+                    files.append((os.path.getmtime(p), p))
+                except Exception:
+                    pass
+        if len(files) > max_files:
+            files.sort()
+            for _mt, p in files[:len(files) - max_files]:
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def fetch_link_cover(cover_url, cfg=None, referer="", timeout=10.0, page_url=""):
+    """下载并磁盘缓存视频封面。成功返回本地路径，失败返回空串，不抛异常。
+
+    - 已缓存直接返回，不重复下载；
+    - 仅接受 http/https，经 ssrf_guard 做结构校验（不强制 DNS）；
+    - 限制体积（8MB），按魔数校验确实是图片后才原子落盘；
+    - 同时按页面 URL 写一份别名缓存，下载记录只有页面 URL 时也能命中；
+    - 代理沿用链接下载的 resolve_link_proxy；Cookies 不跨域发送（封面 CDN 不需要）。
+    """
+    cu = str(cover_url or "").strip()
+    if not re.match(r"^https?://", cu, re.I):
+        return ""
+    hit = cached_link_cover_path(cu)
+    if hit:
+        return hit
+    try:
+        import ssrf_guard as _ssrf
+        if _ssrf.url_error(cu, allow_private=False, strict_dns=False):
+            return ""
+    except Exception:
+        # 安全校验不可用时失败关闭，避免绕过内网/回环地址拦截。
+        return ""
+    try:
+        proxy, perr = resolve_link_proxy(cu, cfg or {})
+        if perr:
+            # 代理策略（如「全部走上游」）不可用时必须失败关闭，不能静默回退直连。
+            return ""
+    except Exception:
+        return ""
+    try:
+        req = urllib.request.Request(cu, headers={
+            "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                           "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
+            "Accept": "image/avif,image/webp,image/apng,image/jpeg,image/png,image/gif,*/*;q=0.5",
+        })
+        rf = str(referer or "").strip()
+        if re.match(r"^https?://", rf, re.I):
+            try:
+                req.add_header("Referer", rf)
+            except Exception:
+                pass
+        resp = _cover_urlopen(req, proxy, timeout)
+        try:
+            ctype = str(resp.headers.get("Content-Type") or "").lower()
+            if ctype and "text/" in ctype:
+                return ""
+            try:
+                clen = int(resp.headers.get("Content-Length") or 0)
+                if clen > COVER_CACHE_MAX_BYTES:
+                    return ""
+            except Exception:
+                pass
+            chunks = []
+            total = 0
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > COVER_CACHE_MAX_BYTES:
+                    return ""
+                chunks.append(chunk)
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        data = b"".join(chunks)
+        if not _cover_image_ext(data):
+            return ""
+        out = link_cover_cache_path(cu)
+        if not out:
+            return ""
+        os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+        tmp = "%s.%d.%d.tmp" % (out, os.getpid(), threading.get_ident())
+        try:
+            with open(tmp, "wb") as f:
+                f.write(data)
+            _replace_retry(tmp, out)
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+            return ""
+        pu = str(page_url or "").strip()
+        if re.match(r"^https?://", pu, re.I):
+            alias = link_cover_cache_path(pu)
+            if alias and alias != out:
+                try:
+                    tmp2 = "%s.%d.%d.tmp" % (alias, os.getpid(), threading.get_ident())
+                    with open(tmp2, "wb") as f:
+                        f.write(data)
+                    _replace_retry(tmp2, alias)
+                except Exception:
+                    try:
+                        if os.path.exists(tmp2):
+                            os.remove(tmp2)
+                    except Exception:
+                        pass
+        _prune_link_cover_cache()
+        return out
+    except Exception:
+        return ""
+
+
+# ----------------------------------------------------------------------
 # v4.7.0 桌面通知：增量读取 auto_log，按事件生成通知内容（纯函数可单测）
 # ----------------------------------------------------------------------
 def autolog_size(path=None):
@@ -9398,7 +9630,7 @@ def preview_link_media_lists(url, cfg=None):
     """
     cfg = cfg or {}
     lg = _norm_language(cfg.get("language", "zh"))
-    out = {"ok": False, "error": "", "platform": "", "title": "",
+    out = {"ok": False, "error": "", "platform": "", "title": "", "cover_url": "",
            "video": [], "audio": [], "bgm": [], "image": []}
     if _media_parser_bridge is None:
         out["error"] = _i18n.pick(lg, "中文平台解析组件不可用", "Platform parser component unavailable")
@@ -9454,11 +9686,14 @@ def preview_link_media_lists(url, cfg=None):
                 "list_key": str(it.get("list_key") or ""),
                 "index": int(it.get("index") or 0),
                 "label": str(it.get("label") or ""),
+                "title": str(it.get("title") or ""),
+                "cover_url": str(it.get("cover_url") or res.get("cover_url") or ""),
             })
         return out_items
     out.update({
         "ok": True, "platform": str(res.get("platform") or plat),
         "title": str(res.get("title") or res.get("desc") or ""),
+        "cover_url": str(res.get("cover_url") or ""),
         "video": _pub(lists.get("video")),
         "audio": _pub(lists.get("audio")),
         "bgm": _pub(lists.get("bgm")),

@@ -18,7 +18,7 @@ def _helper():
 
 def test_v600_version_and_queue_button_in_action_row():
     core = open(os.path.join(ROOT, "src", "app_core.py"), encoding="utf-8").read()
-    assert 'APP_VERSION = "6.0.5"' in core
+    assert 'APP_VERSION = "6.0.11"' in core
     src, methods = _helper()
     b = methods["_build_downloads"]
     assert "self.btn_queue_pause = QPushButton(" in b
@@ -47,16 +47,19 @@ def test_v600_row_feedback_and_real_download_helpers():
                    '_hub_feedback_lookup(r)'):
         assert marker in view, marker
     apply_v = methods["_apply_hub_item_view"]
+    assert "_status_color" in apply_v
     for marker in ("#00a870", "#dc2626", "#d97706", "#2563eb"):
-        assert marker in apply_v, marker
+        assert marker in src, marker
     retry_body = methods["retry_selected_hub_rows"]
     start_body = methods["start_selected_tasks"]
     resume_body = methods["resume_selected_tasks"]
     assert "self._hub_requeue_link_task(" in retry_body
     assert 'self._hub_send_worker_action(task, r, "retry", "重试")' in retry_body
     assert "self._hub_requeue_link_task(" in start_body
-    assert 'action = "start" if st == "waiting" else "retry"' in start_body
-    assert 'self._hub_send_worker_action(t, r, action, "开始")' in start_body
+    assert 'action, _label = "resume_task", "继续"' in start_body
+    assert 'action, _label = "start", "开始"' in start_body
+    assert 'action, _label = "retry", "开始"' in start_body
+    assert 'self._hub_send_worker_action(t, r, action, _label)' in start_body
     assert "self._hub_requeue_link_task(" in resume_body
     assert 'self._hub_send_worker_action(t, r, "resume_task", "继续")' in resume_body
     # 取消活动自动保存任务时不提前 bump_run，交给 worker 用旧 run_id 匹配后自己 bump
@@ -70,7 +73,7 @@ def test_v600_row_feedback_and_real_download_helpers():
     assert "self._hub_action_feedback = {}" in methods["_build_downloads"]
     assert "self._hub_feedback_cleanup()" in methods["refresh_downloads"]
     assert "self._hub_sync_remove_button(" in methods["_on_hub_selection_changed"]
-    assert '("waiting", "failed", "cancelled", "skipped")' in methods["_on_hub_selection_changed"]
+    assert '("waiting", "queued", "paused", "failed", "cancelled", "skipped")' in methods["_on_hub_selection_changed"]
     assert "self.refresh_downloads(force=True)" in src
     assert "self._task_upsert_safe" in methods["_enqueue_link_jobs"]
     assert 'raw.get("takeover")' not in methods["_enqueue_link_jobs"]
